@@ -11,8 +11,10 @@
 use std::ops::Range;
 
 use ares_core::Activation;
+use ares_gpu::IndexNorm;
+use ares_runtime::expert_store::cpu::ExpertFactors;
 
-use super::shape::{Experts, FeedForward, Shape};
+use super::shape::{CellScore, Experts, FeedForward, Indexer, QueryNorm, Shape};
 use crate::files::{ExpertPlace, ExpertStack, Matrix};
 
 /// Every tensor of a model that its pipeline reads. The rows of an n-gram table are none of them
@@ -199,8 +201,8 @@ pub struct AttentionTensors<'g> {
     /// The weight of the norm over each key head (`None`: the keys are not normed).
     pub k_norm: Option<Vec<f32>>,
     /// The indexer whose selection a row past its dense limit reads, where the attention has
-    /// one ([`super::shape::Indexer`]).
-    pub indexer: Option<IndexerTensors<'g>>,
+    /// one ([`super::shape::Indexer`]; boxed: most attention has none).
+    pub indexer: Option<Box<IndexerTensors<'g>>>,
 }
 
 /// The tensors of the indexer of a sparse attention layer (`blocks/indexer.rs`).
@@ -210,10 +212,71 @@ pub struct IndexerTensors<'g> {
     pub q: Matrix<'g>,
     /// The raw key of a cell, `n_embd` to `key_dim`.
     pub k: Matrix<'g>,
-    /// The weight of the norm over each query head.
-    pub q_norm: Vec<f32>,
-    /// The weight of the norm over a pooled key.
-    pub k_norm: Vec<f32>,
+    /// The norm of its queries: over each query head, or over the `n_embd` values their product
+    /// reads ([`super::shape::QueryNorm`]).
+    pub q_norm: NormTensors,
+    /// The norm over a pooled key.
+    pub k_norm: NormTensors,
+    /// What makes the weight of each query head's score, `n_embd` to `n_head`
+    /// ([`super::shape::CellScore::Weighted`]).
+    pub weights: Option<Matrix<'g>>,
+}
+
+impl IndexerTensors<'_> {
+    /// The indexer `c` describes in layer `layer`, whose tensors these are: refused, by what
+    /// differs, where they are another's.
+    pub(crate) fn checked(&self, c: &Shape, layer: usize) -> Result<Indexer, String> {
+        let bad = |what: &str| Err(format!("layer {layer}: the indexer's {what}"));
+        let Some(indexer) = c.indexer(layer) else {
+            return bad("tensors are there, and the layer is described without one");
+        };
+        let of = |m: &Matrix<'_>, rows: usize| m.rows() == rows && m.cols() == c.n_embd;
+        if !of(&self.q, indexer.n_head * indexer.key_dim) || !of(&self.k, indexer.key_dim) {
+            return bad("queries or keys are not of its heads and their width");
+        }
+        let weights = match (indexer.score, &self.weights) {
+            (CellScore::Sum, None) => true,
+            (CellScore::Weighted, Some(weights)) => of(weights, indexer.n_head),
+            _ => false,
+        };
+        if !weights {
+            return bad("weights of the heads are not what its score takes");
+        }
+        let queries = match indexer.query_norm {
+            QueryNorm::Heads => indexer.key_dim,
+            QueryNorm::Input => c.n_embd,
+            QueryNorm::None => 0,
+        };
+        for (what, norm, n) in
+            [("queries", &self.q_norm, queries), ("keys", &self.k_norm, indexer.key_dim)]
+        {
+            let layer_norm = matches!(indexer.norm, IndexNorm::Layer(_));
+            let bias = norm.bias.as_ref().map(Vec::len);
+            if norm.weight.len() != n || bias != layer_norm.then_some(n) {
+                return bad(&format!("norm of the {what} is of another kind or width"));
+            }
+        }
+        Ok(indexer)
+    }
+}
+
+/// The tensors of a norm: a weight for every value, and a bias where the norm has one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NormTensors {
+    pub weight: Vec<f32>,
+    pub bias: Option<Vec<f32>>,
+}
+
+impl NormTensors {
+    /// An RMS norm's, a weight alone.
+    pub fn rms(weight: Vec<f32>) -> Self {
+        Self { weight, bias: None }
+    }
+
+    /// As the kernels read them: the weights, and the biases directly behind them.
+    pub(crate) fn values(&self) -> Vec<f32> {
+        self.weight.iter().chain(self.bias.iter().flatten()).copied().collect()
+    }
 }
 
 /// The feed-forward part of a layer, by its kind ([`super::shape::FeedForward`]).
@@ -299,6 +362,18 @@ impl<'g> ExpertTensors<'g> {
     /// Routed experts of the layer.
     pub fn n_expert(&self) -> usize {
         self.up.n_expert()
+    }
+
+    /// The factors of the routed experts' matrices as the kernels read them
+    /// ([`ExpertFactors`]), in the places of [`ExpertTensors::places`]: both halves of an up
+    /// matrix have its factor. `None` where the file has none.
+    pub fn factors(&self) -> ExpertFactors {
+        let first = self.gate.as_ref().unwrap_or(&self.up);
+        let stacks = [first, &self.up, &self.down];
+        stacks.iter().any(|s| s.has_factors()).then(|| {
+            let of = |e: usize| [first.factor(e), self.up.factor(e), self.down.factor(e), 1.0];
+            (0..self.n_expert()).map(of).collect()
+        })
     }
 
     /// The stored bytes of one routed expert.

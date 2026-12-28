@@ -101,6 +101,7 @@ fn time_layer(
                     down: m[2].as_ptr(),
                     rows: (1u32 << rows) - 1,
                     weight: [0.1; MAX_ROWS],
+                    factors: [1.0; 3],
                 }
             })
             .collect();

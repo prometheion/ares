@@ -7,12 +7,13 @@
 use ares_core::GgmlType;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::MAX_BATCH;
-use crate::memory::{DeviceBuffer, DevicePtr};
-use crate::module::{Args, Function, Lazy, Module};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
+use crate::module::{Args, Forms, Function, Lazy, Module};
 use crate::stream::Stream;
 
 // The shape of the launch of every weight kernel is `MMVQ_THREADS` threads and
@@ -38,8 +39,24 @@ fn shader(name: &str) -> Result<&'static Image> {
 }
 
 /// Every variant of the shader `name`, in the order build.rs made them.
+#[cfg(test)]
 pub(crate) fn variants(name: &str) -> Result<&'static [&'static [u8]]> {
     shader(name).map(|i| i.variants)
+}
+
+impl Image {
+    /// The variants with their forms in narrower warps, where the shader has them.
+    pub(crate) fn forms(&'static self) -> impl Iterator<Item = Forms> {
+        self.variants
+            .iter()
+            .enumerate()
+            .map(|(i, wide)| Forms { wide, narrow: self.narrow.get(i).copied() })
+    }
+}
+
+/// The forms of every variant of the shader `name` ([`Image::forms`]).
+pub(crate) fn forms(name: &str) -> Result<impl Iterator<Item = Forms> + use<>> {
+    shader(name).map(Image::forms)
 }
 
 /// The name of the shader whose SPIR-V `spirv` is (with its variant's number after a `#` where
@@ -53,7 +70,15 @@ pub(crate) fn image_name(spirv: &[u8]) -> Option<String> {
     };
     let find = |equal: &dyn Fn(&[u8], &[u8]) -> bool| {
         IMAGES.iter().find_map(|image| {
-            image.variants.iter().position(|v| equal(v, spirv)).map(|at| named(image, at))
+            let narrow = || image.narrow.iter().position(|v| equal(v, spirv));
+            let run = || image.runs.iter().find(|(.., v)| equal(v, spirv));
+            image
+                .variants
+                .iter()
+                .position(|v| equal(v, spirv))
+                .map(|at| named(image, at))
+                .or_else(|| narrow().map(|at| format!("{} narrow", named(image, at))))
+                .or_else(|| run().map(|(n, m, _)| format!("{} narrow {n}x{m}", image.name)))
         })
     };
     find(&same).or_else(|| find(&|a: &[u8], b: &[u8]| a == b))
@@ -137,19 +162,26 @@ struct Weight {
     /// The alignment in bytes the kernel needs of the matrix.
     align: u64,
     acts: Acts,
-    /// Output rows one workgroup computes.
-    rows_per_group: u32,
+    /// Output rows a warp of 32 computes, and a narrower one.
+    rows: (u32, u32),
     /// One pipeline, or one for each number of activation rows (1 to 8).
     functions: Vec<Arc<Lazy>>,
+    /// The kernels in narrow warps for many rows: the activation rows of a launch, the output
+    /// rows of a warp ([`Quantized::matmul`]).
+    runs: Vec<(u32, u32, Arc<Lazy>)>,
+    /// Which of `runs` the launches of [`Quantized::matmul`] take first, as measured
+    /// ([`Quantized::set_run`]); past the last one: none, and each takes up to [`MAX_BATCH`] rows.
+    run: Arc<AtomicUsize>,
 }
 
 /// The exact kernel of one quantized type on one device.
 #[derive(Debug, Clone)]
 struct Exact {
     ty: GgmlType,
-    /// Output rows one workgroup computes: kept here, since a launch that looked it up in
-    /// [`IMAGES`] cost more host time than recording it (a decode step makes hundreds).
-    rows_per_group: u32,
+    /// Output rows a warp of 32 computes, and a narrower one: kept here, since a launch that
+    /// looked them up in [`IMAGES`] cost more host time than recording it (a decode step makes
+    /// hundreds).
+    rows: (u32, u32),
     /// One pipeline for each number of activation rows.
     functions: Vec<Arc<Lazy>>,
 }
@@ -177,6 +209,18 @@ pub(crate) fn has_fast_matvec(ty: GgmlType) -> bool {
     FAST_TYPES.iter().any(|(t, ..)| *t == ty)
 }
 
+/// Only the kernels of NVFP4, whose matrices carry a factor in a file, apply one (`ARES_UNIT` in
+/// the shaders).
+pub(crate) fn check_factor(ty: GgmlType, factor: f32) -> Result<()> {
+    if factor == 1.0 || ty == GgmlType::NVFP4 {
+        return Ok(());
+    }
+    Err(Error::invalid(
+        "weight matrix",
+        format!("the kernels of {ty} apply no factor ({factor}) of a matrix"),
+    ))
+}
+
 fn check_batch(n_batch: u32) -> Result<()> {
     if n_batch == 0 || n_batch > MAX_BATCH {
         return Err(Error::invalid(
@@ -197,6 +241,11 @@ pub(crate) fn check_alignment(what: &'static str, ptr: DevicePtr, align: u64) ->
     Ok(())
 }
 
+/// Where the (scale, sum) pairs of `n_rows` quantized rows of `n_in` values begin.
+fn scales_at(n_in: u32, n_rows: u32) -> u64 {
+    ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_rows)).pairs_at
+}
+
 impl Quantized {
     pub(crate) fn load(device: &Device) -> Result<Self> {
         let main = |image: &[u8]| Module::load(device, image)?.function("main");
@@ -205,12 +254,20 @@ impl Quantized {
             .iter()
             .map(|(ty, name, align, acts)| {
                 let image = IMAGES.iter().find(|i| i.name == *name).expect("a shader per type");
+                let functions = Lazy::family(device, image.forms());
+                let runs = image
+                    .runs
+                    .iter()
+                    .map(|&(n, rows, spirv)| (n, rows, Lazy::narrow_like(&functions[0], spirv)))
+                    .collect();
                 Weight {
                     ty: *ty,
                     align: *align,
                     acts: *acts,
-                    rows_per_group: MMVQ_WARPS * image.rows,
-                    functions: image.variants.iter().map(|v| Lazy::new(device, v)).collect(),
+                    rows: (image.rows, image.narrow_rows),
+                    functions,
+                    runs,
+                    run: Arc::new(AtomicUsize::new(usize::MAX)),
                 }
             })
             .collect();
@@ -221,8 +278,8 @@ impl Quantized {
                 let image = shader(&format!("mmvx_{}", ty.name()))?;
                 Ok(Exact {
                     ty,
-                    rows_per_group: MMVQ_WARPS * image.rows,
-                    functions: image.variants.iter().map(|v| Lazy::new(device, v)).collect(),
+                    rows: (image.rows, image.narrow_rows),
+                    functions: Lazy::family(device, image.forms()),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -235,7 +292,7 @@ impl Quantized {
         let wanted: Vec<&Weight> = self.types.iter().filter(|w| types.contains(&w.ty)).collect();
         let mut all: Vec<&Arc<Lazy>> = wanted.iter().flat_map(|w| w.functions.iter()).collect();
         all.extend(self.exact.iter().filter(|e| types.contains(&e.ty)).flat_map(|e| &e.functions));
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(self.tables.device(), &all)
     }
 
     /// The device address of the codebooks.
@@ -305,7 +362,7 @@ impl Quantized {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -313,7 +370,7 @@ impl Quantized {
         n_batch: u32,
         grid_limit: u32,
     ) -> Result<()> {
-        let Some(Weight { align, acts, rows_per_group, functions, .. }) =
+        let Some(Weight { align, acts, rows, functions, .. }) =
             self.types.iter().find(|w| w.ty == ty)
         else {
             return Err(Error::invalid(
@@ -340,20 +397,134 @@ impl Quantized {
         if n_out == 0 {
             return Ok(());
         }
-        check_alignment("weight matrix", w, *align)?;
+        check_alignment("weight matrix", w.at, *align)?;
+        check_factor(ty, w.factor)?;
         check_alignment("quantized activations", q, 16)?;
+        let scales = q.offset(scales_at(n_in, n_batch));
         // The float kernels need no codebook, and read the f32 values behind the codes.
         let args = if *acts == Acts::Float {
             let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
-            Args::new().ptr(w).ptr(q.offset(values.values_at)).ptr(y)
+            Args::new().ptr(w.at).ptr(q.offset(values.values_at)).ptr(y)
         } else {
-            Args::new().ptr(w).ptr(q).ptr(y).ptr(self.tables.ptr())
+            Args::new().ptr(w.at).ptr(q).ptr(y).ptr(self.tables.ptr())
         };
         let args = args.u32(n_in).u32(n_out).u32(n_batch);
-        let groups = n_out.div_ceil(*rows_per_group);
+        let args = if *acts == Acts::Float { args } else { args.f32(w.factor) };
+        let narrow = *acts != Acts::Float && function.warps_in_32() > 1;
+        let args = if narrow { args.ptr(scales) } else { args };
+        let groups = n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, rows.0, rows.1));
         // SAFETY: the argument list matches the mmvq_* shaders; the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
+    }
+
+    /// Whether the decode kernels of `ty` run in warps narrower than 32 here and take some of the
+    /// rows of a longer run of activations ([`Quantized::matmul`]).
+    pub(crate) fn takes_runs(&self, ty: GgmlType) -> Result<bool> {
+        let Some(weight) = self.types.iter().find(|w| w.ty == ty && w.acts != Acts::Float) else {
+            return Ok(false);
+        };
+        Ok(weight.functions[0].get()?.warps_in_32() > 1)
+    }
+
+    /// The kernels [`Quantized::matmul`] of `ty` can take for many rows: the activation rows of a
+    /// launch and the output rows of a warp.
+    pub(crate) fn run_shapes(&self, ty: GgmlType) -> Vec<(u32, u32)> {
+        let weight = self.types.iter().find(|w| w.ty == ty);
+        weight.map_or(Vec::new(), |w| w.runs.iter().map(|(n, rows, _)| (*n, *rows)).collect())
+    }
+
+    /// Has [`Quantized::matmul`] of `ty` take the kernel at `run` of [`Quantized::run_shapes`]
+    /// where the rows fill it, and past the last one those of a decode step alone.
+    pub(crate) fn set_run(&self, ty: GgmlType, run: usize) {
+        if let Some(weight) = self.types.iter().find(|w| w.ty == ty) {
+            weight.run.store(run, Ordering::Relaxed);
+        }
+    }
+
+    /// The product of a matrix with any number of rows whose activations are quantized as one run
+    /// ([`Quantized::quantize_rows`]), in launches of up to [`MAX_BATCH`] rows that do not wait for
+    /// each other. For a type that [`Quantized::takes_runs`].
+    ///
+    /// # Safety
+    ///
+    /// As `Kernels::matmul` for the int8 path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn matmul(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: WeightPtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+        grid_limit: u32,
+    ) -> Result<()> {
+        let weight = self.types.iter().find(|t| t.ty == ty && t.acts != Acts::Float);
+        let Some(Weight { align, rows, functions, runs, run, .. }) = weight else {
+            return Err(Error::invalid(
+                "weight kernel type",
+                format!("{ty} has no weight kernel that reads quantized activations"),
+            ));
+        };
+        if n_in == 0 || !n_in.is_multiple_of(ty.block_values()) {
+            return Err(Error::invalid(
+                "weight matrix",
+                format!("{n_in} columns are not a whole number of {ty} blocks"),
+            ));
+        }
+        if n_rows == 0 || n_in.checked_mul(n_rows).is_none() {
+            return Err(Error::invalid(
+                "prefill kernel batch",
+                format!("{n_rows} rows of {n_in} values: not 1 or more, or too many"),
+            ));
+        }
+        if n_out == 0 {
+            return Ok(());
+        }
+        check_alignment("weight matrix", w.at, *align)?;
+        check_factor(ty, w.factor)?;
+        check_alignment("quantized activations", q, 16)?;
+        let scales = q.offset(scales_at(n_in, n_rows));
+        let chosen = runs.get(run.load(Ordering::Relaxed));
+        let mut done = 0;
+        while done < n_rows {
+            let left = n_rows - done;
+            // The chosen kernel where the rows left fill it, else the one of exactly so many.
+            let (n, warp_rows, function) = match chosen.filter(|(rows, ..)| *rows <= left) {
+                Some((n, warp_rows, lazy)) => (*n, *warp_rows, lazy.get()?),
+                None => {
+                    let n = MAX_BATCH.min(left);
+                    (n, rows.1, functions[n as usize - 1].get()?)
+                }
+            };
+            debug_assert!(function.warps_in_32() > 1, "{ty}: a wide kernel reads no run");
+            if done > 0 {
+                stream.next_independent();
+            }
+            let first = u64::from(done);
+            done += n;
+            let args = Args::new()
+                .ptr(w.at)
+                .ptr(q.offset(first * u64::from(n_in)))
+                .ptr(y.offset(first * u64::from(n_out) * 4))
+                .ptr(self.tables.ptr())
+                .u32(n_in)
+                .u32(n_out)
+                .u32(n)
+                .f32(w.factor)
+                .ptr(scales.offset(first * u64::from(n_in / 32) * 8));
+            let groups =
+                n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, warp_rows, warp_rows));
+            // SAFETY: the argument list matches the narrow form of mmvq.glsl; the rows of the
+            // launch lie in the ranges the caller guarantees.
+            unsafe {
+                function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args)?;
+            }
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -364,7 +535,7 @@ impl Quantized {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -376,8 +547,7 @@ impl Quantized {
             // SAFETY: the float kernels read the f32 section only.
             return unsafe { self.matvec(stream, ty, w, q, y, n_in, n_out, n_batch, grid_limit) };
         }
-        let Some(Exact { rows_per_group, functions, .. }) = self.exact.iter().find(|e| e.ty == ty)
-        else {
+        let Some(Exact { rows, functions, .. }) = self.exact.iter().find(|e| e.ty == ty) else {
             return Err(Error::invalid(
                 "exact weight kernel type",
                 format!("{ty} holds no weights"),
@@ -396,17 +566,19 @@ impl Quantized {
         }
         check_alignment("activations", q, 16)?;
         // The decoder reads the f16 scales as 16-bit words (weight_value.glsl).
-        check_alignment("weights", w, 2)?;
+        check_alignment("weights", w.at, 2)?;
+        check_factor(ty, w.factor)?;
         let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
         let args = Args::new()
-            .ptr(w)
+            .ptr(w.at)
             .ptr(q.offset(values.values_at))
             .ptr(y)
             .u32(n_in)
             .u32(n_out)
             .u32(n_batch)
-            .ptr(self.tables.ptr());
-        let groups = n_out.div_ceil(*rows_per_group);
+            .ptr(self.tables.ptr())
+            .f32(w.factor);
+        let groups = n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, rows.0, rows.1));
         // SAFETY: the argument list matches mmvx.glsl (mmvf.glsl's with `tables`); the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
@@ -511,6 +683,44 @@ mod tests {
         // Every weight type of a GGUF file that is not an integer or f64.
         for ty in ares_core::ggml_type::ALL_TYPES {
             assert_eq!(has_fast_matvec(ty), ty.is_weight(), "{ty}");
+        }
+    }
+
+    /// On a device without narrow warps every kernel of a type is made once, even where its
+    /// family is made on all cores.
+    #[test]
+    fn the_kernels_of_a_type_are_each_made_once() {
+        if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+            eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
+            return;
+        }
+        for ordinal in crate::test_devices().expect("the Vulkan loader") {
+            let device = Device::open(ordinal).expect("open device");
+            if !device.physical().narrow_widths.is_empty() {
+                continue;
+            }
+            let quantized = Quantized::load(&device).expect("load weight kernels");
+            let covered: usize = quantized
+                .types
+                .iter()
+                .filter(|w| w.ty == GgmlType::Q4_K)
+                .map(|w| w.functions.len())
+                .sum::<usize>()
+                + quantized
+                    .exact
+                    .iter()
+                    .filter(|e| e.ty == GgmlType::Q4_K)
+                    .map(|e| e.functions.len())
+                    .sum::<usize>();
+            let (before, _) = device.pipelines_made();
+            quantized.prepare(&[GgmlType::Q4_K]).expect("prepare weight kernels");
+            let (after, _) = device.pipelines_made();
+            assert_eq!(
+                after - before,
+                covered as u64,
+                "{}: pipelines made for Q4_K",
+                device.info().name
+            );
         }
     }
 

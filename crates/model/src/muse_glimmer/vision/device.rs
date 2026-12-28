@@ -424,7 +424,8 @@ impl<B: Gpu> DeviceTower<B> {
                 stream,
                 m.ty,
                 PrefillPath::F16,
-                w,
+                // A projector with factors is refused when its file is read.
+                w.into(),
                 act,
                 y,
                 m.n_in,
@@ -481,7 +482,7 @@ impl<B: Gpu> DeviceTower<B> {
                     pass.ph,
                 )?;
                 let (weight, bias) = (w(st.pre_ln.weight), w(st.pre_ln.bias));
-                self.tower.norm_f32(stream, x, weight, bias, e, pass.patches, eps)?;
+                self.kernels.layer_norm_f32(stream, x, weight, bias, x, e, pass.patches, eps)?;
             },
             // SAFETY: as said above.
             UnitKind::Block(l, b) => unsafe {

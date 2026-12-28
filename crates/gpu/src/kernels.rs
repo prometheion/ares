@@ -6,7 +6,7 @@ use ares_core::GgmlType;
 use crate::WeightLayout;
 use crate::{
     Activation, ActivationForm, DevicePtr, Error, GangAsk, GangChoice, Gpu, Lent, MatvecTwo,
-    Precision, PrefillChoice, PrefillFamily, PrefillPath, Result,
+    Precision, PrefillChoice, PrefillFamily, PrefillPath, Result, WeightPtr,
 };
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
@@ -166,6 +166,23 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
     ) -> Result<()>;
 
+    /// Layer norm of `rows` rows of `n` values with `weight` and `bias`; `y` may be `x`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::layer_norm_f32`.
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()>;
+
     /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)` when
     /// `cap > 0`, in place.
     ///
@@ -212,7 +229,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         &self,
         stream: &B::Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -234,7 +251,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         &self,
         stream: &B::Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -314,6 +331,46 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_rows: u32,
     ) -> Result<()>;
 
+    /// Whether `n_rows` rows of `n_in` values take the FP4 product of class 12.0 with matrices of
+    /// `ty` (`ares_cuda::Kernels::takes_fp4`): never on Vulkan, which has no such instruction.
+    fn takes_fp4(&self, _ty: GgmlType, _n_in: u32, _n_rows: u32) -> bool {
+        false
+    }
+
+    /// Prepares rows for [`Kernels::product_fp4`], where [`Kernels::takes_fp4`] says so.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::prepare_fp4`.
+    unsafe fn prepare_fp4(
+        &self,
+        _stream: &B::Stream,
+        _x: DevicePtr,
+        _out: DevicePtr,
+        _n_in: u32,
+        _n_rows: u32,
+    ) -> Result<()> {
+        unreachable!("only a backend that takes FP4 products prepares rows for them")
+    }
+
+    /// The FP4 product of an NVFP4 matrix, where [`Kernels::takes_fp4`] says so.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::product_fp4`.
+    unsafe fn product_fp4(
+        &self,
+        _stream: &B::Stream,
+        _w: WeightPtr,
+        _act: DevicePtr,
+        _y: DevicePtr,
+        _n_in: u32,
+        _n_out: u32,
+        _n_rows: u32,
+    ) -> Result<()> {
+        unreachable!("only a backend that takes FP4 products multiplies with them")
+    }
+
     /// The tile kernels in the file's layout.
     ///
     /// # Safety
@@ -324,7 +381,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -349,7 +406,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         parts: DevicePtr,
         n_in: u32,
@@ -390,7 +447,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -485,7 +542,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         ty: GgmlType,
         layout: WeightLayout,
         precision: Precision,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -510,6 +567,12 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// the backend measures it (CUDA); a backend that chooses its path from the device's
     /// properties at load gives that path, not measured.
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice>;
+
+    /// The same, and from how many rows on [`Kernels::takes_fp4`] says yes, for a model whose
+    /// prompts can take that product (`ares_cuda::Kernels::measure_fp4`).
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        self.measure_prefill_path(ty)
+    }
 
     /// The path of the tile kernels for `ty` as chosen so far, without measuring: what
     /// [`Kernels::measure_prefill_path`] kept, else the kept rule (`measured` false). For the

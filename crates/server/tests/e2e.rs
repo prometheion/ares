@@ -296,6 +296,42 @@ async fn a_second_signal_ends_running_requests_and_tells_their_clients() {
     assert_eq!(stream.chunks.last().unwrap()["error"]["code"], "cancelled");
 }
 
+/// A server that stops answers a client whose prompt is still being
+/// tokenized in the engine, and the accepted request is cancelled once the
+/// engine takes it (#402).
+#[tokio::test]
+async fn a_server_that_stops_answers_a_client_whose_prompt_is_tokenized() {
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let config = Config { shutdown_grace: Duration::from_millis(100), ..Config::default() };
+    let server = start(&engine, config).await;
+
+    let mut client = TcpStream::connect(server.addr).await.unwrap();
+    client
+        .write_all(&request_bytes("POST", "/v1/chat/completions", &chat_body(json!({}))))
+        .await
+        .unwrap();
+    eventually("the request to reach the engine", || engine.submitted().len() == 1).await;
+    assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
+
+    server.stop().await.unwrap();
+
+    let mut raw = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
+        .await
+        .expect("the server answered the client")
+        .unwrap();
+    assert!(read > 0, "the client got no reply");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("cancelled"), "{text}");
+    assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
+
+    gate.open();
+    eventually("the cancel", || engine.cancelled().len() == 1).await;
+    assert_eq!(engine.cancelled(), [engine.submitted()[0].id]);
+}
+
 #[tokio::test]
 async fn an_error_status_line_reaches_a_real_client() {
     let engine =

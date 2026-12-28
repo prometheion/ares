@@ -51,7 +51,8 @@ pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
 pub use cuda::{
-    Cuda, record_hip_graphs, run_split_steps_ahead, split_at_experts, split_steps_run_ahead,
+    Cuda, copy_beside_split_steps, record_hip_graphs, run_split_steps_ahead, split_at_experts,
+    split_steps_run_ahead,
 };
 pub use vulkan::Vulkan;
 pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulkan_vram_limit};
@@ -60,10 +61,10 @@ pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulk
 pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
-    DevicePtr, ENTRY_CELLS, EmbedRows, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_MIN_SLOTS,
-    FarBlocks, FarCounters, KeptRows, MatvecPart, MatvecTwo, MergeNorm, NormKind, OutputGate,
-    Precision, PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, RopeYarn,
-    SampleBatch, StateFormat, StepDims, WeightLayout, Wire,
+    DevicePtr, ENTRY_CELLS, EmbedRows, ExpertTable, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY,
+    FAR_MIN_SLOTS, FarBlocks, FarCounters, Fp4Times, KeptRows, MatvecPart, MatvecTwo, MergeNorm,
+    NormKind, OutputGate, Precision, PrefillChoice, PrefillPath, PushSlot, RecurrentShape,
+    RopeParams, RopeYarn, SampleBatch, StateFormat, StepDims, WeightLayout, WeightPtr, Wire,
 };
 pub use ares_cuda::{
     Arrival, Arrivals, Departure, Departures, MixerMatrix, MixerReadShape, ReadChoice, ReadWrite,
@@ -79,8 +80,8 @@ pub use ares_cuda::{
 };
 pub use ares_cuda::{GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk, GangChoice, Gangs, Lent};
 pub use ares_cuda::{
-    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
-    SELECT_MAX_PICKS, SelectionRule,
+    HAND_OVER_MAX_PIECES, IndexNorm, IndexerShape, KeyFormat, ListHandOver, NgramShape,
+    SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use ares_cuda::{HeadShape, PositionGrid};
 /// Plain data of a step and its route between devices, which both backends read (the step
@@ -236,6 +237,16 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     /// stream a stream of this backend is, or `None` on another backend and on an AMD card. The code that runs such
     /// a part asks here and refuses, or does without, by name.
     fn cuda_stream(stream: &Self::Stream) -> Option<&ares_cuda::Stream>;
+
+    /// Has the backend count what the process asks of its driver, for [`Gpu::driver_calls`],
+    /// where such calls have a price that nothing else shows (AMD's cards through HIP).
+    fn count_driver_calls() {}
+
+    /// What was counted since the last call, for a line of the step profile over `steps` steps:
+    /// of the whole process, not of one device. `None` where nothing is counted.
+    fn driver_calls(_steps: u32) -> Option<String> {
+        None
+    }
 }
 
 /// The backend a device is a device of. A function that takes a device, a stream or a buffer
@@ -343,6 +354,13 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     /// (#214, [`ExpertHandoff`]).
     fn expert_handoff(&self) -> ExpertHandoff {
         ExpertHandoff::Device
+    }
+    /// Whether a decode step that is split at the experts copies its route records to the host, and
+    /// predicts the next layers' experts, on its own stream, and waits for the expert store's
+    /// streams only where they got work: on a card where a stream that waits slows the others down
+    /// (AMD's through HIP). Elsewhere streams beside the step do it while the step goes on.
+    fn splits_on_one_stream(&self) -> bool {
+        false
     }
 }
 

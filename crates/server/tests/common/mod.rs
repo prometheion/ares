@@ -170,6 +170,8 @@ struct Book {
     devices_lost: bool,
     /// Whether `mock` reads images.
     images: bool,
+    /// A gate that holds every submission in the engine, when a test set one.
+    submitting: Option<Gate>,
     /// How many tokens `tokenize` answers, when set.
     token_count: Option<usize>,
     /// How many bytes `pieces` answers together, when set.
@@ -329,6 +331,11 @@ impl MockEngine {
         self.shared.book.lock().unwrap().counting = true;
     }
 
+    /// Holds every request and decision in the engine until `gate` opens.
+    pub fn hold_submissions(&self, gate: &Gate) {
+        self.shared.book.lock().unwrap().submitting = Some(gate.clone());
+    }
+
     /// The engine as the Messages and Responses tests serve it: `mock`
     /// declares Qwen3.8's format ([`qwen`]) and the tokens of a prompt are
     /// counted.
@@ -431,6 +438,10 @@ impl Engine for MockEngine {
     fn submit(&self, request: GenerateRequest, events: EventSink) -> Result<(), EngineError> {
         let (id, prompt_tokens) = (request.id, tokens(&request.prompt));
         self.shared.record(|book| book.submitted.push(request));
+        let holding = self.shared.book.lock().unwrap().submitting.clone();
+        if let Some(gate) = holding {
+            gate.wait();
+        }
         match &self.plan {
             Plan::Reject(error) => Err(error.clone()),
             Plan::Script(steps) => {
@@ -449,6 +460,10 @@ impl Engine for MockEngine {
     fn decide(&self, request: DecisionRequest, outcome: DecisionSink) -> Result<(), EngineError> {
         let id = request.id;
         self.shared.record(|book| book.decided.push(request.clone()));
+        let holding = self.shared.book.lock().unwrap().submitting.clone();
+        if let Some(gate) = holding {
+            gate.wait();
+        }
         match &self.decisions {
             DecisionPlan::Reject(error) => Err(error.clone()),
             DecisionPlan::Script(steps) => {

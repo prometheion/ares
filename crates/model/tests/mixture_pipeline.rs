@@ -7,6 +7,7 @@
 //! - the whole pass against the CPU reference, for a prompt and a text written after it;
 //! - experts uploaded for a step, read where they lie in RAM and read from the file give the bits
 //!   they give in VRAM;
+//! - factors beside NVFP4 matrices give the bits of the same values without any;
 //! - the accepted rows of a draft window give what the rows alone give;
 //! - layers recorded as CUDA graphs give the bits of their launches.
 //!
@@ -16,10 +17,11 @@
 //! Needs `ARES_TEST_CUDA=1` or `ARES_TEST_VULKAN=1`; the splits need two devices. Lines that
 //! start with `RES` are measurements.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ares_cuda::CacheFormat;
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, TensorInfo};
 use ares_gpu::Gpu;
 use ares_model::architectures::ARCHITECTURES;
 use ares_model::dense::reference::Trace;
@@ -28,7 +30,7 @@ use ares_model::mixture::{
     Spread, Wanted,
 };
 use ares_model::pipeline::Shape;
-use ares_model::synthetic::{Case, made_up};
+use ares_model::synthetic::{Case, made_up, qwen4exp};
 use ares_runtime::expert_store::{Serve, StoreStats};
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
 use common::helpers::{Rng, argmax, behind_the_best, rel_l2};
@@ -289,17 +291,20 @@ fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placemen
     let (got, _) =
         with_session::<D, _>(model, placement, Experts::Vram, |session| read(session, &tokens));
     let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
-    let (mut worst, mut same) = (0.0f64, 0);
+    let (mut off, mut same) = (Vec::new(), 0);
     let mut behind = Vec::new();
     for (got, want) in got.iter().zip(&trace.logits) {
-        worst = worst.max(rel_l2(got, want));
+        off.push(rel_l2(got, want));
         same += usize::from(argmax(got) == argmax(want));
         behind.push(behind_the_best(want, argmax(got)));
     }
     let what = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
+    off.sort_by(f64::total_cmp);
+    let (median, worst) = (off[off.len() / 2], off[off.len() - 1]);
     let furthest = behind.iter().copied().fold(0.0f64, f64::max);
     eprintln!(
-        "RES {what}: logits within {worst:.2e} of the reference, {same} of {} rows with its most \
+        "RES {what}: logits within {worst:.2e} of the reference (half of the rows within \
+         {median:.2e}), {same} of {} rows with its most \
          likely token, the others at most {furthest:.3} of the RMS behind it",
         got.len()
     );
@@ -307,11 +312,17 @@ fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placemen
     // block than the reference at a near tie of the indexer's scores is tenths off: some rows take
     // another token near the best, but none far from it. A broken part takes any. (The pipeline
     // before it read the description gave the same numbers: docs/dev/experiments/pipelines.md.)
-    let off = behind.iter().filter(|behind| **behind > 0.13).count();
+    // Which rows, and how far off, is the seed's: over six seeds the worst row was 0.13 to 0.38 off,
+    // in every type, and at most three were beyond 0.2. Half of the rows meet no such tie: they
+    // stay within 0.03, and an error of the products shows in them (docs/dev/experiments/nvfp4.md).
+    let within = model.case.logits_within;
+    let beyond = off.iter().filter(|off| **off > within).count();
     assert!(
-        worst < model.case.logits_within && off * 10 <= got.len(),
-        "{what}: logits {worst:.2e}, {off} rows off"
+        beyond * 16 <= got.len() && worst < 2.0 * within && median < 4e-2,
+        "{what}: {beyond} rows beyond {within}, the worst {worst:.2e}, the median {median:.2e}"
     );
+    let off = behind.iter().filter(|behind| **behind > 0.13).count();
+    assert!(off * 10 <= got.len(), "{what}: the picks of {off} rows are off");
     assert!(furthest < 0.35, "{what}: a row's token is {furthest:.3} of the RMS behind");
     assert!(same * 10 >= got.len() * 8, "{what}: {same} of {} rows", got.len());
 }
@@ -492,6 +503,116 @@ fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Pla
         assert!(worst < within, "{what}: {worst:.2e}");
         assert_eq!(wide.missing == 0, experts == Experts::Vram, "{what}: {wide:?}");
         assert_eq!(wide.cpu_experts > 0, serve == Serve::Cpu, "{what}: {wide:?}");
+    }
+}
+
+/// On AMD's cards a decode step keeps to one stream (`ares_gpu::Device::splits_on_one_stream` says
+/// why): with every expert in VRAM no layer has another stream wait, and each records the one event
+/// the host reads its record by. With `ARES_TEST_HIP_SIDE_STREAMS` (`common::gpu::enabled`) a stream
+/// beside the step waits for every router. HIP's calls alone are counted, so nothing is
+/// checked on NVIDIA's cards.
+#[test]
+fn a_step_on_one_stream_has_no_other_wait_for_it() {
+    if !enabled() {
+        return;
+    }
+    for model in &models() {
+        waits_of_a_step(model);
+    }
+}
+
+fn waits_of_a_step(model: &Model) {
+    let tokens = model.tokens(24, 5);
+    let steps = tokens.len() as u64;
+    let (calls, _) =
+        with_session::<ares_cuda::Device, _>(model, Placement::One, Experts::Vram, |session| {
+            ares_cuda::count_hip_calls();
+            ares_cuda::take_hip_calls();
+            for token in &tokens {
+                let rows = Rows {
+                    slot: 0,
+                    tokens: std::slice::from_ref(token),
+                    direct: true,
+                    wanted: Wanted::Last,
+                };
+                session.step(&[rows]).unwrap();
+            }
+            ares_cuda::take_hip_calls()
+        });
+    let Some(calls) = calls else {
+        eprintln!("skipped: the calls are counted on AMD's cards");
+        return;
+    };
+    let (layers, routed) = (model.shape.n_layer() as u64, model.shape.n_moe() as u64);
+    let what = format!("{}: {}", model.label, calls.line(steps as u32));
+    eprintln!("RES {what}");
+    if std::env::var_os("ARES_TEST_HIP_SIDE_STREAMS").is_none() {
+        // What a step has beside its layers: its end, its status, the store's removals.
+        assert!(calls.waits() <= steps, "{what}");
+        assert!(calls.events() <= (layers + 4) * steps, "{what}");
+    } else {
+        assert!(calls.waits() >= routed * steps, "{what}");
+        assert!(calls.events() >= 2 * routed * steps, "{what}");
+    }
+}
+
+/// An NVFP4 file stores its matrices without a factor each, and the experts without one each
+/// (#471): with blocks 256 times larger and factors of 2^-8, which no kernel rounds, the logits
+/// are, to the bit, those of the same values in blocks alone.
+#[test]
+fn the_factors_of_the_matrices_change_no_bit() {
+    everywhere!(factors_change_nothing);
+}
+
+fn factors_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    // The model's own file has no part in it: one round is enough, and one with experts that have
+    // no gate, whose up matrix lies in the places of two.
+    let gated = model.shape.experts().activation.has_gate();
+    if gated && model.label != models()[0].label {
+        return;
+    }
+    let mut made = qwen4exp::Synthetic::small_kernels(11);
+    if !gated {
+        (made.shape.expert_ff, made.shape.shared_ff) = (128, 128);
+    }
+    // No row so wide that its weights are below the smallest scale of a block without a factor.
+    made.shape.n_head = 4;
+    // Every tensor's values, by its name: the same in both files.
+    let decoded = |factors: bool| -> BTreeMap<String, Vec<f32>> {
+        let dir = common::TempDir::new("mixture-factors");
+        let gguf = Gguf::open(dir.file("model.gguf", &made.bytes_in_nvfp4(factors))).unwrap();
+        let values = |t: &TensorInfo| {
+            let mut values = vec![0.0f32; t.dims.as_slice().iter().product::<u64>() as usize];
+            ares_quant::dequantize(t.ty, gguf.data(t), &mut values).unwrap();
+            values
+        };
+        let held = gguf.tensors().iter().filter(|t| !t.name.ends_with(".scale"));
+        held.map(|t| {
+            let scale = gguf.tensor(&format!("{}.scale", t.name.trim_end_matches(".weight")));
+            let factor = scale.map_or(1.0, |scale| values(scale)[0]);
+            (t.name.clone(), values(t).iter().map(|v| v * factor).collect())
+        })
+        .collect()
+    };
+    for ((name, with), (_, without)) in decoded(true).iter().zip(&decoded(false)) {
+        assert!(with == without, "{name} is another matrix");
+    }
+    let run = |factors: bool, experts| {
+        let dir = common::TempDir::new("mixture-factors");
+        let path = dir.file("model.gguf", &made.bytes_in_nvfp4(factors));
+        let gguf = Gguf::open(&path).unwrap();
+        let scales = gguf.tensors().iter().filter(|t| t.name.ends_with(".scale")).count();
+        assert!(scales >= made.shape.n_layer * 3, "{scales} matrices with factors");
+        let (label, case) = ("NVFP4".into(), model.case.clone());
+        let shape = case.describe(&gguf).0;
+        let model = Model { label, path, case, shape, _dir: dir };
+        let tokens = model.tokens(56, 31);
+        with_session::<D, _>(&model, placement, experts, |s| read(s, &tokens)).0
+    };
+    for experts in [Experts::Vram, Experts::Uploaded] {
+        let (with, without) = (run(true, experts), run(false, experts));
+        assert!(with.iter().flatten().all(|v| v.is_finite()));
+        assert!(bits(&with) == bits(&without), "{} {placement:?}, {experts:?}", D::Gpu::NAME);
     }
 }
 

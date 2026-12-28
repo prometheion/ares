@@ -345,6 +345,19 @@ Again with `dev/0.2` at 39ecbeae merged (the general mixture pipeline), against 
 21.6 to 24.5, 24.2, their first token 3.5, 3.3 to 2.5, 2.5 s; 16K cold 1 810, 1 820 to 2 187, 2 201 and 32K 1 883, 1 900
 to 2 298, 2 330 tokens/s; peak VRAM 15 734, 15 736 to 15 716, 15 738 MiB.
 
+**Merged with the FP4 products and the wide steps of dense models** (2026-12-27, A B A B, builds and tests
+of others beside it; every answer right). On the RTX 5060 Ti A is `dev/0.2` at 39ecbeae, UD-Q4_K_XL, load
+1 to 7; on the RTX 4070 with the RTX 3060 A is 49d1aa76, IQ3_XXS in a tensor split, load 1 to 5:
+
+| Tokens/s | RTX 5060 Ti, A | B | RTX 4070 and 3060, A | B |
+| --- | --- | --- | --- | --- |
+| Cold prompt of 16K, median of three | 1 961, 1 963 | 2 418, 2 419 | 1 688, 1 690 | 1 952, 1 837 |
+| Four replies together | 200, 198 | 215, 216 | 240, 241 | 272, 256 |
+| One reply | 73.1, 73.1 | 75.1, 73.2 | 102.2, 102.1 | 104.7, 88.1 |
+
+Other load began during the last run on the two cards; its other test of one reply was level (109.3 against
+109.6 and 109.7).
+
 **Quality.** The new reads round the normed streams, the low-rank values and the weights to f16, where the
 decode steps had f32. 512 rows of a text, in steps of 8 after a prompt of 2K and of 32K
 (`qwen4exp_run --divergence`, every miss uploaded; two runs of one build give the same bits). A is

@@ -374,6 +374,19 @@ fn submit_ns(stream: &Stream, target: &DeviceBuffer, submits: u32) -> f64 {
     least
 }
 
+/// The driver's cached host memory from `allocate`, or `None` where `device` has none
+/// (`Error::Unsupported`, as on Intel's driver), printed as skipped. Other errors fail.
+fn cached_host<T>(name: &str, allocate: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    match allocate() {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ Error::Unsupported { .. }) => {
+            eprintln!("skipped on {name}: {error}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// #182: a submission costs the host no more with much page-locked memory for the device than
 /// without. On RADV an import of host pages is named in every submission and amdgpu looks up
 /// every one of its pages each time, so after a long sequence had locked its checkpoints
@@ -404,26 +417,29 @@ fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() 
         drop(locked);
         // The same bytes as the driver's cached memory, which the tier and the far pool take
         // on a device that takes no host pages (#438).
-        let allocated: Vec<PinnedBuffer> = (0..CHUNKS)
-            .map(|_| PinnedBuffer::allocated(device, CHUNK, HostFill::Any).unwrap())
-            .collect();
-        let with_allocated = submit_ns(&stream, &target, SUBMITS);
+        let allocated = cached_host(name, || -> Result<Vec<PinnedBuffer>> {
+            (0..CHUNKS).map(|_| PinnedBuffer::allocated(device, CHUNK, HostFill::Any)).collect()
+        })
+        .unwrap();
+        let with_allocated = allocated.as_ref().map(|_| submit_ns(&stream, &target, SUBMITS));
         drop(allocated);
-        eprintln!(
-            "{name}: a submission takes the host {:.1} us with {} MiB of the driver's cached \
-             memory ({})",
-            with_allocated / 1e3,
-            (CHUNK * CHUNKS) >> 20,
-            device.host_rule()
-        );
-        assert!(
-            with_allocated <= 2.0 * fresh + 50_000.0,
-            "{name}: a submission takes {:.1} us with {} MiB of the driver's cached memory, \
-             {:.1} us without",
-            with_allocated / 1e3,
-            (CHUNK * CHUNKS) >> 20,
-            fresh / 1e3
-        );
+        if let Some(with_allocated) = with_allocated {
+            eprintln!(
+                "{name}: a submission takes the host {:.1} us with {} MiB of the driver's cached \
+                 memory ({})",
+                with_allocated / 1e3,
+                (CHUNK * CHUNKS) >> 20,
+                device.host_rule()
+            );
+            assert!(
+                with_allocated <= 2.0 * fresh + 50_000.0,
+                "{name}: a submission takes {:.1} us with {} MiB of the driver's cached memory, \
+                 {:.1} us without",
+                with_allocated / 1e3,
+                (CHUNK * CHUNKS) >> 20,
+                fresh / 1e3
+            );
+        }
         if !device.imports_host_pages() {
             // The device takes no imports, so there is no cost of them to compare with.
             continue;
@@ -487,7 +503,11 @@ fn the_rss_counts_the_drivers_host_memory_as_the_rule_says() {
     for Gpu { device, .. } in gpus {
         let name = &device.info().name;
         let (before, outside) = (rss(), host_bytes_outside_rss());
-        let buffer = PinnedBuffer::allocated(device, LEN, HostFill::Zero).unwrap();
+        let Some(buffer) =
+            cached_host(name, || PinnedBuffer::allocated(device, LEN, HostFill::Zero)).unwrap()
+        else {
+            continue;
+        };
         let (during, counted) = (rss(), host_bytes_outside_rss());
         let delta = during - before;
         eprintln!(
@@ -523,7 +543,11 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
     for Gpu { device, .. } in gpus {
         let name = &device.info().name;
         let stream = Stream::new(device).unwrap();
-        let mut source = PinnedBuffer::allocated(device, LEN, HostFill::Any).unwrap();
+        let Some(mut source) =
+            cached_host(name, || PinnedBuffer::allocated(device, LEN, HostFill::Any)).unwrap()
+        else {
+            continue;
+        };
         assert!(!source.is_import(), "{name}: the driver's own memory");
         let begun = Instant::now();
         for (i, byte) in source.iter_mut().enumerate() {
@@ -540,7 +564,11 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
             LEN >> 20
         );
         let dev = DeviceBuffer::new(device, LEN as u64).unwrap();
-        let mut back = PinnedBuffer::allocated(device, LEN, HostFill::Zero).unwrap();
+        let Some(mut back) =
+            cached_host(name, || PinnedBuffer::allocated(device, LEN, HostFill::Zero)).unwrap()
+        else {
+            continue;
+        };
         assert!(back.iter().all(|b| *b == 0), "{name}: zeroed on request");
         assert!(source.device_ptr(device).is_ok(), "{name}: the kernels' address");
         assert!(back.device_ptr(device).is_ok(), "{name}: the kernels' address");
@@ -552,7 +580,11 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
         stream.synchronize().unwrap();
         assert!(back[..] == source[..], "{name}: the round trip changed the bytes");
         // Inside the buffer, at offsets that are no multiple of anything.
-        let mut part = PinnedBuffer::allocated(device, 1 << 20, HostFill::Zero).unwrap();
+        let Some(mut part) =
+            cached_host(name, || PinnedBuffer::allocated(device, 1 << 20, HostFill::Zero)).unwrap()
+        else {
+            continue;
+        };
         // SAFETY: both ranges are inside the buffers.
         unsafe {
             stream
@@ -1175,6 +1207,55 @@ fn add_and_rms_norm_match_the_cpu() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The layer norm of f32 rows, into another buffer and in place (one result), within f32
+/// rounding of the f64 norm: rows around offsets, some large, and a row of one value, which is
+/// its bias.
+#[test]
+fn the_layer_norm_matches_its_formula() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(53);
+    for Gpu { device, kernels } in gpus {
+        let stream = Stream::new(device).unwrap();
+        for (n, rows, eps) in [(1536usize, 7usize, 1e-5f32), (3072, 3, 1e-6), (4096, 2, 1e-5)] {
+            let mut x: Vec<f32> = (0..rows * n).map(|_| rng.unit() * 3.0).collect();
+            for (r, row) in x.chunks_mut(n).enumerate() {
+                row.iter_mut().for_each(|v| *v += if r % 2 == 0 { 300.0 } else { -0.25 });
+            }
+            x[(rows - 1) * n..].fill(-1.7);
+            let weight: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0).collect();
+            let bias: Vec<f32> = (0..n).map(|_| rng.unit() * 0.5).collect();
+            let (xb, wb, bb) =
+                (upload_f32(device, &x), upload_f32(device, &weight), upload_f32(device, &bias));
+            let out = DeviceBuffer::new(device, (rows * n * 4) as u64).unwrap();
+            // SAFETY: the buffers hold the rows, the weights and the biases.
+            unsafe {
+                for y in [out.ptr(), xb.ptr()] {
+                    let (n, rows) = (n as u32, rows as u32);
+                    kernels
+                        .layer_norm_f32(&stream, xb.ptr(), wb.ptr(), bb.ptr(), y, n, rows, eps)
+                        .unwrap();
+                }
+            }
+            stream.synchronize().unwrap();
+            let ours = read_f32(&out, rows * n);
+            assert_eq!(ours, read_f32(&xb, rows * n), "in place");
+            for (r, (row, out)) in x.chunks(n).zip(ours.chunks(n)).enumerate() {
+                let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
+                let var =
+                    row.iter().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / n as f64;
+                let scale = 1.0 / (var + f64::from(eps)).sqrt();
+                for i in 0..n {
+                    let want = (f64::from(row[i]) - mean) * scale * f64::from(weight[i])
+                        + f64::from(bias[i]);
+                    let got = f64::from(out[i]);
+                    assert!((got - want).abs() <= 2e-5 * (1.0 + want.abs()), "row {r}: {got}");
+                }
+            }
+            assert_eq!(ours[(rows - 1) * n..], bias, "a row of one value is its bias");
         }
     }
 }

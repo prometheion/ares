@@ -151,10 +151,11 @@ The newline the template writes before the closing tag is not part of `reasoning
 **Effort rules.**
 
 - Refused when the template does not read an effort.
-- The template refuses some of the usual levels (`minimal` to `xhigh`); setup finds which
+- The template refuses some of the usual levels (`minimal` to `max`); setup finds which
   (`refused_efforts`): Flash-Next `minimal` and `high`, the 27B `minimal`, Qwen4-35B-A3B `minimal`
-  and `medium`. Then `high` (Anthropic's default) and `medium` (OpenAI's) mean the template's
-  default; any other refused level is refused by name with the levels the template takes.
+  and `medium`, Mistral 5 Nano `minimal`, `medium` and `xhigh`. Then `high` (Anthropic's default)
+  and `medium` (OpenAI's) mean the template's default; any other refused level is refused by name
+  with the levels the template takes.
 - The request field wins over `chat_template_kwargs.reasoning_effort`.
 - `--reasoning-effort` is settled at load by the same rule: `medium` of the Qwen3.8 presets becomes
   Qwen4's default `high` (logged); `none`/`off` switch thinking off; another refused level refuses

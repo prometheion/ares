@@ -27,6 +27,7 @@
 
 use crate::device::Device;
 use crate::error::{Result, invalid};
+use crate::kernels::row_shared;
 use crate::memory::DevicePtr;
 use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
@@ -121,7 +122,6 @@ pub struct TowerKernels {
     place: Function,
     positions: Function,
     rotate_heads: Function,
-    norm_f32: Function,
     gelu_erf_f16: Function,
     positions_at: Function,
     rotate_planes: Function,
@@ -146,7 +146,6 @@ impl TowerKernels {
             place: module.function("ares_tower_place")?,
             positions: module.function("ares_tower_positions")?,
             rotate_heads: module.function("ares_tower_rotate_heads")?,
-            norm_f32: module.function("ares_tower_norm_f32")?,
             gelu_erf_f16: module.function("ares_tower_gelu_erf_f16")?,
             positions_at: module.function("ares_tower_positions_at")?,
             rotate_planes: module.function("ares_tower_rotate_planes")?,
@@ -169,16 +168,7 @@ impl TowerKernels {
     }
 
     fn row_shared(&self, what: &'static str, function: &Function, floats: u32) -> Result<u32> {
-        let bytes = floats
-            .checked_mul(4)
-            .filter(|b| *b <= self.device.info().max_shared_per_block_optin)
-            .ok_or_else(|| {
-                invalid(what, format!("a row of {floats} values does not fit in shared memory"))
-            })?;
-        if bytes > 48 << 10 {
-            function.allow_dynamic_shared(bytes)?;
-        }
-        Ok(bytes)
+        row_shared(&self.device, what, function, floats)
     }
 
     /// Layer norm of `n_rows * group` rows of `n` f32 values, written as
@@ -442,40 +432,6 @@ impl TowerKernels {
             .f32(step);
         // SAFETY: the argument list matches ares_tower_rotate_heads.
         unsafe { self.rotate_heads.launch(stream, [n_rows, 1, 1], [ROTATE_THREADS, 1, 1], 0, args) }
-    }
-
-    /// Layer norm of `n_rows` rows of `n` f32 values in place:
-    /// `(x - mean) / sqrt(variance + eps) * weight + bias`, the mean and
-    /// variance in f32. Muse Glimmer's norm before its blocks (`v.pre_ln`),
-    /// whose output is the residual. `n` a multiple of 4.
-    ///
-    /// # Safety
-    ///
-    /// On the stream's device and alive until the launch has run: `x` must
-    /// address `n_rows * n` f32 values, 16-byte aligned, and `weight` and
-    /// `bias` `n` each.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn norm_f32(
-        &self,
-        stream: &Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        if n == 0 || !n.is_multiple_of(4) {
-            return Err(invalid("tower norm", format!("rows of {n} values: a multiple of 4")));
-        }
-        if n_rows == 0 {
-            return Ok(());
-        }
-        let shared = self.row_shared("tower norm", &self.norm_f32, n)?;
-        let args = Args::new().ptr(x).ptr(weight).ptr(bias).u32(n).f32(eps);
-        // SAFETY: the argument list matches ares_tower_norm_f32; the ranges are the caller's
-        // guarantee.
-        unsafe { self.norm_f32.launch(stream, [n_rows, 1, 1], [ROW_THREADS, 1, 1], shared, args) }
     }
 
     /// The exact GELU, `0.5 x (1 + erf(x / sqrt 2))`, of `y + bias` for

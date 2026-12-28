@@ -9,8 +9,8 @@ Ares sends nothing anywhere and fetches no model: what you post is up to you. Th
 run uses a generated synthetic `qwen35` model ([The models](#the-models)).
 
 Most hardware Ares will meet was never tested by its developers: other NVIDIA classes, AMD through
-Vulkan, little RAM, slow drives. Reports from Intel and integrated GPUs are welcome too, though Ares
-does not support them yet ([hardware.md](hardware.md#vulkan)). A report says what runs on your
+Vulkan, Intel's and integrated GPUs, which one device alone has tried
+([hardware.md](hardware.md#vulkan)), little RAM, slow drives. A report says what runs on your
 machine and how fast, in numbers that compare with other machines.
 
 ## Running it
@@ -89,7 +89,7 @@ the first that loads with the check's context is measured.
    The check runs CUDA's devices or HIP's, since one process runs only one of them: CUDA's where
    there is one this build runs, else HIP's in a build with kernels for the card. `--devices ROCm0`
    asks for HIP, and then the scenarios run through it too; without it they run on the backend a
-   server would choose, which for an AMD card is Vulkan
+   server would choose, which is HIP for RDNA 4 and Vulkan for the other AMD cards
    ([hardware.md](hardware.md#amd-cards-through-hip)).
 2. **The drive** of the first place named: its model and file system, and how fast the largest
    model file there reads past the page cache, in order by one reader in blocks of 8 MiB (1 GiB
@@ -118,7 +118,7 @@ the first that loads with the check's context is measured.
    below it (a near tie), and its log-probability within 0.5 nats of the reference's. A broken
    driver or kernel shows here as a failure, not as a slow number.
    - A Vulkan device is skipped, with the reason, where the engine cannot use it or its kernels
-     or sampler cannot run there (an Intel Xe GPU lacks `shaderFloat64`, which the sampler needs).
+     or sampler cannot run there.
    - An integrated GPU beside a discrete one is skipped as the server passes it over, also with
      `--devices`, which names CUDA devices.
    - A row names its devices: `vulkan [0] (AMD Radeon RX 9070 XT) single`.

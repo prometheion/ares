@@ -276,7 +276,7 @@ static __device__ __forceinline__ uint32_t ares_er_block_rank(uint32_t e, uint32
 #define ARES_ER_GATE_UP_PARAMS                                                                      \
     const uint64_t *expert_addr, uint32_t up_offset, uint8_t *plan, const __half *xh,               \
         const float *xscale, __half *hidden, float *hscale, uint32_t n_embd, uint32_t n_ff,         \
-        uint32_t n_experts, uint32_t n_pairs, uint32_t act, float clamp
+        uint32_t n_experts, uint32_t n_pairs, const float4 *expert_factors, uint32_t act, float clamp
 #define ARES_ER_GATE_UP_ARGS                                                                        \
-    expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, n_experts, n_pairs, act, \
-        clamp
+    expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, n_experts, n_pairs,      \
+        expert_factors, act, clamp

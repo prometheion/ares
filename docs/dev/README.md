@@ -23,6 +23,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | --- | --- |
 | [`overview.md`](architecture/overview.md) | Principles, crates, the shared model layer, a step, threads, what is taken from where, open questions, scope |
 | [`pipelines.md`](architecture/pipelines.md) | The dense and the mixture pipeline: where their code lives, what is written twice, the steps to one target |
+| [`indexer.md`](architecture/indexer.md) | The indexer's kinds: weighted scores, single cells, what Mistral 5 Nano asks of it, which the kernels and both pipelines run, and where the rest of DeepSeek-V4.1-Flash's goes |
 | [`sequence-state.md`](architecture/sequence-state.md) | Pages, K/V formats, the reference for attention |
 | [`prompt-cache.md`](architecture/prompt-cache.md) | The prompt cache's levels in RAM and on SSD |
 | [`speculation.md`](architecture/speculation.md) | The draft policy, prices, the chain, the n-gram drafter, the MTP driver, drafter kinds, DFlash |
@@ -62,6 +63,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`host-memory.md`](experiments/host-memory.md) | the expert tier's worth, giving memory back, which checkpoints the prompt cache keeps |
 | [`kernel-profile.md`](experiments/kernel-profile.md) | both models' steps by kernel family on both cards, a step's price by its rows, the kernel levers ranked |
 | [`kernel-measurements.md`](experiments/kernel-measurements.md) | the CUDA kernels per GPU, the numbers behind `architecture/kernels.md` |
+| [`vulkan-integrated.md`](experiments/vulkan-integrated.md) | models on Intel's integrated GPU alone: the kernels in narrow warps, prompts, llama.cpp beside |
 | [`vulkan-kernels.md`](experiments/vulkan-kernels.md) | the Vulkan kernels per GPU, the numbers behind `architecture/vulkan.md` |
 | [`vulkan-step.md`](experiments/vulkan-step.md) | where a 27B decode step on Vulkan goes on the RTX 4070, and the step levers against main (#134) |
 | [`vulkan-cards.md`](experiments/vulkan-cards.md) | the 27B and Muse Glimmer split by layers over two Vulkan cards against one card and CUDA, and what `--vram` held by `nvidia-smi` (#42) |
@@ -76,8 +78,10 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`load-and-stop.md`](experiments/load-and-stop.md) | a model loaded again in the same process, a stop while Flash-Next's tiers fill, a first start on Vulkan |
 | [`lora.md`](experiments/lora.md) | LoRA adapters on the 27B: load, unload, VRAM and the cost of unused and active rank-16 and rank-64 adapters |
 | [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference, its MTP block, speed and memory by placement, images |
+| [`indexer-kinds.md`](experiments/indexer-kinds.md) | weighted scores, signed order and rounds of chunks in the indexer's kernels: the prototype, and the finished kernels against the ones before |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
+| [`nvfp4.md`](experiments/nvfp4.md) | NVFP4 files with scales against llama.cpp beside ordinary quants, speed on files without scales, what the made-up models' limits rest on, FP4 products on Blackwell |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
 | [`expert-kinds.md`](experiments/expert-kinds.md) | what other kinds of router and expert cost the kernels' registers, Mistral 5 Nano's router and hidden values |
@@ -251,6 +255,7 @@ variable, the same in every crate:
 | `ARES_TEST_DEVICES` | the devices of a test of several, as a list | `0` in `ares-model`; `0,1` in the server's suites |
 | `ARES_TEST_HIP_GRAPHS` | read by `ares` itself: the steps of a dense model on AMD's cards are recorded as HIP graphs, as CUDA's are, to compare with the launches; those of a mixture too, with `ARES_TEST_HIP_AHEAD`, in the pieces whose layers all run ahead | off |
 | `ARES_TEST_HIP_AHEAD` | read by `ares` itself and by the tests of `ares-model`: where a mixture's steps are split at the experts, a layer whose every expert is in VRAM or read in RAM is enqueued without waiting for the host ([experts.md](architecture/experts.md#members-loans-and-promotions)) | off |
+| `ARES_TEST_HIP_SIDE_STREAMS` | read by `ares` itself and by the tests of `ares-model`: where a mixture's steps are split at the experts on the CUDA backend, a decode step copies its route records to the host and predicts the next layers' experts on streams that wait for it, and not on its own ([hip.md](architecture/hip.md#two-speeds-of-a-step)) | off |
 | `ARES_TEST_READ_IN_RAM` | read by `ares` itself, and `always` by the tests of `ares-model`: `always` or `never` has the cards read the experts of the RAM tier where they lie, or not, instead of measuring it at load | measured |
 | `ARES_TEST_HIP_READ_ONE` | read by `ares-cuda` itself: `1` launches a mixer's read as one kernel on AMD's cards too, whose second half waits for the blocks of its first; the step may hang | off |
 | `ARES_TEST_SPLIT_EXPERTS` | read by `ares` itself and by the tests of `ares-model`: the steps of a mixture on NVIDIA's cards are split at the experts, as on AMD's cards ([hip.md](architecture/hip.md)), so that this path is checked without one; `--split layer` or one card, since it has no exchange on every layer | off |

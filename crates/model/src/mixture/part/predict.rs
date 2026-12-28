@@ -5,12 +5,14 @@
 //! starts to read those that no tier holds while the step is still on its way to their
 //! layers.
 //!
-//! The prediction runs on a stream of its own that waits for the router's event; the step's
-//! stream never waits for it within the step, and it writes only its own buffers (its logits
-//! and lists). What the model computes is the same bit for bit with and without it. Before
-//! the rows it reads are written again, in the next step, the step's stream waits for the
-//! last prediction of the step before ([`Part::predictions_done`]), which has ended long
-//! before.
+//! The prediction writes only its own buffers (its logits and lists), so what the model computes
+//! is the same bit for bit with and without it. On CUDA and Vulkan it runs on a stream of its own
+//! that waits for the router's event, and the step's stream does not wait for it within the step.
+//! On AMD's cards a decode step runs it on its own stream
+//! (`ares_gpu::Device::splits_on_one_stream`), except behind layers recorded as a graph. Where it
+//! had a stream of its own: before the rows it reads are written again, in the next step, the
+//! step's stream waits for the last prediction of the step before ([`Part::predictions_done`]),
+//! which has ended long before.
 //!
 //! A step predicts only as many layers ahead as the board says ([`Board::ahead_depth`]): the
 //! store's read-ahead takes the predictions only at the places of a list where they have been
@@ -86,13 +88,16 @@ impl<B: MixtureGpu> Part<B> {
     /// the `rows` rows of a decode step: `act` holds the rows the router of layer `i` read, and the
     /// router's event has been recorded on the step's stream. Nothing for a part without
     /// predictions, a layer without a layer behind it, a step of the many-row kernels, or a step
-    /// the board says to predict nothing in.
+    /// the board says to predict nothing in. `on`: the step's stream, where the router has just
+    /// been enqueued, if the prediction is to go there; else it goes on the stream of the
+    /// predictions behind the router's event.
     pub(super) fn enqueue_prediction(
         &mut self,
         i: usize,
         act: DevicePtr,
         rows: u32,
         token: u32,
+        on: Option<&B::Stream>,
     ) -> Result<(), ModelError> {
         let ahead = self.f.ahead_layers as usize;
         let depth = self.board.ahead_depth().min(ahead);
@@ -116,7 +121,21 @@ impl<B: MixtureGpu> Part<B> {
         let Some(state) = self.predict.as_mut() else { return Ok(()) };
         let list_bytes = self.f.ahead_list_bytes;
         let lists = state.buffer.ptr().offset(state.lists + (i * ahead) as u64 * list_bytes);
-        state.stream.wait_event(&self.routed[i])?;
+        let stream = match on {
+            Some(stream) => {
+                // Layers of this step that ran as a graph predicted beside it, with the same
+                // logits buffer.
+                if state.pending {
+                    stream.wait_event(&state.done)?;
+                    state.pending = false;
+                }
+                stream
+            }
+            None => {
+                state.stream.wait_event(&self.routed[i])?;
+                &state.stream
+            }
+        };
         // SAFETY: the routers are F32 matrices of the part's weights of this shape, `act`
         // holds the activations of `rows` rows until the next step writes them (which waits
         // for `done`), and the logits and the lists are this state's own buffer, sized for
@@ -124,7 +143,7 @@ impl<B: MixtureGpu> Part<B> {
         // pinned memory that the host reads only after the event behind this copy.
         unsafe {
             self.experts.predict(
-                &state.stream,
+                stream,
                 &shape,
                 &routers,
                 act,
@@ -134,15 +153,17 @@ impl<B: MixtureGpu> Part<B> {
                 rows,
                 token,
             )?;
-            state.stream.copy_to_host(
+            stream.copy_to_host(
                 self.board.ahead_dst(i),
                 lists,
                 (routers.len() as u64 * list_bytes) as usize,
             )?;
         }
-        self.board.ahead_enqueued(i, &state.stream)?;
-        state.done.record(&state.stream)?;
-        state.pending = true;
+        self.board.ahead_enqueued(i, stream)?;
+        if on.is_none() {
+            state.done.record(&state.stream)?;
+            state.pending = true;
+        }
         Ok(())
     }
 
@@ -200,7 +221,7 @@ impl<B: MixtureGpu> Part<B> {
                 &state.stream,
                 GgmlType::F32,
                 path,
-                self.w.at(router),
+                self.w.at(router).into(),
                 input,
                 logits,
                 n_in,

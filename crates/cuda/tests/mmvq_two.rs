@@ -69,7 +69,7 @@ fn check(device: &Device, kernels: &Kernels, q4: &Q4Kernels, rng: &mut Rng, c: &
     let (y0, y1, ys) = (outputs(c.n0), outputs(c.n1), outputs(c.n_side));
     let (r0, r1, rs, scaled) = (outputs(c.n0), outputs(c.n1), outputs(c.n_side), outputs(c.n0));
     let part = |w: &DeviceBuffer, y: &DeviceBuffer, n: usize| MatvecPart {
-        w: w.ptr(),
+        w: w.ptr().into(),
         y: y.ptr(),
         n_out: n as u32,
     };
@@ -156,7 +156,7 @@ fn bad_arguments_are_refused() {
     let kernels = Kernels::load(device).unwrap();
     let stream = Stream::new(device, 0).unwrap();
     let buffer = DeviceBuffer::new(device, 1 << 20).unwrap();
-    let part = MatvecPart { w: buffer.ptr(), y: buffer.ptr().offset(1 << 19), n_out: 4 };
+    let part = MatvecPart { w: buffer.ptr().into(), y: buffer.ptr().offset(1 << 19), n_out: 4 };
     let two = MatvecTwo { ty: GgmlType::Q8_0, first: part, second: None, side: None, scale: None };
     // SAFETY: every call is refused before a launch.
     unsafe {
@@ -167,7 +167,7 @@ fn bad_arguments_are_refused() {
         // Activations off their 16-byte alignment.
         assert!(kernels.matvec_two(&stream, &two, buffer.ptr().offset(4), 64, 1).is_err());
         // A second matrix off the type's alignment.
-        let odd = MatvecPart { w: buffer.ptr().offset(1), ..part };
+        let odd = MatvecPart { w: buffer.ptr().offset(1).into(), ..part };
         let two = MatvecTwo { second: Some(odd), ..two };
         assert!(kernels.matvec_two(&stream, &two, buffer.ptr(), 64, 1).is_err());
     }

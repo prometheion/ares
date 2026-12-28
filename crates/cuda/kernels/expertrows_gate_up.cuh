@@ -26,6 +26,9 @@
 //   back. The hidden values of a thread's rows g and g + 8 are stored side by side,
 //   which is the order the down kernel reads (expertrows_types.cuh, Q2_0).
 //
+// `expert_factors` has the factors of the experts' matrices, for a type whose matrices have
+// them, or is null (fp4_scales.cuh); that of up stands in both places of an expert without a gate.
+//
 // An expert without an address is not read: the item's pairs are added to
 // `missing_pairs` of the plan's header and the expert is flagged.
 //
@@ -87,17 +90,19 @@ struct AresErGateUpBlocks {
     };
 
 #if !ARES_HIP  // AMD's: hip/expert_rows.cuh, included by expertrows_down.cuh
-// The accumulators of gate and up, times the scales `s` of their columns, to hidden values: of the
-// pair's product with a gate, of each half by itself without.
+// The accumulators of gate and up, times the scales `s` of their columns and the factors `by` of
+// their matrices, to hidden values: of the pair's product with a gate, of each half by itself
+// without.
 template <int NB, bool GATED, class ACC>
-static __device__ __forceinline__ void ares_er_hidden(ACC& acc_g, ACC& acc_u, const float (&s)[2 * NB], uint32_t nb_act,
-                                                      float clamp) {
+static __device__ __forceinline__ void ares_er_hidden(ACC& acc_g, ACC& acc_u, const float (&s)[2 * NB], float3 by,
+                                                      uint32_t nb_act, float clamp) {
 #pragma unroll
     for (int nb = 0; nb < NB; nb++) {
         if (nb < nb_act) {
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                const float a = acc_g[nb][i] * s[2 * nb + (i & 1)], b = acc_u[nb][i] * s[2 * nb + (i & 1)];
+                const float a = acc_g[nb][i] * (s[2 * nb + (i & 1)] * by.x);
+                const float b = acc_u[nb][i] * (s[2 * nb + (i & 1)] * by.y);
                 if (GATED) {
                     acc_g[nb][i] = ares_act_swiglu(a, b, clamp);
                 } else {
@@ -113,7 +118,7 @@ template <class T, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
-    uint32_t n_experts, uint32_t n_pairs, uint32_t act, float clamp) {
+    uint32_t n_experts, uint32_t n_pairs, const float4* __restrict__ expert_factors, uint32_t act, float clamp) {
     const bool gated = act == ARES_ACT_SWIGLU;
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 256;
@@ -251,6 +256,7 @@ static __device__ __forceinline__ void ares_er_gate_up(
 
     // The hidden values of the rows g and g + 8, for the columns 2 t and 2 t + 1 of each block
     // of 8. One branch for all of them: a choice at each value took registers of the plain form.
+    const float3 by = ares_expert_factors<T>(expert_factors, item.expert);
     float s[2 * NB];
 #pragma unroll
     for (int i = 0; i < 2 * NB; i++) {
@@ -258,9 +264,9 @@ static __device__ __forceinline__ void ares_er_gate_up(
         s[i] = col < count ? xscale[rows_sm[col]] : 0.0f;
     }
     if (gated) {
-        ares_er_hidden<NB, true>(acc_g, acc_u, s, nb_act, clamp);
+        ares_er_hidden<NB, true>(acc_g, acc_u, s, by, nb_act, clamp);
     } else {
-        ares_er_hidden<NB, false>(acc_g, acc_u, s, nb_act, clamp);
+        ares_er_hidden<NB, false>(acc_g, acc_u, s, by, nb_act, clamp);
     }
     for (uint32_t half = 0; half < (gated ? 1u : 2u); half++) {
         if (half != 0) {

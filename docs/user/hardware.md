@@ -49,14 +49,15 @@ card through CUDA. [dev/turing-profiling.md](../dev/turing-profiling.md) says wh
 A class that is not tested can be named on purpose, and the build warns. A class below 7.5 is an
 error, and so is a class the installed `nvcc` does not list.
 
-### CUDA or Vulkan
+### CUDA, HIP or Vulkan
 
 Without `--backend` ([options.md](options.md)) the server picks:
 
 | The machine | Backend |
 | --- | --- |
 | The CUDA driver reports a device of a class this build runs | CUDA |
-| No CUDA driver, no CUDA device, or none of such a class | Vulkan |
+| None of that, a build with kernels for AMD's cards, and every card is of RDNA 4 (an integrated GPU does not count) | HIP |
+| Else: no CUDA driver, no CUDA device, or none of such a class | Vulkan. So a card of RDNA 4 beside one that HIP cannot run, or runs only by name, shares the work through Vulkan as before; the log names that card |
 | A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version, the one needed and the classes a newer driver runs through CUDA (the old driver is not asked for its GPUs) |
 | A CUDA driver that is there but fails (cuInit, a library that does not match the kernel module, a library `ARES_LIBCUDA` names that does not load) | the load is refused with its error; `--backend vulkan` takes Vulkan on purpose |
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
@@ -68,12 +69,16 @@ was not taken. With `--backend` the message names that backend alone.
 
 ### AMD cards through HIP
 
-**For testers** ([#514](https://github.com/prometheion/ares/issues/514)). AMD's cards run through
-Vulkan. A build with ROCm's compiler also has Ares's CUDA kernels for them, and `--backend hip` (or
-`--devices ROCm0`) runs them through ROCm's HIP. One card has run it, an RX 9070 XT: a dense model
-and Qwen4 35B-A3B answered as through Vulkan. RDNA 3 and RDNA 2 have not run it. The server does
-not choose HIP by itself until a card of that generation has shown that it runs right and no slower
-than through Vulkan; the log says how to try it.
+The release binary, and a build with ROCm's compiler, have Ares's CUDA kernels for AMD's cards too,
+and run them through ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where
+ROCm's runtime is there and no other kind of card is: on an RX 9070 XT four agents finished 1.5 to 1.6 times as many turns a minute as through Vulkan, with
+Qwen4 35B-A3B and with a 27B ([the comparison](../dev/experiments/hip-decode.md#hip-against-vulkan-with-several-agents)).
+One reply alone of the 27B is written about 16 % slower; `--backend vulkan` takes Vulkan.
+
+**RDNA 3 and RDNA 2 are for testers** ([#514](https://github.com/prometheion/ares/issues/514)): no
+such card has run it, so they run through Vulkan unless `--backend hip` (or `--devices ROCm0`) asks
+for HIP. The log says how to try it. A build without ROCm's compiler runs every AMD card through
+Vulkan.
 
 | What | For HIP |
 | --- | --- |
@@ -96,11 +101,13 @@ much as one that finished. The whole list of what to run, and what to send back,
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
-**Intel and integrated GPUs are not supported yet.** Ares does not refuse them, and a model may
-load and run there, but the engine is not tuned for them and hardly tested on them: expect slow
-prompts, and on integrated GPUs garbled replies where a step takes too long (below). Support is
-planned for 0.2.0 ([#256](https://github.com/prometheion/ares/issues/256),
-[#207](https://github.com/prometheion/ares/issues/207)).
+**Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
+235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
+load there without another GPU and answer right. On that device the 27B reads its weights at
+21 GB/s, where a plain read of the memory runs at 55 to 61 GB/s
+([the measurements](../dev/experiments/vulkan-integrated.md)). Intel's cards and AMD's integrated
+GPUs have run nothing yet; reports are welcome ([self-check.md](self-check.md)). AMD's integrated
+GPUs share the pool of memory and the bound of a step, and take the kernels that AMD's cards take.
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that
@@ -137,11 +144,19 @@ overlap with the pass as CUDA does (36 ms on a card with a fast link, 270 ms on 
 driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access
 it was, and the vendor's code.
 
-**Integrated GPUs.** A step of many rows of a large model can take longer than the driver lets
-one piece of work run (Intel's i915: 20 s). The driver then ends it, its results are lost, and
-the replies come out garbled. The load measures the price of a step and warns when one takes 5 s
-or more. Name a smaller `--ubatch-size` there (default 512). With the 27B on an Arrow Lake iGPU,
-64 rows took 18.8 s a step and 8 rows 3 s.
+### Integrated GPUs
+
+The memory of an integrated GPU is the machine's RAM. The plan counts it once: the GPU may take what
+the machine has available but for a quarter, or but for `--ram` where that is named, and what the
+model leaves is for K and V in RAM and the prompt cache. `--vram` caps the GPU's part; an eighth of
+the memory always stays for the engine's page-locked part. A mixture
+whose experts fit has all of them there and keeps no copy in RAM. Memory a BIOS sets aside for an
+AMD integrated GPU may not be used, because the machine does not count it as available; that has
+not been tried.
+
+A driver ends work that runs too long (Intel's i915 after 20 s) and loses its results without an
+error. So the load measures what a step takes and reads prompts in steps of at most 5 s; the log
+names their rows. A smaller `--ubatch-size` makes them shorter still, for other requests' sake.
 
 ## One card or two
 
@@ -154,6 +169,17 @@ or 40) have not run, splits and placements over them included.
 | `--devices CUDA0,CUDA1` | the devices to use and their order, by name (`ares --list-devices`) or by the driver's number (`0,1`); default all, the fastest first |
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
 | `--shares 0.625,0.375` | each device's share of the weights under a split; for Flash-Next and Qwen4 35B-A3B only with `--split layer`, each device's share of the layers. Default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured); a mixture's split by layers times a few splits at load and keeps the fastest ([options.md](options.md#where-the-model-goes)) |
+
+On two or more cards, at the first start and before the drafters are compared, the first load of a
+mixture whose split and devices no option names tries the ways it can be spread: over all the cards
+as a load chooses, a range of layers on each card, and the main card alone. It measures each way's
+price of a step, keeps the fastest, and writes it to a `.cards` file in the directory `--cache`
+names, else `$XDG_CACHE_HOME/ares` or `~/.cache/ares`: that is up to three loads more, once for
+these settings. The ways are compared again after an update of Ares or another context, `--ram`,
+`--vram`, `--parallel`, `--batch-size`, `--ubatch-size`, `--expert-prune`, projector or adapters. They
+are not compared beside another loaded model, nor where some experts have no place in VRAM or RAM:
+all the cards are the better way there. `--split`, `--shares`
+or `--devices` names the spread itself and skips the comparison.
 
 The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4
 35B-A3B, `--split tensor` takes two or more devices, and how they share a layer is measured at
@@ -198,7 +224,7 @@ device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate m
 
 ### A drafter on a card of its own
 
-`--draft-device CUDA1` (`Vulkan1` on Vulkan) puts a mixture's DFlash drafter (`--drafters
+`--draft-device CUDA1` (`Vulkan1` on Vulkan, which an RDNA 4 card then takes too) puts a mixture's DFlash drafter (`--drafters
 dflash`) on a card the model does not use (`--devices 0`): the model on the cards `--devices`
 names, the drafter with its context and buffers on the other one. The model's card keeps that
 room for its expert slots. The drafter makes there the drafts it makes beside the model.

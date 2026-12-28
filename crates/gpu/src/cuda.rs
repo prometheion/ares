@@ -12,9 +12,9 @@ use crate::{
     PrefillChoice, PrefillPath, Result,
 };
 use crate::{
-    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
-    NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
-    WeightLayout, Wire,
+    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, ExpertTable,
+    MergeNorm, NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch,
+    StateFormat, StepDims, WeightLayout, WeightPtr, Wire,
 };
 
 /// The CUDA backend (`ares-cuda`).
@@ -57,11 +57,20 @@ impl Gpu for Cuda {
         let amd = stream.device().info().gfx.is_some();
         (!amd || HIP_GRAPHS.load(Ordering::Relaxed)).then_some(stream)
     }
+
+    fn count_driver_calls() {
+        ares_cuda::count_hip_calls();
+    }
+
+    fn driver_calls(steps: u32) -> Option<String> {
+        ares_cuda::take_hip_calls().map(|calls| calls.line(steps))
+    }
 }
 
 static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);
 static SPLIT_AT_EXPERTS: AtomicBool = AtomicBool::new(false);
 static SPLIT_STEPS_AHEAD: AtomicBool = AtomicBool::new(false);
+static COPIES_BESIDE_SPLIT_STEPS: AtomicBool = AtomicBool::new(false);
 
 /// Has the steps on NVIDIA's cards split at the experts as those on AMD's are
 /// ([`crate::ExpertHandoff::Split`]), so that this path can be checked against the reference
@@ -80,6 +89,14 @@ pub fn run_split_steps_ahead() {
 /// Whether [`run_split_steps_ahead`] was called.
 pub fn split_steps_run_ahead() -> bool {
     SPLIT_STEPS_AHEAD.load(Ordering::Relaxed)
+}
+
+/// Has the decode steps that are split at the experts copy what the host reads behind each router,
+/// and predict the next layers' experts, on streams of their own beside the step's
+/// (`ARES_TEST_HIP_SIDE_STREAMS`), as CUDA's whole steps do: what a tester compares with
+/// [`crate::Device::splits_on_one_stream`].
+pub fn copy_beside_split_steps() {
+    COPIES_BESIDE_SPLIT_STEPS.store(true, Ordering::Relaxed);
 }
 
 /// Has the steps on AMD's cards recorded as HIP graphs where CUDA's are, so that a tester can
@@ -141,6 +158,15 @@ impl crate::Device<Cuda> for ares_cuda::Device {
         } else {
             crate::ExpertHandoff::Device
         }
+    }
+
+    /// The decode steps that are split here keep to one stream. Another stream that waits for the
+    /// router of a layer is a barrier in another hardware queue of an AMD card, and while one waits
+    /// in the queue that shares a pipe with the step's, a launch of the step costs some 18 us more on
+    /// average (#514, `docs/dev/architecture/hip.md`, "Two speeds of a step").
+    fn splits_on_one_stream(&self) -> bool {
+        crate::Device::expert_handoff(self) == crate::ExpertHandoff::Split
+            && !COPIES_BESIDE_SPLIT_STEPS.load(Ordering::Relaxed)
     }
 }
 
@@ -453,6 +479,23 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_to_f32(self, stream, out, a, b, n) }?)
     }
 
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
+        Ok(unsafe {
+            ares_cuda::Kernels::layer_norm_f32(self, stream, x, weight, bias, y, n, rows, eps)
+        }?)
+    }
+
     unsafe fn rms_norm_f32(
         &self,
         stream: &Stream,
@@ -491,7 +534,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -506,7 +549,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -584,12 +627,44 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn takes_fp4(&self, ty: GgmlType, n_in: u32, n_rows: u32) -> bool {
+        ares_cuda::Kernels::takes_fp4(self, ty, n_in, n_rows)
+    }
+
+    unsafe fn prepare_fp4(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::prepare_fp4(self, stream, x, out, n_in, n_rows) }?)
+    }
+
+    unsafe fn product_fp4(
+        &self,
+        stream: &Stream,
+        w: WeightPtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::product_fp4(self, stream, w, act, y, n_in, n_out, n_rows)
+        }?)
+    }
+
     unsafe fn matmul(
         &self,
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -611,7 +686,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         parts: DevicePtr,
         n_in: u32,
@@ -643,7 +718,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -739,7 +814,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         ty: GgmlType,
         layout: WeightLayout,
         precision: Precision,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -776,6 +851,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
 
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
         Ok(ares_cuda::Kernels::measure_prefill_path(self, ty)?)
+    }
+
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::measure_fp4(self, ty)?)
     }
 }
 
@@ -1504,6 +1583,10 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
         self.layout().bytes
     }
 
+    fn written(&self) -> u64 {
+        self.layout().written
+    }
+
     fn write(&self, dst: &mut [u8]) {
         ares_cuda::Plan::write(self, dst)
     }
@@ -1988,9 +2071,9 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         dims: StepDims,
         shape: crate::IndexerShape,
         format: crate::KeyFormat,
-        eps: f32,
+        norm: crate::IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -2010,7 +2093,7 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
                 dims,
                 shape,
                 format,
-                eps,
+                norm,
                 attn_rows,
                 iq,
                 raw,
@@ -2064,6 +2147,7 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         format: crate::KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -2074,8 +2158,8 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::block_scores`.
         Ok(unsafe {
             ares_cuda::Q4Kernels::block_scores(
-                self, stream, shape, format, attn_rows, u, key_table, key_pool, scores, row0,
-                n_rows, max_blocks,
+                self, stream, shape, format, attn_rows, u, weights, key_table, key_pool, scores,
+                row0, n_rows, max_blocks,
             )
         }?)
     }
@@ -2278,22 +2362,6 @@ impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
             ares_cuda::TowerKernels::attention_window(
                 self, stream, heads, out, shape, first, count, scale,
             )
-        }?)
-    }
-
-    unsafe fn norm_f32(
-        &self,
-        stream: &ares_cuda::Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`.
-        Ok(unsafe {
-            ares_cuda::TowerKernels::norm_f32(self, stream, x, weight, bias, n, n_rows, eps)
         }?)
     }
 
@@ -2695,7 +2763,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         pool: DevicePtr,
-        slot_table: DevicePtr,
+        slot_table: ExpertTable,
         far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
@@ -2759,7 +2827,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         shape: &crate::ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -2778,7 +2846,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         shape: &crate::ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -2830,7 +2898,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         shape: &crate::ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,

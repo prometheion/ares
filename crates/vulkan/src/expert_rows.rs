@@ -21,12 +21,18 @@
 //! dense f16 products take ([`crate::PrefillFamily`]: by the load's check of the matrices and its
 //! probe): cooperative matrices of f16 with f32 sums, or tiles in shared memory.
 //!
+//! On a device whose decode kernels run in narrow warps and measured faster than the tiles
+//! (`kernels/paths.rs`: Intel's integrated GPUs) stages 2 and 3 are `shaders/expert_runs.glsl` where
+//! both of an expert's types are quantized: the integer products of the decode kernels, a weight
+//! decoded once for 16 pairs. The hidden buffer then holds int8 codes, and the activations' behind
+//! them. Its error is that of a decode step.
+//!
 //! The address table, the experts without an address and the arithmetic are CUDA's (read
 //! `ares_cuda::ExpertRowKernels`), with two differences in what lies between the stages: the f16
 //! activations are this backend's dense rows, and the hidden values are in the order of their
 //! rows with an exponent (a signed byte) per 16 of them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ares_core::GgmlType;
 
@@ -35,7 +41,7 @@ use crate::error::{Error, Result};
 use crate::experts::ExpertShape;
 use crate::instance::Physical;
 use crate::kernels::{Kernels, grid_1d};
-use crate::memory::DevicePtr;
+use crate::memory::{DevicePtr, ExpertTable};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::prefill::{GENERIC, Prefill, PrefillKernels, PrefillPath};
 use crate::stream::Stream;
@@ -51,6 +57,11 @@ pub const ROWS_TILES: [u32; 4] = [8, 16, 32, 64];
 /// fewer pairs runs on the smallest that holds it.
 const MATRIX_PAIRS: [u32; 3] = [16, 32, 64];
 const TILE_PAIRS: [u32; 2] = [32, 64];
+
+/// The pairs of an item a workgroup of the kernels in narrow warps takes (`EXPERT_RUN` in build.rs),
+/// and its hidden values or rows of down (`TILE` in `shaders/expert_runs.glsl`).
+const RUN_PAIRS: u32 = 16;
+const RUN_ROWS: u32 = 32;
 
 /// Pairs a workgroup of the plan sorts (`PLAN_BLOCK` in `shaders/expert_rows_plan.glsl`).
 const PLAN_BLOCK: u32 = 1024;
@@ -306,6 +317,47 @@ struct Typed {
     down: Sizes,
 }
 
+/// The kernels in narrow warps (`shaders/expert_runs.glsl`), whose products are the decode kernels'
+/// integer ones, on a device whose decode kernels run so.
+#[derive(Debug, Clone)]
+struct Runs {
+    /// Quantizes the activation rows (`shaders/expert_runs_act.comp`).
+    act: Arc<Lazy>,
+    /// Per quantized type: gate and up, and down.
+    typed: Vec<(GgmlType, Arc<Lazy>, Arc<Lazy>)>,
+    /// The types [`ExpertRowKernels::prepare`] found faster so than on the tiles.
+    faster: Arc<Mutex<Vec<GgmlType>>>,
+}
+
+/// Where the parts of the hidden buffer lie for the kernels in narrow warps, in bytes: the codes of
+/// the hidden values of the pairs, their (scale, sum) pairs, the codes of the activation rows and
+/// theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunsLayout {
+    hidden_pairs: u64,
+    act: u64,
+    act_pairs: u64,
+    bytes: u64,
+}
+
+impl RunsLayout {
+    fn new(shape: &ExpertShape, n_rows: u32) -> Self {
+        let run = |rows: u64, n: u32| {
+            let codes = (rows * u64::from(n)).next_multiple_of(16);
+            (codes, (rows * u64::from(n / 32) * 8).next_multiple_of(16))
+        };
+        let (hidden_codes, hidden_pairs) = run(shape.row_pairs(n_rows), shape.n_ff);
+        let (act_codes, act_pairs) = run(u64::from(n_rows), shape.n_embd);
+        let act = hidden_codes + hidden_pairs;
+        Self {
+            hidden_pairs: hidden_codes,
+            act,
+            act_pairs: act + act_codes,
+            bytes: act + act_codes + act_pairs,
+        }
+    }
+}
+
 /// The kernels of the routed experts for any number of rows on one device (the module docs).
 #[derive(Debug, Clone)]
 pub struct ExpertRowKernels {
@@ -316,6 +368,7 @@ pub struct ExpertRowKernels {
     plan: Function,
     sum: Function,
     typed: Vec<Typed>,
+    runs: Option<Runs>,
 }
 
 /// Why a device cannot run the many-row kernels, if it cannot, before anything is loaded on it.
@@ -344,6 +397,33 @@ fn unsupported(physical: &Physical) -> Option<String> {
         ));
     }
     None
+}
+
+/// The types of `types` whose rows of a prompt the int8 path computes fastest, by `measure`. A
+/// type whose measurement finds no memory keeps the tiles.
+fn faster_types(
+    types: impl IntoIterator<Item = GgmlType>,
+    measure: impl Fn(GgmlType) -> Result<PrefillPath>,
+) -> Result<Vec<GgmlType>> {
+    let mut faster = Vec::new();
+    for ty in types {
+        match measure(ty) {
+            Ok(PrefillPath::Int8) => {
+                if !faster.contains(&ty) {
+                    faster.push(ty);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.is_out_of_memory() => {
+                eprintln!(
+                    "{ty}: the int8 measurement found no memory, so its rows of a prompt stay on \
+                     the f16 tiles: {error}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(faster)
 }
 
 impl ExpertRowKernels {
@@ -396,9 +476,25 @@ impl ExpertRowKernels {
                 Ok(Typed { ty: *ty, gate_up: sizes("gate_up", name)?, down: sizes("down", name)? })
             })
             .collect::<Result<Vec<_>>>()?;
+        let runs = (family == PrefillKernels::Tiles && device.runs_narrow_warps())
+            .then(|| -> Result<Runs> {
+                let lazy = |role: &str, ty: GgmlType| -> Result<Arc<Lazy>> {
+                    let name = format!("expert_runs_{role}_{}", ty.name());
+                    Ok(Lazy::new_narrow(device, image(&name)?))
+                };
+                let typed = GENERIC
+                    .iter()
+                    .filter(|(ty, ..)| ty.is_quantized())
+                    .map(|(ty, ..)| Ok((*ty, lazy("gate_up", *ty)?, lazy("down", *ty)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let act = Lazy::new(device, image("expert_runs_act")?);
+                Ok(Runs { act, typed, faster: Arc::default() })
+            })
+            .transpose()?;
         Ok(Self {
             device: device.clone(),
             kernels: kernels.clone(),
+            runs,
             family,
             plan: Module::load(device, PLAN)?.function("main")?,
             sum: Module::load(device, SUM)?.function("main")?,
@@ -425,7 +521,25 @@ impl ExpertRowKernels {
     /// Makes the kernels of the experts of `shapes` now, on all cores, so that no prompt pays for
     /// it.
     pub fn prepare(&self, shapes: &[ExpertShape]) -> Result<()> {
+        // Which kernels a type's experts take is the choice of its dense products.
+        if let Some(runs) = &self.runs {
+            let types = shapes.iter().flat_map(|shape| [shape.gate_ty, shape.down_ty]);
+            let measured = faster_types(types, |ty| {
+                self.kernels.measure_prefill_path(ty).map(|choice| choice.path)
+            })?;
+            let mut faster = runs.faster.lock().unwrap_or_else(|e| e.into_inner());
+            for ty in measured {
+                if !faster.contains(&ty) {
+                    faster.push(ty);
+                }
+            }
+        }
         let mut all: Vec<&Arc<Lazy>> = Vec::new();
+        for shape in shapes {
+            if let Some((act, gate_up, down)) = self.run_kernels(shape, 1)? {
+                all.extend([act, gate_up, down]);
+            }
+        }
         for t in &self.typed {
             if shapes.iter().any(|s| s.gate_ty == t.ty) {
                 all.extend(t.gate_up.iter().map(|(_, lazy)| lazy));
@@ -434,7 +548,36 @@ impl ExpertRowKernels {
                 all.extend(t.down.iter().map(|(_, lazy)| lazy));
             }
         }
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.device, &all)
+    }
+
+    /// The kernels in narrow warps for experts of `shape` (the activations', gate and up's, and
+    /// down's), where the device has them, both types measured fastest on the int8 path
+    /// ([`ExpertRowKernels::prepare`]) and the hidden buffer of `n_rows` rows holds their codes
+    /// and those of the activations; the f16 tiles compute the others.
+    #[allow(clippy::type_complexity)]
+    fn run_kernels(
+        &self,
+        shape: &ExpertShape,
+        n_rows: u32,
+    ) -> Result<Option<(&Arc<Lazy>, &Arc<Lazy>, &Arc<Lazy>)>> {
+        let Some(runs) = &self.runs else { return Ok(None) };
+        let of = |ty| runs.typed.iter().find(|(t, ..)| *t == ty);
+        let (Some((_, gate_up, _)), Some((_, _, down))) = (of(shape.gate_ty), of(shape.down_ty))
+        else {
+            return Ok(None);
+        };
+        let faster = runs.faster.lock().unwrap_or_else(|e| e.into_inner());
+        let chosen = faster.contains(&shape.gate_ty) && faster.contains(&shape.down_ty);
+        let fits = RunsLayout::new(shape, n_rows).bytes <= shape.rows_hidden_bytes(n_rows);
+        Ok((chosen && fits).then_some((&runs.act, gate_up, down)))
+    }
+
+    /// Whether a call of `n_rows` rows of experts of `shape` runs on the integer products of the
+    /// decode kernels, once [`ExpertRowKernels::prepare`] has measured its types: with their error,
+    /// about 1 % of a sum, and int8 codes in the hidden buffer.
+    pub fn runs_int8(&self, shape: &ExpertShape, n_rows: u32) -> bool {
+        self.run_kernels(shape, n_rows).is_ok_and(|kernels| kernels.is_some())
     }
 
     /// The tile for a call of `n_rows` rows: the pairs of the items the plan cuts, by how many
@@ -548,13 +691,14 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         let pairs = Self::check_call(shape, n_rows, tile)?;
-        check_alignment("expert addresses", addresses, 8)?;
+        check_alignment("expert addresses", addresses.at, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("activations", act, 16)?;
         check_alignment("hidden values", hidden, 16)?;
@@ -562,8 +706,45 @@ impl ExpertRowKernels {
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
         let (act_form, clamp) = shape.form.activation.code();
+        let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
+        if let Some((quantize, gate_up, _)) = self.run_kernels(shape, n_rows)? {
+            let at = RunsLayout::new(shape, n_rows);
+            let args = Args::new()
+                .ptr(act)
+                .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
+                .ptr(hidden.offset(at.act))
+                .ptr(hidden.offset(at.act_pairs))
+                .u32(shape.n_embd)
+                .u32(n_rows);
+            let values = shape.n_embd.checked_mul(n_rows).ok_or_else(geometry)?;
+            // SAFETY: the argument list matches expert_runs_act.comp; the rows lie in `act` and
+            // their codes in `hidden`, behind those of the hidden values.
+            unsafe { quantize.get()?.launch(stream, self.grid(values.div_ceil(1024)), args)? };
+            let args = Args::new()
+                .ptr(addresses.at)
+                .ptr(plan)
+                .ptr(hidden.offset(at.act))
+                .ptr(hidden.offset(at.act_pairs))
+                .ptr(hidden)
+                .ptr(hidden.offset(at.hidden_pairs))
+                .ptr(self.kernels.quantized()?.tables())
+                .u32(up_offset)
+                .u32(shape.n_embd)
+                .u32(shape.n_ff)
+                .u32(shape.n_experts)
+                .u32(pairs)
+                .u32(tile)
+                .ptr(addresses.factors)
+                .u32(act_form)
+                .f32(clamp);
+            let tiles = shape.pair_rows() / RUN_ROWS;
+            let grid = self.groups(items, tiles * tile.div_ceil(RUN_PAIRS))?;
+            // SAFETY: the argument list matches expert_runs.glsl; the ranges are the caller's
+            // guarantee.
+            return unsafe { gate_up.get()?.launch(stream, grid, args) };
+        }
         let args = Args::new()
-            .ptr(addresses)
+            .ptr(addresses.at)
             .ptr(plan)
             .ptr(act)
             .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
@@ -576,9 +757,9 @@ impl ExpertRowKernels {
             .u32(shape.n_experts)
             .u32(pairs)
             .u32(tile)
+            .ptr(addresses.factors)
             .u32(act_form)
             .f32(clamp);
-        let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
         let kernel = Self::sized(&self.typed(shape.gate_ty)?.gate_up, tile)?;
         // SAFETY: the argument list matches expert_rows_head.glsl; the ranges are the caller's
         // guarantee.
@@ -609,14 +790,15 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         let pairs = Self::check_call(shape, n_rows, tile)?;
-        check_alignment("expert addresses", addresses, 8)?;
+        check_alignment("expert addresses", addresses.at, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("hidden values", hidden, 16)?;
         check_alignment("activations", act, 16)?;
@@ -624,11 +806,17 @@ impl ExpertRowKernels {
         let geometry = || Error::invalid("expert shape", "sizes overflow");
         let down_offset =
             u32::try_from(shape.down_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
+        let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
+        let run = self.run_kernels(shape, n_rows)?.map(|(_, _, down)| down);
+        let beside = match run {
+            Some(_) => RunsLayout::new(shape, n_rows).hidden_pairs,
+            None => shape.rows_exponents_offset(n_rows),
+        };
         let args = Args::new()
-            .ptr(addresses)
+            .ptr(addresses.at)
             .ptr(plan)
             .ptr(hidden)
-            .ptr(hidden.offset(shape.rows_exponents_offset(n_rows)))
+            .ptr(hidden.offset(beside))
             .ptr(sum)
             .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
             .ptr(self.kernels.quantized()?.tables())
@@ -637,8 +825,14 @@ impl ExpertRowKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(pairs)
-            .u32(tile);
-        let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
+            .u32(tile)
+            .ptr(addresses.factors);
+        if let Some(down) = run {
+            let grid = self.groups(items, shape.n_embd / RUN_ROWS * tile.div_ceil(RUN_PAIRS))?;
+            // SAFETY: the argument list matches expert_runs.glsl; the ranges are the caller's
+            // guarantee.
+            return unsafe { down.get()?.launch(stream, grid, args) };
+        }
         let kernel = Self::sized(&self.typed(shape.down_ty)?.down, tile)?;
         // SAFETY: as above.
         unsafe { kernel.launch(stream, self.groups(items, shape.n_embd / DOWN_ROWS)?, args) }
@@ -656,12 +850,13 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         // SAFETY: the caller's guarantees are those of the functions called.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
@@ -745,6 +940,39 @@ impl ExpertRowKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A measurement that finds no memory keeps the type on the f16 tiles; another error is
+    /// returned.
+    #[test]
+    fn a_type_that_cannot_be_measured_for_lack_of_memory_keeps_the_tiles() {
+        let types = [GgmlType::I8, GgmlType::Q4_K, GgmlType::F16];
+        let faster = faster_types(types, |ty| match ty {
+            GgmlType::I8 | GgmlType::F16 => Ok(PrefillPath::Int8),
+            GgmlType::Q4_K => {
+                Err(Error::vk("vkAllocateMemory", ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+            }
+            other => panic!("unexpected type {other}"),
+        })
+        .expect("out of memory keeps the tiles");
+        assert_eq!(faster, vec![GgmlType::I8, GgmlType::F16]);
+
+        let error = faster_types(types, |ty| match ty {
+            GgmlType::I8 | GgmlType::F16 => Ok(PrefillPath::Int8),
+            GgmlType::Q4_K => {
+                Err(Error::vk("vkAllocateMemory", ash::vk::Result::ERROR_INITIALIZATION_FAILED))
+            }
+            other => panic!("unexpected type {other}"),
+        })
+        .expect_err("another error is returned");
+        assert!(
+            matches!(
+                error,
+                Error::Vulkan { code, .. }
+                    if code == ash::vk::Result::ERROR_INITIALIZATION_FAILED.as_raw()
+            ),
+            "{error}"
+        );
+    }
 
     /// Every weight type has its kernels in both roles, both families and every size.
     #[test]

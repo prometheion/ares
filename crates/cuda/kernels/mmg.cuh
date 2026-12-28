@@ -307,8 +307,9 @@ static __device__ __forceinline__ void ares_gang_unpack_i8(
 template <class T>
 static __device__ __forceinline__ void ares_gang_i8(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y, uint8_t* __restrict__ ring,
-    uint32_t* state, uint32_t* status, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t slots) {
+    uint32_t* state, uint32_t* status, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t slots, float) {
     using Lay = AresGangI8<T>;
+    static_assert(!AresFactor<T>::value, "the int8 kernels know no factors");
     constexpr int I = ARES_GANG_ROWS, J = ARES_GANG_ROWS, NT = ARES_GANG_THREADS, STAGES = ARES_GANG_STAGES;
     constexpr int MT = 2, NTL = 8, TILE = Lay::TILE, SCALES = Lay::SCALES;
     constexpr bool MAGIC = T::MAGIC;
@@ -535,7 +536,8 @@ static __device__ __forceinline__ void ares_gang_unpack_f16(
 template <class T, int FLUSH>
 static __device__ __forceinline__ void ares_gang_f16(
     const uint8_t* __restrict__ w, const __half* __restrict__ ax, float* __restrict__ y, uint8_t* __restrict__ ring,
-    uint32_t* state, uint32_t* status, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t slots) {
+    uint32_t* state, uint32_t* status, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t slots,
+    float factor) {
     using Lay = AresGangF16<T>;
     constexpr int I = ARES_GANG_ROWS, J = ARES_GANG_ROWS, NT = ARES_GANG_THREADS, STAGES = ARES_GANG_STAGES;
     constexpr int MT = 2, NTL = 8, TILE = Lay::TILE, UNITS = I * 8 / NT;
@@ -630,13 +632,15 @@ static __device__ __forceinline__ void ares_gang_f16(
         }
     }
     ares_gang_leave(gang);
-    // The rows were divided by their scale (ares_convert_f16): put it back.
+    // The rows were divided by their scale (ares_convert_f16): put it back, with the matrix's own
+    // factor as ares_mm_f16 does (fp4_scales.cuh).
+    const float by = AresFactor<T>::value ? factor * AresFactor<T>::UNIT : 1.0f;
     const float* const row_scale =
         reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(ax) + ares_act_ds_offset(static_cast<size_t>(n_batch) * pitch * 2));
 #pragma unroll
     for (int ni = 0; ni < NTL; ni++) {
         const uint32_t c0 = col0 + wn * 64 + ni * 8 + 2 * t;
-        const float scale0 = c0 < n_batch ? row_scale[c0] : 0.0f, scale1 = c0 + 1 < n_batch ? row_scale[c0 + 1] : 0.0f;
+        const float scale0 = c0 < n_batch ? row_scale[c0] * by : 0.0f, scale1 = c0 + 1 < n_batch ? row_scale[c0 + 1] * by : 0.0f;
 #pragma unroll
         for (int mi = 0; mi < MT; mi++) {
 #pragma unroll
@@ -654,8 +658,8 @@ static __device__ __forceinline__ void ares_gang_f16(
 #define ARES_GANG_KERNEL(NAME, ACT, ...)                                                                          \
     extern "C" __global__ void __launch_bounds__(ARES_GANG_THREADS, 1) NAME(                                      \
         const uint8_t* w, const ACT* act, float* y, uint8_t* ring, uint32_t* state, uint32_t* status,             \
-        uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t slots) {                                        \
-        __VA_ARGS__(w, act, y, ring, state, status, n_in, n_out, n_batch, slots);                                 \
+        uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t slots, float factor) {                          \
+        __VA_ARGS__(w, act, y, ring, state, status, n_in, n_out, n_batch, slots, factor);                         \
     }
 #define ARES_GANG_I8(NAME, T) ARES_GANG_KERNEL(ares_gang_i8_##NAME, int8_t, ares_gang_i8<T>)
 #define ARES_GANG_F16(NAME, T)                                     \

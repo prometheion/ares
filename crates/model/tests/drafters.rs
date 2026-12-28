@@ -124,6 +124,19 @@ fn a_dense_models_block_is_written_smaller_from_every_form_of_it() {
     assert!(error.contains("is no MTP block of a qwen35 model"), "{error}");
 }
 
+/// The converter of an NVFP4 checkpoint writes a scale beside a matrix, and only the kernels of its
+/// type apply it: such a matrix, and its scale, are written as they are.
+#[test]
+fn a_matrix_with_a_scale_beside_it_keeps_its_type() {
+    let dir = TempDir::new("drafters-scale");
+    let model = dense(true).builder().tensor_f32("blk.8.ffn_up.scale", &[1], &[1.0]);
+    let model = Gguf::open(dir.file("model.gguf", &model.build())).unwrap();
+    let written = write(&model, Level::Q4, &dir.path().join("q4.gguf"));
+    assert_eq!(ty(&written, "blk.8.ffn_up.weight"), GgmlType::Q8_0);
+    assert_eq!(ty(&written, "blk.8.ffn_up.scale"), GgmlType::F32);
+    assert_eq!(ty(&written, "blk.8.ffn_gate.weight"), GgmlType::Q4_K);
+}
+
 fn written_bytes(gguf: &Gguf) -> u64 {
     gguf.tensors().iter().map(|t| t.size).sum()
 }

@@ -582,6 +582,36 @@ struct StepPlan<B: MixtureGpu = Cuda> {
     shadows: Vec<kv::Shadow>,
 }
 
+impl<B: MixtureGpu> StepPlan<B> {
+    /// Writes the plan, and the hand-overs of its lists where it has them, into their sections of
+    /// the inbox at `host`, and returns the bytes that a step sends, the record among them. The
+    /// ranges the device writes are behind them: they are room and nothing else.
+    ///
+    /// # Safety
+    ///
+    /// `host` must address the sections of `ib`, which no copy reads.
+    unsafe fn stage(&self, ib: &frame::Inbox, host: *mut u8) -> Result<Range<u64>, ModelError> {
+        let (bytes, written) = (self.plan.bytes(), self.plan.written());
+        if bytes > ib.plan_cap {
+            return Err(invalid(format!("an attention plan of {bytes} bytes")));
+        }
+        let mut from = ib.record;
+        // SAFETY: the caller's; the plan section holds `plan_cap` bytes, the room in front of the
+        // record a hand-over per row.
+        unsafe {
+            let to = std::slice::from_raw_parts_mut(host.add(ib.plan as usize), written as usize);
+            self.plan.write(to);
+            if let Some(hands) = &self.hands {
+                let bytes = ListHandOver::to_bytes(hands);
+                from = ib.hands_at(hands.len() as u64);
+                let to = host.add(from as usize);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+            }
+        }
+        Ok(from..ib.plan + written)
+    }
+}
+
 /// One device's part of the model.
 pub struct Part<B: MixtureGpu = Cuda> {
     index: usize,
@@ -2408,31 +2438,10 @@ impl<B: MixtureGpu> Part<B> {
             (None, true) => return Err(invalid("the part that embeds has no token rows")),
             _ => None,
         };
-        let mut sent = ib.record_cap;
+        let mut sent = ib.record..ib.record + ib.record_cap;
         if let Some(step_plan) = &plan {
-            let plan_bytes = step_plan.plan.bytes();
-            if plan_bytes > ib.plan_cap {
-                return Err(invalid(format!("an attention plan of {plan_bytes} bytes")));
-            }
-            // SAFETY: the plan section holds `plan_cap` bytes, the hands a
-            // record per row.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), plan_bytes as usize)
-            };
-            step_plan.plan.write(bytes);
-            sent = ib.plan + plan_bytes;
-            if let Some(hands) = &step_plan.hands {
-                let bytes = ListHandOver::to_bytes(hands);
-                // SAFETY: as above.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        host.add(ib.hands as usize),
-                        bytes.len(),
-                    );
-                }
-                sent = ib.hands + bytes.len() as u64;
-            }
+            // SAFETY: the pinned buffer has the sections of `Inbox`, and no copy reads it now.
+            sent = unsafe { step_plan.stage(&ib, host) }?;
         }
         self.plan = plan;
         self.pending = None;
@@ -2441,7 +2450,8 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: the inbox and the scratch are this part's, sized for the
         // most rows; the inbound residual is the caller's guarantee.
         unsafe {
-            stream.copy_from_host(self.inbox.ptr(), host.cast_const(), sent as usize)?;
+            let (to, bytes) = (self.inbox_at(sent.start), (sent.end - sent.start) as usize);
+            stream.copy_from_host(to, host.add(sent.start as usize).cast_const(), bytes)?;
             if let Some(k) = ring {
                 self.inbox_ring[k].1.record(stream)?;
             }
@@ -2835,7 +2845,8 @@ impl<B: MixtureGpu> Part<B> {
         let (n, wide, rank) = (self.n, self.wide, self.rank);
         self.relay_partial(stream, write, relayed, rows)?;
         let xn = self.act_values(s.xn, wide, rows);
-        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
+        // A mixer has no factors ([`Table::plain`](crate::files)).
+        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m).at, ty: m.ty };
         let weights = MixerWeights {
             norm: self.w.at(mixer.norm),
             down: matrix(&mixer.down),
@@ -3142,6 +3153,12 @@ impl<B: MixtureGpu> Part<B> {
         self.device.expert_handoff() != ares_gpu::ExpertHandoff::Device
     }
 
+    /// Whether the part's decode steps copy what the host reads behind their routers on their own
+    /// stream (`ares_gpu::Device::splits_on_one_stream`).
+    fn keeps_one_stream(&self) -> bool {
+        self.device.splits_on_one_stream() && self.role != Role::Worker
+    }
+
     /// Whether the running step is split at the experts of layer `i`: where the part splits its
     /// steps ([`Part::splits_steps`]) and the layer may need the host ([`Part::run_ahead`]).
     pub(super) fn splits_at_experts(&self, i: usize) -> bool {
@@ -3334,7 +3351,7 @@ impl<B: MixtureGpu> Part<B> {
             m.offset(act::Layout::of(u64::from(rows) * u64::from(self.n)).values_at)
         };
         let scale = moe.shared.and_then(|sh| sh.inp);
-        let gate = scale.map(|inp| (self.w.mat(&inp), m_values, self.at(s.s)));
+        let gate = scale.map(|inp| (self.w.mat(&inp).at, m_values, self.at(s.s)));
         let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
         if moe.shared.is_some() && scale.is_none() {
@@ -3540,10 +3557,10 @@ impl<B: MixtureGpu> Part<B> {
             }
             if self.recording {
                 self.routed[k].record_in_graph(stream)?;
-            } else {
+            } else if !self.keeps_one_stream() {
                 self.routed[k].record(stream)?;
             }
-            self.after_router(graphs::Behind {
+            let behind = graphs::Behind {
                 moe: k,
                 record,
                 record_bytes: w.shape.record_bytes(rows) as usize,
@@ -3551,7 +3568,13 @@ impl<B: MixtureGpu> Part<B> {
                 input,
                 rows,
                 token: env.token,
-            })?;
+            };
+            if self.recording {
+                // It waits for the launch of the piece ([`Part::enqueue_piece`]).
+                self.behind.push(behind);
+            } else {
+                self.after_router(behind, self.keeps_one_stream().then_some(stream))?;
+            }
             self.mark(stream, Phase::Experts)?;
             if self.role != Role::Worker
                 && let Some(shared) = &w.shared
@@ -3603,7 +3626,7 @@ impl<B: MixtureGpu> Part<B> {
                 stream,
                 &w.shape,
                 at.pool,
-                at.table,
+                self.w.experts(w, at.table),
                 at.far,
                 record,
                 self.expert_rows(i),
@@ -3995,9 +4018,8 @@ impl<B: MixtureGpu> Part<B> {
                                 stream,
                                 step,
                                 launch,
-                                self.eps,
                                 plan_rows,
-                                scratch,
+                                None,
                                 kept.ptr().offset(at.kept_raw),
                                 (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
                                 self.at(s.rope),

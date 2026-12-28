@@ -33,7 +33,7 @@ use ares_model::architectures::ARCHITECTURES;
 use ares_model::dense::reference::Trace;
 use ares_model::dense::{Dense, Harness, Layouts, Options, Rows, Scoring, Session, Spread, Wanted};
 use ares_model::pipeline::{MixerTensors, Shape};
-use ares_model::synthetic::{Case, made_up};
+use ares_model::synthetic::{Case, PICKS_WITHIN, made_up};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, gpu, vulkan, vulkan_enabled};
 use common::helpers::{Rng, argmax, behind_the_best, rel_l2};
@@ -259,6 +259,92 @@ fn matches_the_reference<D: GpuDevice>(device: &D, model: &Model) {
     }
 }
 
+/// Past the dense limit of an indexer every row reads the cells it picks: each layer, fed the rows
+/// the reference feeds it, gives the reference's output there too, in steps of many rows and rows
+/// alone. Two cells whose scores nearly tie at the edge of the picks may change places, and a row
+/// that reads the other of them is off by its share, so a few rows in a hundred may be: with the
+/// exact products fewer than with the fast ones, whose activations have 8 bits, and with those the
+/// more the coarser the products round: 5 % at 0.1 % of rounding (F32 matrices on Vulkan), 16 % at
+/// 1.3 % (Q8_0 on CUDA). Weights of the heads that read a stale input move 98 % (2026-12-28).
+#[test]
+fn rows_past_the_dense_limit_read_the_cells_the_reference_picks() {
+    let mut seen = 0;
+    for model in models().iter().filter(|m| m.shape.n_stream == 1) {
+        let Some(limit) = model.shape.attention_tree_rows() else { continue };
+        seen += 1;
+        for (precision, most) in [(Precision::Exact, 0.03), (Precision::Fast, 0.08)] {
+            if let Some(device) = gpu() {
+                reads_the_picks(device, model, limit as usize, precision, most);
+            }
+            if let Some(device) = vulkan() {
+                reads_the_picks(device, model, limit as usize, precision, most);
+            }
+        }
+    }
+    assert!(seen > 0, "no made-up model of one stream has an indexer");
+}
+
+fn reads_the_picks<D: GpuDevice>(
+    device: &D,
+    model: &Model,
+    limit: usize,
+    precision: Precision,
+    most: f64,
+) {
+    let gguf = model.gguf();
+    let tensors = model.case.describe(&gguf).1;
+    let c = &model.shape;
+    let tokens = model.tokens(model.case.cells, 0x0051_0E58);
+    let trace = model.trace(&tokens);
+    let d = c.n_embd;
+    let mut embedded = vec![0.0f32; tokens.len() * d];
+    for (row, token) in embedded.chunks_exact_mut(d).zip(&tokens) {
+        tensors.embedding.decode_row(*token as usize, row);
+    }
+    let cells = tokens.len().next_multiple_of(128) as u32;
+    let opts = Options { precision, ..options(CacheFormat::F16) };
+    let mut harness = Harness::<D::Gpu>::open(device, c, &tensors, &opts, 1, cells).unwrap();
+    // The rows past the limit, and those within it, which read every cell: what they are off by is
+    // the products' rounding alone, 8 bits of the activations for Q8_0.
+    let (mut off, mut within) = (Vec::new(), Vec::new());
+    for (at, n) in steps(tokens.len()) {
+        let input = |i: usize| match i {
+            0 => embedded[at * d..(at + n) * d].to_vec(),
+            _ => trace.hidden[i - 1][at * d..(at + n) * d].to_vec(),
+        };
+        let got = harness.blocks(&rows(0, at, n, true), |i| Some(input(i))).unwrap();
+        for (i, got) in got.iter().enumerate() {
+            let own = |x: &[f32], row: usize| -> Vec<f32> {
+                let of = row * d..(row + 1) * d;
+                x[of.clone()].iter().zip(&input(i)[of]).map(|(a, b)| a - b).collect()
+            };
+            let want = &trace.hidden[i][at * d..(at + n) * d];
+            for row in 0..n {
+                let error = rel_l2(&own(got, row), &own(want, row));
+                if at + row >= limit { off.push(error) } else { within.push(error) }
+            }
+        }
+    }
+    within.sort_by(f64::total_cmp);
+    let rounding = within[within.len() / 2];
+    // Another cell is told from the rounding where it moves a row several times as far.
+    let another = f64::max(1e-2, 4.0 * rounding);
+    let far = off.iter().filter(|e| **e > another).count();
+    let most = if rounding > 5e-3 { 0.25 } else { most };
+    off.sort_by(f64::total_cmp);
+    let (middle, worst) = (off[off.len() / 2], off[off.len() - 1]);
+    eprintln!(
+        "RES {}, {}, {precision:?}: past {limit} cells {far} of {} rows of a layer read another cell than the \
+         reference (the middle one off by {middle:.1e}, the worst by {worst:.1e}; within the limit \
+         {rounding:.1e})",
+        model.label,
+        D::Gpu::NAME,
+        off.len()
+    );
+    assert!(middle < f64::max(5e-3, 1.5 * rounding), "{middle} against {rounding}");
+    assert!((far as f64) < most * off.len() as f64, "{far} of {} rows", off.len());
+}
+
 /// A reply must not depend on what was drafted for it: the tokens run through two sequences, one
 /// a row at a time and one in windows of up to eight rows, some with a wrong draft that is
 /// rejected, give the same logits at every accepted row, and leave the same recurrent state and
@@ -306,7 +392,15 @@ fn windows_equal_rows<D: GpuDevice>(device: &D, model: &Model, format: CacheForm
         .collect();
     let (mut at, mut windows, mut rejected) = (prompt, 0, 0);
     while at < tokens.len() {
-        let n = (1 + rng.below(longest as u64) as usize).min(tokens.len() - at);
+        let mut n = (1 + rng.below(longest as u64) as usize).min(tokens.len() - at);
+        // A step that crosses an indexer's dense limit reads device-made lists for all its rows,
+        // with another kernel for quantized K and V than a row within the limit takes alone: those
+        // windows end there.
+        if let Some(limit) = c.attention_tree_rows().map(|limit| limit as usize)
+            && format != CacheFormat::F16
+        {
+            n = if at < limit { n.min(limit - at) } else { n };
+        }
         let mut window = tokens[at..at + n].to_vec();
         let mut accepted = n;
         if n > 1 && rng.below(3) == 0 {
@@ -533,7 +627,9 @@ fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize)
                 picks.len(),
                 digest(picks.iter().copied())
             );
-            assert!(worst < 0.13, "{what}: a pick is {worst:.3} of the RMS behind the best");
+            let grouped = placed.group != 0;
+            let within = if grouped { model.case.grouped_picks_within } else { PICKS_WITHIN };
+            assert!(worst < within, "{what}: a pick is {worst:.3} of the RMS behind the best");
         }
     }
 }
@@ -556,8 +652,6 @@ fn every_placement_gives_the_references_logits_in_every_format() {
 fn placed_logits_match<D: TestDevice>(model: &Model) {
     let tokens = model.tokens(model.compared(), 0x0051_0E57);
     let trace = model.trace(&tokens);
-    let cells = tokens.len().next_multiple_of(128) as u32;
-    let n_vocab = model.shape.n_vocab;
     let longest = steps(tokens.len()).iter().map(|step| step.1).max().unwrap();
     // A ring holds the tiles of the window and of a step.
     let widest = (0..model.shape.n_layer()).filter_map(|layer| model.shape.window(layer)).max();
@@ -568,58 +662,104 @@ fn placed_logits_match<D: TestDevice>(model: &Model) {
     // One device is `every_layer_and_the_whole_pass_match_the_reference`'s.
     for placed in placements::<D>().into_iter().filter(|placed| placed.ordinals.len() > 1) {
         for (precision, format) in model.settings() {
-            let options = Options { precision, pipeline_rows: placed.group, ..options(format) };
-            let dense = Dense::new(
-                model.gguf(),
-                common::model::byte_tokenizer(None),
-                "made",
-                &placed.spread,
-                Options { pool_pages: cells / 128, ..options },
-                cells,
-            )
-            .unwrap();
-            let devices: Vec<D> = placed.ordinals.iter().map(|d| D::open(*d)).collect();
-            let mut session =
-                Session::start(Arc::new(dense), devices, 1, cells, 256 << 20).unwrap();
-            let (mut worst, mut behind, mut all) = (0.0f64, 0.0f64, Vec::new());
-            for (at, n) in steps(tokens.len()) {
-                // Every row of a short step, the last of a long one.
-                let (wanted, n_wanted) = if n <= 16 { (Wanted::All, n) } else { (Wanted::Last, 1) };
-                let scores: Vec<(u32, u32)> = (0..n_wanted as u32)
-                    .flat_map(|row| (0..n_vocab as u32).map(move |token| (row, token)))
-                    .collect();
-                let rows = Rows {
-                    slot: 0,
-                    position: at as u32,
-                    tokens: &tokens[at..at + n],
-                    direct: true,
-                    wanted,
-                };
-                let scoring = Scoring { top: 0, scores: &scores };
-                let scored = session.step_scored(&[rows], scoring).unwrap();
-                all.extend(bits(scored.scores));
-                let want = &trace.logits[at + n - n_wanted..at + n];
-                assert_eq!(scored.scores.len(), n_wanted * n_vocab);
-                for (got, want) in scored.scores.chunks_exact(n_vocab).zip(want) {
-                    worst = worst.max(rel_l2(got, want));
-                    behind = behind.max(behind_the_best(want, argmax(got)));
-                }
-            }
-            let what = format!(
-                "{}, {} {}, {precision:?}, K and V as {format:?}",
-                model.label,
-                D::Gpu::NAME,
-                placed.name
-            );
-            eprintln!(
-                "RES {what}: logits within {worst:.2e} of the reference, picks {behind:.3} of the \
-                 RMS behind its best (bits {})",
-                digest(all)
-            );
-            let room = model.room(format);
-            assert!(worst < model.case.logits_within * room, "{what}: logits are {worst:.2e} off");
-            assert!(behind < 0.13 * room, "{what}: a pick is {behind:.3} behind");
+            logits_match::<D>(model, &placed, (precision, format), &tokens, &trace);
         }
+    }
+}
+
+/// The logits of `tokens` with the model placed as `placed` are those of `trace`; returns the
+/// digest of their bits.
+fn logits_match<D: TestDevice>(
+    model: &Model,
+    placed: &Placed,
+    (precision, format): (Precision, CacheFormat),
+    tokens: &[u32],
+    trace: &Trace,
+) -> String {
+    let cells = tokens.len().next_multiple_of(128) as u32;
+    let options = Options { precision, pipeline_rows: placed.group, ..options(format) };
+    let dense = Dense::new(
+        model.gguf(),
+        common::model::byte_tokenizer(None),
+        "made",
+        &placed.spread,
+        Options { pool_pages: cells / 128, ..options },
+        cells,
+    )
+    .unwrap();
+    let devices: Vec<D> = placed.ordinals.iter().map(|d| D::open(*d)).collect();
+    let mut session = Session::start(Arc::new(dense), devices, 1, cells, 256 << 20).unwrap();
+    let n_vocab = model.shape.n_vocab;
+    let (mut worst, mut behind, mut all) = (0.0f64, 0.0f64, Vec::new());
+    for (at, n) in steps(tokens.len()) {
+        // Every row of a short step, the last of a long one.
+        let (wanted, n_wanted) = if n <= 16 { (Wanted::All, n) } else { (Wanted::Last, 1) };
+        let scores: Vec<(u32, u32)> = (0..n_wanted as u32)
+            .flat_map(|row| (0..n_vocab as u32).map(move |token| (row, token)))
+            .collect();
+        let rows = Rows {
+            slot: 0,
+            position: at as u32,
+            tokens: &tokens[at..at + n],
+            direct: true,
+            wanted,
+        };
+        let scoring = Scoring { top: 0, scores: &scores };
+        let scored = session.step_scored(&[rows], scoring).unwrap();
+        all.extend(bits(scored.scores));
+        let want = &trace.logits[at + n - n_wanted..at + n];
+        assert_eq!(scored.scores.len(), n_wanted * n_vocab);
+        for (got, want) in scored.scores.chunks_exact(n_vocab).zip(want) {
+            worst = worst.max(rel_l2(got, want));
+            behind = behind.max(behind_the_best(want, argmax(got)));
+        }
+    }
+    let bits = digest(all);
+    let what = format!(
+        "{}, {} {}, {precision:?}, K and V as {format:?}",
+        model.label,
+        D::Gpu::NAME,
+        placed.name
+    );
+    eprintln!(
+        "RES {what}: logits within {worst:.2e} of the reference, picks {behind:.3} of the \
+         RMS behind its best (bits {bits})"
+    );
+    let room = model.room(format);
+    assert!(worst < model.case.logits_within * room, "{what}: logits are {worst:.2e} off");
+    assert!(behind < 0.13 * room, "{what}: a pick is {behind:.3} behind");
+    bits
+}
+
+/// The prompts of NVFP4 matrices on the FP4 instruction, which a load takes where it measures them
+/// faster: here it is told to, and not to. Both give the reference's logits, by other kernels.
+#[test]
+fn the_fp4_products_of_a_prompt_give_the_references_logits() {
+    if !enabled() {
+        return;
+    }
+    let device = <ares_cuda::Device as TestDevice>::open(0);
+    if device.info().compute_capability != (12, 0) {
+        eprintln!("skipped: device 0 has no FP4 instruction");
+        return;
+    }
+    let kernels = ares_cuda::Kernels::load(&device).unwrap();
+    let ty = ares_core::GgmlType::NVFP4;
+    let placed = placements::<ares_cuda::Device>().swap_remove(0);
+    let mut models = files();
+    models.retain(|model| model.label.contains("NVFP4"));
+    assert!(!models.is_empty());
+    for model in models {
+        let tokens = model.tokens(model.compared(), 0x0051_0E57);
+        let trace = model.trace(&tokens);
+        let run = |from| {
+            kernels.set_fp4(ty, from).unwrap();
+            let setting = (Precision::Fast, CacheFormat::Q8);
+            logits_match::<ares_cuda::Device>(&model, &placed, setting, &tokens, &trace)
+        };
+        let (tiles, fp4) = (run(None), run(Some(64)));
+        kernels.set_fp4(ty, None).unwrap();
+        assert_ne!(tiles, fp4, "{}: the FP4 products were not taken", model.label);
     }
 }
 

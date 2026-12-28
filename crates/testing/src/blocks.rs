@@ -113,6 +113,40 @@ pub fn random_blocks(rng: &mut Rng, ty: GgmlType, n_blocks: usize) -> Vec<u8> {
     bytes
 }
 
+/// `values` in rows of whole blocks as NVFP4 blocks that are smaller than them by `factor`, which
+/// a file stores beside the matrix (`<matrix>.scale`): for every 16 values the UE4M3 scale that
+/// maps their largest magnitude to the largest level, and for each value the nearest level.
+pub fn nvfp4_blocks(values: &[f32], factor: f32) -> Vec<u8> {
+    const LEVELS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    // A UE4M3 code and its value: subnormals below 2^-6, 448 the largest.
+    let scale_of = |x: f32| {
+        let near = |code: &u8| {
+            let (exp, man) = (i32::from(code >> 3), f32::from(code & 7));
+            if exp == 0 { man * 2f32.powi(-9) } else { (1.0 + man / 8.0) * 2f32.powi(exp - 7) }
+        };
+        let code = (0..0x7f).min_by(|a, b| (near(a) - x).abs().total_cmp(&(near(b) - x).abs()));
+        code.map_or((0, 0.0), |code| (code, near(&code)))
+    };
+    let mut bytes = Vec::with_capacity(values.len() / 64 * 36);
+    for block in values.as_chunks::<64>().0 {
+        let at = bytes.len();
+        bytes.resize(at + 36, 0u8);
+        for (s, sub) in block.as_chunks::<16>().0.iter().enumerate() {
+            let largest = sub.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let (code, scale) = scale_of(largest / factor / 6.0);
+            bytes[at + s] = code;
+            for (j, v) in sub.iter().enumerate() {
+                let x = v.abs() / factor / scale.max(f32::MIN_POSITIVE);
+                let near = |i: &usize| (LEVELS[*i] - x).abs();
+                let level = (0..8).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap_or(0) as u8;
+                let nibble = level | if v.is_sign_negative() { 8 } else { 0 };
+                bytes[at + 4 + 8 * s + j % 8] |= nibble << (4 * (j / 8));
+            }
+        }
+    }
+    bytes
+}
+
 /// The scale of a block of [`random_blocks_of_one_size`]: between 0.002 and 0.022 for the
 /// types whose codes are small numbers, as the blocks of real tensors have, and less by the
 /// size of the codes for the types whose codes and inner scales are large (a block of Q6_K
@@ -209,6 +243,22 @@ pub fn blocks_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blocks of a matrix times its factor are its values, as near as the levels are.
+    #[test]
+    fn values_come_back_from_nvfp4_blocks_and_their_factor() {
+        let mut rng = Rng(3);
+        let values: Vec<f32> = (0..256).map(|_| rng.unit() * 0.4).collect();
+        for factor in [1.0, 3.0e-4] {
+            let mut decoded = vec![0.0f32; 256];
+            let blocks = nvfp4_blocks(&values, factor);
+            ares_quant::dequantize(GgmlType::NVFP4, &blocks, &mut decoded).unwrap();
+            for (v, d) in values.iter().zip(&decoded) {
+                // The levels are up to 2 of 6 apart, the scales 1 of 8.
+                assert!((v - d * factor).abs() < 0.4 * 0.24, "{v} came back as {}", d * factor);
+            }
+        }
+    }
 
     /// Random blocks of every type decode to finite weights, in both sizes.
     #[test]

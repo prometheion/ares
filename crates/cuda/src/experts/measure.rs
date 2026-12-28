@@ -279,7 +279,7 @@ impl ExpertKernels {
                             &stream,
                             shape,
                             pool.ptr(),
-                            table_buffer.ptr(),
+                            table_buffer.ptr().into(),
                             None,
                             record,
                             act.ptr(),

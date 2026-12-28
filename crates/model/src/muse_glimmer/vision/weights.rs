@@ -59,7 +59,7 @@ pub struct Weights<'g> {
 impl<'g> Weights<'g> {
     /// Builds the table of a file against its configuration.
     pub fn load(gguf: &'g Gguf, c: &Config) -> Result<Self> {
-        let mut table = Table::new(gguf);
+        let mut table = Table::without_factors(gguf);
         let t = &mut table;
         let e = c.n_embd;
         let kernel = [c.patch as u64, c.patch as u64, 3, e as u64];

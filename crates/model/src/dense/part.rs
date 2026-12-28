@@ -21,8 +21,8 @@ use ares_gpu::{
 };
 use ares_gpu::{
     CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, GANG_MIN_ROWS,
-    GANG_STATUS_STUCK, Gangs, Gpu, IndexerShape, KeyFormat, ListHandOver, OutputGate, Precision,
-    PushSlot, RopeParams, SelectionRule, StateFormat, StepDims, Wire,
+    GANG_STATUS_STUCK, Gangs, Gpu, KeyFormat, ListHandOver, OutputGate, Precision, PushSlot,
+    RopeParams, SelectionRule, StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
@@ -53,7 +53,7 @@ mod tensor;
 use products::{Normed, Prepared};
 use profile::{BETWEEN, Marks};
 pub use profile::{PHASES, Phase, Profile};
-use scratch::{PLAN_LINE, Scratch, Survey, group_bytes, plan_bytes, stage_plan};
+use scratch::{Planned, Scratch, Survey, group_bytes, plan_bytes, stage_plan};
 
 use crate::blocks::far::FarPool;
 use crate::blocks::forms::Reach;
@@ -526,6 +526,8 @@ pub struct Part<B: Gpu = Cuda> {
     /// Whether the last [`Part::prepare`] or fused kernel prepared for the
     /// decode kernels in several launches ([`Part::in_batches`]).
     batched: std::cell::Cell<bool>,
+    /// Whether it prepared for the FP4 products ([`Forms::fp4`](products::Forms)).
+    fp4: std::cell::Cell<bool>,
     /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
     /// count), or `None` for a step without adapters.
     lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
@@ -891,19 +893,9 @@ impl<B: Gpu> Part<B> {
         // more than 16 query heads a KV head) is refused here, not at the first step.
         attention_kernels.check(&geometry(c, opts.kv, c.attention.n_head_kv as u32))?;
         let plan_config = attention_kernels.plan_config();
-        let indexer = c.attention_indexer().map(|ix| Indexer {
-            shape: IndexerShape {
-                n_head: ix.n_head as u32,
-                key_dim: ix.key_dim as u32,
-                block: ix.block as u32,
-                top_k: ix.top_k as u32,
-                rope_dim: c.attention.rope.dim as u32,
-            },
-            // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
-            // specification, as the mixture's default.
-            keys: KeyFormat::F32,
-            rule: SelectionRule::CellBudget,
-        });
+        // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
+        // specification, as the mixture's default.
+        let indexer = Indexer::of(c, KeyFormat::F32, SelectionRule::CellBudget);
         let cells = table_stride.saturating_mul(ENTRY_CELLS);
         let mut survey =
             Survey::of(c, &w, opts, pages, exact_slots, max_slots, cells, indexer, plan_config);
@@ -1196,6 +1188,7 @@ impl<B: Gpu> Part<B> {
             parcels: Vec::new(),
             normed: Normed::No,
             batched: std::cell::Cell::new(false),
+            fp4: std::cell::Cell::new(false),
             lora_step: std::cell::Cell::new(None),
             lora_active: Vec::new(),
             page_bytes,
@@ -1477,7 +1470,7 @@ impl<B: Gpu> Part<B> {
             index.put_keys(env.stream, env.segments, &self.page_tab)?;
         }
         let first = self.ring_start(env.stream)?;
-        let mut planned = first;
+        let mut planned = Planned { used: first, written: first };
         let whole =
             [Group { first_row: 0, dims: env.dims, segments: env.segments.to_vec(), record: 0 }];
         // (A copy: a group past the dense limit is planned by a method of the part.)
@@ -1529,11 +1522,12 @@ impl<B: Gpu> Part<B> {
                     stage_plan::<B>(&mut self.plan_host, &mut planned, &plan).ok_or_else(|| {
                         invalid(format!(
                             "an attention plan of {} bytes ({heads} KV heads, a step of {} rows) \
-                         does not fit the {} bytes kept for the plans of a step, {planned} of \
+                         does not fit the {} bytes kept for the plans of a step, {} of \
                          them taken",
                             plan.bytes(),
                             env.dims.n_rows,
-                            self.plan_host.len()
+                            self.plan_host.len(),
+                            planned.used
                         ))
                     })?;
                 // SAFETY: the copy below puts the plan's bytes at `at` of the
@@ -1543,8 +1537,8 @@ impl<B: Gpu> Part<B> {
                 self.plans.push((g, ring, heads, window, buffers));
             }
         }
-        if planned > first {
-            // SAFETY: both buffers hold `planned` bytes (the plans were
+        if planned.written > first {
+            // SAFETY: both buffers hold the `planned` bytes (the plans were
             // written inside the pinned one), and the pinned one is not
             // written again before the next step, when this step has run (a ring's
             // bytes not before the device has passed them, `ring_start`).
@@ -1552,11 +1546,11 @@ impl<B: Gpu> Part<B> {
                 env.stream.copy_from_host(
                     self.plan_device.ptr().offset(first as u64),
                     self.plan_host.as_ptr().add(first),
-                    planned - first,
+                    planned.written - first,
                 )?;
             }
         }
-        self.ring_end(planned);
+        self.ring_end(planned.used);
         Ok(())
     }
 
@@ -1571,7 +1565,7 @@ impl<B: Gpu> Part<B> {
         g: usize,
         group: &Group,
         last: u32,
-        planned: &mut usize,
+        planned: &mut Planned,
     ) -> Result<(), ModelError> {
         let index = self.indexer.as_ref().ok_or_else(|| invalid("no indexer"))?;
         let geo = self.attention_at.iter().flatten().map(|at| at.geo).next();
@@ -1611,15 +1605,15 @@ impl<B: Gpu> Part<B> {
                  the plans of a step"
             ))
         };
-        let at = stage_plan::<B>(&mut self.plan_host, planned, &plan)
-            .ok_or_else(|| room("a plan of device-made lists"))?;
+        // The hand-overs in front of the plan, which ends with the ranges the device writes.
         let hands = ListHandOver::to_bytes(&hands);
-        let hands_at = planned.next_multiple_of(PLAN_LINE as usize);
-        self.plan_host
-            .get_mut(hands_at..hands_at + hands.len())
+        planned
+            .take(&mut self.plan_host, hands.len())
             .ok_or_else(|| room("the hand-overs of a plan"))?
             .copy_from_slice(&hands);
-        *planned = hands_at + hands.len();
+        let hands_at = planned.used - hands.len();
+        let at = stage_plan::<B>(&mut self.plan_host, planned, &plan)
+            .ok_or_else(|| room("a plan of device-made lists"))?;
         let base = self.plan_device.ptr().offset(at);
         let (items, ranges) = plan.list_arrays();
         // SAFETY: the copy at the end of `begin` puts the plan's bytes at `at` of the device's

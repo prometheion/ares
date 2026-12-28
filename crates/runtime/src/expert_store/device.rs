@@ -321,6 +321,9 @@ pub struct Slots<B: SlotMemory = Cuda> {
     /// The layers' tables of experts in RAM, which hold records only where the store has the
     /// device read its misses there (`far.rs`).
     far: Option<FarTables<B>>,
+    /// Whether the upload stream and the stream of replies got work since the last
+    /// [`Slots::hand_over`].
+    sent: [bool; 2],
 }
 
 /// Times one upload at a time on the upload stream, by the device's clock.
@@ -518,6 +521,7 @@ impl<B: SlotMemory> Slots<B> {
             removed: false,
             shares: None,
             far: None,
+            sent: [true, true],
         }
         .with_far_tables(vram, pinned)
     }
@@ -653,12 +657,20 @@ impl<B: SlotMemory> Slots<B> {
     /// of replies: what a step waits for before it enqueues the experts of a layer whose
     /// misses the store has handed over ([`ExpertStore::misses_handed`](super::ExpertStore::misses_handed)),
     /// on a device whose kernels cannot wait for them (#214). Copies down are not waited for.
+    /// `stream` is always the same one, the step's: where the steps keep to it
+    /// (`ares_gpu::Device::splits_on_one_stream`), it waits only for a stream that got work
+    /// since the last call.
     pub fn hand_over(&mut self, stream: &B::Stream) -> Result<(), StoreError> {
-        let uploads = self.event()?;
-        uploads.record(&self.stream)?;
-        stream.wait_event(&uploads)?;
-        self.spare.push(uploads);
-        if let Some(shares) = &self.shares {
+        let always = !self.stream.device().splits_on_one_stream();
+        if always || self.sent[0] {
+            let uploads = self.event()?;
+            uploads.record(&self.stream)?;
+            stream.wait_event(&uploads)?;
+            self.spare.push(uploads);
+            // Only behind the wait: after an error the next call waits again.
+            self.sent[0] = false;
+        }
+        if let Some(shares) = self.shares.as_ref().filter(|_| always || self.sent[1]) {
             let replies = match self.spare.pop() {
                 Some(event) => event,
                 None => B::Event::new(self.stream.device())?,
@@ -666,6 +678,7 @@ impl<B: SlotMemory> Slots<B> {
             replies.record(&shares.reply)?;
             stream.wait_event(&replies)?;
             self.spare.push(replies);
+            self.sent[1] = false;
         }
         Ok(())
     }
@@ -716,6 +729,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
             self.spare.push(event);
         }
         self.timer.before_copy(&self.stream, len as u64)?;
+        self.sent[0] = true;
         // SAFETY: the slot is inside the pool (the store's plan sized it) and
         // the source is the caller's guarantee.
         unsafe { self.stream.copy_from_host(self.slot_ptr(pool, slot, offset), src, len)? };
@@ -779,6 +793,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
         // SAFETY: the entry is inside the tables, the cell stays unchanged
         // until the ring wraps.
         unsafe { self.stream.copy_from_host(entry, cell, 4)? };
+        self.sent[0] = true;
         if slot < 0 {
             // What `fence` waits for: the last removal.
             self.fence.record(&self.stream)?;
@@ -821,6 +836,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
             self.stream.copy_from_host(target.offset(rest), src.add(rest as usize), 16)?;
             self.stream.copy_from_host(target, src, 8)?;
         }
+        self.sent[0] = true;
         Ok(())
     }
 
@@ -845,6 +861,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
                 (end - first) * size,
             )?;
         }
+        self.sent[0] = true;
         // What `fence` waits for: the records withdrawn with it.
         self.fence.record(&self.stream)?;
         self.removed = true;
@@ -907,6 +924,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
                 4 * words,
             )?;
         }
+        self.sent[1] = true;
         Ok(())
     }
 
@@ -914,6 +932,8 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
         let event = self.event()?;
         event.record(&self.down)?;
         self.stream.wait_event(&event)?;
+        // What the stream waits for, the step waits for with it.
+        self.sent[0] = true;
         self.spare.push(event);
         Ok(())
     }
@@ -957,6 +977,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
             shares.reply.copy_from_host(share.offset(HostShare::SUM_OFFSET), staged, len)?;
             shares.reply.copy_from_host(share.offset(HostShare::DONE_OFFSET), done, 4)?;
         }
+        self.sent[1] = true;
         Ok(())
     }
 }

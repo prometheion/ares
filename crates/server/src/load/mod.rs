@@ -23,6 +23,8 @@
 //! - `fetch.rs` fetches the files of a model by name that are not there.
 //! - `drafters.rs` finds and fetches the drafters of a load, writes them smaller
 //!   and chooses which file of each is kept, by `acceptance.rs`.
+//! - `cards.rs` compares the ways a mixture can be spread over several cards at
+//!   its first load, by the measured price of a step, and keeps the fastest.
 //! - `devices.rs` opens and describes the devices and their links.
 //! - `ram.rs` is the host RAM of both: one limit, what the engine needs to
 //!   run, and the machine it follows (`Budget`).
@@ -35,6 +37,7 @@
 //!   start, what the engine found when it started; and the price of a step.
 
 mod acceptance;
+mod cards;
 mod dense;
 mod devices;
 mod drafters;
@@ -46,6 +49,7 @@ mod mixture;
 mod no_gpu;
 mod phases;
 mod placement;
+mod pool;
 mod products;
 mod ram;
 mod start;
@@ -65,7 +69,7 @@ use ares_runtime::{DropWatch, Runtime};
 
 pub use devices::list_devices;
 pub(crate) use devices::{
-    DeviceFacts, Held, automatic_backend, bandwidth, fixed_order, native_rates, usable_native,
+    DeviceFacts, Held, backend_of, bandwidth, fixed_order, native_rates, usable_native,
     usable_vulkan,
 };
 pub(crate) use drafters::LIMIT as DRAFTERS_LIMIT;
@@ -212,6 +216,10 @@ pub struct Loaded {
     /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
     /// the model is gone (`host_heap::Booking`).
     booking: Option<host_heap::Booking>,
+    /// Whether every device holds a part of every layer of the model.
+    every_layer: bool,
+    /// Whether some experts have no place in VRAM or RAM (`Model::passes_read_the_drive`).
+    reads_drive: bool,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -312,6 +320,8 @@ impl Loaded {
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
             booking: None,
+            every_layer: false,
+            reads_drive: false,
         }
     }
 
@@ -320,6 +330,18 @@ impl Loaded {
     /// loaded.
     pub(crate) fn booking(mut self, booking: Option<host_heap::Booking>) -> Self {
         self.booking = booking;
+        self
+    }
+
+    /// The model with whether every device holds a part of every layer of it.
+    pub(crate) fn on_every_layer(mut self, every_layer: bool) -> Self {
+        self.every_layer = every_layer;
+        self
+    }
+
+    /// The model with whether some of its experts have no place in VRAM or RAM.
+    pub(crate) fn reading_the_drive(mut self, reads_drive: bool) -> Self {
+        self.reads_drive = reads_drive;
         self
     }
 
@@ -596,12 +618,20 @@ impl Loader for DeviceLoader {
         // other models leave of it.
         options.ram = site.named_ram;
         let loaded = crate::names::resolve(&options).and_then(|options| {
-            let mut one = |options: &LoadOptions| {
-                let options = LoadOptions { ram: site.ram, ..options.clone() };
+            let mut plain = |options: &LoadOptions| {
+                let options = drafters::plain(options);
+                let options = LoadOptions { ram: site.ram, ..options };
                 load_until(&options, site, &self.stop)
             };
             let (mode, rooms) = (self.drafters, &vram::rooms);
-            drafters::load(&options, mode, site.beside, &self.stop, rooms, &mut one)
+            let mut rest = |options: &LoadOptions| {
+                let mut one = |options: &LoadOptions| {
+                    let options = LoadOptions { ram: site.ram, ..options.clone() };
+                    load_until(&options, site, &self.stop)
+                };
+                drafters::load(options, mode, site.beside, &self.stop, rooms, &mut one)
+            };
+            cards::load(&options, site, mode, &self.stop, &mut plain, &mut rest)
         });
         match loaded {
             Ok(loaded) => {

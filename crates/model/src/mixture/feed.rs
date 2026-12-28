@@ -17,6 +17,7 @@ use ares_gpu::{
     ExpertShape, InRamPrice, MAX_BATCH, PredictedList, RouteGroup, RouteRecord, WeightRange,
 };
 use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
+use ares_runtime::expert_store::cpu::ExpertFactors;
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
 use ares_runtime::expert_store::{
     ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, Slots, StoreConfig, StorePlan,
@@ -130,6 +131,8 @@ pub(super) struct Layout {
     /// experts of it.
     pub specs: Vec<LayerSpec>,
     pub shapes: Vec<ExpertShape>,
+    /// The factors of the experts' matrices, for the CPU's kernels.
+    pub factors: Vec<ExpertFactors>,
     /// Entries of the store per layer of the model: 1, or the number of
     /// devices when they share every layer.
     pub per_layer: usize,
@@ -162,6 +165,7 @@ impl Layout {
         let base = usize::from(mtp.is_some());
         let mut specs = Vec::with_capacity(base + store_layers);
         let mut shapes = Vec::with_capacity(base + store_layers);
+        let mut factors: Vec<ExpertFactors> = Vec::with_capacity(base + store_layers);
         let mut expert_bytes = 0u64;
         let experts = c.experts();
         let spec_of = |shape: &ExpertShape, device: usize, what: &str, drafter: bool| {
@@ -185,6 +189,7 @@ impl Layout {
             let shape = expert_shape(mtp.block.layer.ffn.experts(), &experts);
             let spec = spec_of(&shape, mtp.device, "the mtp block", true)?;
             mtp_bytes = Some((mtp.device, spec.slot_bytes * u64::from(shape.n_experts)));
+            factors.push(mtp.block.layer.ffn.experts().factors());
             specs.push(spec);
             shapes.push(shape);
         }
@@ -200,10 +205,15 @@ impl Layout {
             };
             let spec = spec_of(&shape, device, &format!("layer {layer}"), false)?;
             expert_bytes += spec.slot_bytes * u64::from(shape.n_experts) / per_layer as u64;
+            // The devices that share a layer share its table.
+            factors.push(match at % per_layer {
+                0 => w.layers[layer].ffn.experts().factors(),
+                _ => factors.last().cloned().flatten(),
+            });
             specs.push(spec);
             shapes.push(shape);
         }
-        Ok((Self { specs, shapes, per_layer, expert_bytes, base, mtp: mtp_bytes }, map))
+        Ok((Self { specs, shapes, factors, per_layer, expert_bytes, base, mtp: mtp_bytes }, map))
     }
 
     /// The bytes of the MTP block's experts on `device`: all of them on the
@@ -1031,6 +1041,25 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(())
     }
 
+    /// A number that changes when a [`Feed::pump`] had something to do: a route record or a
+    /// layer's predictions followed, an expert read, uploaded, published where it lies, moved out,
+    /// or computed and its sums sent.
+    pub(super) fn moved(&self) -> u64 {
+        let stats = self.store.stats();
+        let layers: usize = self.followed.iter().chain(&self.ahead_followed).sum();
+        layers as u64
+            + stats.uploads
+            + stats.demand_reads
+            + stats.guess_reads
+            + stats.far_published
+            + stats.demotions
+            + stats.cpu_jobs
+            + stats.cpu_ms.len() as u64
+            + stats.transit_uploads
+            + stats.transit_reads
+            + stats.transit_ahead_reads
+    }
+
     /// Hands the route records that have arrived to the store, per part in
     /// the order of its layers, of the first `enqueued[part]` layers, and lets
     /// the store work. Never waits.
@@ -1313,7 +1342,7 @@ pub(super) fn build_store<B: MixtureGpu>(
         }));
     }
     if let Some((pool, serve)) = cpu {
-        store.enable_cpu(pool, layout.shapes.clone(), serve)?;
+        store.enable_cpu(pool, layout.shapes.clone(), layout.factors.clone(), serve)?;
     }
     Ok(store)
 }
@@ -1535,6 +1564,7 @@ mod tests {
             pools: 0,
             step: 0,
             slots: 0,
+            room: 0,
             experts: 0,
         };
         let choice = TensorChoice {
@@ -1589,6 +1619,7 @@ mod tests {
         let slot = model.slot_bytes().unwrap();
         Layout {
             specs,
+            factors: vec![None; shapes.len()],
             shapes,
             per_layer: 2,
             expert_bytes: 40 * 256 * slot,

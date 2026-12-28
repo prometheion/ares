@@ -14,6 +14,10 @@ use super::FileError;
 ///
 /// In GGUF the dimensions are `[cols, rows]` (the first one is contiguous),
 /// so a matrix that maps `n_in` inputs to `n_out` outputs has `cols == n_in`.
+///
+/// An NVFP4 file stores a matrix without a [factor](Matrix::factor), which it holds beside it.
+/// The decoded values ([`Matrix::decode_row`], [`Matrix::decode`]) have it; the
+/// [bytes](Matrix::bytes) do not, and whoever multiplies them multiplies the outputs by it.
 #[derive(Clone, Copy, Debug)]
 pub struct Matrix<'g> {
     ty: GgmlType,
@@ -23,18 +27,30 @@ pub struct Matrix<'g> {
     /// The tensor's name in the model file and the row of that tensor this matrix starts at
     /// (nonzero for a half of a merged tensor), for LoRA adapters.
     name: Option<(&'g str, usize)>,
+    factor: f32,
 }
 
 impl<'g> Matrix<'g> {
     /// A matrix of `rows` rows of `cols` values of `ty` in `data`, whose rows
     /// were checked to be whole blocks that decode.
     pub(crate) fn new(ty: GgmlType, rows: usize, cols: usize, data: &'g [u8]) -> Self {
-        Self { ty, rows, cols, data, name: None }
+        Self { ty, rows, cols, data, name: None, factor: 1.0 }
     }
 
     pub(crate) fn named(mut self, name: &'g str) -> Self {
         self.name = Some((name, 0));
         self
+    }
+
+    pub(crate) fn with_factor(mut self, factor: f32) -> Self {
+        self.factor = factor;
+        self
+    }
+
+    /// What every value of the matrix is multiplied by once its blocks are decoded, and so every
+    /// output of a product: `<matrix>.scale` of an NVFP4 file, 1 for any other matrix.
+    pub fn factor(&self) -> f32 {
+        self.factor
     }
 
     /// The name of the file's tensor this matrix is (a part of), and the row of that tensor
@@ -52,6 +68,7 @@ impl<'g> Matrix<'g> {
             cols: self.cols,
             data: &self.data[rows.start * size..rows.end * size],
             name: self.name.map(|(name, at)| (name, at + rows.start)),
+            factor: self.factor,
         }
     }
 
@@ -105,6 +122,13 @@ impl<'g> Matrix<'g> {
         assert_eq!(out.len(), self.cols, "a row has {} values", self.cols);
         ares_quant::dequantize(self.ty, self.row_bytes(row), out)
             .expect("the type and length of the rows were checked when the matrix was built");
+        self.apply_factor(out);
+    }
+
+    fn apply_factor(&self, values: &mut [f32]) {
+        if self.factor != 1.0 {
+            values.iter_mut().for_each(|v| *v *= self.factor);
+        }
     }
 
     /// The whole matrix as `f32`, row after row.
@@ -112,6 +136,7 @@ impl<'g> Matrix<'g> {
         let mut out = vec![0.0; self.rows * self.cols];
         ares_quant::dequantize(self.ty, self.data, &mut out)
             .expect("the type and length of the rows were checked when the matrix was built");
+        self.apply_factor(&mut out);
         out
     }
 }
@@ -135,6 +160,9 @@ pub struct ExpertStack<'g> {
     skip: usize,
     /// Bytes of one expert's matrix.
     size: usize,
+    /// The experts' factors ([`Matrix::factor`]) as stored: little-endian `f32`, one an expert
+    /// or one for all.
+    factors: Option<&'g [u8]>,
     /// The part of the model file the tensor is in, and its offset there.
     part: u16,
     offset: u64,
@@ -170,6 +198,24 @@ impl<'g> ExpertStack<'g> {
         self.size
     }
 
+    /// What the outputs of expert `expert`'s matrix are multiplied by ([`Matrix::factor`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `expert` is out of range.
+    pub fn factor(&self, expert: usize) -> f32 {
+        assert!(expert < self.n_expert, "the layer has {} experts", self.n_expert);
+        self.factors.map_or(1.0, |factors| {
+            let (factors, _) = factors.as_chunks::<4>();
+            f32::from_le_bytes(factors[if factors.len() == 1 { 0 } else { expert }])
+        })
+    }
+
+    /// Whether the file holds a factor for the experts.
+    pub fn has_factors(&self) -> bool {
+        self.factors.is_some()
+    }
+
     /// Where the matrix of expert 0 starts in the tensor that holds the stack,
     /// and the bytes from one expert's matrix to the next: what a reader of the
     /// file needs to fetch one expert.
@@ -203,6 +249,7 @@ impl<'g> ExpertStack<'g> {
         assert!(expert < self.n_expert, "the layer has {} experts", self.n_expert);
         let at = self.skip + expert * self.stride;
         Matrix::new(self.ty, self.rows, self.cols, &self.data[at..at + self.size])
+            .with_factor(self.factor(expert))
     }
 }
 
@@ -211,6 +258,8 @@ impl<'g> ExpertStack<'g> {
 pub(crate) struct Table<'g> {
     gguf: &'g Gguf,
     claimed: HashSet<String>,
+    /// Whether the products of the matrices apply their factors.
+    factors: bool,
 }
 
 /// Whether a tensor recorded with `found` dimensions has the `expected` shape, ignoring trailing
@@ -221,7 +270,13 @@ fn dims_match(found: &[u64], expected: &[u64]) -> bool {
 
 impl<'g> Table<'g> {
     pub(crate) fn new(gguf: &'g Gguf) -> Self {
-        Self { gguf, claimed: HashSet::new() }
+        Self { gguf, claimed: HashSet::new(), factors: true }
+    }
+
+    /// The tensors of a file whose matrices are multiplied without their factors
+    /// ([`Matrix::factor`]): one that has some is refused.
+    pub(crate) fn without_factors(gguf: &'g Gguf) -> Self {
+        Self { factors: false, ..Self::new(gguf) }
     }
 
     /// The tensor `name`, `None` when the file has none; one of other
@@ -280,7 +335,72 @@ impl<'g> Table<'g> {
     ) -> Result<Option<Matrix<'g>>, FileError> {
         let Some(info) = self.find(name, &[cols as u64, rows as u64])? else { return Ok(None) };
         let data = self.rows(info, cols, rows as u64)?;
-        Ok(Some(Matrix::new(info.ty, rows, cols, data).named(info.name.as_str())))
+        let factor = self
+            .factors(info, 1)?
+            .map_or(1.0, |stored| f32::from_le_bytes(*stored.first_chunk().expect("one value")));
+        Ok(Some(
+            Matrix::new(info.ty, rows, cols, data).named(info.name.as_str()).with_factor(factor),
+        ))
+    }
+
+    /// The factors the file holds beside the matrix `matrix` ([`Matrix::factor`]), as stored:
+    /// one, or one for each of its `n_expert` experts. `None` where it holds none.
+    ///
+    /// The scale of its input (`<matrix>.input_scale`) is taken too, and changes nothing
+    /// ([`Table::finish`]).
+    ///
+    /// `<matrix>.scale` is what llama.cpp's converter writes beside a matrix of an NVFP4 file:
+    /// the checkpoint's scale of the whole tensor, or of each expert. The kernels multiply the
+    /// outputs of NVFP4 matrices by it and of no other type, and it is one value for a product.
+    /// So a scale of another shape (FP8 files have one for each output row), beside a matrix of
+    /// another type, or of the embedding table (whose rows are read, not multiplied; llama.cpp
+    /// refuses that too) is refused by its name, unless all of it is 1.
+    fn factors(
+        &mut self,
+        matrix: &'g TensorInfo,
+        n_expert: usize,
+    ) -> Result<Option<&'g [u8]>, FileError> {
+        let base = matrix.name.strip_suffix(".weight").unwrap_or(&matrix.name);
+        let gguf = self.gguf;
+        if let Some(input) = gguf.tensor(&format!("{base}.input_scale")) {
+            self.claimed.insert(input.name.clone());
+        }
+        let Some(info) = gguf.tensor(&format!("{base}.scale")) else { return Ok(None) };
+        self.claimed.insert(info.name.clone());
+        let values = self.decode(info)?;
+        if values.iter().all(|v| *v == 1.0) {
+            return Ok(None);
+        }
+        let taken = matrix.ty == GgmlType::NVFP4 && base != "token_embd";
+        let applies = self.factors
+            && taken
+            && info.ty == GgmlType::F32
+            && (values.len() == 1 || values.len() == n_expert)
+            && values.iter().all(|v| v.is_finite());
+        if !applies {
+            return Err(Self::refused(matrix, info));
+        }
+        Ok(Some(gguf.data(info)))
+    }
+
+    fn refused(matrix: &TensorInfo, scale: &TensorInfo) -> FileError {
+        FileError::MatrixScale {
+            name: scale.name.clone(),
+            weight: matrix.name.clone(),
+            ty: matrix.ty,
+            dims: scale.dims.as_slice().to_vec(),
+        }
+    }
+
+    /// `m`, which a kernel reads that knows no factor of a matrix: refused where it has one.
+    pub(crate) fn plain(&self, m: Matrix<'g>) -> Result<Matrix<'g>, FileError> {
+        let Some((name, _)) = m.name.filter(|_| m.factor != 1.0) else { return Ok(m) };
+        let scale = format!("{}.scale", name.strip_suffix(".weight").unwrap_or(name));
+        let tensors = (self.gguf.tensor(name), self.gguf.tensor(&scale));
+        let (Some(matrix), Some(scale)) = tensors else {
+            return Err(FileError::MissingTensor { name: scale });
+        };
+        Err(Self::refused(matrix, scale))
     }
 
     /// The matrix `name` of `rows` rows of `cols` values.
@@ -326,6 +446,7 @@ impl<'g> Table<'g> {
         let info = self.info(name, &[cols as u64, rows as u64, n_expert as u64])?;
         let data = self.rows(info, cols, (rows * n_expert) as u64)?;
         let size = data.len() / n_expert;
+        let factors = self.factors(info, n_expert)?;
         let (part, offset) = (info.part, info.offset);
         let stack = ExpertStack {
             ty: info.ty,
@@ -338,6 +459,7 @@ impl<'g> Table<'g> {
             size,
             part,
             offset,
+            factors,
         };
         Ok(stack)
     }
@@ -355,6 +477,7 @@ impl<'g> Table<'g> {
         let data = self.rows(info, cols, (2 * rows * n_expert) as u64)?;
         let stride = data.len() / n_expert;
         let size = stride / 2;
+        let factors = self.factors(info, n_expert)?;
         Ok([0, size].map(|skip| ExpertStack {
             ty: info.ty,
             n_expert,
@@ -364,6 +487,7 @@ impl<'g> Table<'g> {
             stride,
             skip,
             size,
+            factors,
             part: info.part,
             offset: info.offset,
         }))
@@ -417,9 +541,9 @@ impl<'g> Table<'g> {
     /// architecture").
     ///
     /// The scales llama.cpp's converter writes beside a matrix of an NVFP4 or
-    /// FP8 file are the exception. `<matrix>.scale` multiplies the matrix's
-    /// products, and Ares applies none: one that is not 1 is refused by its
-    /// name ([`FileError::MatrixScale`]), and one of 1 changes nothing.
+    /// FP8 file are the exception. `<matrix>.scale` was taken with its matrix
+    /// ([`Table::factors`]); beside a tensor that is not one, only a scale of 1
+    /// is left out, and another is refused by its name ([`FileError::MatrixScale`]).
     /// `<matrix>.input_scale` divides the matrix's input before it is rounded
     /// and multiplies the product back: Ares rounds an input with a scale for
     /// every 32 values, so a scale of the whole input changes nothing (#249).
@@ -443,8 +567,14 @@ impl<'g> Table<'g> {
             let Some(weight) = scaled(".scale") else {
                 return Err(FileError::UnexpectedTensor { name: name.to_owned(), of });
             };
-            if let Some(value) = self.decode(extra)?.into_iter().find(|value| *value != 1.0) {
-                return Err(FileError::MatrixScale { name: name.to_owned(), weight, value });
+            if self.decode(extra)?.into_iter().any(|value| value != 1.0) {
+                let ty = self.gguf.tensor(&weight).map_or(extra.ty, |weight| weight.ty);
+                return Err(FileError::MatrixScale {
+                    name: name.to_owned(),
+                    weight,
+                    ty,
+                    dims: extra.dims.as_slice().to_vec(),
+                });
             }
         }
         Ok(())
@@ -510,6 +640,48 @@ mod tests {
         assert!(!dims_match(&[1, 2], &[2]), "[1, n] is not [n]");
         assert!(!dims_match(&[2, 1, 3], &[2, 3]), "a 1 before a real dimension stays");
         assert!(dims_match(&[2, 1, 1, 1], &[2, 1]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The factors a file holds beside its matrices: one, or one for each expert, of an NVFP4
+    /// matrix; any other is refused by its name.
+    #[test]
+    fn a_scale_no_kernel_applies_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("ares-table-scales-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (nvfp4, mxfp4) = (GgmlType::NVFP4, GgmlType::MXFP4);
+        let experts = |ty: GgmlType, scales: &[f32], name: &str| {
+            let path = dir.join(format!("{name}.gguf"));
+            let bytes = ty.bytes_for(64 * 2 * 3).unwrap() as usize;
+            GgufBuilder::new()
+                .tensor("e.weight", &[64, 2, 3], ty, vec![0x11; bytes])
+                .tensor_f32("e.scale", &[scales.len() as u64], scales)
+                .write(&path)
+                .unwrap();
+            Gguf::open(&path).unwrap()
+        };
+        let file = experts(nvfp4, &[0.5, 0.25, 2.0], "each");
+        let stack = Table::new(&file).experts("e.weight", 64, 2, 3).unwrap();
+        assert_eq!([0, 1, 2].map(|e| stack.factor(e)), [0.5, 0.25, 2.0]);
+        let file = experts(nvfp4, &[0.5], "one");
+        let stack = Table::new(&file).experts("e.weight", 64, 2, 3).unwrap();
+        assert_eq!([0, 1, 2].map(|e| stack.factor(e)), [0.5; 3]);
+
+        for (ty, scales, name) in [
+            (nvfp4, &[0.5f32, 0.25][..], "two for three experts"),
+            (nvfp4, &[0.5, f32::NAN, 1.0], "no number"),
+            (mxfp4, &[0.5], "beside another type"),
+        ] {
+            let file = experts(ty, scales, name);
+            let refused = Table::new(&file).experts("e.weight", 64, 2, 3);
+            let refused = refused.err().unwrap_or_else(|| panic!("{name} is taken"));
+            assert!(refused.to_string().contains("e.scale"), "{name}: {refused}");
+        }
+        // Where the kernels know no factors, one that is not 1 is refused too.
+        let file = experts(nvfp4, &[0.5], "tower");
+        assert!(Table::without_factors(&file).experts("e.weight", 64, 2, 3).is_err());
+        let file = experts(nvfp4, &[1.0], "tower of ones");
+        assert!(Table::without_factors(&file).experts("e.weight", 64, 2, 3).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

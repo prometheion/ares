@@ -168,7 +168,9 @@ fn dense_types<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<GgmlType> {
             }
             MixerW::Attention(a) => {
                 types.extend([a.q.ty, a.k.ty, a.v.ty, a.out.ty]);
-                types.extend(a.indexer.iter().flat_map(|ix| [ix.q.ty, ix.k.ty]));
+                types.extend(a.indexer.iter().flat_map(|ix| {
+                    [Some(ix.q), Some(ix.k), ix.weights].into_iter().flatten().map(|m| m.ty)
+                }));
             }
             MixerW::Empty => {}
         }
@@ -734,6 +736,7 @@ impl<B: MixtureGpu> Part<B> {
                 at: router,
                 layout: ares_gpu::WeightLayout::File,
                 range: w.router_range,
+                factor: 1.0,
                 lora: crate::pipeline::weights::NO_LORA,
             };
             let (logits, parts) = (self.at(s.logits), self.at(s.gate));
@@ -1007,12 +1010,13 @@ impl<B: MixtureGpu> Part<B> {
                     env.token,
                 )?;
             }
+            let table = self.w.experts(self.moe_at(i), device_table);
             wide.kernels.rows_gate_up(
                 stream,
                 &shape,
                 rows,
                 tile,
-                device_table,
+                table,
                 self.at(s.plan_rows),
                 self.at(s.experts_f16),
                 self.at(s.hidden_rows),
@@ -1022,7 +1026,7 @@ impl<B: MixtureGpu> Part<B> {
                 &shape,
                 rows,
                 tile,
-                device_table,
+                table,
                 self.at(s.plan_rows),
                 self.at(s.experts_f16),
                 self.at(s.hidden_rows),

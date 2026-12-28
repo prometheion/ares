@@ -487,7 +487,8 @@ static __device__ __forceinline__ void ares_prefetch_l2(const void* p) {
 template <class T, int I, int J, int WM, int WN, int KC>
 static __device__ __forceinline__ void ares_mm_i8(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
-    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t group, uint32_t prefetch) {
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t group, uint32_t prefetch, float) {
+    static_assert(!AresFactor<T>::value, "the int8 tiles know no factors");
     using Lay = AresMmLayout<T, I, J, KC, 1>;
     constexpr int NT = WM * WN * 32;
     constexpr int TM = I / WM, TN = J / WN, MT = TM / 16, NTL = TN / 8;
@@ -963,7 +964,8 @@ static __device__ __forceinline__ void ares_mm_decode_item(
 template <class T, int I, int J, int WM, int WN, int KC, int FLUSH = 0>
 static __device__ __forceinline__ void ares_mm_f16(
     const uint8_t* __restrict__ w, const __half* __restrict__ ax, float* __restrict__ y,
-    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t group, uint32_t prefetch, uint32_t piece) {
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t group, uint32_t prefetch, float factor,
+    uint32_t piece) {
     using Lay = AresMmLayout<T, I, J, KC, 2>;
     constexpr int NT = WM * WN * 32;
     constexpr int TM = I / WM, TN = J / WN, MT = TM / 16, NTL = TN / 8;
@@ -1227,17 +1229,19 @@ static __device__ __forceinline__ void ares_mm_f16(
         }
     }
 
-    // The rows were divided by their scale (ares_convert_f16): put it back.
+    // The rows were divided by their scale (ares_convert_f16): put it back, with what the
+    // matrix's own factor is where the type has one (fp4_scales.cuh).
+    const float by = AresFactor<T>::value ? factor * AresFactor<T>::UNIT : 1.0f;
     const float* const row_scale =
         reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(ax) + ares_act_ds_offset(static_cast<size_t>(n_batch) * ares_act_f16_pitch(n_in) * 2));
 #if ARES_HIP
-    ares_mm_wave_store(acc, y, row0 + wm * TM, col0 + wn * TN, n_out, n_batch, row_scale, lane);
+    ares_mm_wave_store(acc, y, row0 + wm * TM, col0 + wn * TN, n_out, n_batch, row_scale, lane, by);
 #else
 #pragma unroll
     for (int ni = 0; ni < NTL; ni++) {
         const uint32_t c0 = col0 + wn * TN + ni * 8 + 2 * t;
-        const float s0 = c0 < n_batch ? row_scale[c0] : 0.0f;
-        const float s1 = c0 + 1 < n_batch ? row_scale[c0 + 1] : 0.0f;
+        const float s0 = c0 < n_batch ? row_scale[c0] * by : 0.0f;
+        const float s1 = c0 + 1 < n_batch ? row_scale[c0 + 1] * by : 0.0f;
 #pragma unroll
         for (int mi = 0; mi < MT; mi++) {
 #pragma unroll
@@ -1259,15 +1263,16 @@ static __device__ __forceinline__ void ares_mm_f16(
 #define ARES_MM_KERNEL(NAME, THREADS, BLOCKS, VARIANT, T, I, J, WM, WN, KC, ACT, ...)           \
     extern "C" __global__ void __launch_bounds__(THREADS, BLOCKS) NAME(                         \
         const uint8_t* w, const ACT* act, float* y, uint32_t n_in, uint32_t n_out,              \
-        uint32_t n_batch, uint32_t group, uint32_t prefetch) {                                   \
-        VARIANT<T, I, J, WM, WN, KC, ##__VA_ARGS__>(w, act, y, n_in, n_out, n_batch, group, prefetch); \
+        uint32_t n_batch, uint32_t group, uint32_t prefetch, float factor) {                     \
+        VARIANT<T, I, J, WM, WN, KC, ##__VA_ARGS__>(w, act, y, n_in, n_out, n_batch, group, prefetch, \
+                                                    factor);                                     \
     }
 #define ARES_MM_KERNEL_F16(NAME, THREADS, BLOCKS, T, I, J, WM, WN, KC, ...)                     \
     extern "C" __global__ void __launch_bounds__(THREADS, BLOCKS) NAME(                         \
         const uint8_t* w, const __half* act, float* y, uint32_t n_in, uint32_t n_out,           \
-        uint32_t n_batch, uint32_t group, uint32_t prefetch, uint32_t piece) {                   \
+        uint32_t n_batch, uint32_t group, uint32_t prefetch, float factor, uint32_t piece) {     \
         ares_mm_f16<T, I, J, WM, WN, KC, ##__VA_ARGS__>(w, act, y, n_in, n_out, n_batch, group,  \
-                                                        prefetch, piece);                        \
+                                                        prefetch, factor, piece);                \
     }
 
 // The sums of a product cut along K (`piece` of the f16 kernels): y[i] = the sum over the

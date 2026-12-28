@@ -79,6 +79,20 @@ pub fn step_rows_for(
     Ok(rows)
 }
 
+/// What a part's own memory grows by where its steps take up to `asked` rows on VRAM that the
+/// slots lend, beside the `own` rows it is laid out for: the inputs, the exchange and the
+/// predictions of the wider step ([`batch_rows`] takes the same from the slots). For a plan made
+/// before the rows are chosen: the most they add to a part that holds the whole model.
+pub fn step_growth(config: &Shape, opts: &Options, own: u32, asked: u32) -> Result<u64, OpenError> {
+    let shape = PartShape::whole(config, 0..config.n_layer(), true);
+    let bytes = |opts: Options| -> Result<u64, OpenError> {
+        Ok(Frame::new(config, &opts, &shape, 1)?.step_bytes(&opts))
+    };
+    let narrow = bytes(Options { max_rows: own, own_rows: 0, ..opts.clone() })?;
+    let wide = bytes(Options { max_rows: asked.max(own), own_rows: own, ..opts.clone() })?;
+    Ok(wide.saturating_sub(narrow))
+}
+
 /// Whether a model opened with `opts` on `devices` devices, with a DFlash drafter or
 /// without (`dflash`), reads a prompt wider than the parts' own scratch layer by layer
 /// ([`ModelOptions::pass_rows`]): its micro-batches take the many-row kernels, K and V

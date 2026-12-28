@@ -128,32 +128,40 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
         }
     }
 
-    // The indexer's scores and selection for one row that sees `cells` cells.
-    let ishape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };
-    for cells in [8192u32, 262_144] {
-        let rows = [AttnRow { table: 0, pos: cells - 1, slot_base: 0, n_slots: 0 }];
+    // The indexer's scores and selection for rows that see `cells` cells: a decode step's and a
+    // prompt's, of Qwen4's blocks of four and of single cells.
+    for (block, cells, n) in [
+        (4, 8192u32, 1u32), (4, 262_144, 1), (4, 262_144, 4), (4, 262_144, 64), (4, 1 << 20, 1),
+        (4, 1 << 20, 4), (1, 131_072, 1), (1, 131_072, 4), (1, 1 << 20, 1),
+    ] {
+        let ishape = IndexerShape { n_head: 4, key_dim: 128, block, top_k: 2048, rope_dim: 64 };
+        let rows: Vec<AttnRow> = (0..n)
+            .map(|i| AttnRow { table: 0, pos: cells - n + i, slot_base: 0, n_slots: 0 })
+            .collect();
         let rows = buffer(&device, &AttnRow::to_bytes(&rows))?;
         let entries = cells.div_ceil(128);
         let key_table: Vec<u8> = (0..entries).flat_map(|e| e.to_le_bytes()).collect();
         let key_table = buffer(&device, &key_table)?;
-        let key_pool = buffer(&device, &floats(&mut seed, (entries * 32 * 128) as usize, 1.0))?;
-        let u = buffer(&device, &floats(&mut seed, 4 * 128, 1.0))?;
-        let max_blocks = cells / 4;
-        let scores = DeviceBuffer::new(&device, 4 * u64::from(max_blocks))?;
+        let max_blocks = cells / block;
+        let key_pool = buffer(&device, &floats(&mut seed, (max_blocks * 128) as usize, 1.0))?;
+        let u = buffer(&device, &floats(&mut seed, (n * 4 * 128) as usize, 1.0))?;
+        let scores = DeviceBuffer::new(&device, 4 * u64::from(n) * u64::from(max_blocks))?;
         let cap = ishape.max_ranges(0) + 8;
-        let lists = DeviceBuffer::new(&device, 12 * u64::from(cap))?;
-        let counts = DeviceBuffer::new(&device, 16)?;
+        let lists = DeviceBuffer::new(&device, 12 * u64::from(n) * u64::from(cap))?;
+        let counts = DeviceBuffer::new(&device, 16 * u64::from(n))?;
+        let what = format!("{n} rows of {cells} cells in blocks of {block}");
         // SAFETY: as above.
         unsafe {
             let score = || {
-                q4.block_scores(&stream, ishape, KeyFormat::F32, rows.ptr(), u.ptr(), key_table.ptr(), key_pool.ptr(), scores.ptr(), 0, 1, max_blocks)
+                q4.block_scores(&stream, ishape, KeyFormat::F32, rows.ptr(), u.ptr(), None, key_table.ptr(), key_pool.ptr(), scores.ptr(), 0, n, max_blocks)
             };
-            out.push((format!("block scores, one row of {cells} cells"), time(&stream, score)?));
+            out.push((format!("block scores, {what}"), time(&stream, score)?));
             score()?;
+            // It uses the scores of long rows up; what it reads then takes as long to pick from.
             let select = || {
-                q4.select(&stream, ishape, SelectionRule::CellBudget, rows.ptr(), scores.ptr(), None, lists.ptr(), counts.ptr(), 0, 1, max_blocks, cap)
+                q4.select(&stream, ishape, SelectionRule::CellBudget, rows.ptr(), scores.ptr(), None, lists.ptr(), counts.ptr(), 0, n, max_blocks, cap)
             };
-            out.push((format!("selection, one row of {cells} cells"), time(&stream, select)?));
+            out.push((format!("selection, {what}"), time(&stream, select)?));
         }
     }
     Ok(out)

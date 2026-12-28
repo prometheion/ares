@@ -352,6 +352,7 @@ mod tests {
             head_offset,
             table_rows: 320001536,
             table_type: ares_core::GgmlType::IQ4_NL,
+            table_factor: 1.0,
         }
     }
 
@@ -397,7 +398,17 @@ mod tests {
     }
 
     fn indexer() -> Indexer {
-        Indexer { n_head: 2, key_dim: 4, block: 4, top_k: 8 }
+        use crate::pipeline::shape::{CellScore, QueryNorm};
+        use ares_gpu::IndexNorm;
+        Indexer {
+            n_head: 2,
+            key_dim: 4,
+            block: 4,
+            top_k: 8,
+            score: CellScore::Sum,
+            norm: IndexNorm::Rms(1e-6),
+            query_norm: QueryNorm::Heads,
+        }
     }
 
     #[test]

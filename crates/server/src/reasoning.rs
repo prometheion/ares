@@ -296,7 +296,7 @@ pub(crate) const OFF_EFFORTS: [&str; 2] = ["none", "off"];
 
 /// The usual levels of `reasoning_effort`, from the lowest to the highest,
 /// as [`ThinkingFormat::refused_efforts`] names them.
-const LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Whether the template refuses `effort` as a value of `reasoning_effort`.
 fn refuses(format: &ThinkingFormat, effort: &str) -> bool {

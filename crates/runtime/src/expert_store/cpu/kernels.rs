@@ -1065,7 +1065,7 @@ unsafe fn decode_row(ty: GgmlType, matrix: *const u8, row: usize, out: &mut [f32
 
 /// [`gate_up_tile`] for a type without a kernel of its own, or on a CPU
 /// without x86-64-v3: the rows of gate and up decoded, times the rounded
-/// activations.
+/// activations, each product by the matrix's factor.
 ///
 /// # Safety
 ///
@@ -1076,6 +1076,7 @@ pub(super) unsafe fn gate_up_tile_decoded(
     ty: GgmlType,
     gate: *const u8,
     up: *const u8,
+    factors: [f32; 2],
     n_in: usize,
     tile: usize,
     rows: &[RowIn],
@@ -1104,8 +1105,8 @@ pub(super) unsafe fn gate_up_tile_decoded(
             decode_row(ty, gate, j, wg);
             decode_row(ty, up, j, wu);
             for (r, x) in x.chunks_exact(n_in).enumerate() {
-                sums.gate[r][v] = dot(vector, wg.as_ptr(), x.as_ptr(), n_in);
-                sums.up[r][v] = dot(vector, wu.as_ptr(), x.as_ptr(), n_in);
+                sums.gate[r][v] = dot(vector, wg.as_ptr(), x.as_ptr(), n_in) * factors[0];
+                sums.up[r][v] = dot(vector, wu.as_ptr(), x.as_ptr(), n_in) * factors[1];
             }
         }
     }
@@ -1250,7 +1251,9 @@ pub(super) unsafe fn gate_up_tile(
     if let GateKind::Other(ty) = kind {
         // SAFETY: the caller's guarantees are the function's.
         return unsafe {
-            gate_up_tile_decoded(true, ty, gate, up, n_in, tile, rows, values, hidden, order)
+            gate_up_tile_decoded(
+                true, ty, gate, up, [1.0; 2], n_in, tile, rows, values, hidden, order,
+            )
         };
     }
     if kind == GateKind::Q2_0 {
@@ -1977,6 +1980,7 @@ mod tests {
                 down: m[2].as_ptr(),
                 rows,
                 weight,
+                factors: [1.0; 3],
             });
         }
         // SAFETY: the matrices are whole and outlive the job.
@@ -2231,6 +2235,7 @@ mod tests {
                 down: m[2].as_ptr(),
                 rows: if e == 0 { 0b11111 } else { 0b10110 },
                 weight: [0.7; MAX_ROWS],
+                factors: [1.0; 3],
             })
             .collect();
         let shape = ExpertShape {

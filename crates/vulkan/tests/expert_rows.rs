@@ -27,8 +27,8 @@ use std::sync::OnceLock;
 use ares_testing::Rng;
 use ares_testing::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
 use ares_vulkan::{
-    Activation, Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels,
-    PrefillPath, ROWS_TILES, RowsPlan, Stream, test_devices,
+    Activation, Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, ExpertTable,
+    Kernels, PrefillPath, ROWS_TILES, RowsPlan, Stream, test_devices,
 };
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -469,7 +469,7 @@ fn run(
     tile: u32,
     present: &dyn Fn(u32) -> bool,
 ) -> Run {
-    run_rounds(gpu, layer, x, picks, n_rows, tile, &[present], None)
+    run_rounds(gpu, layer, x, picks, n_rows, tile, &[present], None, None)
 }
 
 /// Sums computed elsewhere (as the CPU's of a layer are) for rows `first..` of a run,
@@ -483,7 +483,7 @@ struct Extra<'a> {
 /// Runs the layer's experts as [`run`] does, in one call of the kernels per entry of
 /// `rounds`, each with the addresses of the present experts it says, in that order on one
 /// plan, as the rounds of a layer of a wide step do; `extra` is added to the rows' sums
-/// between them.
+/// between them, and `factors` are the factors of the experts' matrices (`None`: none).
 #[allow(clippy::too_many_arguments)]
 fn run_rounds(
     gpu: &Gpu,
@@ -494,6 +494,7 @@ fn run_rounds(
     tile: u32,
     rounds: &[&dyn Fn(u32) -> bool],
     extra: Option<Extra<'_>>,
+    factors: Option<&[[f32; 4]]>,
 ) -> Run {
     let present = |e: u32| rounds.iter().any(|r| r(e));
     let shape = &layer.shape;
@@ -537,6 +538,14 @@ fn run_rounds(
             table
         })
         .collect();
+    // The factors of the experts' matrices, where the caller gives them.
+    let factor_buf = factors.map(|factors| {
+        assert_eq!(factors.len(), shape.n_experts as usize, "a factor entry an expert");
+        let buffer = DeviceBuffer::new(device, 16 * u64::from(shape.n_experts)).unwrap();
+        let bytes: Vec<u8> = factors.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        buffer.write(0, &bytes).unwrap();
+        buffer
+    });
 
     let x_buf = DeviceBuffer::new(device, 4 * x.len() as u64).unwrap();
     x_buf.write(0, &f32_bytes(x)).unwrap();
@@ -591,12 +600,16 @@ fn run_rounds(
                 rows.rows_sum_add(&stream, shape, rows_of, factors, to, buf.ptr()).unwrap();
             }
             let Some(table) = tables.get(at) else { break };
+            let table = match &factor_buf {
+                Some(buffer) => ExpertTable { at: table.ptr(), factors: buffer.ptr() },
+                None => table.ptr().into(),
+            };
             rows.rows_experts(
                 &stream,
                 shape,
                 n_rows,
                 tile,
-                table.ptr(),
+                table,
                 plan.ptr(),
                 act.ptr(),
                 hidden.ptr(),
@@ -703,6 +716,150 @@ fn check_layer_against(
 
 fn activations(rng: &mut Rng, n_rows: u32, n: u32) -> Vec<f32> {
     (0..n_rows * n).map(|_| rng.activation()).collect()
+}
+
+/// On a device whose decode kernels run in narrow warps the experts of quantized types take their
+/// integer products once [`ExpertRowKernels::prepare`] has measured them: against the exact result,
+/// within the error of 8-bit activations, on every tile, with experts missing in a first round.
+#[test]
+fn experts_on_integer_products_match_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    for gpu in gpus.iter().filter(|gpu| gpu.device.runs_narrow_warps()) {
+        // Kernels of its own: the measurement is theirs, and the other tests keep the tiles.
+        let own = Gpu {
+            device: gpu.device.clone(),
+            kernels: gpu.kernels.clone(),
+            rows: ExpertRowKernels::load(&gpu.kernels).unwrap(),
+        };
+        let quantized: Vec<GgmlType> = ExpertShape::types().filter(|t| t.is_quantized()).collect();
+        let mut ran = 0;
+        // Every type with SwiGLU, and with one of the other activations.
+        let runs = quantized.iter().enumerate().flat_map(|(i, ty)| {
+            [Activation::PLAIN, activations_of_models()[i % 4]].map(|act| (i, ty, act))
+        });
+        for (i, ty, activation) in runs {
+            let down_ty = quantized[(i + 5) % quantized.len()];
+            let layer = synthetic_layer_in(*ty, down_ty, activation, 24, 8, 900 + i as u64);
+            own.rows.prepare(&[layer.shape]).unwrap();
+            let mut rng = Rng(0x51de_cafe_f00d_0100 + i as u64);
+            for (n_rows, tile, pattern) in [
+                (1u32, 8u32, Pattern::Random),
+                (9, 16, Pattern::OneExpertTakesEveryRow),
+                (30, 32, Pattern::EveryRowDifferent),
+                (70, 64, Pattern::Skewed),
+            ] {
+                if !own.rows.runs_int8(&layer.shape, n_rows) {
+                    eprintln!("{}: on the tiles", layer.name);
+                    continue;
+                }
+                ran += 1;
+                let x = activations(&mut rng, n_rows, layer.shape.n_embd);
+                let picks = picks(&pattern, &layer.shape, n_rows, &mut rng);
+                let exact = exact(&layer, &x, &picks, n_rows, &|_| true);
+                let odd = |e: u32| !e.is_multiple_of(2);
+                let even = |e: u32| e.is_multiple_of(2);
+                for rounds in [&[&(|_| true) as &dyn Fn(u32) -> bool][..], &[&odd, &even]] {
+                    let run =
+                        run_rounds(&own, &layer, &x, &picks, n_rows, tile, rounds, None, None);
+                    let off = relative_rms(
+                        run.out.iter().zip(&exact.out).map(|(g, e)| (f64::from(*g), *e)),
+                    );
+                    eprintln!("{}: {n_rows} rows, tile {tile}: output {off:.2e} rms", layer.name);
+                    assert!(off <= 3e-2, "{}: {n_rows} rows, tile {tile}: {off}", layer.name);
+                }
+            }
+        }
+        assert!(ran > 0, "{}: no type took the integer products", own.device.info().name);
+    }
+}
+
+/// The factors of the experts multiply their outputs in steps of many rows, before and after
+/// the narrow-warp kernels measure their integer products. The gate's factor is inside the
+/// silu, so the reference is a run without factors on the inputs scaled by the gate's factor,
+/// its outputs multiplied by the down's over it. Experts without a gate have up's factor in both
+/// places: inside their activation, and only the down's is left outside. The fourth value is not
+/// read: a NaN, so a kernel that reads it shows.
+#[test]
+fn the_factors_of_the_experts_multiply_their_outputs_in_steps_of_many_rows() {
+    factors_multiply(Activation::PLAIN);
+    factors_multiply(Activation::SquaredRelu { bound: 1.0 });
+}
+
+fn factors_multiply(activation: Activation) {
+    let Some(gpus) = gpus() else { return };
+    let layer = synthetic_layer_in(GgmlType::NVFP4, GgmlType::NVFP4, activation, 24, 8, 77);
+    let shape = &layer.shape;
+    let gated = activation.has_gate();
+    let f = 1.0f32 / 8.0;
+    let d = 1.0f32 / 4.0;
+    let factors: Vec<[f32; 4]> = (0..shape.n_experts)
+        .map(|e| {
+            let g = 2f32.powi(e as i32 % 3 - 1);
+            if gated { [f, g, d / g, f32::NAN] } else { [f, f, d, f32::NAN] }
+        })
+        .collect();
+    // What the outputs of the run without factors are multiplied by.
+    let outside = if gated { d / f } else { d };
+    let steps = [(9u32, 16u32), (30, 32), (70, 64)];
+    for gpu in gpus {
+        let own = Gpu {
+            device: gpu.device.clone(),
+            kernels: gpu.kernels.clone(),
+            rows: ExpertRowKernels::load(&gpu.kernels).unwrap(),
+        };
+        let mut rng = Rng(0xfeed_cafe_1234_5678);
+        let cases: Vec<(u32, u32, Vec<f32>, Picks)> = steps
+            .iter()
+            .map(|&(n_rows, tile)| {
+                let x = activations(&mut rng, n_rows, shape.n_embd);
+                let picks = picks(&Pattern::Random, shape, n_rows, &mut rng);
+                (n_rows, tile, x, picks)
+            })
+            .collect();
+        let all = |_: u32| true;
+        let check = |when: &str| {
+            let rounds: &[&dyn Fn(u32) -> bool] = &[&all];
+            for (n_rows, tile, x, picks) in &cases {
+                let scaled: Vec<f32> = x.iter().map(|v| v * f).collect();
+                let plain =
+                    run_rounds(&own, &layer, &scaled, picks, *n_rows, *tile, rounds, None, None);
+                let with = run_rounds(
+                    &own,
+                    &layer,
+                    x,
+                    picks,
+                    *n_rows,
+                    *tile,
+                    rounds,
+                    None,
+                    Some(&factors),
+                );
+                let dev = relative_rms(
+                    with.out
+                        .iter()
+                        .zip(&plain.out)
+                        .map(|(g, p)| (f64::from(*g), f64::from(*p) * f64::from(outside))),
+                );
+                assert!(
+                    dev <= 1e-5,
+                    "{} {when}: {activation:?}, {n_rows} rows, tile {tile}: off by {dev}",
+                    own.device.info().name
+                );
+            }
+        };
+        check("before prepare");
+        own.rows.prepare(&[layer.shape]).unwrap();
+        if own.device.runs_narrow_warps() {
+            for (n_rows, _, _, _) in &cases {
+                assert!(
+                    own.rows.runs_int8(shape, *n_rows),
+                    "{}: {n_rows} rows do not take the integer products",
+                    own.device.info().name
+                );
+            }
+        }
+        check("after prepare");
+    }
 }
 
 #[test]
@@ -1097,7 +1254,7 @@ fn a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds() {
         for gpu in gpus {
             let one = |rounds: &[&dyn Fn(u32) -> bool], before: usize| {
                 let extra = Extra { before, first, sums: &cpu };
-                bits(&run_rounds(gpu, &layer, &x, &picks, n_rows, 16, rounds, Some(extra)))
+                bits(&run_rounds(gpu, &layer, &x, &picks, n_rows, 16, rounds, Some(extra), None))
             };
             let reference = one(&[&all], 1);
             for (what, run) in [

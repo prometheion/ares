@@ -24,18 +24,24 @@ the release's notes.
 - Images on Muse Glimmer 1.5 through its projector, on CUDA and on Vulkan; video is refused by name (#480)
 - LoRA adapters in llama.cpp's GGUF format (#443)
 - Models and drafters by name, and `ares setup` (#151)
+- NVFP4 files from llama.cpp's converter load with their scales, one a matrix or one an expert, and the 35B's n-gram table in FP8 (#580)
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - A log for people: a short start, one line a request, and a first start that says what it does and how far it is; the full log goes to `--log-file` (#531)
 - The JSON log has fields for a load (context, formats, RAM, estimate, devices) and for a request's experts; `/v1/models` says how far a load is (#466, #470, #473)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
-- AMD cards through ROCm's HIP with `--backend hip`, in builds with ROCm's compiler; for testers, one RX 9070 XT ran it (#514)
+- AMD cards through ROCm's HIP with `--backend hip`, in builds with ROCm's compiler; RDNA 3 and RDNA 2 are for testers (#514)
+- Cards of RDNA 4 run through HIP by themselves in such a build, where no other kind of card is beside them: with four agents an RX 9070 XT finishes 1.5 to 1.6 times as many turns a minute as through Vulkan (#583)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 - Dense models split by layers over several Vulkan cards, also of two vendors (#532)
 - The DFlash2 drafter and the MTP block of a dense model under `--split layer`, on CUDA and Vulkan (#532)
 - `--vram` caps Vulkan devices too (#532)
 - Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
+- The release binary has the kernels for AMD's cards through HIP too (#584)
+- Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#582)
+- A mixture that fits its cards takes a longer context where the RAM bounds it: experts with a slot in VRAM are no longer booked for the RAM (#582)
+- Tool calls that end with their JSON object (Mistral's form) are read and held to their schema, and reasoning_effort takes max where the template knows it (#585)
 
 ### Performance
 
@@ -55,12 +61,18 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: the idle ones make room for it (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
-- A mixture with hyper-connections reads prompts about 20 % faster on CUDA: the 35B with UD-Q4_K_XL on an RTX 5060 Ti reads 16K tokens at 2200 instead of 1810 tokens/s, and four agents take 12 % more turns a minute (#0)
-- Its decode steps of 4 to 8 rows, as drafts and several requests make them, are about 4 to 16 % shorter on CUDA where the file has the stream mixers in Q8_0 (#0)
+- On Intel's GPUs the weight kernels run in the subgroups that spare their registers: Qwen3.5-0.8B replies 3 times as fast on the one tried, and the 27B in 2 bits, which did not load, does (#582)
+- A mixture with hyper-connections reads prompts faster on CUDA: the 35B 16K tokens about 20 % on an RTX 5060 Ti (UD-Q4_K_XL, four agents take 12 % more turns a minute) and 9 to 16 % on an RTX 4070 with an RTX 3060 (IQ3_XXS) (#580)
+- Its decode steps of 4 to 8 rows, as drafts and several requests make them, are about 4 to 16 % shorter on CUDA where the file has the stream mixers in Q8_0 (#580)
+- Prompts of dense NVFP4 models on Blackwell (12.0) are multiplied in FP4 on both sides, where a load measures it faster: Muse Glimmer 1.5 30B reads twice as fast on an RTX 5060 Ti, an agent's prompts on a 9B take a third less time; what the rounding costs is in docs/user/models.md (#580)
 - On one NVIDIA card dense models in small i-quants (`IQ2_XXS`, `IQ3_XXS`) read prompts faster: with a `--context` that leaves about 250 MiB free Muse Glimmer 17 to 19 % and the 27B 8 to 14 % on an RTX 4070, without one 5 % and 3 to 7 % (#571)
 - On several NVIDIA cards dense models read prompts 5 to 18 % faster alone, and four at once 2 to 10 % sooner, where the context leaves 120 to 240 MiB free on each card (#571)
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#571)
 - A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#571)
+- Decode steps of a mixture on AMD cards through HIP no longer fall to about half speed for a while: they keep to one stream (#572)
+- On several cards the first load of a mixture compares all of them, a range of layers on each and the main card alone, and keeps the fastest (#586)
+- Qwen4-35B writes 2 to 6 % faster past the first 2051 tokens on two cards: a step no longer sends the lists the GPU writes itself (#587)
+- Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens when it writes (#587)
 
 ### Bug fixes
 
@@ -108,6 +120,7 @@ the release's notes.
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
+- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 
 ### Other
 
@@ -121,3 +134,4 @@ the release's notes.
 - The test of drafts beside a paused prompt pass no longer fails at a near tie, and a second one compares the bits (#563)
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
 - The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
+- The step profile counts the wait for the card and for missing experts as one number, and not partly as the expert store's work, and on AMD cards through HIP says what a step asks of HIP (#572)

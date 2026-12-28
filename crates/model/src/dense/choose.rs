@@ -109,8 +109,8 @@ use ares_core::timing::Least;
 use ares_core::{Activation, GgmlType};
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{
-    ActivationForm, Cuda, DevicePtr, GangAsk, GangChoice, Gangs, Gpu, LayoutSummary, OutputGate,
-    Precision, PrefillChoice, PrefillPath, WeightLayout,
+    ActivationForm, Cuda, DevicePtr, GANG_MIN_ROWS, GangAsk, GangChoice, Gangs, Gpu, LayoutSummary,
+    OutputGate, Precision, PrefillChoice, PrefillPath, WeightLayout, WeightPtr,
 };
 use ares_gpu::{
     Device as _, DeviceBuffer as _, Event as _, Kernels as _, LayerKernels as _, Stream as _,
@@ -793,16 +793,18 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         types.dedup();
         for ty in types {
             if self.kernels.has_prefill_path(ty, PrefillPath::F16) {
-                self.report.paths.push(self.kernels.measure_prefill_path(ty)?);
+                self.report.paths.push(self.kernels.measure_fp4(ty)?);
             }
         }
         // The kernels that decode a weight once a launch, for the shapes that read prompts in
-        // groups wide enough for them.
+        // groups wide enough for them. None for those that take the FP4 products by then.
+        let fp4 = |s: &MatrixShape| self.kernels.takes_fp4(s.0, s.2, GANG_MIN_ROWS);
         let shapes: Vec<MatrixShape> = self
             .groups
             .iter()
             .filter(|g| g.usage.prompt)
             .flat_map(|g| g.shapes.iter().copied())
+            .filter(|shape| !fp4(shape))
             .collect();
         let buffer = gang_buffer::<B>(&shapes, self.rows.1);
         let take = self.gangs;
@@ -1214,7 +1216,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 }
                 kernels.prepare_activations(stream, ActivationForm::F16, x, act_h, n_in, n)?;
             }
-            let file = |stream: &B::Stream, w: DevicePtr| -> Result<(), ModelError> {
+            let file = |stream: &B::Stream, w: WeightPtr| -> Result<(), ModelError> {
                 // SAFETY: as above; the activations were prepared for the path.
                 unsafe {
                     match path {
@@ -1236,7 +1238,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 }
                 Ok(())
             };
-            let rearranged = |stream: &B::Stream, w: DevicePtr| -> Result<(), ModelError> {
+            let rearranged = |stream: &B::Stream, w: WeightPtr| -> Result<(), ModelError> {
                 // SAFETY: as above.
                 unsafe {
                     kernels.product(
@@ -1264,7 +1266,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             let best_file = if file_runs {
                 ares_core::timing::fastest(1, warm, ROUNDS, |_| {
                     probe.run(burst, |probe| {
-                        let w = probe.place(w_bytes);
+                        let w = probe.place(w_bytes).into();
                         file(&probe.stream, w)
                     })
                 })?[0]
@@ -1274,7 +1276,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             let best_device = if eligible {
                 ares_core::timing::fastest(1, warm, ROUNDS, |_| {
                     probe.run(burst, |probe| {
-                        let w = probe.place(w_bytes);
+                        let w = probe.place(w_bytes).into();
                         rearranged(&probe.stream, w)
                     })
                 })?[0]

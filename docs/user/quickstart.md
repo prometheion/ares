@@ -22,11 +22,12 @@ ares-linux-x86_64/ares --version
 | Linux on x86_64 with glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and newer) | running |
 | Linux 6.0 or newer with io_uring on (`uname -r`; `sysctl kernel.io_uring_disabled` says 0, or that there is no such key), such as Ubuntu 24.04 or Debian 12 | mixtures of experts: Flash-Next, Qwen4 35B-A3B |
 | For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, but are [not checked on such a card](hardware.md#gpus) | NVIDIA cards |
-| Otherwise a Vulkan 1.2 driver and the Vulkan loader (Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers`) | AMD cards; Intel and integrated GPUs are [not supported yet](hardware.md#vulkan) |
+| For HIP: ROCm 7 or newer (`libamdhip64.so.7`) and an RX 9000 card (RDNA 4), which is much faster this way with several requests at once ([hardware.md](hardware.md#amd-cards-through-hip)) | AMD cards, optional |
+| Otherwise a Vulkan 1.2 driver and the Vulkan loader (Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers`) | AMD cards; Intel and integrated GPUs are [tried on one device](hardware.md#vulkan) |
 
 The binary picks the backend when it loads a model: CUDA where the NVIDIA driver is there and new
-enough, Vulkan otherwise, and the log says which and why. An NVIDIA driver older than CUDA 13
-runs the card through Vulkan, with a warning ([hardware.md](hardware.md#cuda-or-vulkan)).
+enough, HIP where ROCm is there and every card is of RDNA 4, Vulkan otherwise, and the log says which and why. An NVIDIA driver older than CUDA 13
+runs the card through Vulkan, with a warning ([hardware.md](hardware.md#cuda-hip-or-vulkan)).
 
 The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` here, or
 `target/release/ares` for a build from the source.
@@ -47,7 +48,7 @@ The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` her
 <summary>No NVIDIA card of the tested classes, or an old <code>glslc</code></summary>
 
 **Without such a card** (an AMD GPU; Intel and integrated GPUs are
-[not supported yet](hardware.md#vulkan)) build with no CUDA toolkit: no `nvcc` on `PATH`,
+[tried on one device](hardware.md#vulkan)) build with no CUDA toolkit: no `nvcc` on `PATH`,
 and none of `NVCC`, `CUDA_PATH`, `CUDA_HOME` or `ARES_CUDA_ARCHS` set. The build then warns that
 `ares-cuda` has no kernels, and the server runs every GPU through Vulkan. Do not install a
 distribution's `nvidia-cuda-toolkit`: the build would find its `nvcc` (often CUDA 12) and try to
@@ -77,7 +78,7 @@ a while.
 | Build variable | Meaning | Default |
 | --- | --- | --- |
 | `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card. A class that is not tested builds with a warning; a class below Turing (7.5), or one the installed `nvcc` does not list, is an error. | the tested classes and Turing, `75,86,89,120` |
-| `ROCM_PATH`, `HIPCXX` | Where ROCm is, or its `clang++`: a build that finds it also has kernels for AMD cards through HIP, untested so far ([hardware.md](hardware.md#amd-cards-through-hip)). | `/opt/rocm` |
+| `ROCM_PATH`, `HIPCXX` | Where ROCm is, or its `clang++`: a build that finds it also has kernels for AMD cards through HIP, which RDNA 4 then takes by itself ([hardware.md](hardware.md#amd-cards-through-hip)). | `/opt/rocm` |
 | `NVCC` | The CUDA compiler. | `$CUDA_PATH/bin/nvcc`, `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`, `/usr/local/cuda/bin/nvcc` |
 | `GLSLC` | The shader compiler. | `glslc` on `PATH`, `$VULKAN_SDK/bin/glslc`, `/usr/bin/glslc`, `/usr/local/bin/glslc` |
 | `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is neither a git checkout nor an archive git wrote (a copy without `.git`). An archive git wrote, such as a release's source archive on GitHub, names its commit and release itself. | git's commit in a checkout or an archive, else `unknown` |

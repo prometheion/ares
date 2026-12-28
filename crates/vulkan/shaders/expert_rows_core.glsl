@@ -17,6 +17,7 @@ uvec4 xa[NT / 16];
 
 uint item_first;
 uint item_count;
+uint item_expert;
 
 // The weight row `r` of the workgroup's tile. gate_up: 16 rows of gate, the same 16 of up, the
 // next 16 of gate and of up, so that one subgroup's corner has both of a hidden value.
@@ -204,6 +205,16 @@ void stage_sums() {
 
 float staged_sum(uint n, uint r) { return uintBitsToFloat(sa[n * MT + r]); }
 
+#ifdef ARES_UNIT
+// What the outputs of matrix `which` (gate, up, down) of the item's expert are multiplied by.
+float expert_factor(uint which) {
+    return pc.factors == 0 ? ARES_UNIT
+                           : ldf1(pc.factors + 16 * uint64_t(item_expert) + 4 * which) * ARES_UNIT;
+}
+#else
+float expert_factor(uint which) { return 1.0; }
+#endif
+
 #if ER_DOWN
 
 // The largest exponent of each of the item's pairs.
@@ -228,7 +239,7 @@ void epilogue(uint weight_tile, PlanAt l) {
         const uint n = (tid >> 6) + 2 * i;
         if (n < item_count) {
             const uint pos = item_first + n;
-            const float weight = uintBitsToFloat(plan_word(l.weight, pos));
+            const float weight = uintBitsToFloat(plan_word(l.weight, pos)) * expert_factor(2);
             const float v = ldexp(staged_sum(n, r), row_exponent[n]) * weight;
             const int shift = sum_shift(ldf1(pc.beside + 4 * uint64_t(pair_row[n])));
             sum_add(pc.output_ + 8 * (uint64_t(pair_row[n]) * pc.n_out + weight_tile * MT + r),
@@ -275,18 +286,19 @@ void epilogue(uint weight_tile, PlanAt l) {
         return;
     }
     const float scale = ldf1(pc.scales + 4 * uint64_t(pair_row[n]));
+    const float scale_a = scale * expert_factor(0), scale_b = scale * expert_factor(1);
     const bool gated = pc.act == ACT_SWIGLU;
     float v[HIDDEN_BLOCK];
     [[unroll]] for (uint j = 0; j < HIDDEN_BLOCK; j++) {
-        const float a = staged_sum(n, 32 * h + j) * scale;
-        const float b = staged_sum(n, 32 * h + 16 + j) * scale;
+        const float a = staged_sum(n, 32 * h + j) * scale_a;
+        const float b = staged_sum(n, 32 * h + 16 + j) * scale_b;
         v[j] = gated ? act_swiglu(a, b, pc.clamp_at) : act_squared_relu(a, pc.clamp_at);
     }
     const uint block = 2 * weight_tile + h;
     store_block(item_first + n, block, v);
     if (!gated) {
         [[unroll]] for (uint j = 0; j < HIDDEN_BLOCK; j++) {
-            v[j] = act_squared_relu(staged_sum(n, 32 * h + 16 + j) * scale, pc.clamp_at);
+            v[j] = act_squared_relu(staged_sum(n, 32 * h + 16 + j) * scale_b, pc.clamp_at);
         }
         store_block(item_first + n, block + pc.n_out / (2 * HIDDEN_BLOCK), v);
     }
@@ -312,6 +324,7 @@ void main() {
     tid = gl_LocalInvocationID.x;
     const uint64_t item_at = l.items + 16 * uint64_t(item);
     const uint expert = plan_word(item_at, 0);
+    item_expert = expert;
     item_first = plan_word(item_at, 1);
     item_count = plan_word(item_at, 2);
     const uint64_t slot = Addresses(pc.addresses + 8 * uint64_t(expert)).v[0];

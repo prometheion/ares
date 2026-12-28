@@ -1094,6 +1094,28 @@ fn the_time_of_a_pick() {
 #[test]
 fn the_arithmetic_of_the_shaders_equals_the_hosts() {
     let Some(devices) = gpus() else { return };
+    // The integer doubles are plain integer code, so they run on every device; the device's own
+    // doubles run where the sampler has them (`SamplerKernels::load`).
+    let reports = ares_vulkan::device_reports().expect("the devices' reports");
+    for device in devices {
+        check_arithmetic(
+            device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/sample_probe_soft.spv")),
+            "integer doubles",
+        );
+        if reports[device.ordinal() as usize].shader_float64 {
+            check_arithmetic(
+                device,
+                include_bytes!(concat!(env!("OUT_DIR"), "/sample_probe.spv")),
+                "device doubles",
+            );
+        }
+    }
+}
+
+/// Holds one probe SPIR-V (`shaders/sample_probe.comp`) to the host's arithmetic on `device`.
+/// `arithmetic` names the doubles in the failure messages.
+fn check_arithmetic(device: &Device, spirv: &[u8], arithmetic: &str) {
     let mut rng = Rng(0x5eed_1234_abcd_0006);
     // A positive normal f64 or f32 of any exponent in [lo, hi) (powers of two).
     let wide64 = |rng: &mut Rng, lo: i32, hi: i32| {
@@ -1105,161 +1127,219 @@ fn the_arithmetic_of_the_shaders_equals_the_hosts() {
         f32::from_bits(((e + 127) as u32) << 23 | (rng.next() as u32 >> 9))
     };
     let n = 20_000usize;
-    for device in devices {
-        let module =
-            Module::load(device, include_bytes!(concat!(env!("OUT_DIR"), "/sample_probe.spv")))
-                .unwrap();
-        let probe = module.function("main").unwrap();
-        let stream = Stream::new(device).unwrap();
-        let (a_buf, b_buf) = (
-            DeviceBuffer::new(device, (n as u64 + 16) * 8).unwrap(),
-            DeviceBuffer::new(device, (n as u64 + 16) * 8).unwrap(),
-        );
-        let out = DeviceBuffer::new(device, (n as u64 + 16) * 40).unwrap();
-        let run = |mode: u32, inputs: &[(u64, u64)]| -> Vec<[u64; 5]> {
-            let bytes = |f: fn(&(u64, u64)) -> u64| -> Vec<u8> {
-                inputs.iter().flat_map(|p| f(p).to_le_bytes()).collect()
-            };
-            a_buf.write(0, &bytes(|p| p.0)).unwrap();
-            b_buf.write(0, &bytes(|p| p.1)).unwrap();
-            let args = Args::new()
-                .ptr(a_buf.ptr())
-                .ptr(b_buf.ptr())
-                .ptr(out.ptr())
-                .u32(inputs.len() as u32)
-                .u32(mode);
-            // SAFETY: the buffers hold `n` items of the sizes the shader reads and writes.
-            unsafe { probe.launch(&stream, [(inputs.len() as u32).div_ceil(64), 1, 1], args) }
-                .unwrap();
-            stream.synchronize().unwrap();
-            let mut raw = vec![0u8; inputs.len() * 40];
-            out.read(0, &mut raw).unwrap();
-            raw.as_chunks::<40>()
-                .0
-                .iter()
-                .map(|c| {
-                    let mut r = [0u64; 5];
-                    for (k, w) in r.iter_mut().zip(c.as_chunks::<8>().0) {
-                        *k = u64::from_le_bytes(*w);
-                    }
-                    r
-                })
-                .collect()
+    let module = Module::load(device, spirv).unwrap();
+    let probe = module.function("main").unwrap();
+    let stream = Stream::new(device).unwrap();
+    // The modes add edge inputs beside the `n` random ones.
+    let capacity = n + 64;
+    let (a_buf, b_buf) = (
+        DeviceBuffer::new(device, (capacity as u64) * 8).unwrap(),
+        DeviceBuffer::new(device, (capacity as u64) * 8).unwrap(),
+    );
+    let out = DeviceBuffer::new(device, (capacity as u64) * 40).unwrap();
+    let run = |mode: u32, inputs: &[(u64, u64)]| -> Vec<[u64; 5]> {
+        let bytes = |f: fn(&(u64, u64)) -> u64| -> Vec<u8> {
+            inputs.iter().flat_map(|p| f(p).to_le_bytes()).collect()
         };
-        let check =
-            |name: &str, mode: u32, inputs: Vec<(u64, u64)>, want: &dyn Fn(u64, u64) -> u64| {
-                let got = run(mode, &inputs);
-                let bad = inputs
-                    .iter()
-                    .zip(&got)
-                    .filter(|((a, b), g)| g[0] != want(*a, *b))
-                    .take(3)
-                    .map(|((a, b), g)| {
-                        format!("({a:#x}, {b:#x}): device {:#x}, host {:#x}", g[0], want(*a, *b))
-                    })
-                    .collect::<Vec<_>>();
-                assert!(bad.is_empty(), "{}: {name}: {}", device.info().name, bad.join("; "));
-            };
-        // exp(-x) as a fixed-point number: keys over the whole range, the edges included.
-        let mut keys: Vec<(u64, u64)> =
-            (0..n).map(|_| ((wide32(&mut rng, -30, 7).to_bits() as u64), 0)).collect();
-        keys.extend(
-            [0u32, 1, 0x3f80_0000, 0x41e0_0000, 0x4220_0000, 0x7f7f_ffff, 0x7f80_0000]
-                .map(|k| (u64::from(k), 0)),
-        );
-        check("the weight of a distance", 0, keys, &|a, _| arith::weight_fixed(a as u32));
-        let lns: Vec<(u64, u64)> =
-            (0..n).map(|_| (wide32(&mut rng, -60, 60).to_bits() as u64, 0)).collect();
-        check("ln in single precision", 1, lns, &|a, _| {
-            u64::from(arith::ln_f32(f32::from_bits(a as u32)).to_bits())
-        });
-        let gumbels: Vec<(u64, u64)> = (0..n)
-            .map(|_| (rng.next(), (rng.below(300_000) as u64) << 32 | rng.below(100_000) as u64))
-            .collect();
-        check("the Gumbel noise", 2, gumbels, &|a, b| {
-            u64::from(arith::gumbel(a, b as u32, (b >> 32) as u32).to_bits())
-        });
-        let exps: Vec<(u64, u64)> = (0..n)
-            .map(|_| ((rng.unit() as f64 * 1400.0 - 700.0 + rng.unit() as f64).to_bits(), 0))
-            .collect();
-        check("exp in double precision", 3, exps, &|a, _| {
-            arith::exp_d(f64::from_bits(a)).to_bits()
-        });
-        let lnd: Vec<(u64, u64)> =
-            (0..n).map(|_| (wide64(&mut rng, -900, 900).to_bits(), 0)).collect();
-        check("ln in double precision", 4, lnd, &|a, _| arith::ln_d(f64::from_bits(a)).to_bits());
-        let pows: Vec<(u64, u64)> = (0..n)
-            .map(|i| {
-                let x = if i % 50 == 0 { 0.0 } else { wide64(&mut rng, -20, 10) };
-                (x.to_bits(), ((rng.unit() * 8.0 - 3.0) as f64).to_bits())
+        a_buf.write(0, &bytes(|p| p.0)).unwrap();
+        b_buf.write(0, &bytes(|p| p.1)).unwrap();
+        let args = Args::new()
+            .ptr(a_buf.ptr())
+            .ptr(b_buf.ptr())
+            .ptr(out.ptr())
+            .u32(inputs.len() as u32)
+            .u32(mode);
+        // SAFETY: the buffers hold `capacity` items of the sizes the shader reads and writes.
+        unsafe { probe.launch(&stream, [(inputs.len() as u32).div_ceil(64), 1, 1], args) }.unwrap();
+        stream.synchronize().unwrap();
+        let mut raw = vec![0u8; inputs.len() * 40];
+        out.read(0, &mut raw).unwrap();
+        raw.as_chunks::<40>()
+            .0
+            .iter()
+            .map(|c| {
+                let mut r = [0u64; 5];
+                for (k, w) in r.iter_mut().zip(c.as_chunks::<8>().0) {
+                    *k = u64::from_le_bytes(*w);
+                }
+                r
             })
-            .collect();
-        check("pow in double precision", 5, pows, &|a, b| {
-            arith::pow_d(f64::from_bits(a), f64::from_bits(b)).to_bits()
-        });
-        let sums: Vec<(u64, u64)> =
-            (0..n).map(|_| (1 + (rng.next() >> rng.below(24)), 0)).collect();
-        check("the logarithm of a fixed-point sum", 6, sums, &|a, _| arith::ln_fixed(a).to_bits());
-        let doubles = |rng: &mut Rng| -> Vec<(u64, u64)> {
-            (0..n)
-                .map(|_| {
-                    let sign = |rng: &mut Rng| if rng.below(2) == 0 { -1.0 } else { 1.0 };
-                    (
-                        (sign(rng) * wide64(rng, -200, 200)).to_bits(),
-                        (sign(rng) * wide64(rng, -200, 200)).to_bits(),
-                    )
-                })
-                .collect()
-        };
-        let pairs = doubles(&mut rng);
-        check("a division in double precision", 7, pairs.clone(), &|a, b| {
-            (f64::from_bits(a) / f64::from_bits(b)).to_bits()
-        });
-        let roots: Vec<(u64, u64)> =
-            (0..n).map(|_| (wide64(&mut rng, -200, 200).to_bits(), 0)).collect();
-        check("a square root in double precision", 8, roots, &|a, _| {
-            f64::from_bits(a).sqrt().to_bits()
-        });
-        let big: Vec<(u64, u64)> = (0..n).map(|_| (rng.next() >> rng.below(64), 0)).collect();
-        check("a 64-bit integer as f32", 9, big.clone(), &|a, _| u64::from((a as f32).to_bits()));
-        check("a 64-bit integer as f64", 10, big, &|a, _| (a as f64).to_bits());
-        let narrow: Vec<(u64, u64)> = (0..n)
-            .map(|_| ((wide64(&mut rng, -100, 100) * rng.unit() as f64).to_bits(), 0))
-            .collect();
-        check("f64 as f32", 11, narrow, &|a, _| u64::from((f64::from_bits(a) as f32).to_bits()));
-        let singles: Vec<(u64, u64)> = (0..n)
+            .collect()
+    };
+    let check = |name: &str, mode: u32, inputs: Vec<(u64, u64)>, want: &dyn Fn(u64, u64) -> u64| {
+        let got = run(mode, &inputs);
+        let bad = inputs
+            .iter()
+            .zip(&got)
+            .filter(|((a, b), g)| g[0] != want(*a, *b))
+            .take(3)
+            .map(|((a, b), g)| {
+                format!("({a:#x}, {b:#x}): device {:#x}, host {:#x}", g[0], want(*a, *b))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            bad.is_empty(),
+            "{} ({arithmetic}): {name}: {}",
+            device.info().name,
+            bad.join("; ")
+        );
+    };
+    // exp(-x) as a fixed-point number: keys over the whole range, the edges included.
+    let mut keys: Vec<(u64, u64)> =
+        (0..n).map(|_| ((wide32(&mut rng, -30, 7).to_bits() as u64), 0)).collect();
+    keys.extend(
+        [0u32, 1, 0x3f80_0000, 0x41e0_0000, 0x4220_0000, 0x7f7f_ffff, 0x7f80_0000]
+            .map(|k| (u64::from(k), 0)),
+    );
+    check("the weight of a distance", 0, keys, &|a, _| arith::weight_fixed(a as u32));
+    let lns: Vec<(u64, u64)> =
+        (0..n).map(|_| (wide32(&mut rng, -60, 60).to_bits() as u64, 0)).collect();
+    check("ln in single precision", 1, lns, &|a, _| {
+        u64::from(arith::ln_f32(f32::from_bits(a as u32)).to_bits())
+    });
+    let gumbels: Vec<(u64, u64)> = (0..n)
+        .map(|_| (rng.next(), (rng.below(300_000) as u64) << 32 | rng.below(100_000) as u64))
+        .collect();
+    check("the Gumbel noise", 2, gumbels, &|a, b| {
+        u64::from(arith::gumbel(a, b as u32, (b >> 32) as u32).to_bits())
+    });
+    let exps: Vec<(u64, u64)> = (0..n)
+        .map(|_| ((rng.unit() as f64 * 1400.0 - 700.0 + rng.unit() as f64).to_bits(), 0))
+        .collect();
+    check("exp in double precision", 3, exps, &|a, _| arith::exp_d(f64::from_bits(a)).to_bits());
+    let lnd: Vec<(u64, u64)> = (0..n).map(|_| (wide64(&mut rng, -900, 900).to_bits(), 0)).collect();
+    check("ln in double precision", 4, lnd, &|a, _| arith::ln_d(f64::from_bits(a)).to_bits());
+    let pows: Vec<(u64, u64)> = (0..n)
+        .map(|i| {
+            let x = if i % 50 == 0 { 0.0 } else { wide64(&mut rng, -20, 10) };
+            (x.to_bits(), ((rng.unit() * 8.0 - 3.0) as f64).to_bits())
+        })
+        .collect();
+    check("pow in double precision", 5, pows, &|a, b| {
+        arith::pow_d(f64::from_bits(a), f64::from_bits(b)).to_bits()
+    });
+    let sums: Vec<(u64, u64)> = (0..n).map(|_| (1 + (rng.next() >> rng.below(24)), 0)).collect();
+    check("the logarithm of a fixed-point sum", 6, sums, &|a, _| arith::ln_fixed(a).to_bits());
+    let doubles = |rng: &mut Rng| -> Vec<(u64, u64)> {
+        (0..n)
             .map(|_| {
+                let sign = |rng: &mut Rng| if rng.below(2) == 0 { -1.0 } else { 1.0 };
                 (
-                    wide32(&mut rng, -60, 60).to_bits() as u64,
-                    wide32(&mut rng, -60, 60).to_bits() as u64,
+                    (sign(rng) * wide64(rng, -200, 200)).to_bits(),
+                    (sign(rng) * wide64(rng, -200, 200)).to_bits(),
                 )
             })
-            .collect();
-        check("a division in single precision", 12, singles, &|a, b| {
-            u64::from((f32::from_bits(a as u32) / f32::from_bits(b as u32)).to_bits())
-        });
-        let draws: Vec<(u64, u64)> =
-            (0..n).map(|_| (rng.next(), rng.below(300_000) as u64)).collect();
-        check("the draw of XTC", 13, draws, &|a, b| {
-            u64::from(arith::xtc_draw(a, b as u32).to_bits())
-        });
-        // The terms one token adds to the sums of a set: a distance and its scaled form.
-        let terms: Vec<(u64, u64)> = (0..n)
-            .map(|_| {
-                let d = wide32(&mut rng, -10, 12);
-                let x = d * wide32(&mut rng, -3, 5);
-                (u64::from(d.to_bits()), u64::from(x.to_bits()))
-            })
-            .collect();
-        let got = run(14, &terms);
-        for ((a, b), g) in terms.iter().zip(&got) {
-            let t = arith::Sums::of(f32::from_bits(*a as u32), f32::from_bits(*b as u32));
-            assert_eq!(g, &[t.count, t.z, t.a, t.q1, t.q2], "terms of {a:#x}, {b:#x}");
-        }
-        let shares: Vec<(u64, u64)> = (0..n).map(|_| (rng.next() >> 2, rng.next() >> 32)).collect();
-        check("a share of a sum", 15, shares, &|a, b| arith::share(a, b as u32));
-        println!("{}: the arithmetic of the shaders equals the host's", device.info().name);
+            .collect()
+    };
+    // The edges of the double range: both zeros, the smallest and largest subnormal and normal
+    // numbers, and their negatives. Bits, so that no literal rounds them first.
+    let edge_doubles = [
+        0x0000_0000_0000_0000u64,
+        0x8000_0000_0000_0000,
+        0x0000_0000_0000_0001,
+        0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff,
+        0x8000_0000_0000_0001,
+        0x800f_ffff_ffff_ffff,
+        0x8010_0000_0000_0000,
+        0xffef_ffff_ffff_ffff,
+    ];
+    let two = 0x4000_0000_0000_0000u64;
+    let mut pairs = doubles(&mut rng);
+    for &a in &edge_doubles {
+        pairs.push((a, two));
+        pairs.push((two, a));
     }
+    pairs.extend([
+        // A signed zero from a zero numerator, an infinity from a zero denominator, and a signed
+        // zero from an infinite denominator.
+        (0x0000_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x0000_0000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x8000_0000_0000_0000, 0xbff0_0000_0000_0000),
+        (0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x3ff0_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0xbff0_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0xbff0_0000_0000_0000, 0x8000_0000_0000_0000),
+        (0x3ff0_0000_0000_0000, 0x7ff0_0000_0000_0000),
+        (0x3ff0_0000_0000_0000, 0xfff0_0000_0000_0000),
+        // Subnormal quotients: exact ties below, at and above the halfway point (round to even),
+        // and exact subnormal quotients of a normal number.
+        (0x0000_0000_0000_0001, two),
+        (0x0000_0000_0000_0003, two),
+        (0x0000_0000_0000_0005, two),
+        (0x0000_0000_0000_0007, two),
+        (0x0010_0000_0000_0000, 0x4008_0000_0000_0000),
+        (0x0010_0000_0000_0000, 0x4010_0000_0000_0000),
+    ]);
+    check("a division in double precision", 7, pairs.clone(), &|a, b| {
+        (f64::from_bits(a) / f64::from_bits(b)).to_bits()
+    });
+    let mut roots: Vec<(u64, u64)> =
+        (0..n).map(|_| (wide64(&mut rng, -200, 200).to_bits(), 0)).collect();
+    roots.extend(
+        [
+            0x0000_0000_0000_0000u64,
+            0x8000_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+        ]
+        .map(|a| (a, 0)),
+    );
+    check("a square root in double precision", 8, roots, &|a, _| {
+        f64::from_bits(a).sqrt().to_bits()
+    });
+    let big: Vec<(u64, u64)> = (0..n).map(|_| (rng.next() >> rng.below(64), 0)).collect();
+    check("a 64-bit integer as f32", 9, big.clone(), &|a, _| u64::from((a as f32).to_bits()));
+    check("a 64-bit integer as f64", 10, big, &|a, _| (a as f64).to_bits());
+    let mut narrow: Vec<(u64, u64)> =
+        (0..n).map(|_| ((wide64(&mut rng, -100, 100) * rng.unit() as f64).to_bits(), 0)).collect();
+    narrow.extend(edge_doubles.iter().map(|&a| (a, 0)));
+    narrow.extend([
+        // Ties between two f32 values: the lower one even (1.0) and odd (1 + 2^-23), each sign.
+        (0x3ff0_0000_1000_0000, 0),
+        (0x3ff0_0000_3000_0000, 0),
+        (0xbff0_0000_1000_0000, 0),
+        (0xbff0_0000_3000_0000, 0),
+        // The same ties between subnormal f32 values (0 and 1, and 1 and 2).
+        (0x3690_0000_0000_0000, 0),
+        (0x36a8_0000_0000_0000, 0),
+        // Above the largest f32: infinity.
+        (0x47f0_0000_0000_0000, 0),
+    ]);
+    check("f64 as f32", 11, narrow, &|a, _| u64::from((f64::from_bits(a) as f32).to_bits()));
+    let singles: Vec<(u64, u64)> = (0..n)
+        .map(|_| {
+            (wide32(&mut rng, -60, 60).to_bits() as u64, wide32(&mut rng, -60, 60).to_bits() as u64)
+        })
+        .collect();
+    check("a division in single precision", 12, singles, &|a, b| {
+        u64::from((f32::from_bits(a as u32) / f32::from_bits(b as u32)).to_bits())
+    });
+    let draws: Vec<(u64, u64)> = (0..n).map(|_| (rng.next(), rng.below(300_000) as u64)).collect();
+    check("the draw of XTC", 13, draws, &|a, b| u64::from(arith::xtc_draw(a, b as u32).to_bits()));
+    // The terms one token adds to the sums of a set: a distance and its scaled form.
+    let terms: Vec<(u64, u64)> = (0..n)
+        .map(|_| {
+            let d = wide32(&mut rng, -10, 12);
+            let x = d * wide32(&mut rng, -3, 5);
+            (u64::from(d.to_bits()), u64::from(x.to_bits()))
+        })
+        .collect();
+    let got = run(14, &terms);
+    for ((a, b), g) in terms.iter().zip(&got) {
+        let t = arith::Sums::of(f32::from_bits(*a as u32), f32::from_bits(*b as u32));
+        assert_eq!(g, &[t.count, t.z, t.a, t.q1, t.q2], "terms of {a:#x}, {b:#x}");
+    }
+    let shares: Vec<(u64, u64)> = (0..n).map(|_| (rng.next() >> 2, rng.next() >> 32)).collect();
+    check("a share of a sum", 15, shares, &|a, b| arith::share(a, b as u32));
+    println!(
+        "{} ({arithmetic}): the arithmetic of the shaders equals the host's",
+        device.info().name
+    );
 }
 
 /// The kernels that keep a draft chain on the device move exactly what they name: the picks into

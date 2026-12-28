@@ -14,6 +14,7 @@
 use ares_core::GgmlType;
 use ares_cuda::{
     Device, DeviceBuffer, GANG_MIN_ROWS, GangAsk, Gangs, Kernels, Lent, PrefillPath, Stream,
+    WeightPtr,
 };
 use common::{Rng, f32_bytes, gpus};
 
@@ -49,6 +50,8 @@ struct Rig<'a> {
     act_h: DeviceBuffer,
     y: DeviceBuffer,
     status: DeviceBuffer,
+    /// What an NVFP4 file keeps beside the matrix ([`WeightPtr`]).
+    factor: f32,
 }
 
 impl<'a> Rig<'a> {
@@ -74,6 +77,7 @@ impl<'a> Rig<'a> {
             act_h: buffer(Kernels::prefill_activation_bytes(PrefillPath::F16, n_in, rows)),
             y: buffer(u64::from(n_out) * u64::from(rows) * 4),
             status,
+            factor: 1.0,
         }
     }
 
@@ -92,7 +96,8 @@ impl<'a> Rig<'a> {
             PrefillPath::Int8 => &self.act_q,
             PrefillPath::F16 | PrefillPath::F16Flush => &self.act_h,
         };
-        let (w, a, y, k) = (self.w.ptr(), act.ptr(), self.y.ptr(), &self.kernels);
+        let w = WeightPtr { at: self.w.ptr(), factor: self.factor };
+        let (a, y, k) = (act.ptr(), self.y.ptr(), &self.kernels);
         let mut lent =
             Lent::behind(self.act_q.ptr(), self.act_q.len(), n_in, rows, self.status.ptr());
         let mut ran = true;
@@ -191,6 +196,31 @@ fn a_gang_computes_the_bits_of_the_tile_kernels_for_a_models_matrices() {
                 }
             }
         }
+    }
+}
+
+/// The factor of an NVFP4 matrix multiplies a gang's outputs as it does the tile kernels', and a
+/// type whose kernels apply none refuses it.
+#[test]
+fn a_gang_applies_the_factor_of_its_matrix() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x3c6ef372fe94f82b);
+    for device in gpus {
+        let shape = (2560, 1111, 512);
+        let mut rig = Rig::new(device, &mut rng, shape.0, shape.1, shape.2);
+        let plain = rig.product(GgmlType::NVFP4, PrefillPath::F16, shape, None, 1);
+        rig.factor = 3.1e-4;
+        assert_ne!(rig.product(GgmlType::NVFP4, PrefillPath::F16, shape, None, 1), plain);
+        rig.compare(GgmlType::NVFP4, shape, u64::MAX);
+        let lent = Lent::behind(rig.act_q.ptr(), rig.act_q.len(), 2560, 512, rig.status.ptr());
+        let (ty, path) = (GgmlType::IQ2_XXS, PrefillPath::F16);
+        let w = WeightPtr { at: rig.w.ptr(), factor: rig.factor };
+        let (act, y) = (rig.act_h.ptr(), rig.y.ptr());
+        // SAFETY: the rig's buffers hold the shape; nothing is to be launched.
+        let ran = unsafe {
+            rig.kernels.matmul_gang(&rig.stream, ty, path, w, act, y, 2560, 1111, 512, lent)
+        };
+        assert!(ran.is_err() || device.info().turing_paths(), "{ran:?}");
     }
 }
 

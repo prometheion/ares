@@ -1,5 +1,7 @@
 #version 450
 #include "layer_common.glsl"
+#define ARES_ADD_32 256
+#include "warp.glsl"
 
 // RMS norm (or L2 norm) of rows of `w` values with an optional weight shared by all rows:
 // the per-head norms of q and k and the delta rule's L2 norm.
@@ -24,10 +26,15 @@ layout(push_constant, std430) uniform Push {
 void main() {
     const uint lane = gl_LocalInvocationID.x & 31u;
     const uint64_t row = ares_group() * 8 + (gl_LocalInvocationID.x >> 5);
+#if ARES_NARROW
+    // Every invocation reaches the barrier of the sum; one past the end reads and writes nothing.
+    const uint chunks = row < pc.rows ? pc.w >> 2 : 0u;
+#else
     if (row >= pc.rows) {
         return;  // a whole cluster
     }
     const uint chunks = pc.w >> 2;
+#endif
     const uint64_t xr = pc.x + 4 * row * pc.w;
     const uint64_t yr = pc.y + 4 * row * pc.w;
     vec4 v[8];
@@ -37,7 +44,7 @@ void main() {
         v[k] = c < chunks ? ldv4(xr + 16 * c) : vec4(0.0);
         ssq += dot(v[k], v[k]);
     }
-    ssq = subgroupClusteredAdd(ssq, 32);
+    ssq = add_32(ssq, 0u);
     const float scale = inversesqrt((pc.mean != 0u ? ssq / float(pc.w) : ssq) + pc.eps);
     [[unroll]] for (uint k = 0; k < 8; k++) {
         const uint c = lane + 32 * k;

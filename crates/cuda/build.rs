@@ -116,7 +116,14 @@ const MODULES: &[&str] = &[
     "sampler",
     "dflash",
     "lora",
+    FP4,
 ];
+
+/// The module of the FP4 products, whose instruction only the machine code of [`FP4_CODE`] can
+/// hold: it is built for that alone, and is empty in a build without the class.
+const FP4: &str = "fp4";
+const FP4_CLASS: u32 = 120;
+const FP4_CODE: &str = "120a";
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
@@ -174,12 +181,23 @@ fn main() {
     // The modules build side by side: each nvcc run is single-threaded.
     let children: Vec<_> = MODULES
         .iter()
+        .filter(|module| {
+            let built = **module != FP4 || archs.contains(&FP4_CLASS);
+            if !built {
+                fs::write(out_dir.join("fp4.fatbin"), []).expect("write an empty module");
+            }
+            built
+        })
         .map(|module| {
             let mut cmd = Command::new(&nvcc);
             cmd.args(["-fatbin", "-O3", "-std=c++17", "--no-exceptions"]);
             cmd.arg("-I").arg("kernels");
-            for arch in &archs {
-                cmd.arg("-gencode").arg(format!("arch=compute_{arch},code=sm_{arch}"));
+            let codes: Vec<String> = match *module {
+                FP4 => vec![FP4_CODE.to_owned()],
+                _ => archs.iter().map(u32::to_string).collect(),
+            };
+            for code in codes {
+                cmd.arg("-gencode").arg(format!("arch=compute_{code},code=sm_{code}"));
             }
             if turing_paths {
                 cmd.arg("-DARES_TURING_PATHS");
@@ -322,6 +340,10 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) -> 
         })
     };
     for module in MODULES {
+        if *module == FP4 {
+            fs::write(out_dir.join("fp4.hipfb"), []).map_err(|e| e.to_string())?;
+            continue;
+        }
         if running.len() == jobs {
             wait(&mut running)?;
         }

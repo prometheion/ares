@@ -32,8 +32,9 @@ moved; `--check` compares.
 
 - Unsloth's 27B `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-IQ2_XS` and `UD-IQ2_S` carry no MTP
   block (851 tensors instead of 866), and their `block_count` says 64 instead of 65.
-- Muse Glimmer 1.5 30B has 15 quants (its NVFP4 file has extra `.scale` tensors that the loader
-  does not take), no MTP block and a DFlash drafter of its own (`Named::dflash`).
+- Muse Glimmer 1.5 30B has 16 quants (the header a plan makes of its NVFP4 file leaves out the
+  scales beside the matrices, a few bytes each), no MTP block and a DFlash drafter of its own
+  (`Named::dflash`).
 - Some of Flash-Next's quants share a file: the n-gram table is the last part of nine quants in
   two versions (28.8 GB each), and of the three largest in a third (54.4 GB).
 - Every quant of Qwen4-35B-A3B is two parts, the second the n-gram table alone: the same file for

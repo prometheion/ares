@@ -43,7 +43,7 @@ use crate::blocks::head::HeadView;
 use crate::files::Matrix;
 use crate::pipeline::Shape;
 use crate::pipeline::shape::LayerKind;
-use crate::pipeline::tensors::{MixerTensors, Tensors};
+use crate::pipeline::tensors::{IndexerTensors, MixerTensors, Tensors};
 
 /// Inner rows of the feed-forward part per unit of a tensor split: the block
 /// of the quantized types, so that the columns of the down projection a device
@@ -225,10 +225,15 @@ pub(super) fn layer_parts(l: &crate::pipeline::LayerTensors<'_>) -> (u64, u64) {
                     + matrix_bytes(&a.k)
                     + matrix_bytes(&a.v)
                     + matrix_bytes(&a.out)
-                    + a.indexer.as_ref().map_or(0, |ix| matrix_bytes(&ix.q) + matrix_bytes(&ix.k))
+                    + a.indexer.as_deref().map_or(0, indexer_bytes)
             }
         };
     (mixer, ffn)
+}
+
+/// The stored bytes of an indexer's matrices.
+fn indexer_bytes(ix: &IndexerTensors<'_>) -> u64 {
+    matrix_bytes(&ix.q) + matrix_bytes(&ix.k) + ix.weights.as_ref().map_or(0, matrix_bytes)
 }
 
 /// The stored bytes of block `layer` that every device holding a share of a half holds whole: the
@@ -240,9 +245,7 @@ pub(super) fn block_whole_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
         (stream_mixer_bytes(&s.mixer), s.ffn.as_ref().map_or(0, stream_mixer_bytes))
     });
     let indexer = match &l.mixer {
-        MixerTensors::Attention(a) => {
-            a.indexer.as_ref().map_or(0, |ix| matrix_bytes(&ix.q) + matrix_bytes(&ix.k))
-        }
+        MixerTensors::Attention(a) => a.indexer.as_deref().map_or(0, indexer_bytes),
         MixerTensors::Recurrent(_) => 0,
     };
     (mixer_streams + indexer, ffn_streams)
@@ -697,9 +700,18 @@ mod tests {
         // Qwen4's shape: the 27B's with an indexer in every attention block, whose device-made
         // lists take one number of KV heads a device. The shares the load measured on the two
         // cards here (0.584 of 4 heads: 2.3) and an attention share of 0.625 (2.5).
+        use crate::pipeline::shape::{CellScore, Indexer, QueryNorm};
+        use ares_gpu::IndexNorm;
         let mut c = config_27b();
-        let indexer =
-            crate::pipeline::shape::Indexer { n_head: 16, key_dim: 256, block: 4, top_k: 2048 };
+        let indexer = Indexer {
+            n_head: 16,
+            key_dim: 256,
+            block: 4,
+            top_k: 2048,
+            score: CellScore::Sum,
+            norm: IndexNorm::Rms(1e-6),
+            query_norm: QueryNorm::Heads,
+        };
         for kind in c.layers.iter_mut() {
             if let LayerKind::Attention { indexer: at } = kind {
                 *at = Some(indexer);

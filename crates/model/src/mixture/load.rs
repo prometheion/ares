@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use ares_core::{Activation, GgmlType, Ledger};
 use ares_gpu::{Arena as DeviceArena, Cuda};
-use ares_gpu::{DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
+use ares_gpu::{
+    DevicePtr, ExpertShape, ExpertTable, RecurrentShape, WeightLayout, WeightPtr, WeightRange,
+};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
@@ -131,6 +133,9 @@ pub(crate) struct MoeW {
     /// What stands around experts narrower than the model (`part/latent.rs`).
     pub latent: Option<LatentW>,
     pub shared: Option<SharedW>,
+    /// The factors of the routed experts' matrices, a table of an entry an expert
+    /// ([`ares_gpu::ExpertTable`]), where the file has them.
+    pub factors: Option<u64>,
 }
 
 /// The feed-forward part of a layer on a device.
@@ -376,12 +381,20 @@ impl<'g> Layout<'g> {
                 let ix = ix.map(|ix| (self.matrix(&ix.q), self.matrix(&ix.k), ix));
                 let q_norm = a.q_norm.as_ref().map(|norm| self.floats(norm));
                 let k_norm = a.k_norm.as_ref().map(|norm| self.floats(norm));
-                let indexer = ix.map(|(q, k, ix)| IndexerW {
-                    q,
-                    k,
-                    q_norm: self.floats(&ix.q_norm),
-                    k_norm: self.floats(&ix.k_norm),
-                });
+                let indexer = match ix {
+                    None => None,
+                    Some((q, k, ix)) => {
+                        let described = ix.checked(c, layer).map_err(invalid)?;
+                        Some(IndexerW {
+                            q,
+                            k,
+                            q_norm: self.floats(&ix.q_norm.values()),
+                            k_norm: self.floats(&ix.k_norm.values()),
+                            weights: ix.weights.as_ref().map(|weights| self.matrix(weights)),
+                            query_norm: described.query_norm,
+                        })
+                    }
+                };
                 let ac = &c.attention;
                 MixerW::Attention(AttentionW {
                     n_head: ac.n_head as u32,
@@ -490,6 +503,7 @@ impl<'g> Layout<'g> {
                     at: self.floats(scale),
                     layout: WeightLayout::File,
                     range: WeightRange::of_largest(largest),
+                    factor: 1.0,
                     lora: NO_LORA,
                 }
             });
@@ -502,7 +516,8 @@ impl<'g> Layout<'g> {
             norm: self.floats(&latent.norm),
             up: self.matrix(&latent.up),
         });
-        Ok(MoeW { shape, router, router_range, router_bias, latent, shared })
+        let factors = moe.factors().map(|table| self.floats(table.as_flattened()));
+        Ok(MoeW { shape, router, router_range, router_bias, latent, shared, factors })
     }
 
     /// The final mixer and the head, its rows in the order of a head view
@@ -609,15 +624,21 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         self.arena.ptr(at)
     }
 
-    /// The address of a matrix.
-    pub fn mat(&self, m: &Mat) -> DevicePtr {
-        if m.at == BORROWED { self.borrowed } else { self.at(m.at) }
+    /// The table at `at` of the experts of `moe` as the experts' kernels take it.
+    pub fn experts(&self, moe: &MoeW, at: DevicePtr) -> ExpertTable {
+        ExpertTable { at, factors: moe.factors.map_or(DevicePtr::NULL, |f| self.at(f)) }
+    }
+
+    /// A matrix as the products take it: its address and its factor.
+    pub fn mat(&self, m: &Mat) -> WeightPtr {
+        let at = if m.at == BORROWED { self.borrowed } else { self.at(m.at) };
+        WeightPtr { at, factor: m.factor }
     }
 
     /// The output head and where it is on the device, for an MTP block on
     /// the same device to read it. `None` for a part without the head.
     pub fn output(&self) -> Option<(Mat, DevicePtr)> {
-        self.head.map(|head| (head.output, self.mat(&head.output)))
+        self.head.map(|head| (head.output, self.mat(&head.output).at))
     }
 
     /// Bytes of the arena.

@@ -855,30 +855,10 @@ impl<B: MixtureGpu> Part<B> {
                 record.len(),
             );
         }
-        let mut sent = ib.record + record.len() as u64;
+        let mut sent = ib.record..ib.record + record.len() as u64;
         if let Some(step_plan) = &self.plan {
-            let plan_bytes = step_plan.plan.bytes();
-            if plan_bytes > ib.plan_cap {
-                return Err(invalid(format!("an attention plan of {plan_bytes} bytes")));
-            }
-            // SAFETY: as above; the plan section holds `plan_cap` bytes.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), plan_bytes as usize)
-            };
-            step_plan.plan.write(bytes);
-            sent = ib.plan + plan_bytes;
-            if let Some(hands) = &step_plan.hands {
-                let bytes = ares_gpu::ListHandOver::to_bytes(hands);
-                // SAFETY: as above.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        host.add(ib.hands as usize),
-                        bytes.len(),
-                    );
-                }
-                sent = ib.hands + bytes.len() as u64;
-            }
+            // SAFETY: as above.
+            sent = unsafe { step_plan.stage(&ib, host) }?;
         }
         // The device's cores read the inbox from the buffer, mapped for the device: a copy
         // over the link's copy engine queued behind the experts a guess uploads on another
@@ -889,9 +869,9 @@ impl<B: MixtureGpu> Part<B> {
         unsafe {
             self.kernels.copy_bytes(
                 stream,
-                self.inbox_at(ib.record),
-                mapped.offset(ib.record),
-                (sent - ib.record) as usize,
+                self.inbox_at(sent.start),
+                mapped.offset(sent.start),
+                (sent.end - sent.start) as usize,
             )?;
         }
         if embed {
@@ -1079,6 +1059,7 @@ impl<B: MixtureGpu> Part<B> {
         record: Option<&[u8]>,
     ) -> Result<(), ModelError> {
         let shape = self.moe_at(i).shape;
+        let table = self.w.experts(self.moe_at(i), table);
         let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {

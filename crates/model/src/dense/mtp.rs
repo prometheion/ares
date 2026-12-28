@@ -289,7 +289,7 @@ impl<B: Gpu> Mtp<B> {
             at,
         )?;
         let kept_rows = KeptRows {
-            rows: w.mat(&kept.rows),
+            rows: w.at(kept.rows.at),
             tokens: kept.tokens.map_or(DevicePtr::NULL, |at| w.at(at)),
             count: kept.rows.n_out,
         };
@@ -387,7 +387,7 @@ impl<B: Gpu> Mtp<B> {
             0,
         )?;
         let kept_rows = KeptRows {
-            rows: w.mat(&kept.rows),
+            rows: w.at(kept.rows.at),
             tokens: kept.tokens.map_or(DevicePtr::NULL, |at| w.at(at)),
             count: kept.rows.n_out,
         };

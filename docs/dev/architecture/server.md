@@ -60,11 +60,26 @@ why: the context wanted and how much of it is in VRAM, and where the VRAM went.
 
 | | Dense (the 27B) | Mixture (`qwen4exp`: Flash-Next, Qwen4-35B-A3B) |
 | --- | --- | --- |
-| Split | one device if it holds the weights and the context (8192 tokens without `--context`), else a tensor split over all devices, on Vulkan a split by layers | tensor on two devices that can write each other's memory (one of them the mixer), else a layer split |
+| Split | one device if it holds the weights and the context (8192 tokens without `--context`), else a tensor split over all devices, on Vulkan a split by layers | tensor on two devices that can write each other's memory (one of them the mixer), else a layer split; on several devices the first load compares that, a range of layers on each and the main device alone, and keeps the fastest (`cards.rs`) |
 | Shares | from the copy rate each device measures at load, as far as memory allows; `--shares` to set them | by layers: the fastest of a few splits timed at load on two or more devices (`roles.rs`), remembered per model, cards and binary; `--split layer --shares` to set them; `--shares` without `--split layer` is an error |
 | Context | the model's own, as far as the VRAM left holds it; a tensor split moves attention heads with their K and V to the devices with room ([Devices](devices.md)) | the model's own, as far as the indexer's keys fit in VRAM and the K and V in page-locked RAM beside the tier of experts; a named `--context` is refused when its keys do not fit ([Flash-Next](flash-next.md)) |
 | RAM | step buffers, then checkpoints | step buffers, then the tier of experts, then the prompt cache ([Host memory](host-memory.md)) |
 | Drafters | the MTP block if the file has one; window 8 | `--drafters` by name or file; window 4, at most 8 ([Speculation](speculation.md)) |
+
+On several devices the first start of a mixture whose options name no split, shares or devices
+compares the ways it could be spread (`cards.rs`), before the drafters are compared and without
+them: over all the devices as a load chooses, a range of layers on each (only where the first puts
+every device on every layer), and the main device alone. Each way's price of a step is measured at
+load; the cost is the product of a step as wide as the sequences at once (at most 8 rows) and the
+widest step every way measured, and the cheapest way is kept that serves no shorter context and
+whose experts all have a place in VRAM or RAM — where a way reads experts from the drive, the
+prices do not show what their reads cost, and all the devices stay the way with that reason kept.
+The way is kept in a `.cards` file in the directory of the usage profiles (`--cache`, else the
+user's cache directory), keyed by what changes the answer; later loads take it and `--split`,
+`--shares` or `--devices` skips the comparison, and beside another loaded model the ways are not
+compared. A way that no longer loads, or that now reads the drive, gives way to all the devices for
+good. The prompt cache kept on the SSD belongs to a split, so what was kept under another one is
+not read.
 
 Before a mixture listens, its tiers of experts are filled from the usage profile kept for the
 model file (in `--cache`, else the user's cache directory). Without a profile it reads a short
@@ -540,6 +555,19 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
   misses is read all the same, in a turn of the others. A chat that names its conversation is read
   by the task that keeps it, so it goes on when its client leaves while it is read; its session
   begins when it is read, and until then a `DELETE` of its stream does not find it.
+- Requests and decisions are handed to the engine on tokio's blocking threads
+  (`bridge::hand_over`), not on the runtime's workers: the engine renders and tokenizes the whole
+  prompt and compiles its grammar before it answers, and on a worker the other requests and streams
+  of that worker would wait with it (#402). The hand-over waits for a turn of its own, two a
+  processor and at most 128, and holds it until the engine takes the request, so many long
+  tokenizations at once leave threads of the pool for bodies, statistics and loads. The blocking
+  task also holds the model's lease, so the model stays loaded while the engine still tokenizes for
+  a client that left. The run of a request exists before the call with an unarmed guard: the log
+  gets its `request_finished` line (cancelled) when the client leaves meanwhile. When the handler
+  is gone by the time the blocking task returns, tokio drops its result, and the armed guard
+  cancels in the engine what it has just accepted; decisions have no `request_finished` line. When
+  the server stops, it ends the hand-over with its error, and the blocking task cancels what the
+  engine accepts when it returns.
 - A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page content and font
   streams decompress to at most 16 MiB together (measuring and extracting a page included). All
   PDFs of one request together give at most 16 MiB of text and decompress at most 64 MiB; each

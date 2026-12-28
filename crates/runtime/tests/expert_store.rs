@@ -821,7 +821,7 @@ mod hybrid {
         let region = region(&plan);
         let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
         let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
-        store.enable_cpu(pool, vec![SHAPE; LAYERS], serve).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], serve).unwrap();
         let x: Vec<f32> = (0..256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
         Rig { store, act: quantize_activations(&x, 256), _dir: dir }
     }
@@ -871,6 +871,7 @@ mod hybrid {
                 down: m[2].as_ptr(),
                 rows: g.rows,
                 weight: g.weight,
+                factors: [1.0; 3],
             })
             .collect();
         let features = Features::detect();
@@ -1118,7 +1119,7 @@ mod hybrid {
         let region = HostRegion::unpinned(plan.ram_bytes(), plan.block().max(4096));
         let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
         let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
-        store.enable_cpu(pool, vec![SHAPE; LAYERS], Serve::Measured).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], Serve::Measured).unwrap();
         store.read_in_ram(0, true).unwrap();
         store.watch_complete_layers(true);
         let mut rig = Rig { store, act: Vec::new(), _dir: dir };
@@ -1236,7 +1237,7 @@ mod hybrid {
         let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
         let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
         let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
-        store.enable_cpu(pool, vec![SHAPE; LAYERS], Serve::Cpu).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], Serve::Cpu).unwrap();
         let x: Vec<f32> = (0..256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
         let mut rig = Rig { store, act: quantize_activations(&x, 256), _dir: dir };
         fast_link(&mut rig);
@@ -1288,7 +1289,7 @@ mod hybrid {
         let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
         let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
         let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
-        store.enable_cpu(pool, vec![SHAPE; LAYERS], Serve::Cpu).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], Serve::Cpu).unwrap();
         let x: Vec<f32> = (0..256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
         let mut rig = Rig { store, act: quantize_activations(&x, 256), _dir: dir };
         fast_link(&mut rig);
@@ -1915,7 +1916,7 @@ mod device {
         let region = HostRegion::pinned(device, &mut pinned, plan.ram_bytes()).unwrap();
         let mut store = ExpertStore::new(plan, map, reader, vec![slots], region).unwrap();
         let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
-        store.enable_cpu(pool, vec![SHAPE; LAYERS], serve).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], serve).unwrap();
 
         // The step's side of the device: one router for all layers (their
         // rows differ), per layer the rows, the record and the output, and a

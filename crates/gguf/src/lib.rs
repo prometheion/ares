@@ -195,9 +195,9 @@ impl Gguf {
     }
 
     /// Opens a model whose tensors `names` come from the file `other` (a GGUF of its own, not a
-    /// part of the split: its metadata is not read and its name need not say anything). A tensor
-    /// of the model's with the same name is replaced; a part of the model whose tensors are all
-    /// replaced is not opened, and may be missing. `other` may hold these tensors and no
+    /// part of the split: its metadata is not read and its name need not say anything). The
+    /// model's own tensors of these names are left out, also one that `other` does not hold; a
+    /// part of the model that holds no other is not opened, and may be missing. `other` may hold these tensors and no
     /// others, and at least one of them.
     ///
     /// The files are mapped read-only and must not be truncated or rewritten while the model is
@@ -250,9 +250,9 @@ impl Gguf {
         };
         let replaced = |tensors: &[TensorInfo]| {
             !tensors.is_empty()
-                && other.as_ref().is_some_and(|held| {
-                    tensors.iter().all(|t| held.iter().any(|h| h.name == t.name))
-                })
+                && replacing
+                    .as_ref()
+                    .is_some_and(|r| tensors.iter().all(|t| r.names.contains(&t.name)))
         };
 
         let count = gguf.u64("split.count").unwrap_or(0);
@@ -289,8 +289,8 @@ impl Gguf {
                 gguf.add_tensors(parsed.tensors)?;
             }
         }
-        if let Some(tensors) = other {
-            gguf.replace_tensors(tensors);
+        if let (Some(tensors), Some(r)) = (other, &replacing) {
+            gguf.replace_tensors(&r.names, tensors);
         }
         gguf.replacing = replacing;
         Ok(gguf)
@@ -357,17 +357,21 @@ impl Gguf {
         Ok(())
     }
 
-    /// Puts `tensors` in place of the tensors of the same names, or after the last one.
-    fn replace_tensors(&mut self, tensors: Vec<TensorInfo>) {
-        for tensor in tensors {
-            match self.tensor_index.get(&tensor.name) {
-                Some(&index) => self.tensors[index] = tensor,
-                None => {
-                    self.tensor_index.insert(tensor.name.clone(), self.tensors.len());
-                    self.tensors.push(tensor);
-                }
-            }
-        }
+    /// Leaves out the tensors of `names` and puts `tensors` in place of those of the same names,
+    /// or after the last one.
+    fn replace_tensors(&mut self, names: &[String], tensors: Vec<TensorInfo>) {
+        let mut with: Vec<Option<TensorInfo>> = tensors.into_iter().map(Some).collect();
+        let mut take = |name: &str| {
+            with.iter_mut().find(|t| t.as_ref().is_some_and(|t| t.name == name))?.take()
+        };
+        let own = std::mem::take(&mut self.tensors);
+        self.tensors.extend(own.into_iter().filter_map(|own| match take(&own.name) {
+            None if names.contains(&own.name) => None,
+            replaced => Some(replaced.unwrap_or(own)),
+        }));
+        self.tensors.extend(with.into_iter().flatten());
+        self.tensor_index =
+            self.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
     }
 
     /// The GGUF format version of the file.

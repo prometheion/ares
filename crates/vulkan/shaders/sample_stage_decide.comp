@@ -1,5 +1,6 @@
 #version 450
 #include "sample_pass.glsl"
+#include "sample_double.glsl"
 
 // Reads the totals of the pass before it and takes the row's stage one step on (see PHASE_*).
 //
@@ -32,26 +33,27 @@ float sigma_of(uint64_t sums[5]) {
     if (sums[0] == 0ul) {
         return 0.0;
     }
-    const double n = double(sums[0]);
-    const double mean = ddiv(ddiv(double(sums[3]), 16777216.0LF), n);
-    const double var = dsub(ddiv(ddiv(double(sums[4]), 65536.0LF), n), dmul(mean, mean));
-    return float(var > 0.0LF ? sqrt(var) : 0.0LF);
+    const real64 n = d_from_u64(sums[0]);
+    const real64 mean = ddiv(ddiv(d_from_u64(sums[3]), DK(0x4170000000000000UL, 16777216.0LF)), n);
+    const real64 var =
+        dsub(ddiv(ddiv(d_from_u64(sums[4]), DK(0x40f0000000000000UL, 65536.0LF)), n), dmul(mean, mean));
+    return d_to_f32(dless(ZERO_D, var) ? dsqrt(var) : ZERO_D);
 }
 
 // The entropy of the distribution of a set, in nats.
-double entropy_of(uint64_t sums[5]) {
+real64 entropy_of(uint64_t sums[5]) {
     if (sums[1] == 0ul) {
-        return 0.0LF;
+        return ZERO_D;
     }
-    return dadd(sample_ln_fixed(sums[1]), ddiv(double(sums[2]), double(sums[1])));
+    return dadd(sample_ln_fixed(sums[1]), ddiv(d_from_u64(sums[2]), d_from_u64(sums[1])));
 }
 
 // Whether the token with key `key` is kept by mirostat 2 at surprise limit `limit` (in nats of
 // the scaled distance).
-bool miro2_keeps(State s, uint key, double limit) {
+bool miro2_keeps(State s, uint key, real64 limit) {
     float d, x;
     sample_x(s, key, d, x);
-    return double(x) <= limit;
+    return dless_equal(d_from_f32(x), limit);
 }
 
 void main() {
@@ -82,7 +84,7 @@ void main() {
             return;
         }
         slot_sums(slots, pc.devices, sums);
-        s.mean_x = sums[1] == 0ul ? 0.0 : float(ddiv(double(sums[2]), double(sums[1])));
+        s.mean_x = sums[1] == 0ul ? 0.0 : d_to_f32(ddiv(d_from_u64(sums[2]), d_from_u64(sums[1])));
         return;
     }
     case PHASE_TYPICAL_SET: {
@@ -139,16 +141,18 @@ void main() {
         }
         slot_sums(slots, pc.devices, sums);
         if (sums[0] > 1ul) {
-            const double t0 = double(p.temp);
-            const double delta = double(p.dyn_delta);
-            const double low = dsub(t0, delta);
-            const double min_t = low > 0.0LF ? low : 0.0LF;
-            const double max_t = dadd(t0, delta);
-            double normalized = ddiv(entropy_of(sums), sample_ln_d(double(sums[0])));
-            normalized = normalized < 0.0LF ? 0.0LF : (normalized > 1.0LF ? 1.0LF : normalized);
-            const double dynamic = dadd(
-                min_t, dmul(dsub(max_t, min_t), sample_pow_d(normalized, double(p.dyn_exp))));
-            const float t = float(dynamic);
+            const real64 t0 = d_from_f32(p.temp);
+            const real64 delta = d_from_f32(p.dyn_delta);
+            const real64 low = dsub(t0, delta);
+            const real64 min_t = dless(ZERO_D, low) ? low : ZERO_D;
+            const real64 max_t = dadd(t0, delta);
+            real64 normalized = ddiv(entropy_of(sums), sample_ln_d(d_from_u64(sums[0])));
+            normalized = dless(normalized, ZERO_D)
+                ? ZERO_D : (dless(ONE_D, normalized) ? ONE_D : normalized);
+            const real64 dynamic = dadd(
+                min_t,
+                dmul(dsub(max_t, min_t), sample_pow_d(normalized, d_from_f32(p.dyn_exp))));
+            const float t = d_to_f32(dynamic);
             if (t < TEMPERATURE_MIN) {
                 s.hi = s.lo;
             } else {
@@ -163,13 +167,13 @@ void main() {
             return;
         }
         slot_sums(slots, pc.devices, sums);
-        const double limit = dsub(dmul(double(p.mu), LN2), sample_ln_fixed(sums[1]));
+        const real64 limit = dsub(dmul(d_from_f32(p.mu), LN2), sample_ln_fixed(sums[1]));
         // The largest key whose token is kept, found from where the threshold falls and
         // corrected for the rounding of the multiplications: the surprise grows with the key.
         uint hi = s.lo;
         if (miro2_keeps(s, s.lo, limit)) {
             const float lo_f = uintBitsToFloat(s.lo);
-            const float guess = fadd(lo_f, float(ddiv(limit, double(s.inv_t))));
+            const float guess = fadd(lo_f, d_to_f32(ddiv(limit, d_from_f32(s.inv_t))));
             hi = max(s.lo, min(floatBitsToUint(guess), KEY_MAX));
             for (int i = 0; i < 4096 && hi < KEY_MAX && miro2_keeps(s, hi + 1u, limit); ++i) {
                 hi += 1u;
@@ -193,7 +197,7 @@ void main() {
                 s.sums[k] = sums[k];
             }
         } else {
-            s.raw_lnz = sample_ln_fixed(sums[1]);
+            s.raw_lnz = bits_of(sample_ln_fixed(sums[1]));
         }
         return;
     }

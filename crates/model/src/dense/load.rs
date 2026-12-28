@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
+use ares_gpu::WeightPtr;
 use ares_gpu::{Arena as DeviceArena, Device as _, Kernels as _, Stream as _};
 use ares_gpu::{
     Cuda, DevicePtr, EmbedRows, Gangs, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
@@ -44,6 +45,7 @@ use crate::blocks::rows::TableShape;
 use crate::files::Matrix;
 use crate::lora::LoraSet;
 use crate::pipeline::Shape;
+use crate::pipeline::shape::QueryNorm;
 use crate::pipeline::tensors::{
     AttentionTensors, Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors,
     StreamMixerTensors, Tensors,
@@ -327,9 +329,9 @@ impl<B: Gpu> DeviceWeights<B> {
         self.arena.ptr(at)
     }
 
-    /// The address of a matrix.
-    pub fn mat(&self, m: &Mat) -> DevicePtr {
-        self.at(m.at)
+    /// A matrix as the products take it: its address and its factor.
+    pub fn mat(&self, m: &Mat) -> WeightPtr {
+        WeightPtr { at: self.at(m.at), factor: m.factor }
     }
 
     /// The bytes of the arena.
@@ -343,7 +345,7 @@ impl<B: Gpu> DeviceWeights<B> {
     pub fn embed_rows(&self, staged: DevicePtr) -> Option<EmbedRows> {
         let EmbedW { table, kept, .. } = self.embedding?;
         let kept = kept.map_or(KeptRows::NONE, |k| KeptRows {
-            rows: self.mat(&k.rows),
+            rows: self.at(k.rows.at),
             tokens: k.tokens.map_or(DevicePtr::NULL, |at| self.at(at)),
             count: k.rows.n_out,
         });
@@ -999,19 +1001,37 @@ fn block<'g, B: Gpu>(
             let indexer = match &a.indexer {
                 None => None,
                 Some(ix) => {
+                    let described = ix.checked(c, layer).map_err(ModelError::Invalid)?;
                     let (q_rows, k_rows) = (one(0..ix.q.rows()), one(0..ix.k.rows()));
-                    let read = layout.choose(
-                        &[rows_shape(&ix.q, &q_rows), rows_shape(&ix.k, &k_rows)],
-                        usage,
-                        normed,
-                        mixer_half,
-                    )?;
-                    Some(IndexerW {
-                        q: layout.rows(&ix.q, q_rows, read[0]),
-                        k: layout.rows(&ix.k, k_rows, read[1]),
-                        q_norm: layout.floats(&ix.q_norm),
-                        k_norm: layout.floats(&ix.k_norm),
-                    })
+                    let (q_shape, k_shape) =
+                        (rows_shape(&ix.q, &q_rows), rows_shape(&ix.k, &k_rows));
+                    // Queries of the normed input read what a launch in front of them prepares.
+                    let (q_layout, k_layout) = match described.query_norm {
+                        QueryNorm::Input => {
+                            let q = layout.choose(&[q_shape], usage, Prep::Launch, mixer_half)?;
+                            (q[0], layout.choose(&[k_shape], usage, normed, mixer_half)?[0])
+                        }
+                        QueryNorm::Heads | QueryNorm::None => {
+                            let read =
+                                layout.choose(&[q_shape, k_shape], usage, normed, mixer_half)?;
+                            (read[0], read[1])
+                        }
+                    };
+                    let q = layout.rows(&ix.q, q_rows, q_layout);
+                    let k = layout.rows(&ix.k, k_rows, k_layout);
+                    let q_norm = layout.floats(&ix.q_norm.values());
+                    let k_norm = layout.floats(&ix.k_norm.values());
+                    let weights = match &ix.weights {
+                        None => None,
+                        Some(m) => {
+                            let rows = one(0..m.rows());
+                            let shape = rows_shape(m, &rows);
+                            let read = layout.choose(&[shape], usage, normed, mixer_half)?;
+                            Some(layout.rows(m, rows, read[0]))
+                        }
+                    };
+                    let query_norm = described.query_norm;
+                    Some(IndexerW { q, k, q_norm, k_norm, weights, query_norm })
                 }
             };
             MixerW::Attention(AttentionW {
@@ -1086,8 +1106,8 @@ mod tests {
             hash_source(&mut hash, &item.source, base);
         }
         // The tables as they printed when the digests were taken: without the fields added since,
-        // where they say that a model has none of it (an indexer; an adapter; Muse Glimmer's
-        // second norms, a gate apart from the queries, layers without rotation and its pairing of
+        // where they say that a model has none of it (an indexer; an adapter; a matrix's factor; Muse
+        // Glimmer's second norms, a gate apart from the queries, layers without rotation and its pairing of
         // the rotated values). One that says otherwise stays, and changes the digest. The digest
         // of the MTP block's model is older than a hand-over's weights (#297), which the other one
         // names.
@@ -1096,6 +1116,7 @@ mod tests {
         for absent in [
             ", indexer: None",
             no_adapter.as_str(),
+            ", factor: 1.0",
             ", attn_post_norm: None, ffn_post_norm: None",
             ", gate: InQuery",
             ", rope: true, normal_rope: false",

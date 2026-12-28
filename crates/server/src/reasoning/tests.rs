@@ -593,15 +593,15 @@ fn the_effort_goes_to_the_template_when_it_reads_it() {
 }
 
 /// What Qwen4-35B-A3B's template declares: no white space around its tags,
-/// and the levels `xhigh`, `high`, `low` and `off` (it refuses `minimal` and
-/// `medium`).
+/// and the levels `xhigh`, `high`, `low` and `off` (it refuses `minimal`,
+/// `medium` and `max`).
 fn qwen4() -> ThinkingFormat {
     ThinkingFormat {
         start: "<think>".into(),
         end: "</think>".into(),
         prompt_on: "<think>".into(),
         prompt_off: "<think></think>".into(),
-        refused_efforts: vec!["minimal".into(), "medium".into()],
+        refused_efforts: vec!["minimal".into(), "medium".into(), "max".into()],
         ..qwen()
     }
 }
@@ -673,7 +673,47 @@ fn an_apis_default_the_template_does_not_know_is_the_templates_default() {
         error.message
     );
     assert_eq!(effort_levels(&format), ["low", "high", "xhigh"]);
-    assert_eq!(effort_levels(&qwen()), ["minimal", "low", "medium", "high", "xhigh"]);
+    assert_eq!(effort_levels(&qwen()), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+}
+
+/// What Mistral 5 Nano's template declares: `[THINK]` and `[/THINK]` around
+/// the reasoning, no tag in the prompt (the model writes the opening itself,
+/// and always thinks), and the levels `low`, `high` and `max`; it refuses
+/// `minimal`, `medium` and `xhigh`.
+fn mistral_5_nano() -> ThinkingFormat {
+    ThinkingFormat {
+        start: "[THINK]".into(),
+        end: "[/THINK]".into(),
+        prompt_on: String::new(),
+        prompt_off: String::new(),
+        on_by_default: true,
+        effort: true,
+        refused_efforts: vec!["minimal".into(), "medium".into(), "xhigh".into()],
+        channels: None,
+    }
+}
+
+#[test]
+fn the_efforts_of_mistral_5_nano_take_max_and_refuse_what_the_template_refuses() {
+    let format = mistral_5_nano();
+    // `max` is a level like the others.
+    let plan = planned(&[("reasoning_effort", text("max"))], Some(&format)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), Some(&text("max")));
+    // `medium`, OpenAI's default, is the template's default.
+    let plan = planned(&[("reasoning_effort", text("medium"))], Some(&format)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), None);
+    assert_eq!(variable(&plan, "enable_thinking"), None);
+    // `xhigh` is refused, and the refusal names the levels it takes.
+    let error = planned(&[("reasoning_effort", text("xhigh"))], Some(&format)).unwrap_err();
+    assert!(
+        error.message.contains("'xhigh'") && error.message.contains("low, high, max"),
+        "{}",
+        error.message
+    );
+    // The template cannot switch thinking off.
+    let error = planned(&[("reasoning_effort", text("none"))], Some(&format)).unwrap_err();
+    assert!(error.message.contains("cannot switch"), "{}", error.message);
+    assert_eq!(effort_levels(&format), ["low", "high", "max"]);
 }
 
 #[test]

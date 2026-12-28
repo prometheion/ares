@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::blocks::arena::{ALIGN, Ranges, Source, row_bytes};
 use crate::files::Matrix;
 use crate::lora::{LoraSet, PairKind};
+use crate::pipeline::shape::QueryNorm;
 use ares_core::GgmlType;
 use ares_cuda::{Kernels, WeightRange};
 use ares_gpu::{RecurrentShape, WeightLayout};
@@ -31,6 +32,8 @@ pub(crate) struct Mat {
     /// f16; [`WeightRange::Any`] for every other type, and for every matrix of an arena that
     /// only measures sizes.
     pub range: WeightRange,
+    /// What every output of a product is multiplied by ([`Matrix::factor`]).
+    pub factor: f32,
     /// The group of LoRA entries targeting this matrix, or [`NO_LORA`].
     pub lora: u32,
 }
@@ -132,13 +135,17 @@ pub(crate) struct AttentionW {
 }
 
 /// The indexer of a layer of sparse attention (`blocks/indexer.rs`): the products of its
-/// queries and keys and the offsets of their norms' `f32` weights.
+/// queries and keys, the offsets of their norms' `f32` weights (with a layer norm's biases behind
+/// them) and what makes the weights of its heads, where they have some.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IndexerW {
     pub q: Mat,
     pub k: Mat,
     pub q_norm: u64,
     pub k_norm: u64,
+    pub weights: Option<Mat>,
+    /// What `q_norm` norms.
+    pub query_norm: QueryNorm,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,7 +262,7 @@ impl<'g> Arena<'g> {
         range: WeightRange,
     ) -> Mat {
         let at = self.len.next_multiple_of(ALIGN);
-        let mat = Mat { ty, n_in, n_out, at, layout, range, lora: NO_LORA };
+        let mat = Mat { ty, n_in, n_out, at, layout, range, factor: 1.0, lora: NO_LORA };
         let rearrange = (layout == WeightLayout::Device).then_some((ty, n_out, n_in));
         self.len = at + mat.bytes().max(source.len());
         self.items.push(Item { at, source, rearrange });
@@ -268,6 +275,7 @@ impl<'g> Arena<'g> {
         let (n_out, n_in) = (m.rows() as u32, m.cols() as u32);
         let mut mat =
             self.matrix(m.ty(), n_out, n_in, Source::Bytes(m.bytes()), WeightLayout::File, range);
+        mat.factor = m.factor();
         mat.lora = self.lora_group(m, None, None);
         mat
     }
@@ -284,6 +292,7 @@ impl<'g> Arena<'g> {
         };
         let range = self.range(m);
         let mut mat = self.matrix(ty, n_out, n_in, source, layout, range);
+        mat.factor = m.factor();
         mat.lora = self.lora_group(m, Some(&rows), None);
         mat
     }
@@ -303,6 +312,7 @@ impl<'g> Arena<'g> {
         };
         let range = self.range(m);
         let mut mat = self.matrix(m.ty(), m.rows() as u32, n_in, source, layout, range);
+        mat.factor = m.factor();
         mat.lora = self.lora_group(m, None, Some(&columns));
         mat
     }

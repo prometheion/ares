@@ -213,8 +213,9 @@ fn outputs(
     for chunk in rows.chunks(8) {
         let act = gather_act(cal, layer, chunk);
         let [gate, up, down] = moe.matrices(e).map(<[u8]>::as_ptr);
-        let expert =
-            CpuExpert { gate, up, down, rows: (1u32 << chunk.len()) - 1, weight: [1.0; 8] };
+        let factors = moe.factors().map_or([1.0; 3], |t| [t[e][0], t[e][1], t[e][2]]);
+        let rows = (1u32 << chunk.len()) - 1;
+        let expert = CpuExpert { gate, up, down, rows, weight: [1.0; 8], factors };
         // SAFETY: the matrices are whole experts of the mapped file, which
         // lives as long as the weights.
         let job = unsafe { LayerJob::new(features, shape, chunk.len(), &act, &[expert])? };

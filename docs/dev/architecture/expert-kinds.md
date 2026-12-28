@@ -181,6 +181,9 @@ What stays as it is because of this:
 - The table of experts read where they lie in RAM, and the word that publishes one: the address of
   the pair's first matrix. (The studies had planned an empty gate and another word to publish.)
 - The pointers of the CPU's jobs, and their tasks: 32 rows of a pair each.
+- The table of factors an NVFP4 file can have beside its matrices
+  ([`kernels.md`](kernels.md)): the entry of an expert without a gate has up's factor in the places
+  of both halves (`ExpertTensors::factors`).
 - **The product loops of all kernels**: the same code, the same bits. No work is lost either: an
   expert of two matrices takes half the blocks of one with a gate and the same inner width.
 
@@ -213,6 +216,7 @@ template and no second kernel.
 | Down, every path | | nothing: hidden values are hidden values |
 | Vulkan, up to 8 rows | `expert_ffn.glsl` | as CUDA |
 | Vulkan, many rows | `expert_rows_core.glsl` | the epilogue, whose sums lie in shared memory already |
+| The same on the integer products (Intel's integrated GPUs) | `expert_runs.glsl` | the activation where a warp stores its value; the second half has a place of its own in shared memory and is quantized behind the first |
 | CPU | `expert_store/cpu/kernels.rs` | three places that call `silu(g) * u` call one function, and a task stores one or two tiles; `store_hidden` twice |
 | Shared expert and dense part | `ares_hidden_quant`, `ares_hidden_f16`, `ares_hidden_f32` and Vulkan's twins | `act` and `clamp`; without a gate the first address is 0 and only up is multiplied |
 

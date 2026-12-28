@@ -6,15 +6,35 @@
 //! could change the computation and would be ignored silently otherwise), and
 //! the values must describe a model that the reference can run.
 
-use ares_core::{Activation, RouterForm};
-use ares_gguf::Gguf;
+use ares_core::{Activation, GgmlType, RouterForm};
+use ares_gguf::{Gguf, TensorInfo};
+use ares_gpu::IndexNorm;
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
-use crate::pipeline::shape::{Experts, FeedForward, Indexer, Lookup};
+use crate::pipeline::shape::{CellScore, Experts, FeedForward, Indexer, Lookup, QueryNorm};
 use crate::qwen4exp::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "qwen4exp";
+
+/// The factor of the n-gram table's rows: 1 where the file has none.
+fn ngram_table_factor(gguf: &Gguf, table: &TensorInfo) -> Result<f32> {
+    let Some(info) = gguf.tensor(Lookup::SCALE) else { return Ok(1.0) };
+    let factor = match gguf.data(info).as_chunks::<4>().0 {
+        [one] if info.ty == GgmlType::F32 => f32::from_le_bytes(*one),
+        _ => f32::NAN,
+    };
+    if !factor.is_finite() {
+        return Err(FileError::MatrixScale {
+            name: info.name.clone(),
+            weight: table.name.clone(),
+            ty: table.ty,
+            dims: info.dims.as_slice().to_vec(),
+        }
+        .into());
+    }
+    Ok(factor)
+}
 
 /// Every key under `qwen4exp.` that the implementation knows.
 const KNOWN_KEYS: &[&str] = &[
@@ -321,9 +341,9 @@ impl Config {
             ));
         }
         let top_k = keys.uint("attention.indexer.top_k")?;
-        if block == 1 || (block > 0 && !top_k.is_multiple_of(block)) {
+        if block > 0 && !top_k.is_multiple_of(block) {
             return inconsistent(format!(
-                "the compress ratio must be above 1 and divide attention.indexer.top_k, found \
+                "the compress ratio must divide attention.indexer.top_k, found \
                  {block} and {top_k}"
             ));
         }
@@ -346,6 +366,7 @@ impl Config {
         let n_k_heads = keys.uint("ssm.group_count")?;
         let n_v_heads = keys.uint("ssm.time_step_rank")?;
 
+        let rms_eps = keys.float("attention.layer_norm_rms_epsilon")?;
         let mut config = Config {
             n_layer,
             n_nextn,
@@ -354,7 +375,7 @@ impl Config {
             mixer_rank: keys.uint("hyper_connection.low_rank")?,
             n_vocab: 0,
             n_ctx,
-            rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
+            rms_eps,
             attention_layers,
             attention: Attention {
                 n_head,
@@ -372,6 +393,9 @@ impl Config {
                 key_dim: keys.uint("attention.indexer.key_length")?,
                 block,
                 top_k,
+                score: CellScore::Sum,
+                norm: IndexNorm::Rms(rms_eps),
+                query_norm: QueryNorm::Heads,
             },
             recurrent: Recurrent {
                 conv_kernel: keys.uint("ssm.conv_kernel")?,
@@ -572,6 +596,7 @@ impl Config {
             head_offset: keys.required_uints("ple.head_offsets")?,
             table_rows: dims.get(1).copied().unwrap_or(1),
             table_type: table.ty,
+            table_factor: ngram_table_factor(gguf, table)?,
         };
         if dims.len() != 2 || dims[0] != ngram.row_dim as u64 {
             return inconsistent(format!(

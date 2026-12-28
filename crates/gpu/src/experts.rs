@@ -12,7 +12,8 @@
 //! they lie in RAM (`far`, and so the price of one, #214).
 
 use crate::{
-    DevicePtr, ExpertChoice, ExpertSample, ExpertShape, Gpu, InRamPrice, Prune, PruneLayer, Result,
+    DevicePtr, ExpertChoice, ExpertSample, ExpertShape, ExpertTable, Gpu, InRamPrice, Prune,
+    PruneLayer, Result,
 };
 
 /// The router and the decode kernels of the experts on a device, with
@@ -147,7 +148,7 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         shape: &ExpertShape,
         pool: DevicePtr,
-        slot_table: DevicePtr,
+        slot_table: ExpertTable,
         far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
@@ -198,7 +199,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -209,7 +210,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -239,7 +240,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,

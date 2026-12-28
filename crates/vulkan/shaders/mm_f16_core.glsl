@@ -122,6 +122,11 @@ void main() {
     // n * 16 + m) and write rows of 16 consecutive outputs. The factor of each activation
     // row (convert_act_f16.comp) is put back here.
     const uint64_t scales = pc.act + act_ds_offset(uint64_t(pc.n_rows) * pc.n_in * 2);
+#ifdef ARES_UNIT
+    const float by = pc.factor * ARES_UNIT;
+#else
+    const float by = 1.0;
+#endif
     [[unroll]] for (uint a = 0; a < 2; a++) {
         [[unroll]] for (uint b = 0; b < 2; b++) {
 #if ARES_ACC32
@@ -137,7 +142,7 @@ void main() {
                 const uint m = wt * MT + m_base + 16 * a + (idx & 15u);
                 if (m < pc.n_out && n < pc.n_rows) {
                     FloatRef(pc.y + 4 * (uint64_t(n) * pc.n_out + m)).v[0] =
-                        stage[sg][idx] * ldf1(scales + 4 * uint64_t(n));
+                        stage[sg][idx] * (ldf1(scales + 4 * uint64_t(n)) * by);
                 }
             }
             subgroupMemoryBarrierShared();

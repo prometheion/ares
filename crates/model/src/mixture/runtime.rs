@@ -78,8 +78,8 @@ use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
     TierWant, away_bytes, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
-    page_parts_for, place, place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
-    tier_want,
+    page_parts_for, place, place_for, reads_layer_by_layer, slot_floors, step_growth, step_rows,
+    step_rows_for, tier_want,
 };
 use plan::{place_in, widest_rows};
 

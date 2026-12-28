@@ -2,7 +2,8 @@
 //! are held to one standard and the synthetic model files need no higher
 //! crate: a generator with a fixed sequence ([`Rng`]), weight blocks of every
 //! type ([`blocks`]), the CPU emulation of a weight product against which a
-//! kernel's result is measured ([`matvec`]), the comparison of two runs of a
+//! kernel's result is measured ([`matvec`]), the scores and picks of an indexer
+//! ([`indexer`]), the comparison of two runs of a
 //! request by their picks ([`picks`]), the synthetic `qwen35` file
 //! ([`synthetic`]), temporary directories ([`temp`]) and the exact GELU the
 //! towers' references and kernel tests share ([`gelu_erf`]). Nothing here opens
@@ -10,6 +11,7 @@
 //! values to and from it.
 
 pub mod blocks;
+pub mod indexer;
 pub mod matvec;
 pub mod picks;
 pub mod synthetic;
