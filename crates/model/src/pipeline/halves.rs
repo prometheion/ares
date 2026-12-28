@@ -11,8 +11,9 @@
 //!   delta rule over the block's state; the gated norm with `z`; the output projection.
 //! - An attention layer: the query with its output gate per head (and the indexer's query),
 //!   the keys and the values (and the indexer's keys); the norms of the query and key heads
-//!   (where the layer has them) and the rotation; the append to the K/V pool (and the indexer's window and commit of its pooled
-//!   keys, with the queries of an indexer that norms their input made behind the other products);
+//!   (where the layer has them) and the rotation; the append to the K/V pool (and the indexer's
+//!   window and commit of its pooled keys, with the queries of an indexer that norms their input
+//!   made behind the other products);
 //!   where the layer has an indexer, its selection of the cells a row reads; the
 //!   attention gated by the sigmoid of the gate, where the layer has one, which is in the
 //!   queries' matrix or in one of its own ([`GateW`]); the output projection.

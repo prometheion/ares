@@ -4,8 +4,9 @@
 //! attention layers over every cell, a sliding window or the cells an indexer picks (scores with
 //! a weight for each head or without, either norm, of the query heads or of their input), with an
 //! output gate in the queries' matrix, of its own or none, with norms of the query and key heads
-//! or without, rotated or not, post-norms, SwiGLU, one residual stream. New parts of the pipeline are added here; the
-//! references of the architectures stay as they are, held to llama.cpp's captures.
+//! or without, rotated or not, post-norms, SwiGLU, one residual stream. New parts of the pipeline
+//! are added here; the references of the architectures stay as they are, held to llama.cpp's
+//! captures.
 //!
 //! It computes a sequence from its first token on, in `f64` between the stored values, for
 //! clarity and not for speed.
@@ -180,6 +181,25 @@ fn index_normed(x: &[f32], width: usize, w: &NormTensors, norm: IndexNorm) -> Ve
     x.chunks_exact(width).flat_map(row).collect()
 }
 
+/// The score of a block with the pooled key `key` for a row with the queries `u`, a head after the
+/// other: the sum over the heads of what is above zero of each one's product, times the head's
+/// weight where the indexer weighs them.
+fn block_score(u: &[f32], weights: Option<&[f32]>, key: &[f64]) -> f32 {
+    let parts = u.chunks_exact(key.len()).enumerate().map(|(e, head)| {
+        let dot: f64 = head.iter().zip(key).map(|(a, b)| f64::from(*a) * b).sum();
+        weights.map_or(1.0, |w| f64::from(w[e])) * dot.max(0.0)
+    });
+    parts.sum::<f64>() as f32
+}
+
+/// The blocks by their scores, the best first and of equal ones the lower: a stable sort by value,
+/// for which -0 and 0 are the same.
+fn by_score(scores: &[f32]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).expect("a score is a number"));
+    order
+}
+
 /// The cells every row of `x` reads, as the indexer of layer `layer` picks them: all it sees up
 /// to the dense limit, and past it the newest cells of the unfinished block and those of the
 /// blocks of the best scores, the lower of equal ones first.
@@ -226,12 +246,8 @@ fn picks(
     let keys: Vec<Vec<f64>> =
         keys.chunks_exact(id).map(|key| key.iter().map(|v| f64::from(*v)).collect()).collect();
     let score = |row: usize, key: &[f64]| -> f32 {
-        let heads = u[row * ix.n_head * id..][..ix.n_head * id].chunks_exact(id).enumerate();
-        let parts = heads.map(|(e, head)| {
-            let dot: f64 = head.iter().zip(key).map(|(a, b)| f64::from(*a) * b).sum();
-            weights.as_ref().map_or(1.0, |w| f64::from(w[row * ix.n_head + e])) * dot.max(0.0)
-        });
-        parts.sum::<f64>() as f32
+        let weights = weights.as_ref().map(|w| &w[row * ix.n_head..][..ix.n_head]);
+        block_score(&u[row * ix.n_head * id..][..ix.n_head * id], weights, key)
     };
     let read = |row: usize| -> Vec<u32> {
         let (seen, limit) = (row + 1, ix.dense_limit());
@@ -240,9 +256,7 @@ fn picks(
         }
         let blocks = seen / ix.block;
         let scores: Vec<f32> = keys[..blocks].iter().map(|key| score(row, key)).collect();
-        let mut order: Vec<usize> = (0..blocks).collect();
-        // A stable sort by value keeps the lower of equal scores in front.
-        order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).expect("a score is a number"));
+        let order = by_score(&scores);
         let best = order.iter().flat_map(|&block| block * ix.block..(block + 1) * ix.block);
         let mut cells: Vec<u32> =
             (blocks * ix.block..seen).chain(best).take(limit).map(|cell| cell as u32).collect();
@@ -279,7 +293,8 @@ mod tests {
     use crate::nemochonk::reference::pieces;
 
     /// The indexer's parts are those of Mistral 5 Nano's reference, which is held to llama.cpp:
-    /// the layer norm and the cells picked by weighted scores.
+    /// the layer norm, the weighted scores and the cells picked by them, among them many that
+    /// score 0 and some below.
     #[test]
     fn a_weighted_indexer_norms_and_picks_as_mistrals_reference() {
         let mut rng = ares_testing::Rng(411);
@@ -292,5 +307,27 @@ mod tests {
             pieces::layer_norm(x, [&weight, &bias], 1e-6, &mut want);
             assert_eq!(*got, want);
         }
+
+        let (heads, width, cells, top_k) = (4, 16, 300, 128);
+        let u = rng.floats(heads * width, 1.0);
+        let mut w = rng.floats(heads, 1.0);
+        (w[0], w[1]) = (w[0].abs(), -w[1].abs());
+        let mut scores = Vec::new();
+        for cell in 0..cells {
+            // Every third cell scores 0, like one that no head likes.
+            let mut key = rng.floats(width, 1.0);
+            if cell % 3 == 0 {
+                key.fill(0.0);
+            }
+            let wide: Vec<f64> = key.iter().map(|v| f64::from(*v)).collect();
+            let got = block_score(&u, Some(&w), &wide);
+            let want = pieces::cell_score(&u, &w, &key);
+            assert!((got - want).abs() <= 1e-6 * want.abs(), "cell {cell}: {got} for {want}");
+            scores.push(want);
+        }
+        assert!(scores.iter().any(|s| *s < 0.0) && scores.iter().any(|s| *s > 0.0));
+        let mut got: Vec<u32> = by_score(&scores)[..top_k].iter().map(|c| *c as u32).collect();
+        got.sort_unstable();
+        assert_eq!(got, pieces::select_cells(top_k, &scores));
     }
 }

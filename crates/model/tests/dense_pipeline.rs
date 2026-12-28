@@ -383,8 +383,11 @@ fn windows_equal_rows<D: GpuDevice>(device: &D, model: &Model, format: CacheForm
     while at < tokens.len() {
         let mut n = (1 + rng.below(longest as u64) as usize).min(tokens.len() - at);
         // A step that crosses an indexer's dense limit reads device-made lists for all its rows,
-        // with another kernel than a row within the limit takes alone: the windows end there.
-        if let Some(limit) = c.attention_tree_rows().map(|limit| limit as usize) {
+        // with another kernel for quantized K and V than a row within the limit takes alone: those
+        // windows end there.
+        if let Some(limit) = c.attention_tree_rows().map(|limit| limit as usize)
+            && format != CacheFormat::F16
+        {
             n = if at < limit { n.min(limit - at) } else { n };
         }
         let mut window = tokens[at..at + n].to_vec();
