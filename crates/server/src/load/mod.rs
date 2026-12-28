@@ -213,6 +213,10 @@ pub struct Loaded {
     /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
     /// the model is gone (`host_heap::Booking`).
     booking: Option<host_heap::Booking>,
+    /// Whether every device holds a part of every layer of the model.
+    pub every_layer: bool,
+    /// Whether some experts have no place in VRAM or RAM (`Model::passes_read_the_drive`).
+    pub reads_drive: bool,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -313,6 +317,8 @@ impl Loaded {
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
             booking: None,
+            every_layer: false,
+            reads_drive: false,
         }
     }
 
@@ -321,6 +327,18 @@ impl Loaded {
     /// loaded.
     pub(crate) fn booking(mut self, booking: Option<host_heap::Booking>) -> Self {
         self.booking = booking;
+        self
+    }
+
+    /// The model with whether every device holds a part of every layer of it.
+    pub(crate) fn on_every_layer(mut self, every_layer: bool) -> Self {
+        self.every_layer = every_layer;
+        self
+    }
+
+    /// The model with whether some of its experts have no place in VRAM or RAM.
+    pub(crate) fn reading_the_drive(mut self, reads_drive: bool) -> Self {
+        self.reads_drive = reads_drive;
         self
     }
 

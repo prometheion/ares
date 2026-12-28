@@ -363,6 +363,7 @@ impl Pipeline for MixtureLoad<'_> {
                 window,
                 drafts,
                 rows: (own_rows, max_rows, pass_rows),
+                every_layer: placement.tensor.is_some(),
                 _backend: PhantomData,
             },
             model,
@@ -395,6 +396,8 @@ struct MixturePlaced<'a, B> {
     /// The rows of a step in the memory the parts keep, the most rows of a step, and the rows
     /// of a pass ([`log_steps_taken`]).
     rows: (u32, u32, u32),
+    /// Whether every device holds a part of every layer, as the placement says.
+    every_layer: bool,
     _backend: PhantomData<B>,
 }
 
@@ -508,7 +511,11 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let gone = model.gone();
         let booking = Booking::of(&self.held, budget.lockable());
         let loaded = Loaded::new(runtime, self.name, self.held, budget.takes(self.site));
-        Ok(loaded.waiting_for(gone).booking(booking))
+        Ok(loaded
+            .waiting_for(gone)
+            .booking(booking)
+            .on_every_layer(self.every_layer)
+            .reading_the_drive(model.passes_read_the_drive()))
     }
 }
 
