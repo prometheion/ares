@@ -983,6 +983,7 @@ fn log_context(
     pages: u32,
     longest: u32,
     parallel: u32,
+    default_context: Option<u32>,
 ) {
     let longest = options.max_request_context.map_or(longest, |most| longest.min(most));
     let s = if parallel == 1 { "" } else { "s" };
@@ -992,6 +993,9 @@ fn log_context(
             "{context} tokens for {parallel} request{s} at once, at most {longest} for one"
         ),
     );
+    if options.context.is_none() && default_context.is_some() {
+        tracing::info!("context: {context} tokens is this model's default; --context changes it");
+    }
     tracing::info!(
         event = "load_context",
         context_tokens = context,
@@ -1224,7 +1228,8 @@ mod tests {
     #[test]
     fn the_plans_line_of_the_context_has_its_figures_as_fields() {
         let options = LoadOptions::new("model.gguf");
-        let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+        let lines =
+            json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2, None));
         let [line] = lines.as_slice() else { panic!("{lines:?}") };
         let fields = &line["fields"];
         assert_eq!(fields["event"], "load_context");
@@ -1240,13 +1245,51 @@ mod tests {
         for (bound, most) in [(100_000, 100_000), (200_000, 131_072)] {
             let options =
                 LoadOptions { max_request_context: Some(bound), ..LoadOptions::new("model.gguf") };
-            let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+            let lines =
+                json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2, None));
             let fields = &lines[0]["fields"];
             assert_eq!(fields["request_max_tokens"], most);
             let message = fields["message"].as_str().unwrap();
             let said = format!("a request holds at most {most} tokens");
             assert!(message.contains(&said), "{message}");
         }
+    }
+
+    /// A load without `--context` says one line when the model has a default
+    /// context: the tokens, that it is the model's default, and that
+    /// `--context` changes it. A named `--context` says no such line.
+    #[test]
+    fn the_log_names_a_models_default_context() {
+        let options = LoadOptions::new("model.gguf");
+        let lines = json_lines(|| {
+            log_context(
+                &options,
+                131_072,
+                "the model's default context",
+                1024,
+                131_072,
+                1,
+                Some(131_072),
+            );
+        });
+        let messages: Vec<&str> =
+            lines.iter().filter_map(|line| line["fields"]["message"].as_str()).collect();
+        assert!(
+            messages.iter().any(|message| {
+                message == &"context: 131072 tokens is this model's default; --context changes it"
+            }),
+            "{messages:?}"
+        );
+        let named = LoadOptions { context: Some(131_072), ..LoadOptions::new("model.gguf") };
+        let lines = json_lines(|| {
+            log_context(&named, 131_072, "as asked", 1024, 131_072, 1, Some(131_072))
+        });
+        let messages: Vec<&str> =
+            lines.iter().filter_map(|line| line["fields"]["message"].as_str()).collect();
+        assert!(
+            !messages.iter().any(|message| message.contains("this model's default")),
+            "{messages:?}"
+        );
     }
 
     /// `--help-json` lists these names and the loader asks the same table, so an

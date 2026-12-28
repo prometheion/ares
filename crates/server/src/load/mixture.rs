@@ -329,7 +329,15 @@ impl Pipeline for MixtureLoad<'_> {
             SavedSpread::write::<D::Gpu>(dir, &options.model, &devices, choice);
         }
         log_split(&held, &placement, why_split);
-        log_context(options, context.tokens, &context.why, pages, longest, parallel);
+        log_context(
+            options,
+            context.tokens,
+            &context.why,
+            pages,
+            longest,
+            parallel,
+            config.default_context,
+        );
         log_drafting(&asked, draft_held.as_ref());
         for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
             let kv_per_1000 = per_page * 1000 / u64::from(CELLS_PER_PAGE);
@@ -1142,9 +1150,10 @@ impl<B: MixtureGpu> Planning<'_, B> {
             None => 0,
         };
         let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
-        let context = self.options.context.unwrap_or(model_context);
         let asked = self.options.context;
-        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        let wished = plan::default_wish(model_context, config.default_context, parallel);
+        let context = asked.unwrap_or(wished);
+        let wanted = plan::pool_pages(context, parallel);
         let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
@@ -1200,7 +1209,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .map(|((floor, (kv, _)), copies)| floor + kv * u64::from(near) + copies)
             .collect();
         let fit = plan::key_pages(&slots, &near_floors, &parts, share).min(in_buffer);
-        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
+        let plan = plan::ContextPlan::new(
+            asked,
+            model_context,
+            config.default_context,
+            fit,
+            parallel,
+            Some(ram),
+        );
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
             join(
@@ -1478,7 +1494,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // sequence, the context or less where one request holds less than the pool, with the
         // near pages chosen without them, which they only shorten. With them a near page spares
         // only the reads they miss.
-        let longest = self.options.context.unwrap_or(self.model_context).min(self.longest_request);
+        let wished =
+            plan::default_wish(self.model_context, config.default_context, self.asked.parallel);
+        let longest = self.options.context.unwrap_or(wished).min(self.longest_request);
         let far = copies
             .iter()
             .zip(&devices)
@@ -2104,11 +2122,12 @@ pub(super) fn outlook(
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
     let fit = plan::key_pages(&slots, &floors, &parts, share);
+    let wished = plan::default_wish(model_context, config.default_context, parallel);
     // Without a limit named the outlook knows no RAM of the machine it describes: the keys in
     // VRAM alone bound its context.
     let ram = options.ram.map(|_| {
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
-        let context = options.context.unwrap_or(model_context);
+        let context = options.context.unwrap_or(wished);
         // The drafters' files are not open here: the MTP block's experts count in
         // `drafter_bytes` alone.
         // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
@@ -2125,7 +2144,14 @@ pub(super) fn outlook(
         )
     });
     let ram = ram.transpose()?;
-    let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
+    let context = plan::ContextPlan::new(
+        options.context,
+        model_context,
+        config.default_context,
+        fit,
+        parallel,
+        ram,
+    );
     let all = plan::pool_pages(context.context(), parallel);
     if options.context.is_some_and(|_| fit < all) || context.too_short().is_some() {
         return Err(LoadError::NoRoom(
@@ -3070,6 +3096,76 @@ mod tests {
         let found = outlook(&gguf, &options, &[card], false, 0, Backend::Cuda);
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(found.unwrap().context, trained as u32);
+    }
+
+    /// The 35B's default context is 262144 of its 1048576 tokens, a wish
+    /// bounded by memory and the model's own; `--context` above and below it is
+    /// exactly what was asked; `--parallel 8` grows it to 524288.
+    #[test]
+    fn a_mixtures_default_context_is_a_wish_bounded_by_memory_and_parallel() {
+        use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
+        let dir = std::env::temp_dir().join(format!("ares-default-context-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Small indexer keys, so the keys of the default's pages fit beside
+        // the made-up model's few expert slots.
+        let keys = |n_ctx| Shape {
+            n_ctx,
+            indexer_dim: 64,
+            block: 32,
+            top_k: 64,
+            ..Shape::small_kernels()
+        };
+        let made = Synthetic { shape: keys(1_048_576), ..Synthetic::small_kernels(1) };
+        let path = dir.join("model.gguf");
+        made.write(&path).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let card = DeviceFacts {
+            ordinal: 0,
+            room: 64 << 30,
+            multiprocessors: 80,
+            bandwidth: 7e11,
+            rate_measured: false,
+            total: 64 << 30,
+            others: None,
+            largest_buffer: u64::MAX,
+        };
+        let base = LoadOptions { ram: Some(64 << 30), ..LoadOptions::new(path.to_str().unwrap()) };
+        let of = |options: &LoadOptions| {
+            outlook(&gguf, options, std::slice::from_ref(&card), false, 0, Backend::Cuda).unwrap()
+        };
+        assert_eq!(of(&base).context, 262_144);
+        for named in [524_288u32, 131_072] {
+            let options = LoadOptions { context: Some(named), ..base.clone() };
+            assert_eq!(of(&options).context, named);
+        }
+        let eight = of(&LoadOptions { parallel: Some(8), ..base.clone() });
+        assert_eq!(eight.context, 524_288);
+        // Memory holds less than the default: fewer tokens (from the share of
+        // `--ram`), still at least the least a model is served with.
+        let little = of(&LoadOptions { ram: Some(300 << 20), ..base.clone() });
+        assert!(
+            little.context < 262_144 && little.context >= plan::SINGLE_DEVICE_MIN_CONTEXT,
+            "{}",
+            little.context
+        );
+        // Flash-Next's files name context_length 262144 and keep the model's
+        // own context (no default).
+        let flash = Synthetic { shape: keys(262_144), ..Synthetic::small_kernels(1) };
+        let flash_path = dir.join("flash.gguf");
+        flash.write(&flash_path).unwrap();
+        let flash_gguf = Gguf::open(&flash_path).unwrap();
+        let flash_options = LoadOptions::new(flash_path.to_str().unwrap());
+        let found = outlook(
+            &flash_gguf,
+            &flash_options,
+            std::slice::from_ref(&card),
+            false,
+            0,
+            Backend::Cuda,
+        )
+        .unwrap();
+        assert_eq!(found.context, 262_144);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `--ubatch-size` above the device default is the width of the micro-batches of a prompt

@@ -671,9 +671,10 @@ mod tests {
         assert!(chosen.text.contains("a pick from there waits about 0."), "{}", chosen.text);
 
         // Qwen4 35B-A3B: up to UD-Q8_K_XL, no cap by bits below it (#187), the largest whose
-        // experts VRAM and RAM hold beside the K and V of the context its plan gives.
+        // experts VRAM and RAM hold beside the K and V of the context its plan gives (its
+        // default 262144 tokens).
         let qwen4 = of(QWEN4, &machine);
-        assert_eq!(qwen4.quant, Some("UD-Q6_K_XL"), "{}", qwen4.why);
+        assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
         assert_eq!(qwen4.quants.len(), 23);
         assert!(view(&qwen4, "UD-IQ2_XXS").text.contains("experts: VRAM 100 %, RAM 0 %"));
 

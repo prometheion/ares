@@ -177,21 +177,24 @@ impl Pipeline for DenseLoad<'_> {
         part_options.lora = lora.clone();
         // The merges of a tensor split are not built on Vulkan.
         let tensor_split = held.iter().all(|h| h.device.cuda().is_some());
-        let mut plan = Planning {
-            tensor_split,
-            estimate: Estimate::for_options(&gguf, &part_options).map_err(model_error)?,
-            part: &part_options,
-            parallel,
-            smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
-            kv_in_ram,
-            tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
-            tower: tower_at
-                .filter(|_| {
-                    asked.projector.as_ref().is_some_and(|p| p.home() == vision::Home::Vram)
-                })
-                .map(|at| (at, tower_bytes)),
-            heap: HeapCap::of_held(&held, gguf.file_size()),
-        };
+        let mut plan =
+            Planning {
+                tensor_split,
+                estimate: Estimate::for_options(&gguf, &part_options).map_err(model_error)?,
+                part: &part_options,
+                parallel,
+                smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(
+                    plan::default_wish(config.n_ctx as u32, config.default_context, parallel),
+                )),
+                kv_in_ram,
+                tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
+                tower: tower_at
+                    .filter(|_| {
+                        asked.projector.as_ref().is_some_and(|p| p.home() == vision::Home::Vram)
+                    })
+                    .map(|at| (at, tower_bytes)),
+                heap: HeapCap::of_held(&held, gguf.file_size()),
+            };
 
         // Which devices, and how the model is spread over them.
         let (split, why_split) = plan.split(options, &facts(&held), self.ordinals)?;
@@ -265,7 +268,15 @@ impl Pipeline for DenseLoad<'_> {
         let longest = context.min(served);
         let pages = plan::pool_pages(context, parallel);
         log_split(&held, split, why_split, &spread, why_shares);
-        log_context(options, context, &why_context, pages, longest, parallel);
+        log_context(
+            options,
+            context,
+            &why_context,
+            pages,
+            longest,
+            parallel,
+            config.default_context,
+        );
         near.log(&held, &footprint, pages);
         log_drafting(options, &asked, &held, &placement);
         for (h, f) in held.iter().zip(&footprint) {
@@ -841,7 +852,11 @@ impl Planning<'_> {
                 Ok((Spread::Tensor(shares), why))
             }
             (SplitKind::Tensor, AttentionShares::ByContext) => {
-                let wanted = options.context.unwrap_or(config.n_ctx as u32);
+                let wanted = options.context.unwrap_or(plan::default_wish(
+                    config.n_ctx as u32,
+                    config.default_context,
+                    self.parallel,
+                ));
                 let attention = self
                     .estimate
                     .attention_for_context(
@@ -999,7 +1014,14 @@ impl Planning<'_> {
             }
             Some(context) => Ok((context, "as asked".to_owned())),
             None => {
-                let plan = plan::ContextPlan::new(None, config.n_ctx as u32, fit, parallel, None);
+                let plan = plan::ContextPlan::new(
+                    None,
+                    config.n_ctx as u32,
+                    config.default_context,
+                    fit,
+                    parallel,
+                    None,
+                );
                 let context = plan.context();
                 // Next to other models a context below the least a device is
                 // chosen for is no room: one of them makes way.
@@ -1050,7 +1072,8 @@ impl Planning<'_> {
         let parallel = self.parallel;
         let model_context = config.n_ctx as u32;
         let asked = options.context;
-        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        let wished = plan::default_wish(model_context, config.default_context, parallel);
+        let wanted = plan::pool_pages(asked.unwrap_or(wished), parallel);
         // What a page takes on each device: its K and V, and the indexer's keys and scores,
         // which stay in VRAM for every page.
         let parts: Vec<(u64, u64)> =
@@ -1110,7 +1133,14 @@ impl Planning<'_> {
             far_page,
         )
         .with_near(near);
-        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
+        let plan = plan::ContextPlan::new(
+            asked,
+            model_context,
+            config.default_context,
+            fit,
+            parallel,
+            Some(ram),
+        );
         let taken = || {
             join(
                 devices.iter().zip(footprint).zip(&parts).map(|((h, f), (kv, keys))| {
@@ -1223,7 +1253,15 @@ impl Planning<'_> {
         }
         let why = match pages {
             Some(_) => plan.why(),
-            None => plan::ContextPlan::new(asked, model_context, fit, parallel, None).why(),
+            None => plan::ContextPlan::new(
+                asked,
+                model_context,
+                config.default_context,
+                fit,
+                parallel,
+                None,
+            )
+            .why(),
         };
         let said = match pages {
             None => String::new(),
@@ -1563,7 +1601,11 @@ pub(super) fn outlook(
         estimate: Estimate::for_options(gguf, &part).map_err(model_error)?,
         part: &part,
         parallel,
-        smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
+        smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(plan::default_wish(
+            config.n_ctx as u32,
+            config.default_context,
+            parallel,
+        ))),
         kv_in_ram: plan::AttentionKind::of(gguf).kv_in_ram(),
         tower_ram: 0,
         tower: None,
@@ -1594,7 +1636,8 @@ pub(super) fn outlook(
     let placement = plan.estimate.place(&spread, &part).map_err(model_error)?;
     let footprint = plan.footprint_of(&placement, &on);
     let fit = plan.pages_that_fit(&on, &footprint);
-    outlook.context = plan::pool_tokens(fit, parallel).min(config.n_ctx as u32);
+    let wished = plan::default_wish(config.n_ctx as u32, config.default_context, parallel);
+    outlook.context = plan::pool_tokens(fit, parallel).min(wished);
     let pages = plan::pool_pages(plan.smallest, parallel);
     outlook.needs = footprint.iter().map(|f| plan.vram_of(f, pages, Some(1))).sum();
     Ok(outlook)
@@ -1914,6 +1957,179 @@ mod tests {
             kv_bytes: 3 << 30,
             pages: 1000,
         }
+    }
+
+    /// Muse Glimmer's default context is a wish: without `--context` 131072 of
+    /// its 1048576 tokens alone, and 262144 for the default four sequences
+    /// (131072 / 4 is under 65536); memory holds less: less; its own is less:
+    /// that; `--context` above and below the default is exactly what was
+    /// asked; `--parallel 8` grows the default to 524288.
+    #[test]
+    fn a_dense_models_default_context_is_a_wish() {
+        use ares_model::muse_glimmer::synthetic::Shape as Made;
+        let dir = ares_testing::temp::TempDir::new("dense-default-context");
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let device = device(None);
+
+        let made = Made { n_ctx: 1_048_576, ..Made::small(&[true, false], 64) };
+        let path = dir.file("model.gguf", &made.bytes());
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        assert_eq!(config.default_context, Some(131_072));
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = asked.part_options(&options).unwrap();
+        let plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: SINGLE_DEVICE_MIN_CONTEXT.min(plan::default_wish(
+                config.n_ctx as u32,
+                config.default_context,
+                asked.parallel,
+            )),
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let placement = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&device));
+        let fit_plenty = plan::pool_pages(1_048_576, asked.parallel);
+        // With the default parallel of 4, 131072 / 4 = 32768 is under 65536,
+        // so the default is 4 * 65536 = 262144; with one sequence it is 131072.
+        let (context, why) = plan
+            .context(
+                &options,
+                &config,
+                &site,
+                std::slice::from_ref(&device),
+                &footprint,
+                fit_plenty,
+            )
+            .unwrap();
+        assert_eq!(context, 262_144);
+        assert!(why.starts_with("the model's default context"), "{why}");
+        let alone = LoadOptions { parallel: Some(1), ..options.clone() };
+        let alone_asked = Asked::read(&gguf, &config, &alone, false).unwrap();
+        let alone_part = alone_asked.part_options(&alone).unwrap();
+        let alone_plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &alone_part).unwrap(),
+            part: &alone_part,
+            parallel: 1,
+            smallest: SINGLE_DEVICE_MIN_CONTEXT,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let alone_placement = alone_plan.estimate.place(&Spread::Single, &alone_part).unwrap();
+        let alone_footprint =
+            alone_plan.footprint_of(&alone_placement, std::slice::from_ref(&device));
+        let fit_alone = plan::pool_pages(1_048_576, 1);
+        let (context, why) = alone_plan
+            .context(
+                &alone,
+                &config,
+                &site,
+                std::slice::from_ref(&device),
+                &alone_footprint,
+                fit_alone,
+            )
+            .unwrap();
+        assert_eq!(context, 131_072);
+        assert!(why.starts_with("the model's default context"), "{why}");
+        // Memory holds less than the default: fewer tokens, rounded down to 1024.
+        let held = 100_000u32;
+        let fit_less = plan::pool_pages(held, 1);
+        let (context, _) = alone_plan
+            .context(
+                &alone,
+                &config,
+                &site,
+                std::slice::from_ref(&device),
+                &alone_footprint,
+                fit_less,
+            )
+            .unwrap();
+        assert_eq!(context, plan::pool_tokens(fit_less, 1) / 1024 * 1024);
+        assert!(context < 131_072);
+        // --context above and below the default is exactly what was asked.
+        for named in [200_000u32, 65_536] {
+            let options = LoadOptions { context: Some(named), ..options.clone() };
+            let (context, why) = plan
+                .context(
+                    &options,
+                    &config,
+                    &site,
+                    std::slice::from_ref(&device),
+                    &footprint,
+                    fit_plenty,
+                )
+                .unwrap();
+            assert_eq!((context, why.as_str()), (named, "as asked"));
+        }
+        // --parallel 8: 131072 / 8 = 16384 is under 65536, so the default grows
+        // to 8 * 65536 = 524288 (under the model's own 1048576).
+        let eight = LoadOptions { parallel: Some(8), ..options.clone() };
+        let eight_asked = Asked::read(&gguf, &config, &eight, false).unwrap();
+        let eight_part = eight_asked.part_options(&eight).unwrap();
+        let eight_plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &eight_part).unwrap(),
+            part: &eight_part,
+            parallel: 8,
+            smallest: SINGLE_DEVICE_MIN_CONTEXT,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let eight_placement = eight_plan.estimate.place(&Spread::Single, &eight_part).unwrap();
+        let eight_footprint =
+            eight_plan.footprint_of(&eight_placement, std::slice::from_ref(&device));
+        let fit_eight = plan::pool_pages(1_048_576, 8);
+        let (context, _) = eight_plan
+            .context(
+                &eight,
+                &config,
+                &site,
+                std::slice::from_ref(&device),
+                &eight_footprint,
+                fit_eight,
+            )
+            .unwrap();
+        assert_eq!(context, 524_288);
+
+        // The model's own context is less than the default: its own.
+        let made = Made { n_ctx: 65_536, ..Made::small(&[true, false], 64) };
+        let path = dir.file("model-short.gguf", &made.bytes());
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = asked.part_options(&options).unwrap();
+        let plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: SINGLE_DEVICE_MIN_CONTEXT,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let placement = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&device));
+        let fit = plan::pool_pages(1_048_576, asked.parallel);
+        let (context, _) = plan
+            .context(&options, &config, &site, std::slice::from_ref(&device), &footprint, fit)
+            .unwrap();
+        assert_eq!(context, 65_536);
     }
 
     /// The formats of K and V are fields of a dense model's line too (#310), each its own.
