@@ -38,15 +38,26 @@ newest token of every generating sequence riding along), runs every layer at tha
     time by the decode kernel on four streams (a launch of eight rows takes about 90 us whatever it
     multiplies).
   - The fused read of a stream mixer is made for few rows, so a wide step reads mixers with
-    separate kernels. On CUDA these are made for it (`Mixer::wide_read`, `kernels/q4_wide.cuh`),
-    each leaving the next product its input as the f16 rows it reads:
-    - `ares_q4_wide_read`, a block a row: the write of the half before, the norm, the normed
-      streams in f16 (in f32 as well only for a LoRA delta), and `inject`, whose four rows of
-      weights were four blocks as a product of their own;
+    separate kernels. On CUDA these are made for it (`Mixer::wide_read`), each leaving the next
+    product its input as the f16 rows it reads. On NVIDIA's cards there are four launches
+    (`kernels/q4_prompt.cuh`, two of them ported from Basalt):
+    - `ares_q4_prompt_read`, a block a row: the write of the half before, the norm, the normed
+      streams in f16, and `inject`, whose four rows of weights were four blocks as a product of
+      their own. A thread holds its values of the streams in registers from the write to the end;
     - `down` on the tile kernels in pieces of K ([`kernels.md`](kernels.md), "A matrix with few
-      rows"), its parts in the scratch of the gate, which is written after them;
-    - `ares_q4_wide_squash`: the sum of the parts and the low-rank values;
-    - `up` on the tile kernels, then the gated mean of the f16 streams (`ares_q4_wide_mix`).
+      rows"), its parts in the scratch of the gate, the only use a read has for it then;
+    - `ares_q4_prompt_squash`: the sum of the parts and the low-rank values;
+    - `ares_q4_up_mix`: `up` in tiles of 128 rows of the step (64 for a step of up to 64) by 32
+      values of the mixed input in every stream. The sums stay in registers and go into the gated
+      mean and its quantization, so the gate, four times the mixed input, never goes through
+      memory. Both tiles give a row the same bits.
+  - Which kernels read a mixer is decided once for all steps of more than 8 rows, never by
+    their rows, so a row has the same bits however a prompt is cut into such steps (`Q4Kernels::mixes_in_up`: at most four streams, a type
+    without a factor, a block's shared memory). `kernels/q4_wide.cuh` has the steps apart
+    (`ares_q4_wide_read`, `ares_q4_wide_squash`, `up` on the tile kernels, `ares_q4_wide_mix`):
+    for AMD's cards, and in part for a LoRA delta, which is added between a product and what reads
+    it. One on `down` or `inject` needs the normed streams in f32 (`ares_q4_wide_read`), one on
+    `up` the gate in memory; so does a weight of `up` beyond f16.
   - Elsewhere (Vulkan) it is the chain of pointwise kernels with a product and a conversion per
     matrix (`Mixer::chain_read`).
 - *The router* is a float product (`ffn_gate_inp` is F32) plus `pick_rows`: every row's pick ids

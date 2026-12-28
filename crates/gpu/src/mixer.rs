@@ -10,7 +10,8 @@
 //! that), or the chain of separate kernels (`stream_norm`, the products, `squash`, `mix_quant`).
 //! A backend can have that chain's pointwise kernels in the forms the products read and write,
 //! each with what comes before it (`wide_read`, `wide_squash`, `wide_mix`, where
-//! [`MixerKernels::reads_wide`] says so). Both backends have the pointwise kernels with CUDA's
+//! [`MixerKernels::reads_wide`] says so), and the last of them in one launch with the product of
+//! `up` (`wide_up_mix`, where [`MixerKernels::mixes_in_up`] says so). Both backends have the pointwise kernels with CUDA's
 //! arguments; the exchange needs a route into the peer's memory that a kernel writes and polls,
 //! which Vulkan does not have, so it refuses by name there.
 
@@ -125,6 +126,27 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     ) -> Result<()> {
         let _ = (stream, x16, gate, act, rows, hc, n);
         Err(Error::not_here("wide mix"))
+    }
+    /// Whether [`MixerKernels::wide_up_mix`] takes the place of the product of `up`, a matrix of
+    /// type `ty`, and of [`MixerKernels::wide_mix`] for mixers of these sizes (streams, their
+    /// values, rank; `ares_cuda::Q4Kernels::mixes_in_up`). By default it never does.
+    fn mixes_in_up(&self, ty: GgmlType, sizes: (u32, u32, u32)) -> bool {
+        let _ = (ty, sizes);
+        false
+    }
+    /// The product of `up` and the gated mean of such a read in one launch
+    /// (`ares_cuda::Q4Kernels::wide_up_mix`).
+    unsafe fn wide_up_mix(
+        &self,
+        stream: &B::Stream,
+        inputs: (DevicePtr, DevicePtr),
+        up: MixerMatrix,
+        act: DevicePtr,
+        rows: u32,
+        sizes: (u32, u32, u32),
+    ) -> Result<()> {
+        let _ = (stream, inputs, up, act, rows, sizes);
+        Err(Error::not_here("wide up with the mean"))
     }
     unsafe fn squash(
         &self,

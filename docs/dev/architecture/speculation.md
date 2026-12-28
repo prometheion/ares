@@ -52,7 +52,8 @@ them, in what time, and what is kept is in
 [Models by name](models-by-name.md#chosen-by-measurement). It is measured because it depends on the
 machine: a drafter takes VRAM the expert tiers or the context would have, its windows read experts
 that may be in no tier, and two drafters together draft better than one only where their passes cost
-less than what the second gets right.
+less than what the second gets right. The load compares drafters greedily, while a request that
+names nothing samples as the file says.
 
 One lineup pays against a cheaper one (`acceptance::Speed::against`) when its answers are surely
 faster and its prompts and short answers are not surely slower, or slower by at most 5 % (the mean)

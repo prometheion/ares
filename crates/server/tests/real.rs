@@ -106,7 +106,7 @@ fn the_basics_of_a_server_work_with_a_real_model() {
     }
 
     // A stop string from the middle of a greedy reply ends it and is named.
-    let plain = json!({"max_tokens": 40, "chat_template_kwargs": {"enable_thinking": false}});
+    let plain = json!({"max_tokens": 40, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}});
     let free = server.post("/v1/chat/completions", &server.chat(ENGLISH, plain.clone())).json();
     let answer = free["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
     let stop: String = answer.chars().skip(20).take(4).collect();
