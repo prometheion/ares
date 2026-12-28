@@ -10,7 +10,7 @@
 # dependencies (HIP's runtime, the kernel driver's library) stay out: a build uses none of them.
 # The one thing of the system the compiler needs is libxml2 (libxml2.so.2, the package libxml2).
 # The release workflow and the check of the AMD kernels use it; a machine with ROCm does not
-# need it.
+# need it. A directory that has it already is written over; take a new one for another version.
 set -euo pipefail
 
 version=7.2.4
@@ -32,7 +32,8 @@ trap 'rm -f "$deb"' EXIT
 while read -r sum path; do
   [ -n "$sum" ] || continue
   curl -sSfL --retry 3 -o "$deb" "$base/$path"
-  echo "$sum  $deb" | sha256sum -c --quiet -
+  echo "$sum  $deb" | sha256sum -c --quiet - ||
+    { echo "$path is not the pinned package: its sha256 differs" >&2; exit 1; }
   dpkg-deb -x "$deb" "$into"
 done <<< "$packages"
 

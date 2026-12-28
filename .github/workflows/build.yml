@@ -148,6 +148,7 @@ jobs:
   amd-kernels:
     name: AMD kernels
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     container:
       image: mirror.gcr.io/nvidia/cuda@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266
     defaults:

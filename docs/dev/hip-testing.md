@@ -41,6 +41,9 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
 
 ## Build
 
+The [release binary](../user/quickstart.md#the-release-binary) from 0.2.0 on has these kernels and needs
+only ROCm's runtime (`libamdhip64.so.7`). To test a branch, build it:
+
 You need what every build needs ([quickstart.md](../user/quickstart.md#build-from-the-source)) and
 ROCm 7 or newer: the HIP runtime with its headers, the device libraries and ROCm's `clang++`. On Arch
 Linux these are the packages `hip-runtime-amd` and `rocm-device-libs`, with which the build was
