@@ -49,7 +49,7 @@
 //! limit that took the place of the request's, and a response object of
 //! `/v1/responses` says the limit in effect in `max_output_tokens`.
 
-use ares_api::{SamplerKind, Sampling};
+use ares_api::Sampling;
 use ares_gguf::{Gguf, Value};
 
 use crate::openai::request::Parsed;
@@ -257,51 +257,33 @@ pub(crate) struct FileSampling {
 }
 
 /// Reads the sampling keys a model file names under `general.sampling.*` into
-/// the fields a request has. A value outside the range of its option is left
-/// out with a warning that names the key and the value; a key that is not
-/// taken is named once in the notices. Call it on the main model's file alone.
+/// the fields a request has. Ares takes the four keys its models carry: `temp`,
+/// `top_k`, `top_p` and `min_p`. A value outside the range of its option is
+/// left out with a warning that names the key and the value; any other key of
+/// the file is named once in the notices as not taken. Call it on the main
+/// model's file alone.
 pub(crate) fn from_file(gguf: &Gguf) -> FileSampling {
     let mut sampling = Sampling::default();
     let mut notices = Vec::new();
     for (key, value) in gguf.metadata() {
         let Some(name) = key.strip_prefix(FILE_PREFIX) else { continue };
         match name {
-            // llama.cpp's names and meanings (`llama-arch.cpp`, `common.cpp`).
             "temp" => {
                 take_float(key, value, &mut sampling, &mut notices, |s, v| s.temperature = Some(v))
             }
-            "top_k" => {
-                take_count(key, value, &mut sampling, &mut notices, |s, v| s.top_k = Some(v))
-            }
+            "top_k" => take_top_k(key, value, &mut sampling, &mut notices),
             "top_p" => {
                 take_float(key, value, &mut sampling, &mut notices, |s, v| s.top_p = Some(v))
             }
             "min_p" => {
                 take_float(key, value, &mut sampling, &mut notices, |s, v| s.min_p = Some(v))
             }
-            "xtc_probability" => take_float(key, value, &mut sampling, &mut notices, |s, v| {
-                s.xtc_probability = Some(v)
-            }),
-            "xtc_threshold" => take_float(key, value, &mut sampling, &mut notices, |s, v| {
-                s.xtc_threshold = Some(v)
-            }),
-            "penalty_last_n" => take_count(key, value, &mut sampling, &mut notices, |s, v| {
-                s.repeat_last_n = Some(v)
-            }),
-            "penalty_repeat" => take_float(key, value, &mut sampling, &mut notices, |s, v| {
-                s.repeat_penalty = Some(v)
-            }),
-            "mirostat" => {
-                take_version(key, value, &mut sampling, &mut notices, |s, v| s.mirostat = Some(v))
-            }
-            "mirostat_tau" => {
-                take_float(key, value, &mut sampling, &mut notices, |s, v| s.mirostat_tau = Some(v))
-            }
-            "mirostat_eta" => {
-                take_float(key, value, &mut sampling, &mut notices, |s, v| s.mirostat_eta = Some(v))
-            }
-            "sequence" => take_sequence(key, value, &mut notices, &mut sampling),
-            _ => warn_not_taken(&mut notices, key, value, "Ares has no option for it"),
+            _ => warn_not_taken(
+                &mut notices,
+                key,
+                value,
+                "Ares takes only temp, top_k, top_p and min_p from a model file",
+            ),
         }
     }
     FileSampling { sampling, notices }
@@ -316,6 +298,14 @@ fn warn_not_taken(notices: &mut Vec<String>, key: &str, value: Value<'_>, why: i
     ));
 }
 
+/// The value of a GGUF number of any numeric type, as a floating-point number.
+fn number(value: Value<'_>) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|n| n as f64))
+        .or_else(|| value.as_u64().map(|n| n as f64))
+}
+
 /// Reads a floating-point key of a model file into the field `set` sets, when
 /// it is within the range of the option of that field.
 fn take_float(
@@ -325,7 +315,7 @@ fn take_float(
     notices: &mut Vec<String>,
     set: fn(&mut Sampling, f32),
 ) {
-    let Some(number) = value.as_f64() else {
+    let Some(number) = number(value) else {
         warn_not_taken(notices, key, value, "it is not a number");
         return;
     };
@@ -339,67 +329,27 @@ fn take_float(
     set(out, number);
 }
 
-/// Reads a whole-number key of a model file into the field `set` sets, when
-/// it is within the range of the option of that field.
-fn take_count(
-    key: &str,
-    value: Value<'_>,
-    out: &mut Sampling,
-    notices: &mut Vec<String>,
-    set: fn(&mut Sampling, u32),
-) {
-    let Some(number) = value.as_u64().and_then(|n| u32::try_from(n).ok()) else {
-        warn_not_taken(notices, key, value, "it is not a whole number");
+/// Reads `top_k`, in any numeric type; a value below 0 means off, as in
+/// llama.cpp, and is 0.
+fn take_top_k(key: &str, value: Value<'_>, out: &mut Sampling, notices: &mut Vec<String>) {
+    let Some(number) = number(value) else {
+        warn_not_taken(notices, key, value, "it is not a number");
         return;
     };
-    let mut one = Sampling::default();
-    set(&mut one, number);
-    if let Err(error) = one.validate() {
-        warn_not_taken(notices, key, value, error.to_string());
+    if !number.is_finite() {
+        warn_not_taken(notices, key, value, "it is not a finite number");
         return;
     }
-    set(out, number);
-}
-
-/// Reads `mirostat`, a numbered version, into its field when within range.
-fn take_version(
-    key: &str,
-    value: Value<'_>,
-    out: &mut Sampling,
-    notices: &mut Vec<String>,
-    set: fn(&mut Sampling, u8),
-) {
-    let Some(number) = value.as_u64().and_then(|n| u8::try_from(n).ok()) else {
-        warn_not_taken(notices, key, value, "it is not 0, 1 or 2");
-        return;
-    };
-    let mut one = Sampling::default();
-    set(&mut one, number);
-    if let Err(error) = one.validate() {
-        warn_not_taken(notices, key, value, error.to_string());
+    if number < 0.0 {
+        out.top_k = Some(0);
         return;
     }
-    set(out, number);
-}
-
-/// Reads `sequence`, llama.cpp's samplers in order separated by `;`, into the
-/// order Ares runs.
-fn take_sequence(key: &str, value: Value<'_>, notices: &mut Vec<String>, out: &mut Sampling) {
-    let Some(text) = value.as_str() else {
-        warn_not_taken(notices, key, value, "it is not a string");
-        return;
-    };
-    let kinds: Option<Vec<SamplerKind>> =
-        text.split(';').map(|name| SamplerKind::from_name(name.trim())).collect();
-    let Some(kinds) = kinds else {
-        warn_not_taken(notices, key, value, "a sampler's name is not one Ares runs");
-        return;
-    };
-    if let Some(problem) = SamplerKind::order_problem(&kinds) {
-        warn_not_taken(notices, key, value, problem);
+    let number = number.trunc();
+    if number > f64::from(u32::MAX) {
+        warn_not_taken(notices, key, value, format!("it is above {}", u32::MAX));
         return;
     }
-    out.samplers = Some(kinds);
+    out.top_k = Some(number as u32);
 }
 
 /// The fields of `sampling` that have a default, written as a request writes

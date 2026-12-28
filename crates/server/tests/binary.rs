@@ -434,6 +434,7 @@ fn the_model_file_s_sampling_defaults_are_logged_reported_and_given_to_a_request
             .f32("general.sampling.top_p", 0.95)
             .f32("general.sampling.min_p", 0.005)
             .f32("general.sampling.not_a_known_key", 0.25)
+            .u32("general.sampling.mirostat", 2)
     });
     let mut server = serve(&["--model", model.to_str().unwrap(), "--top-p", "0.8"]);
     let props = server.get("/props").json();
@@ -457,6 +458,7 @@ fn the_model_file_s_sampling_defaults_are_logged_reported_and_given_to_a_request
     );
     // A key Ares does not take is named once in the log.
     assert_eq!(log.matches("general.sampling.not_a_known_key").count(), 1, "{log}");
+    assert_eq!(log.matches("general.sampling.mirostat").count(), 1, "{log}");
     let body = json!({
         "model": server.model,
         "messages": [{"role": "user", "content": "hi"}],

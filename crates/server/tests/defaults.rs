@@ -533,18 +533,31 @@ async fn the_file_s_sampling_fields_sit_under_options_and_under_the_request() {
             .u32("general.sampling.top_k", 20)
             .f32("general.sampling.top_p", 0.95)
             .f32("general.sampling.min_p", 0.005)
+            // A key Ares does not take from a model file is left out.
+            .u32("general.sampling.mirostat", 2)
+            .f32("general.sampling.penalty_repeat", 1.5)
+            .f32("general.sampling.xtc_probability", 0.5)
+            .str("general.sampling.sequence", "top_k;temperature")
     });
     let plain = model("plain.gguf", |b| b);
     let bad = model("bad.gguf", |b| {
         b.f32("general.sampling.temp", 1.0).f32("general.sampling.top_p", 1.5)
     });
+    let off = model("off.gguf", |b| {
+        b.u32("general.sampling.temp", 1)
+            .i32("general.sampling.top_k", -1)
+            .f32("general.sampling.top_p", 0.95)
+            .f32("general.sampling.min_p", 0.005)
+    });
     let text = format!(
         "[*]\nmax-tokens = 100\n[with]\nmodel = {}\ntop-p = 0.8\n\
-         [fileonly]\nmodel = {}\n[plain]\nmodel = {}\n[bad]\nmodel = {}\n",
+         [fileonly]\nmodel = {}\n[plain]\nmodel = {}\n[bad]\nmodel = {}\n\
+         [off]\nmodel = {}\n",
         with.display(),
         with.display(),
         plain.display(),
-        bad.display()
+        bad.display(),
+        off.display()
     );
     let presets = Presets::parse(&text, Path::new("models.ini"), &[], &|_| true).unwrap();
     let loader = Scripted::default();
@@ -596,10 +609,56 @@ async fn the_file_s_sampling_fields_sit_under_options_and_under_the_request() {
         ("plain", json!({}), Sampling::default()),
         // A value outside the option's range is not taken; the load goes on.
         ("bad", json!({}), Sampling { temperature: Some(1.0), ..Sampling::default() }),
+        // Any GGUF number type is read, and top_k below 0 is 0 (off).
+        (
+            "off",
+            json!({}),
+            Sampling {
+                temperature: Some(1.0),
+                top_k: Some(0),
+                top_p: Some(0.95),
+                min_p: Some(0.005),
+                ..Sampling::default()
+            },
+        ),
     ] {
         let response = post(&app, CHAT, &chat(model, extra.clone())).await;
         assert_eq!(response.status(), StatusCode::OK, "{model} {extra}");
         assert_eq!(loader.last(model).sampling, expected, "{model} {extra}");
+    }
+    tokio::time::timeout(Duration::from_secs(10), models.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn every_route_gets_the_file_s_sampling_values() {
+    let dir = scratch("defaults-from-file-routes");
+    let path = dir.join("mock.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .f32("general.sampling.temp", 1.0)
+        .u32("general.sampling.top_k", 20)
+        .f32("general.sampling.top_p", 0.95)
+        .f32("general.sampling.min_p", 0.005)
+        .tensor_f32("w", &[1], &[0.0])
+        .write(&path)
+        .unwrap();
+    let text = format!("[mock]\nmodel = {}\n", path.display());
+    let presets = Presets::parse(&text, Path::new("models.ini"), &[], &|_| true).unwrap();
+    let loader = Scripted::default();
+    let clock = Arc::new(SystemClock::default());
+    let models = Arc::new(Models::start(presets, Arc::new(loader.clone()), clock));
+    let app = router_over(models.clone(), Config::default());
+    let expected = Sampling {
+        temperature: Some(1.0),
+        top_k: Some(20),
+        top_p: Some(0.95),
+        min_p: Some(0.005),
+        ..Sampling::default()
+    };
+    for (path, base) in routes() {
+        let response = post(&app, path, &base.to_string()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(loader.last("mock").sampling, expected, "{path}");
     }
     tokio::time::timeout(Duration::from_secs(10), models.shutdown()).await.unwrap();
 }
