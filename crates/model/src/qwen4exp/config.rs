@@ -181,6 +181,11 @@ pub struct Config {
     pub n_vocab: usize,
     /// The longest context the model was trained for (`context_length`).
     pub n_ctx: usize,
+    /// The context a load wishes for when `--context` names none; `None`:
+    /// the model's own context. Qwen4 35B-A3B's files name `context_length`
+    /// 1048576 and take 262144 tokens; Flash-Next's files name 262144 and keep
+    /// the model's own. The key `context_length` tells the two apart.
+    pub default_context: Option<u32>,
     /// The epsilon of every RMS norm and of the normalisation of queries and
     /// keys in the recurrent layers (`attention.layer_norm_rms_epsilon`).
     pub rms_eps: f32,
@@ -373,6 +378,11 @@ impl Config {
             mixer_rank: keys.uint("hyper_connection.low_rank")?,
             n_vocab: 0,
             n_ctx,
+            // Qwen4 35B-A3B's files name `qwen4exp.context_length` 1048576 and
+            // take the measured default of 262144 tokens; Qwen3.8 Flash-Next's
+            // files name 262144 and keep the model's own context. The key
+            // `context_length` tells the two apart.
+            default_context: (n_ctx == 1_048_576).then_some(262_144),
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
             attention_layers,
             attention: Attention {
@@ -697,6 +707,7 @@ impl Config {
             lookup: self.ngram.clone(),
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
+            default_context: self.default_context,
             rms_eps: self.rms_eps,
             n_nextn: self.n_nextn,
             attention: shape::Attention {
@@ -726,5 +737,29 @@ impl Config {
             logit_scale: None,
             logit_softcap: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4exp::synthetic::{Shape as Made, Synthetic};
+
+    fn default_of(shape: Made) -> Option<u32> {
+        let made = Synthetic { shape, ..Synthetic::small(1) };
+        let dir = ares_testing::temp::TempDir::new("qwen4exp-default-context");
+        let gguf = Gguf::open(dir.file("model.gguf", &made.bytes())).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        assert_eq!(config.default_context, config.shape().default_context);
+        config.default_context
+    }
+
+    #[test]
+    fn the_default_context_tells_the_35b_from_flash_next() {
+        let qwen4_35b = Made { n_ctx: 1_048_576, ..Made::small() };
+        let flash_next = Made { n_ctx: 262_144, ..Made::small() };
+        assert_eq!(default_of(qwen4_35b), Some(262_144));
+        assert_eq!(default_of(flash_next), None);
+        assert_eq!(default_of(Made::small()), None);
     }
 }

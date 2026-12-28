@@ -817,6 +817,7 @@ mod tests {
             n_ff: 17408,
             n_vocab: 248_320,
             n_ctx: 262_144,
+            default_context: None,
             rms_eps: 1e-6,
             attention_layers: (0..64).map(|l| (l + 1) % 4 == 0).collect(),
             n_nextn: 1,
