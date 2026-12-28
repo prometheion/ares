@@ -176,8 +176,9 @@ as a load chooses, a range of layers on each card, and the main card alone. It m
 price of a step, keeps the fastest, and writes it to a `.cards` file in the directory `--cache`
 names, else `$XDG_CACHE_HOME/ares` or `~/.cache/ares`: that is up to three loads more, once for
 these settings. The ways are compared again after an update of Ares or another context, `--ram`,
-`--vram`, `--parallel`, projector or adapters, not beside another loaded model, and not where some
-experts have no place in VRAM or RAM, where all the cards are the better way. `--split`, `--shares`
+`--vram`, `--parallel`, `--batch-size`, `--ubatch-size`, `--expert-prune`, projector or adapters. They
+are not compared beside another loaded model, nor where some experts have no place in VRAM or RAM:
+all the cards are the better way there. `--split`, `--shares`
 or `--devices` names the spread itself and skips the comparison.
 
 The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4

@@ -230,24 +230,29 @@ fn trial<B: Bench>(bench: &mut B, parallel: u32) -> Tried<B::Loaded> {
         return Tried { verdict: None, left: Some(all) };
     }
     let (devices, every_layer) = bench.devices(&all);
-    let all_side = bench.side(&all);
-    if devices < 2 || all_side.is_none() {
-        bench.unload(all);
-        return Tried { verdict: None, left: None };
-    }
-    let all_side = all_side.expect("measured above");
-    if all_side.reads_drive {
-        bench.unload(all);
-        return Tried {
-            verdict: Some(Verdict {
-                way: Way::All,
-                why: "some experts have no place in VRAM or RAM, where the prices of a step do \
-                      not count"
-                    .to_owned(),
-            }),
-            left: None,
-        };
-    }
+    // Where the first load answers the question already, that is a verdict too: without one, every
+    // start would load the model once for nothing.
+    let settled = |why: &str| Tried {
+        verdict: Some(Verdict { way: Way::All, why: why.to_owned() }),
+        left: None,
+    };
+    let all_side = match bench.side(&all) {
+        _ if devices < 2 => {
+            bench.unload(all);
+            return settled("a load takes one of the cards alone");
+        }
+        None => {
+            bench.unload(all);
+            return settled("the price of a step was not measured");
+        }
+        Some(side) if side.reads_drive => {
+            bench.unload(all);
+            return settled(
+                "some experts have no place in VRAM or RAM, where the prices of a step do not count",
+            );
+        }
+        Some(side) => side,
+    };
     let mut sides = vec![(Way::All, all_side)];
     bench.unload(all);
     for way in [Way::Layers, Way::Main] {
@@ -434,31 +439,14 @@ pub(super) fn load(
     plain: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
     rest: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
-    if !left_to_choose(options) {
-        return rest(options);
-    }
-    if mixture::profile_dir(options).is_none() {
-        return rest(options);
-    }
-    let Ok(gguf) = super::open(options) else {
-        return rest(options);
-    };
-    if !drafters::mixture(&gguf) {
-        return rest(options);
-    }
-    let devices = match devices::count(options) {
-        Ok(count) => count,
-        Err(_) => return rest(options),
-    };
-    if devices < 2 {
-        return rest(options);
-    }
-    load_on(devices, options, site, mode, stop, plain, rest)
+    let devices = || devices::count(options).unwrap_or(1);
+    load_on(&devices, options, site, mode, stop, plain, rest)
 }
 
-/// [`load`] with the number of devices a load would use.
+/// [`load`], with what says how many devices a load would use: asked only for a mixture that is left
+/// to choose, since a dense model has no use for the answer.
 fn load_on(
-    devices: usize,
+    devices: &dyn Fn() -> usize,
     options: &LoadOptions,
     site: &Site,
     mode: drafters::Mode,
@@ -466,7 +454,7 @@ fn load_on(
     plain: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
     rest: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
-    if devices < 2 || !left_to_choose(options) {
+    if !left_to_choose(options) {
         return rest(options);
     }
     let Some(dir) = mixture::profile_dir(options) else {
@@ -475,7 +463,7 @@ fn load_on(
     let Ok(gguf) = super::open(options) else {
         return rest(options);
     };
-    if !drafters::mixture(&gguf) {
+    if !drafters::mixture(&gguf) || devices() < 2 {
         return rest(options);
     }
     let key = key(options, site, &gguf);
@@ -497,7 +485,11 @@ fn load_on(
         if let Some(left) = tried.left {
             return Ok(left);
         }
-        if let Some(verdict) = tried.verdict {
+        if stop.load(Ordering::Acquire) {
+            // Nothing is loaded, and a load now would only hold the stop up.
+            return Err(LoadError::Start("the server stops".to_owned()));
+        }
+        if let Some(verdict) = tried.verdict.filter(|_| ares_cuda::devices_lost().is_none()) {
             way = verdict.way;
             tracing::info!("plan: the model runs {}: {}", verdict.way.words(), verdict.why);
             keep(&path, &key, verdict.way, verdict.why);
@@ -507,17 +499,27 @@ fn load_on(
     if way == Way::All {
         return rest(options);
     }
+    // What a load beside another model finds, or one that decides nothing, is not kept: it says
+    // nothing of the model alone. A lost device says nothing at all.
+    let keeps = mode == drafters::Mode::Decide && !site.beside;
+    let give_way = |why: String| {
+        let lost = ares_cuda::devices_lost().is_some();
+        tracing::warn!(
+            "plan: {why}; it runs over all cards as a load chooses{}",
+            if keeps && !lost { ", and that is kept" } else { "" }
+        );
+        if keeps && !lost {
+            keep(&path, &key, Way::All, why);
+        }
+    };
     match rest(&way.options(options)) {
         Ok(loaded) if loaded.reads_drive => {
             let why = format!(
                 "{}: it reads the drive, some experts having no place in VRAM or RAM",
                 way.words()
             );
-            tracing::warn!(
-                "plan: {why}; it runs over all cards as a load chooses, and that is kept"
-            );
             loaded.unload();
-            keep(&path, &key, Way::All, why);
+            give_way(why);
             crate::progress::another_load();
             rest(options)
         }
@@ -525,11 +527,7 @@ fn load_on(
         Err(error @ LoadError::NoRoom(_)) => Err(error),
         Err(error) if stop.load(Ordering::Acquire) => Err(error),
         Err(error) => {
-            let why = format!("the model does not load {}: {error}", way.words());
-            tracing::warn!(
-                "plan: {why}; it runs over all cards as a load chooses, and that is kept"
-            );
-            keep(&path, &key, Way::All, why);
+            give_way(format!("the model does not load {}: {error}", way.words()));
             crate::progress::another_load();
             rest(options)
         }
@@ -888,9 +886,16 @@ mod tests {
                 asked_plain.push(options.clone());
                 Err::<Loaded, LoadError>(LoadError::Options("only the plain".into()))
             };
-            let error =
-                load_on(2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
-                    .unwrap_err();
+            let error = load_on(
+                &|| 2,
+                &options,
+                &site,
+                drafters::Mode::Decide,
+                &stop,
+                &mut plain,
+                &mut rest,
+            )
+            .unwrap_err();
             assert!(error.to_string().contains("only the rest"), "{error}");
             assert_eq!(asked_plain.len(), 0, "plain is not called");
             assert_eq!(asked_rest.len(), 1, "one call");
@@ -916,13 +921,88 @@ mod tests {
             crate::load::host::load(options, std::time::Instant::now())
         };
         let loaded =
-            load_on(1, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
+            load_on(&|| 1, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
                 .unwrap();
         loaded.unload();
         assert_eq!(plain_calls, 0);
         assert_eq!(asked.len(), 1, "one load");
         assert_eq!(asked[0].split, None, "the kept way was not read");
         assert_eq!(asked[0], options);
+    }
+
+    /// A machine whose load takes one of its two cards alone (a card that takes no host pages) is
+    /// told by the first load, and the verdict keeps the next start from loading twice.
+    #[test]
+    fn where_the_first_load_decides_the_verdict_is_all() {
+        let ways = || {
+            vec![(Way::All, measured(17.6, 241.1, 4096)), (Way::Main, measured(5.0, 50.0, 4096))]
+        };
+        let mut one = Made::new(ways());
+        one.devices = (1, false);
+        let mut unmeasured = Made::new(vec![(Way::Main, measured(5.0, 50.0, 4096))]);
+        unmeasured.devices = (2, false);
+        for (mut bench, why) in [
+            (one, "a load takes one of the cards alone"),
+            (unmeasured, "the price of a step was not measured"),
+        ] {
+            let tried = trial(&mut bench, 8);
+            let verdict = tried.verdict.expect(why);
+            assert_eq!((verdict.way, verdict.why.as_str()), (Way::All, why));
+            assert_eq!((bench.loads, bench.unloads, bench.loaded), (1, 1, None));
+        }
+    }
+
+    /// The first start tries, by loads without drafters, and keeps what it found; the next one
+    /// loads once. A loader that decides nothing tries nothing.
+    #[test]
+    fn a_first_start_tries_once_and_a_loader_that_decides_nothing_never() {
+        use std::cell::Cell;
+        let root = crate::load::fetch::hub_server::scratch("cards-first-start");
+        let options = options_at(&root);
+        let site = site();
+        let stop = AtomicBool::new(false);
+        let (plains, rests) = (Cell::new(0), Cell::new(0));
+        let mut plain = |options: &LoadOptions| {
+            plains.set(plains.get() + 1);
+            crate::load::host::load(options, std::time::Instant::now())
+        };
+        let mut rest = |options: &LoadOptions| {
+            rests.set(rests.get() + 1);
+            crate::load::host::load(options, std::time::Instant::now())
+        };
+        for (mode, loads) in [
+            (drafters::Mode::default(), (0, 1)),
+            (drafters::Mode::Decide, (1, 2)),
+            (drafters::Mode::Decide, (1, 3)),
+        ] {
+            let loaded =
+                load_on(&|| 2, &options, &site, mode, &stop, &mut plain, &mut rest).unwrap();
+            loaded.unload();
+            assert_eq!((plains.get(), rests.get()), loads, "{mode:?}");
+        }
+    }
+
+    /// Beside another model a way may fail for the room that one takes: the verdict stays for the
+    /// load of the model alone.
+    #[test]
+    fn a_way_that_fails_beside_another_model_stays_kept() {
+        let root = crate::load::fetch::hub_server::scratch("cards-beside-fails");
+        let options = options_at(&root);
+        let site = Site { beside: true, ..site() };
+        keep_way(&options, &site, Way::Main, "fast");
+        let stop = AtomicBool::new(false);
+        let mut plain =
+            |_: &LoadOptions| Err::<Loaded, LoadError>(LoadError::Options("no trial".into()));
+        let mut rest = |options: &LoadOptions| -> Result<Loaded, LoadError> {
+            if options.split == Some(SplitKind::Single) {
+                return Err(LoadError::Options("main does not fit".into()));
+            }
+            crate::load::host::load(options, std::time::Instant::now())
+        };
+        let mode = drafters::Mode::Decide;
+        load_on(&|| 2, &options, &site, mode, &stop, &mut plain, &mut rest).unwrap().unload();
+        let kept = read_kept_for(&kept_file(&options, &site), &setup_key(&options, &site));
+        assert_eq!(kept.expect("kept").way, Way::Main);
     }
 
     #[test]
@@ -947,7 +1027,7 @@ mod tests {
             crate::load::host::load(options, std::time::Instant::now())
         };
         let loaded =
-            load_on(2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
+            load_on(&|| 2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
                 .unwrap();
         loaded.unload();
         assert_eq!(splits.borrow().as_slice(), [Some(SplitKind::Single), None]);
@@ -959,7 +1039,7 @@ mod tests {
 
         splits.borrow_mut().clear();
         let loaded =
-            load_on(2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
+            load_on(&|| 2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
                 .unwrap();
         loaded.unload();
         assert_eq!(splits.borrow().as_slice(), [None], "the next load takes what was kept");
@@ -990,7 +1070,7 @@ mod tests {
             })
         };
         let loaded =
-            load_on(2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
+            load_on(&|| 2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
                 .unwrap();
         loaded.unload();
         assert_eq!(splits.borrow().as_slice(), [Some(SplitKind::Single), None]);
@@ -1002,7 +1082,7 @@ mod tests {
 
         splits.borrow_mut().clear();
         let loaded =
-            load_on(2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
+            load_on(&|| 2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
                 .unwrap();
         loaded.unload();
         assert_eq!(splits.borrow().as_slice(), [None], "the next load takes what was kept");
@@ -1027,7 +1107,7 @@ mod tests {
             Err(LoadError::NoRoom("the other model holds the card".into()))
         };
         let error =
-            load_on(2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
+            load_on(&|| 2, &options, &site, drafters::Mode::Decide, &stop, &mut plain, &mut rest)
                 .unwrap_err();
         assert!(
             matches!(&error, LoadError::NoRoom(why) if why.contains("the other model")),
