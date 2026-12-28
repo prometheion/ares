@@ -70,8 +70,8 @@ brackets the best and the worst.
 - Every type gives the same bits as on dev/0.2 on the three cards, in both roles, at 1, 2, 4 and 8
   rows and on the four tiles.
 
-The 35B itself (UD-IQ3_XXS, one 5060 Ti, greedy, no drafts, `--ram 24G`, load 0.2 to 7.3), dev/0.2 and
-the branch in turn, tokens a second:
+The 35B itself. UD-IQ3_XXS on one 5060 Ti (greedy, no drafts, `--ram 24G`, load 0.2 to
+7.3), dev/0.2 and the branch in turn, tokens a second:
 
 | | dev/0.2 | branch | dev/0.2 | branch |
 | --- | ---: | ---: | ---: | ---: |
@@ -81,10 +81,33 @@ the branch in turn, tokens a second:
 | Writing behind it | 86.2 | 87.6 | 87.4 | 88.4 |
 | Writing English, German, code | 97.8, 100.0, 96.2 | 95.6, 99.5, 96.3 | 97.0, 99.4, 96.6 | 96.0, 100.6, 95.4 |
 
-Its logits of 128 rows behind 33 000 tokens, the picks of every step and 64 greedy tokens are those of
-dev/0.2, bit for bit. The CPU's kernels take what they took (`expert_cpu_types`, three rounds in turn
-on the same host's 12 workers: gate and up 0.7 to 0.8 % more in the median of the types, down, whose
-code is the same, -0.8 to 1.6).
+The same with the Swift IQ3_XXS on the local cards (`--ram 8G`, exclusive, load 0.9 to 4.2), whose
+gate and up are IQ3_S in 18 layers of 41:
+
+| | dev/0.2 | branch | dev/0.2 | branch |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 4070: reading 64K | 3074 | 3083 | 3097 | 3094 |
+| Writing behind it | 93.0 | 91.5 | 90.3 | 91.3 |
+| Writing behind the first prompt, of 32K | 86.0 | 83.1 | 84.4 | 82.9 |
+| Writing English, German, code | 106.9, 106.0, 109.1 | 105.4, 106.5, 109.8 | 106.6, 106.4, 109.5 | 106.3, 110.5, 110.4 |
+| Both cards: reading 64K | 2628 | 2610 | 2594 | 2636 |
+| Writing behind it | 86.7 | 86.8 | 86.7 | 85.8 |
+| Writing behind the first prompt, of 32K | 77.5 | 78.4 | 76.1 | 77.6 |
+
+**Behind the first prompt after the load** one card writes 1 to 2.5 % slower and two cards 1.6 % faster.
+A server writes a text of its own in each run there, while the experts still come back into VRAM. On
+one text for both builds (`qwen4exp_run --decode-at 1000,32000`, 256 steps, four rounds in turn, the
+5060 Ti) a step takes 11.04 ms on both behind 1000 tokens, and 10.12 and 10.14 ms behind 32 000.
+
+The logits of 128 rows behind 33 000 tokens and 64 greedy tokens are those of
+dev/0.2, bit for bit, on the 5060 Ti and on the 4070; so are 49 rows of short steps and draft windows
+on one card and on both. The CPU's kernels take what they took (`expert_cpu_types`, three rounds in
+turn on the third host's 12 workers: gate and up 0.7 to 0.8 % more in the median of the types; down,
+whose code is the same, -0.8 to 1.6).
+
+**What it costs in memory.** The compiled modules of the experts, the layers and the adapters are 18.3 MB
+for class 8.9 against 15.1, and 22.1 against 17.0 for class 12.0. That code lies in VRAM: the servers
+above report 4 MiB more a card.
 
 ### On Vulkan
 
