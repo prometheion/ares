@@ -172,6 +172,8 @@ pub struct RamShrink {
     /// The memory the devices reach was what it held too much of
     /// ([`ExpertStore::set_visible_target`]).
     pub visible: bool,
+    /// The tier may go on in ordinary RAM ([`ExpertStore::can_stage`]).
+    pub goes_on: bool,
 }
 
 #[derive(Debug)]
@@ -429,18 +431,21 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         self.pieces.shrinking = false;
         let visible = over && self.visible_bytes() < reached;
-        if given > 0
-            && let Some(f) = &mut self.on_shrink
-        {
+        if given > 0 {
+            let at_floor = self.ram_floor().is_some();
+            let goes_on = self.can_stage();
             let held = self.region.locked_bytes() as u64;
-            f(RamShrink {
-                pieces: given,
-                bytes: before - held,
-                held,
-                target: self.pieces.target,
-                at_floor: self.pieces.at_floor,
-                visible,
-            });
+            if let Some(f) = &mut self.on_shrink {
+                f(RamShrink {
+                    pieces: given,
+                    bytes: before - held,
+                    held,
+                    target: self.pieces.target,
+                    at_floor,
+                    visible,
+                    goes_on,
+                });
+            }
         }
         Ok(given)
     }

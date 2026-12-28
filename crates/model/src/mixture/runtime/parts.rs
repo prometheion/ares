@@ -1005,7 +1005,7 @@ fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
 /// (#246, #501).
 fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     use ares_core::units::Bytes;
-    let RamShrink { pieces, bytes, held, target, at_floor, visible } = *shrink;
+    let RamShrink { pieces, bytes, held, target, at_floor, visible, goes_on } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
     let conversations = match (kept.far + kept.own, kept.conversations) {
         (0, _) => String::new(),
@@ -1017,10 +1017,11 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
         ),
     };
     let to = match visible {
-        true => {
+        true if goes_on => {
             "to what else the engine keeps in the memory the devices reach, whose cap is full \
              (its place in ordinary RAM is taken next)"
         }
+        true => "to what else the engine keeps in the memory the devices reach, whose cap is full",
         false => "back to the machine",
     };
     format!(
@@ -1073,6 +1074,7 @@ mod tests {
             target: 1 << 30,
             at_floor: false,
             visible: false,
+            goes_on: false,
         };
         let kept = |far| ares_runtime::Kept {
             conversations: 3,
@@ -1083,5 +1085,23 @@ mod tests {
         assert!(!shrink_line(&shrink, kept(0)).contains("conversation"));
         let line = shrink_line(&shrink, kept(1 << 29));
         assert!(line.contains("3 conversation(s)") && line.contains("512.0 MiB"), "{line}");
+    }
+
+    /// A shrink to what else the engine keeps in the memory the devices reach says that the tier's
+    /// place in ordinary RAM is taken next only where the tier may go on there.
+    #[test]
+    fn the_line_of_a_shrink_says_whether_the_tier_goes_on_in_ordinary_ram() {
+        let shrink = |goes_on| RamShrink {
+            pieces: 1,
+            bytes: 1 << 26,
+            held: 1 << 30,
+            target: 1 << 30,
+            at_floor: false,
+            visible: true,
+            goes_on,
+        };
+        let kept = ares_runtime::Kept::default();
+        assert!(shrink_line(&shrink(true), kept).contains("ordinary RAM"));
+        assert!(!shrink_line(&shrink(false), kept).contains("ordinary RAM"));
     }
 }

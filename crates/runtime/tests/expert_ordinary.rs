@@ -165,6 +165,37 @@ fn ordinary_memory_goes_to_the_machine_when_no_piece_the_devices_reach_can() {
     steps(&mut rig);
 }
 
+/// A shrink that only the devices' memory was over does not say the tier is at its floor while
+/// the whole tier is within its target; a shrink that leaves it over its target and with nothing
+/// more to give does, as `ram_floor` has it.
+#[test]
+fn a_shrink_is_at_its_floor_only_when_the_tier_keeps_more_than_its_target() {
+    let (mut rig, _) = rig_capped(4, 4, false);
+    steps(&mut rig);
+    let whole = rig.store.ram_bytes().0;
+    rig.store.set_ram_target(whole);
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let told = heard.clone();
+    rig.store.on_shrink(Box::new(move |shrink| told.lock().unwrap().push(shrink)));
+    rig.store.set_visible_target(Some(0));
+    assert!(rig.store.shrink_ram(Duration::ZERO).unwrap() > 0);
+    {
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 1);
+        assert!(!heard[0].at_floor, "the whole tier is within its target: {:?}", heard[0]);
+        assert_eq!((rig.store.ram_at_floor(), rig.store.ram_floor()), (true, None));
+    }
+    drop(rig.store.take_released());
+    rig.store.set_ram_target(1);
+    assert!(rig.store.shrink_ram(Duration::ZERO).unwrap() > 0);
+    let heard = heard.lock().unwrap();
+    let last = heard.last().unwrap();
+    assert_eq!(heard.len(), 2, "{heard:?}");
+    assert_eq!(last.at_floor, rig.store.ram_floor().is_some(), "{last:?}");
+    assert!(last.at_floor, "the tier keeps more than its target: {:?}", last);
+    assert_eq!(rig.store.ram_floor(), Some(rig.store.ram_bytes().0));
+}
+
 /// A fill starts more uploads at once than staging holds: those for which there is no room wait, and
 /// all it meant for VRAM gets there.
 #[test]

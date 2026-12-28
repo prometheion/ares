@@ -2727,6 +2727,7 @@ fn the_tier_gives_pieces_back(mut rig: Rig, held: impl Fn() -> Option<u64>) {
         target: whole / 2,
         at_floor: false,
         visible: false,
+        goes_on: false,
     };
     assert_eq!(*heard.lock().unwrap(), [want]);
     let released = rig.store.take_released();
