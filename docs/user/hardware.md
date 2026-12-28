@@ -101,11 +101,13 @@ much as one that finished. The whole list of what to run, and what to send back,
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
-**Intel and integrated GPUs are not supported yet.** Ares does not refuse them, and a model may
-load and run there, but the engine is not tuned for them and hardly tested on them: expect slow
-prompts, and on integrated GPUs garbled replies where a step takes too long (below). Support is
-planned for 0.2.0 ([#256](https://github.com/prometheion/ares/issues/256),
-[#207](https://github.com/prometheion/ares/issues/207)).
+**Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
+235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
+load there without another GPU and answer right. On that device the 27B reads its weights at
+21 GB/s, where a plain read of the memory runs at 55 to 61 GB/s
+([the measurements](../dev/experiments/vulkan-integrated.md)). Intel's cards and AMD's integrated
+GPUs have run nothing yet; reports are welcome ([self-check.md](self-check.md)). AMD's integrated
+GPUs share the pool of memory and the bound of a step, and take the kernels that AMD's cards take.
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that
@@ -142,11 +144,19 @@ overlap with the pass as CUDA does (36 ms on a card with a fast link, 270 ms on 
 driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access
 it was, and the vendor's code.
 
-**Integrated GPUs.** A step of many rows of a large model can take longer than the driver lets
-one piece of work run (Intel's i915: 20 s). The driver then ends it, its results are lost, and
-the replies come out garbled. The load measures the price of a step and warns when one takes 5 s
-or more. Name a smaller `--ubatch-size` there (default 512). With the 27B on an Arrow Lake iGPU,
-64 rows took 18.8 s a step and 8 rows 3 s.
+### Integrated GPUs
+
+The memory of an integrated GPU is the machine's RAM. The plan counts it once: the GPU may take what
+the machine has available but for a quarter, or but for `--ram` where that is named, and what the
+model leaves is for K and V in RAM and the prompt cache. `--vram` caps the GPU's part; an eighth of
+the memory always stays for the engine's page-locked part. A mixture
+whose experts fit has all of them there and keeps no copy in RAM. Memory a BIOS sets aside for an
+AMD integrated GPU may not be used, because the machine does not count it as available; that has
+not been tried.
+
+A driver ends work that runs too long (Intel's i915 after 20 s) and loses its results without an
+error. So the load measures what a step takes and reads prompts in steps of at most 5 s; the log
+names their rows. A smaller `--ubatch-size` makes them shorter still, for other requests' sake.
 
 ## One card or two
 

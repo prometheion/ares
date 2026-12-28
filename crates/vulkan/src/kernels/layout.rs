@@ -275,7 +275,8 @@ impl Layouts {
             .filter(|t| types.contains(&t.ty))
             .flat_map(|t| std::iter::once(&t.repack).chain(self.usable(t)))
             .collect();
-        super::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        let Some(first) = all.first().copied() else { return Ok(()) };
+        crate::module::make_all(first.device(), &all)
     }
 
     /// The product kernels of a type that this device can run.
@@ -558,8 +559,7 @@ impl Kernels {
             Precision::Fast if tile => {
                 // The device's path, where `ty` has a kernel of it (the int8 one is Q4_K's
                 // only), else the f16 one.
-                let path = self.prefill_path(Precision::Fast)?;
-                Ok(Some(if self.has_matmul(ty, path) { path } else { PrefillPath::F16 }))
+                Ok(Some(self.prefill_choice(ty)?.path))
             }
             // No tile kernel: the decode kernels are all there is.
             _ if decode => Ok(None),

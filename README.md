@@ -103,7 +103,7 @@ the drive (up to 32 GiB, or what `--cache-size` says) and writes that wear it
 
 | | |
 |---|---|
-| Linux | with your GPU's driver: NVIDIA's, or a Vulkan 1.2 driver such as Mesa's for AMD. Intel and integrated GPUs are [not supported yet](docs/user/hardware.md#vulkan) |
+| Linux | with your GPU's driver: NVIDIA's, or a Vulkan 1.2 driver such as Mesa's for AMD. Intel and integrated GPUs are [tried on one device](docs/user/hardware.md#vulkan) |
 | [Rust](https://rustup.rs) | `rustup`; the repository picks the version |
 | CUDA toolkit 13 | for NVIDIA RTX 20, 30, 40 and 50 and GTX 16 cards; leave it out for any other GPU |
 | `glslc` 2024 or newer | for the Vulkan shaders, from the Vulkan SDK or LunarG's `shaderc` |

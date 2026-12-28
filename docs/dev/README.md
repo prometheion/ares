@@ -61,6 +61,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`host-memory.md`](experiments/host-memory.md) | the expert tier's worth, giving memory back, which checkpoints the prompt cache keeps |
 | [`kernel-profile.md`](experiments/kernel-profile.md) | both models' steps by kernel family on both cards, a step's price by its rows, the kernel levers ranked |
 | [`kernel-measurements.md`](experiments/kernel-measurements.md) | the CUDA kernels per GPU, the numbers behind `architecture/kernels.md` |
+| [`vulkan-integrated.md`](experiments/vulkan-integrated.md) | models on Intel's integrated GPU alone: the kernels in narrow warps, prompts, llama.cpp beside |
 | [`vulkan-kernels.md`](experiments/vulkan-kernels.md) | the Vulkan kernels per GPU, the numbers behind `architecture/vulkan.md` |
 | [`vulkan-step.md`](experiments/vulkan-step.md) | where a 27B decode step on Vulkan goes on the RTX 4070, and the step levers against main (#134) |
 | [`vulkan-cards.md`](experiments/vulkan-cards.md) | the 27B and Muse Glimmer split by layers over two Vulkan cards against one card and CUDA, and what `--vram` held by `nvidia-smi` (#42) |

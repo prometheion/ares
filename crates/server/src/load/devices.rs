@@ -6,6 +6,7 @@ use ares_core::units::Bytes;
 use ares_cuda::{AmdGpu, Device, DeviceInfo, MemInfo, Vendor, Wait};
 use ares_model::qwen3vl;
 
+use super::pool::Pool;
 use super::{LoadError, join, refuse};
 use crate::plan::{AttentionShares, Backend, DraftDevice, LoadOptions};
 
@@ -503,6 +504,8 @@ pub(crate) struct Held {
     /// The bytes it copies inside its memory a second, measured at load ([`copy_rate`]) where
     /// the load holds several devices.
     pub(crate) rate: Option<f64>,
+    /// The memory it shares with the host, where its memory is the system's.
+    pub(crate) pool: Option<Pool>,
 }
 
 impl Held {
@@ -1254,7 +1257,8 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             max_shared_per_block_optin: 0,
             l2_cache_bytes: 0,
         };
-        let limit = super::vram::limit_vulkan(&device);
+        let pool = Pool::of(&device, options.ram, super::vram::cap_of(info.ordinal));
+        let limit = super::vram::limit_vulkan(&device, pool.as_ref());
         let device = Opened::Vulkan(device, Box::new(facts));
         let memory = device.mem_info()?;
         let room = device.room()?;
@@ -1275,6 +1279,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             usage,
             others,
             rate: None,
+            pool,
         });
         describe(&held[held.len() - 1]);
     }
@@ -1375,6 +1380,7 @@ fn hold_native_devices(
             usage: None,
             others: None,
             rate: None,
+            pool: None,
         });
         describe(&held[held.len() - 1]);
         if backend == Backend::Hip {

@@ -18,6 +18,40 @@ fn short(rows: u32, ms: f64, runs: usize) -> bool {
     ms <= 120.0 || rows <= 24 && (runs < 2 || ms <= 3000.0)
 }
 
+/// The rows the search for the bound begins with, and the least it bounds steps to.
+const FEWEST_BOUND: u32 = 16;
+
+/// The most rows up to `top` whose step stays within `longest_ms`, by `probe`, which runs a step
+/// of so many rows and says what it took. From few rows up: a step is only run where the one of half
+/// its rows stayed within the bound, so none takes more than twice as long, and as soon as one says
+/// that `top` rows stay within it even at its price per row, which falls with the rows, `top` is it.
+/// A fast device is done after one short step.
+fn rows_in_reach<E>(
+    top: u32,
+    longest_ms: f64,
+    mut probe: impl FnMut(u32) -> Result<f64, E>,
+) -> Result<u32, E> {
+    let (mut rows, mut reach) = (FEWEST_BOUND, FEWEST_BOUND);
+    while rows < top {
+        let mut ms = probe(rows)?;
+        let all = |ms: f64| ms * f64::from(top) / f64::from(rows) <= longest_ms;
+        if rows == FEWEST_BOUND && !all(ms) {
+            // The first step holds the compilation of the kernels.
+            ms = ms.min(probe(rows)?);
+        }
+        if all(ms) {
+            return Ok(top);
+        }
+        if ms > longest_ms {
+            return Ok(reach);
+        }
+        reach = rows;
+        rows *= 2;
+    }
+    // Between the last size and `top` none is left to run but `top` itself.
+    Ok(if reach < top && probe(top)? <= longest_ms { top } else { reach.min(top) })
+}
+
 impl Conductor {
     /// Runs steps before the first request: a few of one row, so lazily
     /// loaded kernels and first-use costs are paid, and then, unless the owner
@@ -101,6 +135,28 @@ impl Conductor {
             return Ok(());
         }
         let Some(pages) = self.probe_pages(top) else { return Ok(()) };
+        // Where a step may take only so long ([`RuntimeConfig::longest_step`]), prompts are read in
+        // steps of as many rows as stay below it from here on.
+        let reach = match self.config.longest_step {
+            None => Ok(top),
+            // Fewer rows than the search begins with are run as they are.
+            Some(_) if top <= FEWEST_BOUND => Ok(top),
+            Some(longest) => rows_in_reach(top, longest.as_secs_f64() * 1e3, |rows| {
+                self.probe(rows, Probe::Prompt, &pages)
+            }),
+        };
+        let bounded = match reach {
+            Ok(reach) if reach < top => {
+                self.max_rows = self.max_rows.min(reach);
+                Some(reach)
+            }
+            Ok(_) => None,
+            Err(error) => {
+                pages.release(&mut self.pool);
+                return Err(error);
+            }
+        };
+        let top = bounded.unwrap_or(top);
         let mut sizes: Vec<u32> = (1..=window.max(self.config.max_slots.min(8)).min(top)).collect();
         let mut rows = 16;
         while rows < top {
@@ -120,6 +176,7 @@ impl Conductor {
             seconds: begun.elapsed().as_secs_f64(),
             step_ms: self.step_prices(),
             held,
+            bounded,
             chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
         });
         self.stats.reset();
@@ -363,7 +420,46 @@ pub(super) fn held_to_more_rows(measured: &mut [(u32, f64)]) -> Vec<(u32, f64)> 
 
 #[cfg(test)]
 mod tests {
-    use super::held_to_more_rows;
+    use super::{held_to_more_rows, rows_in_reach};
+
+    const LONGEST_STEP_MS: f64 = 5_000.0;
+
+    /// The rows found on a device whose step takes `ms` of its rows, and the sizes it ran.
+    fn reach(top: u32, ms: impl Fn(u32) -> f64) -> (u32, Vec<u32>) {
+        let mut ran = Vec::new();
+        let rows = rows_in_reach::<()>(top, LONGEST_STEP_MS, |rows| {
+            ran.push(rows);
+            Ok(ms(rows))
+        });
+        (rows.unwrap(), ran)
+    }
+
+    #[test]
+    fn a_slow_device_reads_prompts_in_steps_of_a_few_seconds() {
+        // A card: one short step says that the usual size is quick.
+        assert_eq!(reach(512, |rows| 12.0 + 0.4 * f64::from(rows)), (512, vec![16]));
+        // An integrated GPU with a 27B: 0.3 s and 25 ms a row. 512 rows would take 13 s.
+        let igpu = |rows: u32| 300.0 + 25.0 * f64::from(rows);
+        let (rows, ran) = reach(512, igpu);
+        assert_eq!((rows, ran.last()), (128, Some(&256)));
+        assert!(igpu(rows) <= LONGEST_STEP_MS);
+        assert!(ran.iter().all(|r| igpu(*r) <= 2.0 * LONGEST_STEP_MS));
+        // One so slow that the fewest rows take longer: those.
+        assert_eq!(reach(512, |rows| 600.0 * f64::from(rows)).0, 16);
+        // A size between two doublings.
+        assert_eq!(reach(100, |rows| 40.0 * f64::from(rows)), (100, vec![16]));
+        assert_eq!(reach(40, |rows| 140.0 * f64::from(rows)), (32, vec![16, 16, 32, 40]));
+    }
+
+    #[test]
+    fn the_compilation_in_a_first_step_is_not_its_price() {
+        let mut first = true;
+        let rows = rows_in_reach::<()>(512, LONGEST_STEP_MS, |rows| {
+            let compiled = if std::mem::take(&mut first) { 4_000.0 } else { 0.0 };
+            Ok(compiled + 10.0 + 0.5 * f64::from(rows))
+        });
+        assert_eq!(rows, Ok(512));
+    }
 
     #[test]
     fn a_size_that_measured_more_than_a_larger_one_is_held_to_its_price() {

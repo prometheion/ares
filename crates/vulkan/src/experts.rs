@@ -596,8 +596,8 @@ impl ExpertKernels {
         let typed = ExpertShape::types()
             .map(|ty| {
                 let lazy = |role: &str| -> Result<Vec<Arc<Lazy>>> {
-                    let variants = weights::variants(&format!("expert_{role}_{}", ty.name()))?;
-                    Ok(variants.iter().map(|v| Lazy::new(device, v)).collect())
+                    let forms = weights::forms(&format!("expert_{role}_{}", ty.name()))?;
+                    Ok(Lazy::family(device, forms))
                 };
                 Ok(Typed { ty, gate_up: lazy("gate_up")?, down: lazy("down")? })
             })
@@ -630,7 +630,7 @@ impl ExpertKernels {
             }
         }
         self.quantized.prepare(&[GgmlType::F32])?;
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.device, &all)
     }
 
     /// The most times a workgroup polls for a missing expert or the host's sums
@@ -1298,7 +1298,7 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(self.max_polls)
             .ptr(slot_table.factors);
-        let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_GROUP);
+        let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_GROUP * down.warps_in_32());
         // SAFETY: the argument list matches the down kernels of expert_ffn.glsl.
         unsafe { down.launch(stream, self.grid(blocks), args) }
     }

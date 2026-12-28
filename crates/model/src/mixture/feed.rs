@@ -1559,6 +1559,7 @@ mod tests {
             pools: 0,
             step: 0,
             slots: 0,
+            room: 0,
             experts: 0,
         };
         let choice = TensorChoice {

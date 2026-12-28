@@ -1,5 +1,7 @@
 #version 450
 #include "layer_common.glsl"
+#define ARES_ADD_32 128
+#include "warp.glsl"
 
 // The causal convolution of the recurrent block over the kept window of a sequence, with
 // SiLU, the split into q / k / v and the normalisation of q and k per head.
@@ -40,6 +42,25 @@ layout(push_constant, std430) uniform Push {
 
 const uint MAX_TAPS = 8;
 
+// Divides the four values `y` of an invocation of row `t` by the norm of their head, where the
+// channels are normed. The sum of a narrow warp (warp.glsl) waits for all invocations: the ones of
+// the values take part in it too.
+#if ARES_NARROW
+#define NORM_HEAD(y, t)                                          \
+    if (pc.norm_eps >= 0.0) {                                    \
+        const float ssq = add_32(dot(y, y), t);                  \
+        y *= normed ? inversesqrt(ssq + pc.norm_eps) : 1.0;      \
+    }
+#define WRITES_NOTHING(next) if (!live) { next; }
+#else
+#define NORM_HEAD(y, t)                                          \
+    if (normed) {                                                \
+        const float ssq = add_32(dot(y, y), t);                  \
+        y *= inversesqrt(ssq + pc.norm_eps);                     \
+    }
+#define WRITES_NOTHING(next)
+#endif
+
 void main() {
     const Seg seg = step_seg(pc.step, gl_WorkGroupID.z);
     const uint t0 = gl_WorkGroupID.y * pc.chunk_rows;
@@ -49,10 +70,17 @@ void main() {
     const uint t1 = min(t0 + pc.chunk_rows, seg.n_rows);
     const uint lane = gl_LocalInvocationID.x & 31u;
     const uint tile = gl_WorkGroupID.x * 4 + (gl_LocalInvocationID.x >> 5);
+#if ARES_NARROW
+    // Every invocation goes through the rows with the others, whose sums it waits for; one past
+    // the last channel does so for channel 0 and writes nothing.
+    const bool live = tile * 128 + lane * 4 < pc.conv_dim;
+    const uint c0 = live ? tile * 128 + lane * 4 : 0u;
+#else
     const uint c0 = tile * 128 + lane * 4;
     if (c0 >= pc.conv_dim) {
         return;  // a whole cluster: tiles are 128 channels and conv_dim is a multiple of 128
     }
+#endif
     const uint kk = pc.kernel - 1;
     const bool normed = pc.norm_eps >= 0.0 && c0 < 2 * pc.key_dim;
 
@@ -98,10 +126,8 @@ void main() {
                 }
                 y[ch] = l_silu(acc);
             }
-            if (normed) {
-                const float ssq = subgroupClusteredAdd(dot(y, y), 32);
-                y *= inversesqrt(ssq + pc.norm_eps);
-            }
+            NORM_HEAD(y, t);
+            WRITES_NOTHING(continue)
             if (c0 < pc.key_dim) {
                 LVec4(pc.q_out + 4 * (row * uint64_t(pc.key_dim) + c0)).v[0] = y;
             } else {
@@ -144,10 +170,8 @@ void main() {
                 win[i] = x;
             }
         }
-        if (normed) {
-            const float ssq = subgroupClusteredAdd(dot(y, y), 32);
-            y *= inversesqrt(ssq + pc.norm_eps);
-        }
+        NORM_HEAD(y, t);
+        WRITES_NOTHING(continue)
         if (c0 < pc.key_dim) {
             LVec4(pc.q_out + 4 * (row * pc.key_dim + c0)).v[0] = y;
         } else {

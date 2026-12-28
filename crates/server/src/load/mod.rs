@@ -46,6 +46,7 @@ mod mixture;
 mod no_gpu;
 mod phases;
 mod placement;
+mod pool;
 mod products;
 mod ram;
 mod start;

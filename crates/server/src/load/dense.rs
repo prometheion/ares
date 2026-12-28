@@ -177,7 +177,7 @@ impl Pipeline for DenseLoad<'_> {
         part_options.lora = lora.clone();
         // The merges of a tensor split are not built on Vulkan.
         let tensor_split = held.iter().all(|h| h.device.cuda().is_some());
-        let plan = Planning {
+        let mut plan = Planning {
             tensor_split,
             estimate: Estimate::for_options(&gguf, &part_options).map_err(model_error)?,
             part: &part_options,
@@ -190,7 +190,7 @@ impl Pipeline for DenseLoad<'_> {
                     asked.projector.as_ref().is_some_and(|p| p.home() == vision::Home::Vram)
                 })
                 .map(|at| (at, tower_bytes)),
-            heap: HeapCap::of_held(&held),
+            heap: HeapCap::of_held(&held, gguf.file_size()),
         };
 
         // Which devices, and how the model is spread over them.
@@ -213,6 +213,7 @@ impl Pipeline for DenseLoad<'_> {
                 }
                 tower_at = tower_at.map(|_| 0);
                 held = vec![keep];
+                plan.heap = HeapCap::of_held(&held, gguf.file_size());
             }
         }
         if options.attention != AttentionShares::ByContext && split != SplitKind::Tensor {
@@ -281,7 +282,7 @@ impl Pipeline for DenseLoad<'_> {
                 Bytes(h.room),
             );
         }
-        let heap = plan.heap;
+        let heap = plan.final_heap(&known, &footprint, pages, near.pages);
         drop(plan);
         part_options.max_rows = max_rows;
         part_options.pool_pages = pages;
@@ -615,6 +616,36 @@ impl Planning<'_> {
     fn footprint_of(&self, placement: &Placement, devices: &[DeviceFacts]) -> Vec<Footprint> {
         let sms = multiprocessors_of(devices);
         self.estimate.footprint(placement, self.part, self.parallel, &sms)
+    }
+
+    /// What the plan puts on the device that shares the host's pool, with what was held back
+    /// there: its part less the device's room plus what the plan gives the device.
+    fn pool_takes(
+        &self,
+        devices: &[DeviceFacts],
+        footprint: &[Footprint],
+        pages: u32,
+        near: Option<u32>,
+    ) -> u64 {
+        let Some((ordinal, pool)) = self.heap.and_then(|h| h.pool) else { return 0 };
+        devices
+            .iter()
+            .zip(footprint)
+            .filter(|(d, _)| d.ordinal == ordinal)
+            .map(|(d, f)| pool.device().saturating_sub(d.room) + self.vram_of(f, pages, near))
+            .sum()
+    }
+
+    /// The cap of the devices' host heap once the model is placed: what the pool leaves after
+    /// what the plan takes there ([`Planning::pool_takes`]).
+    fn final_heap(
+        &self,
+        devices: &[DeviceFacts],
+        footprint: &[Footprint],
+        pages: u32,
+        near: Option<u32>,
+    ) -> Option<HeapCap> {
+        self.heap.map(|h| h.planned(self.pool_takes(devices, footprint, pages, near)))
     }
 
     /// What `f` takes of a device with a pool of `pages` pages of which the first `near` keep
@@ -1059,14 +1090,22 @@ impl Planning<'_> {
             .map(|d| checkpoint_bytes(config, placement, d, self.part))
             .sum();
         let far_page: u64 = parts.iter().map(|(kv, _)| kv).sum();
+        // The rest of the pool is for page-locked RAM.
+        let used = self.pool_takes(devices, footprint, keys, Some(near));
+        let heap = self.heap.map(|h| h.planned(used));
         // The runtime gives K and V what the limit leaves beside what the engine needs to run
         // (`ares_runtime::required_ram`), which holds the model's page-locked RAM: the token
         // embedding table where the host stages its rows, and the image tower's weights in RAM.
-        let (lockable, from) = super::ram::lockable(options.ram, self.heap.as_ref());
+        let (lockable, from) = super::ram::lockable(options.ram, heap.as_ref());
         let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
             (lockable.saturating_sub(held), from),
-            checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
+            super::ram::checkpoints_kept(
+                checkpoint,
+                parallel,
+                options.cache.is_some(),
+                heap.as_ref(),
+            ),
             (0, 0),
             far_page,
         )
@@ -1270,9 +1309,15 @@ impl Planning<'_> {
         let ram = |part: &Options| self.ram_to_run(options, placement, part, page);
         let ((needs, transit), (now, _)) = (ram(&part), ram(self.part));
         // As the budget has it (`Budget::cut_to`): the cap of the devices' host heap on Vulkan
-        // holds for what is page-locked, and what is in transit comes on top of it.
+        // holds for what is page-locked, and on a heap of its own what is in transit comes on
+        // top of it; on a pool it is the same RAM.
         let (ram, _) = super::ram::lockable(options.ram, None);
-        let limit = self.heap.map_or(ram, |heap| ram.min(heap.cap + transit));
+        let heap = self.heap.map(|h| h.planned(self.pool_takes(devices, &footprint, pages, near)));
+        let over = match heap {
+            Some(heap) if heap.pool.is_some() => 0,
+            _ => transit,
+        };
+        let limit = heap.map_or(ram, |heap| ram.min(heap.cap + over));
         let short_of_ram = (needs > limit).then(|| ShortOfRam {
             needs: Bytes(needs),
             more: Bytes(needs.saturating_sub(now)),
@@ -2202,6 +2247,286 @@ mod tests {
         // `--ram` holds for both.
         assert_eq!(wide_under(1 << 40, locked + transit), None);
         assert!(wide_under(1 << 40, locked + transit - 1).is_some(), "a byte too little RAM");
+        // On a pool the plan leaves it what the pool's bytes do less the wide footprint; the
+        // cap from the file alone is ample.
+        let wide_footprint =
+            plan.estimate.footprint(&one, &wide, plan.parallel, &[device[0].multiprocessors]);
+        let takes = plan.vram_of(&wide_footprint[0], 8, None);
+        let mut wide_pool = |pool_bytes: u64| {
+            let pool = crate::load::pool::Pool { bytes: pool_bytes, host: 0 };
+            let heap = ares_vulkan::HeapState {
+                index: 0,
+                size: pool.bytes,
+                budget: None,
+                usage: None,
+                device_local: true,
+            };
+            plan.heap = Some(HeapCap {
+                ordinal: 0,
+                heap,
+                others: 0,
+                // A cap from the file, ample beside the wide footprint.
+                cap: locked + (1 << 20),
+                pool: Some((0, pool)),
+                beside: u64::MAX,
+            });
+            let cache = Some(std::path::PathBuf::from("/cache"));
+            let options =
+                LoadOptions { ram: Some(1 << 40), cache, ..LoadOptions::new("dense.gguf") };
+            plan.wide_steps(&options, &device, &one, (8, None), true).unwrap().short_of_ram
+        };
+        let needed = locked + transit;
+        assert!(wide_pool(takes + needed - 1).is_some(), "a byte too little of the pool");
+        assert_eq!(wide_pool(takes + needed), None, "the wide footprint and the lockable RAM fit");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The budget takes the cap the plan leaves of a shared pool, not what the driver counts
+    /// before the model is on the device.
+    #[test]
+    fn the_budget_of_a_shared_pool_is_what_the_plan_leaves() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(5) };
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-pool-budget-{}.gguf", std::process::id()));
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = Options { mtp: false, ..asked.part_options(&options).unwrap() };
+        let estimate = Estimate::for_options(&gguf, &part).unwrap();
+        let placement = estimate.place(&Spread::Single, &part).unwrap();
+        let on = |room: u64| DeviceFacts { room, ..device(None) };
+        let pool = crate::load::pool::Pool { bytes: 8 << 30, host: 2 << 30 };
+        let heap = ares_vulkan::HeapState {
+            index: 0,
+            size: pool.bytes,
+            budget: None,
+            usage: None,
+            device_local: true,
+        };
+        let plan = Planning {
+            tensor_split: true,
+            estimate,
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            // What the driver counts at the budget, before anything is on the device.
+            heap: Some(HeapCap {
+                ordinal: 0,
+                heap,
+                others: 0,
+                cap: pool.left(0),
+                pool: Some((0, pool)),
+                beside: u64::MAX,
+            }),
+        };
+        let d = on(pool.device());
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&d));
+        let pages = plan::pool_pages(config.n_ctx as u32, 1);
+        let takes = plan.pool_takes(std::slice::from_ref(&d), &footprint, pages, None);
+        assert!(takes > 0, "the model takes bytes of the pool");
+        let planned = plan.final_heap(std::slice::from_ref(&d), &footprint, pages, None).unwrap();
+        assert!(planned.cap < pool.bytes, "{} of {}", Bytes(planned.cap), Bytes(pool.bytes));
+        assert!(
+            planned.cap + takes <= pool.bytes,
+            "{} + {} > {}",
+            Bytes(planned.cap),
+            Bytes(takes),
+            Bytes(pool.bytes)
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The pool's cap counts the device whose pool it is, not the plain heap's ordinal when a
+    /// card beside it has the smaller cap.
+    #[test]
+    fn a_pool_cap_counts_the_device_whose_pool_it_is() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(5) };
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-pool-device-{}.gguf", std::process::id()));
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = Options { mtp: false, ..asked.part_options(&options).unwrap() };
+        let estimate = Estimate::for_options(&gguf, &part).unwrap();
+        let placement = estimate.place(&Spread::Single, &part).unwrap();
+        let f = estimate.footprint(&placement, &part, 1, &[device(None).multiprocessors])[0];
+        let pool = crate::load::pool::Pool { bytes: 52 << 30, host: 13 << 30 };
+        let plain = 23 << 30;
+        let heap = HeapCap {
+            ordinal: 1,
+            heap: ares_vulkan::HeapState {
+                index: 0,
+                size: (31.35 * (1u64 << 30) as f64) as u64,
+                budget: None,
+                usage: None,
+                device_local: false,
+            },
+            others: 0,
+            cap: plain,
+            beside: plain,
+            pool: Some((0, pool)),
+        };
+        let plan = Planning {
+            tensor_split: true,
+            estimate,
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: true,
+            tower_ram: 0,
+            tower: None,
+            heap: Some(heap),
+        };
+        let devices = [
+            DeviceFacts { ordinal: 0, room: pool.device(), ..device(None) },
+            DeviceFacts { ordinal: 1, room: 0, ..device(None) },
+        ];
+        let footprint = [f, f];
+        let (pages, near) = (8, Some(2));
+        let expected = plan.vram_of(&f, pages, near);
+        assert_eq!(plan.pool_takes(&devices, &footprint, pages, near), expected);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A dense model on an integrated GPU's pool: the near pages, the indexer's keys and the far
+    /// pages in RAM come out of one pool, so the plan cannot spend what the file's size alone
+    /// left for K and V in RAM.
+    #[test]
+    fn a_shared_pool_holds_the_near_and_the_far_pages_of_a_dense_model_together() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let shape = Made { n_ctx: 131_072, ..Made::small_dense_kernels() };
+        let made = Synthetic { shape, ..Synthetic::small(5) };
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-pool-{}.gguf", std::process::id()));
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions { ram: Some(8 << 30), ..LoadOptions::new("dense.gguf") };
+        let asked = Asked::read(&gguf, &config, &options, false);
+        let part = Options { mtp: false, ..asked.unwrap().part_options(&options).unwrap() };
+        let estimate = Estimate::for_options(&gguf, &part).unwrap();
+        let placement = estimate.place(&Spread::Single, &part).unwrap();
+        let on = |room: u64| DeviceFacts { room, ..device(None) };
+        let f = estimate.footprint(&placement, &part, 1, &[on(64 << 30).multiprocessors])[0];
+        let keys_page = f.per_page - f.per_page_kv;
+        let model_context = config.n_ctx as u32;
+        let all = plan::pool_pages(model_context, 1);
+        // A pool whose device part holds the model and the keys of the whole context, and whose
+        // host share, with the machine's headroom, leaves less RAM than all the far pages need.
+        let bytes = VRAM_HEADROOM + f.fixed(1) + f.per_page_kv + keys_page * u64::from(all);
+        let pool = crate::load::pool::Pool { bytes, host: 0 };
+        let heap = ares_vulkan::HeapState {
+            index: 0,
+            size: pool.bytes,
+            budget: None,
+            usage: None,
+            device_local: true,
+        };
+        let plan = Planning {
+            tensor_split: true,
+            estimate,
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: true,
+            tower_ram: 0,
+            tower: None,
+            heap: Some(HeapCap {
+                ordinal: 0,
+                heap,
+                others: 0,
+                // What `of_held` reckoned before the plan: the file's size alone.
+                cap: pool.left(gguf.file_size().min(pool.device())),
+                pool: Some((0, pool)),
+                beside: u64::MAX,
+            }),
+        };
+        let d = on(pool.device());
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&d));
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let found = plan
+            .context_in_ram(
+                &options,
+                &config,
+                &site,
+                std::slice::from_ref(&d),
+                &footprint,
+                &placement,
+            )
+            .unwrap();
+        assert!(found.context < model_context, "{} of {}", found.context, model_context);
+        let pages = plan::pool_pages(found.context, 1);
+        let near = found.near.pages.unwrap_or(pages);
+        let far = pages - near;
+        let total = f.fixed(1)
+            + keys_page * u64::from(all)
+            + f.per_page_kv * u64::from(near)
+            + f.per_page_kv * u64::from(far)
+            + plan::RUN_RAM;
+        assert!(total <= pool.bytes, "{} > {}", Bytes(total), Bytes(pool.bytes));
+
+        // An image tower with its weights in VRAM is held back from the device's room; the plan
+        // counts it in what the device takes of the pool too.
+        let tower = 1u64 << 30;
+        let pool = crate::load::pool::Pool { bytes: pool.bytes + tower, host: 0 };
+        let heap = ares_vulkan::HeapState {
+            index: 0,
+            size: pool.bytes,
+            budget: None,
+            usage: None,
+            device_local: true,
+        };
+        let plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: true,
+            tower_ram: 0,
+            tower: None,
+            heap: Some(HeapCap {
+                ordinal: 0,
+                heap,
+                others: 0,
+                cap: pool.left(gguf.file_size().min(pool.device())),
+                pool: Some((0, pool)),
+                beside: u64::MAX,
+            }),
+        };
+        let d = on(pool.device() - tower);
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&d));
+        let found = plan
+            .context_in_ram(
+                &options,
+                &config,
+                &site,
+                std::slice::from_ref(&d),
+                &footprint,
+                &placement,
+            )
+            .unwrap();
+        assert!(found.context < model_context, "{} of {}", found.context, model_context);
+        let pages = plan::pool_pages(found.context, 1);
+        let near = found.near.pages.unwrap_or(pages);
+        let far = pages - near;
+        let total = f.fixed(1)
+            + keys_page * u64::from(all)
+            + f.per_page_kv * u64::from(near)
+            + f.per_page_kv * u64::from(far)
+            + tower
+            + plan::RUN_RAM;
+        assert!(total <= pool.bytes, "{} > {}", Bytes(total), Bytes(pool.bytes));
         std::fs::remove_file(&path).unwrap();
     }
 

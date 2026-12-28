@@ -85,7 +85,7 @@ impl<B: Gpu> Bench<B> {
             let plain = self.floats(&y1, m).iter().map(|v| v * factor).collect();
             all.push(("matvec_two, second".to_owned(), plain));
         }
-        for path in [PrefillPath::F16, PrefillPath::F16Flush] {
+        for path in [PrefillPath::F16, PrefillPath::F16Flush, PrefillPath::Int8] {
             if !kernels.has_prefill_path(TY, path) {
                 continue;
             }

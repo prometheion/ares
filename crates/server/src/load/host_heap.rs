@@ -10,6 +10,9 @@
 //! this process already holds there, less a headroom. CUDA locks host memory without such a
 //! heap: no cap there.
 //!
+//! A device whose memory is the system's has one heap for both sides: there the cap is what the
+//! plan leaves of the pool they share (`pool.rs`).
+//!
 //! Several models of one process (the router) share the heap. What an engine holds there grows
 //! after its load (the tier of experts and the prompt cache fill up to its limit), so what the
 //! process holds when the next model loads says too little: every loaded engine books its
@@ -25,6 +28,7 @@ use ares_vulkan::HeapState;
 
 use super::Held;
 use super::devices::Opened;
+use super::pool::Pool;
 
 /// The share of the heap kept free beside the engine's page-locked memory (a quarter): the
 /// driver's own use of it (command buffers, descriptors, what it moves out of a full VRAM) and on
@@ -35,13 +39,30 @@ pub(crate) const HEADROOM_SHARE: u64 = 4;
 /// What the host-visible heap of the devices of a load allows the engine to page-lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeapCap {
-    /// The device whose heap allows the least, and that heap.
+    /// The device whose heap allows the least among the devices whose host heap is their own, and
+    /// that heap; where only a pool sets the cap, the device whose pool it is.
     pub(crate) ordinal: u32,
     pub(crate) heap: HeapState,
     /// What the other engines of the process booked of that heap ([`Booking`]).
     pub(crate) others: u64,
     /// What the engine may page-lock under it.
     pub(crate) cap: u64,
+    /// The pool the load shares with the host and the ordinal of the device whose pool it is,
+    /// where its memory is the system's: then `cap` is what the plan leaves of it, or what the
+    /// plain heap beside it allows, whichever is less.
+    pub(crate) pool: Option<(u32, Pool)>,
+    /// The smallest cap of the devices whose host heap is their own, where the load has a pool:
+    /// `cap` never goes above it. `u64::MAX` without such a device.
+    pub(crate) beside: u64,
+}
+
+/// What the cap of one device is worked out from.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    ordinal: u32,
+    heap: HeapState,
+    others: u64,
+    pool: Option<Pool>,
 }
 
 impl HeapCap {
@@ -55,7 +76,7 @@ impl HeapCap {
         let cap = allows
             .saturating_sub(heap.usage.unwrap_or(0).max(others))
             .saturating_sub(heap.size / HEADROOM_SHARE);
-        Self { ordinal, heap, others, cap }
+        Self { ordinal, heap, others, cap, pool: None, beside: u64::MAX }
     }
 
     /// The smallest cap of the `heaps` of the devices of a load (ordinal, heap, and what the
@@ -68,13 +89,57 @@ impl HeapCap {
     }
 
     /// The cap of the Vulkan devices of `held`, with what the loaded engines booked of their
-    /// heaps; `None` on CUDA.
-    pub(crate) fn of_held(held: &[Held]) -> Option<Self> {
-        Self::least(
-            vulkan(held).filter_map(|(ordinal, device)| {
-                Some((ordinal, device.host_heap()?, booked(ordinal)))
+    /// heaps; `None` on CUDA. A device that shares the system's memory leaves the host what the
+    /// model, whose files have `model` bytes, does not take of their pool. Another device with a
+    /// host heap of its own keeps the cap of that heap: the smaller of the two holds.
+    pub(crate) fn of_held(held: &[Held], model: u64) -> Option<Self> {
+        Self::among(&sides(held), |_, pool| model.min(pool.device()))
+    }
+
+    /// The cap of the devices `sides`, where `taken` says what a model has of a device's pool.
+    /// The devices whose host heap is their own (those without a pool, and those whose pool is
+    /// not their heap) set `plain`; the pools set `pooled`. The smaller of the two holds, and
+    /// `beside` keeps the cap of `plain` for the times after.
+    fn among(sides: &[Side], taken: impl Fn(&Side, &Pool) -> u64) -> Option<Self> {
+        let plain = Self::least(
+            sides
+                .iter()
+                .filter(|s| s.pool.is_none() || !s.heap.device_local)
+                .map(|s| (s.ordinal, s.heap, s.others)),
+        );
+        let pooled = sides
+            .iter()
+            .filter_map(|s| {
+                let pool = s.pool?;
+                Some(Self {
+                    ordinal: s.ordinal,
+                    heap: s.heap,
+                    others: s.others,
+                    cap: pool.left(taken(s, &pool)),
+                    beside: u64::MAX,
+                    pool: Some((s.ordinal, pool)),
+                })
+            })
+            .min_by_key(|c| c.cap);
+        match (plain, pooled) {
+            (Some(plain), Some(pooled)) => Some(Self {
+                cap: plain.cap.min(pooled.cap),
+                beside: plain.cap,
+                pool: pooled.pool,
+                ..plain
             }),
-        )
+            (None, Some(pooled)) => Some(pooled),
+            (plain, None) => plain,
+        }
+    }
+
+    /// The cap when a plan gives the device that shares the host's memory `device_bytes`; the
+    /// same cap without a pool.
+    pub(crate) fn planned(self, device_bytes: u64) -> Self {
+        match self.pool {
+            Some((_, pool)) => Self { cap: pool.left(device_bytes).min(self.beside), ..self },
+            None => self,
+        }
     }
 
     /// `limit`, the bytes the engine would page-lock, cut to the cap.
@@ -84,6 +149,17 @@ impl HeapCap {
 
     /// Why the cap is what it is, for the log and a refusal.
     pub(crate) fn why(&self) -> String {
+        if let Some((_, pool)) = &self.pool {
+            let less = match self.beside != u64::MAX && self.cap == self.beside {
+                true => format!("; device {}'s own heap allows no more", self.ordinal),
+                false => String::new(),
+            };
+            return format!(
+                "{}; the engine page-locks at most {}{less}",
+                pool.why(),
+                Bytes(self.cap)
+            );
+        }
         let h = &self.heap;
         format!(
             "on Vulkan page-locked memory is memory of the heap device {} reads over the bus \
@@ -110,6 +186,22 @@ impl HeapCap {
             if h.budget.is_some_and(|b| b < h.size) { " and what other programs hold" } else { "" },
         )
     }
+}
+
+/// The side of one device of `held`, where its host heap is known.
+fn side_of(h: &Held) -> Option<Side> {
+    let Opened::Vulkan(device, info) = &h.device else { return None };
+    Some(Side {
+        ordinal: info.ordinal,
+        heap: device.host_heap()?,
+        others: booked(info.ordinal),
+        pool: h.pool,
+    })
+}
+
+/// The sides of the Vulkan devices of `held` whose host heap is known.
+fn sides(held: &[Held]) -> Vec<Side> {
+    held.iter().filter_map(side_of).collect()
 }
 
 /// The Vulkan devices of `held`, by ordinal.
@@ -256,5 +348,57 @@ mod tests {
         assert_eq!(booked(a), 0);
         // CUDA: no Vulkan device, no booking.
         assert!(Booking::on([], GIB).is_none());
+    }
+
+    /// A unified device with a pool beside a card whose own host heap is the GTT: the smaller of
+    /// the two caps holds, at the plan and when the plan puts more on the device.
+    #[test]
+    fn the_smaller_of_a_pool_and_a_cards_own_heap_holds() {
+        let size = gtt(None, None).size;
+        let heap_cap = size - size / HEADROOM_SHARE;
+        let pool = Pool { bytes: 52 * GIB, host: 13 * GIB };
+        let pooled = Side {
+            ordinal: 0,
+            heap: HeapState {
+                index: 0,
+                size: pool.bytes,
+                budget: Some(pool.bytes),
+                usage: Some(0),
+                device_local: true,
+            },
+            others: 0,
+            pool: Some(pool),
+        };
+        let card = Side { ordinal: 1, heap: gtt(None, None), others: 0, pool: None };
+        let cap = |taken: u64| HeapCap::among(&[pooled, card], |_, _| taken).expect("two sides");
+        // 40 GiB left of the pool: the card's own heap is the smaller cap.
+        let forty = cap(12 * GIB);
+        assert_eq!((forty.ordinal, forty.cap, forty.beside), (card.ordinal, heap_cap, heap_cap));
+        assert!(forty.why().contains(&format!("device {}", card.ordinal)), "{}", forty.why());
+        assert_eq!(forty.planned(10 * GIB).cap, heap_cap);
+        assert_eq!(forty.planned(pool.bytes - 17 * GIB).cap, 17 * GIB);
+        // 20 GiB left of the pool: the pool is the smaller cap, the plain heap keeps its ordinal
+        // and the pool names its own device.
+        let twenty = cap(32 * GIB);
+        assert_eq!(twenty.cap, 20 * GIB);
+        assert_eq!(twenty.ordinal, card.ordinal);
+        assert_eq!(twenty.pool.map(|(ordinal, _)| ordinal), Some(pooled.ordinal));
+        assert_eq!(twenty.planned(30 * GIB).cap, 22 * GIB);
+        // The pool leaves more after the plan: the card's own heap holds and why names it.
+        let back = twenty.planned(10 * GIB);
+        assert_eq!(back.cap, heap_cap);
+        assert!(back.why().contains(&format!("device {}", card.ordinal)), "{}", back.why());
+    }
+
+    /// Without a pool among the devices the cap is the smallest of their heaps, as `least` gives.
+    #[test]
+    fn without_a_pool_the_cap_is_the_smallest_heaps() {
+        let sides = [
+            Side { ordinal: 0, heap: gtt(None, None), others: 0, pool: None },
+            Side { ordinal: 1, heap: gtt(Some(20 * GIB), Some(GIB)), others: 2 * GIB, pool: None },
+        ];
+        let least = HeapCap::least(sides.iter().map(|s| (s.ordinal, s.heap, s.others)));
+        let among = HeapCap::among(&sides, |_, _| panic!("no pool, no taken"));
+        assert_eq!(among, least);
     }
 }

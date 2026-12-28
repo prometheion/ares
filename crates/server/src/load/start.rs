@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_gpu::GpuDevice;
+use ares_gpu::{Gpu, GpuDevice};
 use ares_runtime::{Backend, GpuConfig, Model, Runtime, RuntimeConfig, SsdConfig};
 
 use super::ram::{self, Budget, Rest};
@@ -73,6 +73,7 @@ where
         max_rows: engine.max_rows,
         lone_rows: engine.lone_rows,
         warm_up_prices: !engine.prices_later,
+        longest_step: devices.iter().any(shares_the_ram::<D::Gpu>).then_some(LONGEST_STEP),
         max_request_context: options.max_request_context,
         generation_floor: options
             .generation_floor
@@ -198,6 +199,14 @@ pub(crate) fn log_prices(runtime: &Runtime, drafters: &[ares_runtime::Drafter]) 
             table(&calibration.held)
         ),
     };
+    if let Some(rows) = calibration.bounded {
+        tracing::info!(
+            "prompts are read in steps of at most {rows} rows: one of the usual size would take \
+             more than {} s on this device, which holds every other request and nears the time \
+             after which a driver ends its work (i915: 20 s)",
+            LONGEST_STEP.as_secs()
+        );
+    }
     if let Some(warning) = long_step_warning(&calibration.step_ms) {
         tracing::warn!("{warning}");
     }
@@ -224,6 +233,20 @@ pub(crate) fn log_prices(runtime: &Runtime, drafters: &[ares_runtime::Drafter]) 
             .collect::<String>()
     );
 }
+
+/// Whether the memory of `device` is the system's ([`ares_gpu::Device::unified_memory`]).
+fn shares_the_ram<B: Gpu>(device: &B::Device) -> bool {
+    ares_gpu::Device::unified_memory(device)
+}
+
+/// The longest a step of a prompt takes on a load with an integrated device: a quarter of the
+/// 20 s after which Linux's i915 driver ends a submission, so that two steps on their way at once
+/// stay well below it. Such a device reads the prompts of a large model in steps of fewer rows
+/// ([`RuntimeConfig::longest_step`]). The bound holds for integrated devices under CUDA and HIP
+/// too ([`shares_the_ram`]: [`ares_gpu::Device::unified_memory`]), and for a discrete card in the
+/// same load as an integrated one. Graphics cards alone are quicker, and what takes a mixture's
+/// step long there is the drive, which no driver ends.
+const LONGEST_STEP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The price of a step from which the load warns ([`long_step_warning`]): a quarter of the 20 s
 /// after which Linux's i915 driver ends a submission, and a step that holds every other request

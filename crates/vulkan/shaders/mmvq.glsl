@@ -33,6 +33,13 @@
 // device whose subgroup is 64 wide a subgroup is two warps. The warp is a logical
 // unit here (the 32 lanes of a cluster of the subgroup); the sum over its lanes is
 // a clustered reduction.
+//
+// Built with ARES_NARROW 1 (warp.glsl) the warps are 16 or 8 lanes wide, each with rows of its
+// own, so a workgroup computes 2 or 4 times as many rows. A block may then have more lanes than a
+// warp: a lane takes every WARP-th piece of the row, whichever block it lies in. It holds the pieces
+// of its few rows and one row of activations at a time, since these devices have few registers.
+
+#include "warp.glsl"
 
 layout(local_size_x = ARES_MMVQ_WARPS * 32) in;
 
@@ -45,6 +52,11 @@ layout(push_constant, std430) uniform Push {
     uint n_out;
     uint n_batch;
     float factor;  // of the matrix, for a type whose matrices have one (fp4_scales.glsl)
+#if ARES_NARROW
+    // Where the scales of the first of the rows are: behind the codes of the launch's rows, or of
+    // more, of which the launch takes some.
+    uint64_t scales;
+#endif
 } pc;
 
 // The number of activation rows when the kernel is built for one (ARES_NB, 1 to 8), so
@@ -53,11 +65,17 @@ layout(push_constant, std430) uniform Push {
 // loop of 8.
 const uint SPEC_BATCH = ARES_NB;
 const uint NB = SPEC_BATCH == 0 ? ARES_MAX_BATCH : SPEC_BATCH;
+// The sums a lane keeps per output row: the narrow kernels for many rows have more than eight.
+#if ARES_NARROW
+#define MOST_ROWS NB
+#else
+#define MOST_ROWS ARES_MAX_BATCH
+#endif
 
 // Blocks of a row a lane loads before it uses any (ARES_UNROLL).
 const uint UNROLL = ARES_UNROLL;
 
-const uint WARPS = ARES_MMVQ_WARPS;
+const uint WARPS = ARES_MMVQ_WARPS * 32 / WARP;
 const uint ROWS = ARES_MMVQ_ROWS;
 
 void main() {
@@ -68,17 +86,23 @@ void main() {
     }
     mmvq_init(gl_LocalInvocationID.x, pc.tables);
 
-    const uint lane = gl_SubgroupInvocationID & 31u;
-    const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
+    const uint lane = warp_lane();
+    const uint warp = warp_index();
     mmvq_lane = lane;
     const uint row0 = uint(group) * (WARPS * ROWS) + warp * ROWS;
 
     const uint blocks_per_row = pc.n_in / BLOCK_VALUES;
     const uint64_t row_bytes = uint64_t(blocks_per_row) * BLOCK_BYTES;
     const uint groups_per_row = pc.n_in >> 5;
+#if !ARES_NARROW
     const uint slot = lane % LANES;
     const uint kb_step = 32 / LANES;
+#endif
+#if ARES_NARROW
+    const uint64_t ad = pc.scales;
+#else
     const uint64_t ad = pc.aq + act_ds_offset(uint64_t(pc.n_batch) * pc.n_in);
+#endif
 
     // The rows past the end of the matrix repeat the last one; their results are
     // not written.
@@ -87,13 +111,33 @@ void main() {
         wrow[r] = pc.w + uint64_t(min(row0 + r, pc.n_out - 1)) * row_bytes;
     }
 
-    float acc[ROWS][ARES_MAX_BATCH];
+    float acc[ROWS][MOST_ROWS];
     [[unroll]] for (uint r = 0; r < ROWS; r++) {
-        [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+        [[unroll]] for (uint b = 0; b < MOST_ROWS; b++) {
             acc[r][b] = 0.0;
         }
     }
 
+#if ARES_NARROW
+    const uint pieces = blocks_per_row * LANES;
+    for (uint piece = lane; piece < pieces; piece += WARP) {
+        const uint kb = piece / LANES;
+        const uint slot = piece % LANES;
+        W wr[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            wr[r] = load_w(wrow[r] + uint64_t(kb) * BLOCK_BYTES, slot);
+        }
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            const A a = load_a(
+                pc.aq + uint64_t(b) * pc.n_in + uint64_t(kb) * BLOCK_VALUES,
+                ad + 8 * (uint64_t(b) * groups_per_row + uint64_t(kb) * (BLOCK_VALUES / 32)),
+                slot);
+            [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                dot_acc(acc[r][b], wr[r], a);
+            }
+        }
+    }
+#else
     uint kb = lane / LANES;
     if (UNROLL > 1) {
         // The loads of UNROLL blocks of a row are issued before any is used, which keeps
@@ -141,13 +185,15 @@ void main() {
         }
     }
 
+#endif
+
     // Sum over the lanes of the warp; lane 0 writes.
     [[unroll]] for (uint r = 0; r < ROWS; r++) {
         [[unroll]] for (uint b = 0; b < NB; b++) {
             if (SPEC_BATCH == 0 && b >= pc.n_batch) {
                 break;
             }
-            float total = subgroupClusteredAdd(acc[r][b], 32);
+            float total = warp_add(acc[r][b]);
 #ifdef ARES_UNIT
             total *= pc.factor * ARES_UNIT;
 #endif

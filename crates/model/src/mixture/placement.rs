@@ -116,6 +116,9 @@ pub struct DevicePlan {
     pub step: u64,
     /// Bytes left for expert slots.
     pub slots: u64,
+    /// Bytes the budget leaves beside everything but expert slots: `slots`, before it is cut to
+    /// what the experts can fill.
+    pub room: u64,
     /// Bytes of all experts the device owns: those of its layers, or its
     /// share of every layer's.
     pub experts: u64,
@@ -462,6 +465,7 @@ impl Placement {
                 pools: frame.pool_bytes(),
                 step,
                 slots: left,
+                room: left,
                 experts: 0,
             });
             share_room.push(memory.share_basis.map_or(left, |basis| basis.saturating_sub(fixed)));
@@ -546,6 +550,7 @@ impl Placement {
             pools: frame.pool_bytes(),
             step: step + inbox,
             slots: left.min(experts + (experts >> 6)),
+            room: left,
             experts,
         }))
     }

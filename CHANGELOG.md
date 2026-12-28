@@ -38,6 +38,8 @@ the release's notes.
 - `--vram` caps Vulkan devices too (#532)
 - Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
+- Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#582)
+- A mixture that fits its cards takes a longer context where the RAM bounds it: experts with a slot in VRAM are no longer booked for the RAM (#582)
 
 ### Performance
 
@@ -57,6 +59,7 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: the idle ones make room for it (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
+- On Intel's GPUs the weight kernels run in the subgroups that spare their registers: Qwen3.5-0.8B replies 3 times as fast on the one tried, and the 27B in 2 bits, which did not load, does (#582)
 - A mixture with hyper-connections reads prompts faster on CUDA: the 35B 16K tokens about 20 % on an RTX 5060 Ti (UD-Q4_K_XL, four agents take 12 % more turns a minute) and 9 to 16 % on an RTX 4070 with an RTX 3060 (IQ3_XXS) (#580)
 - Its decode steps of 4 to 8 rows, as drafts and several requests make them, are about 4 to 16 % shorter on CUDA where the file has the stream mixers in Q8_0 (#580)
 - Prompts of dense NVFP4 models on Blackwell (12.0) are multiplied in FP4 on both sides, where a load measures it faster: Muse Glimmer 1.5 30B reads twice as fast on an RTX 5060 Ti, an agent's prompts on a 9B take a third less time; what the rounding costs is in docs/user/models.md (#580)
