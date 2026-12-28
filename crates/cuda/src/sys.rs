@@ -77,6 +77,8 @@ pub(crate) const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
 pub(crate) const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
 
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
+/// No kernel (or other symbol) of that name.
+pub(crate) const CUDA_ERROR_NOT_FOUND: CUresult = 500;
 pub(crate) const CUDA_ERROR_NOT_READY: CUresult = 600;
 pub(crate) const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CUresult = 704;
 pub(crate) const CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE: CUresult = 708;

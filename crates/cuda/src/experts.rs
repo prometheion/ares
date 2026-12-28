@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use ares_core::{Activation, ExpertForm, GgmlType};
 
 use crate::device::Device;
-use crate::error::{Result, check_align, invalid};
+use crate::error::{Error, Result, check_align, invalid};
 use crate::kernels::types::{self, TYPES, TypeInfo};
 use crate::kernels::{MAX_BATCH, MMVQ_ROWS_PER_BLOCK, MMVQ_THREADS};
 use crate::memory::{DevicePtr, ExpertTable};
@@ -1952,10 +1952,15 @@ impl ExpertRowKernels {
             .map(|image| Module::built(device, image))
             .collect::<Result<Vec<_>>>()?;
         // The module that holds the kernels named `name`.
-        let holder = |name: &str| {
-            modules.iter().find(|m| m.function(&format!("{name}_n1")).is_ok()).ok_or_else(|| {
-                invalid("many-row experts", format!("no module has the kernels {name}"))
-            })
+        let holder = |name: &str| -> Result<&Module> {
+            for module in &modules {
+                match module.function(&format!("{name}_n1")) {
+                    Ok(_) => return Ok(module),
+                    Err(Error::NoSuchKernel(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(invalid("many-row experts", format!("no module has the kernels {name}")))
         };
         let mut gate_up = Vec::with_capacity(TYPES.len());
         let mut gate_up_any = Vec::with_capacity(TYPES.len());
@@ -1968,9 +1973,13 @@ impl ExpertRowKernels {
             gate_up.push((gate_up_table, tiled(module, &name, &shared)?));
             let mut any = [None, None, None, None];
             for ((any, tile), suffix) in any.iter_mut().zip(ROWS_TILES).zip(ROWS_SUFFIXES) {
-                if let Ok(function) = module.function(&format!("{name}_any_{suffix}")) {
-                    function.allow_dynamic_shared(shared(tile) as u32)?;
-                    *any = Some(function);
+                match module.function(&format!("{name}_any_{suffix}")) {
+                    Ok(function) => {
+                        function.allow_dynamic_shared(shared(tile) as u32)?;
+                        *any = Some(function);
+                    }
+                    Err(Error::NoSuchKernel(_)) => {}
+                    Err(error) => return Err(error),
                 }
             }
             gate_up_any.push(any);
