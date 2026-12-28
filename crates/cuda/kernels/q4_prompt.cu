@@ -1,8 +1,8 @@
 // The read of the stream mixer of qwen4exp for the rows of a prompt without the gate in memory
 // (q4_prompt.cuh). A module of its own (build.rs) so that it compiles beside the others; empty for
 // AMD's cards. The first kernel has one form per reader of `inject`, by the names of q4_wide.cu; the
-// second one per type of `up`, named after the type as ggml spells it. Not NVFP4, whose matrices
-// have a factor that a mixer's do not carry.
+// last has two per type of `up` (blocks of 128 and of 64 rows of the step), named after the type as
+// ggml spells it. Not NVFP4, whose matrices have a factor that a mixer's do not carry.
 
 #include "q4_prompt.cuh"
 

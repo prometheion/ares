@@ -469,7 +469,7 @@ pub struct Q4Kernels {
     /// ([`Q4Kernels::wide_up_mix`]), per type of `up`; none on AMD's cards.
     prompt_reads: Vec<(GgmlType, Function)>,
     prompt_squash: Option<Function>,
-    up_mixes: Vec<(GgmlType, Function)>,
+    up_mixes: Vec<(GgmlType, [Function; 2])>,
     swap: Function,
     route_split: Function,
     route_recv: Function,
@@ -570,13 +570,13 @@ impl Q4Kernels {
     }
 
     /// The kernels of `kernels/q4_prompt.cu`: the first part of a prompt's read by the type of
-    /// `inject`, the squash, and the product of `up` with the mean by the type of `up`. None on
-    /// AMD's cards, and none of the last for a type whose tiles do not fit the shared memory of a
-    /// block.
+    /// `inject`, the squash, and the product of `up` with the mean by the type of `up`, in the
+    /// two shapes of [`UP_MIX_ROWS`]. None on AMD's cards, and none of the last for a type whose
+    /// tiles do not fit the shared memory of a block.
     #[allow(clippy::type_complexity)]
     fn load_prompt(
         device: &Device,
-    ) -> Result<(Vec<(GgmlType, Function)>, Option<Function>, Vec<(GgmlType, Function)>)> {
+    ) -> Result<(Vec<(GgmlType, Function)>, Option<Function>, Vec<(GgmlType, [Function; 2])>)> {
         if device.info().gfx.is_some() {
             return Ok((Vec::new(), None, Vec::new()));
         }
@@ -590,11 +590,13 @@ impl Q4Kernels {
         let limit = device.info().max_shared_per_block_optin;
         let mut mixes = Vec::new();
         for ty in weights().filter(|ty| types::info(*ty).is_some_and(|t| !t.factor)) {
-            let bytes = up_mix_shared_bytes(ty);
-            if bytes <= limit {
-                let function = module.function(&format!("ares_q4_up_mix_{ty}"))?;
-                function.allow_dynamic_shared(bytes)?;
-                mixes.push((ty, function));
+            if UP_MIX_ROWS.into_iter().all(|rows| up_mix_shared_bytes(ty, rows) <= limit) {
+                let shape = |name: &str, rows: u32| -> Result<Function> {
+                    let function = module.function(&format!("ares_q4_up_mix{name}_{ty}"))?;
+                    function.allow_dynamic_shared(up_mix_shared_bytes(ty, rows))?;
+                    Ok(function)
+                };
+                mixes.push((ty, [shape("_few", UP_MIX_ROWS[0])?, shape("", UP_MIX_ROWS[1])?]));
             }
         }
         Ok((reads, Some(module.function("ares_q4_prompt_squash")?), mixes))
@@ -883,14 +885,17 @@ impl Q4Kernels {
             check_align("up with the mean", up.ptr, info.tile.align)?;
         }
         let of_type = self.up_mixes.iter().find(|(of, _)| *of == up.ty);
-        let (_, function) = of_type.expect("mixes_in_up found it");
-        let grid = [n / UP_MIX_VALUES, rows.div_ceil(UP_MIX_ROWS), 1];
+        let (_, shapes) = of_type.expect("mixes_in_up found it");
+        // The two shapes give a row the same bits.
+        let shape = usize::from(rows > UP_MIX_ROWS[0]);
+        let (function, block_rows) = (&shapes[shape], UP_MIX_ROWS[shape]);
+        let grid = [n / UP_MIX_VALUES, rows.div_ceil(block_rows), 1];
         let args =
             Args::new().ptr(lo16).ptr(up.ptr).ptr(x16).ptr(act).u32(rows).u32(hc).u32(n).u32(rank);
-        let shared = up_mix_shared_bytes(up.ty);
+        let shared = up_mix_shared_bytes(up.ty, block_rows);
         // SAFETY: the argument list matches the ares_q4_up_mix kernels; the ranges are the
         // caller's guarantee.
-        unsafe { function.launch(stream, grid, [UP_MIX_THREADS, 1, 1], shared, args) }
+        unsafe { function.launch(stream, grid, [2 * block_rows, 1, 1], shared, args) }
     }
 
     /// [`Q4Kernels::squash`] of a read of any number of rows, of the product of `down` as the
@@ -2085,12 +2090,12 @@ const PROMPT_READ_MAX_N: u32 = 4 * 1024;
 const PROMPT_SQUASH_PIECES: u32 = 16;
 const PROMPT_SQUASH_THREADS: u32 = 64;
 
-/// The block of `ares_q4_up_mix` (`kernels/q4_prompt.cuh`): the most streams, the rows of the step
-/// and the values of the mixed input it computes, and its threads.
+/// The block of `ares_q4_up_mix` (`kernels/q4_prompt.cuh`): the most streams, the values of the
+/// mixed input it computes, and the rows of the step in its two shapes, that for steps of up to so
+/// many rows first. A block has two threads for each of its rows.
 const UP_MIX_STREAMS: u32 = 4;
-const UP_MIX_ROWS: u32 = 128;
 const UP_MIX_VALUES: u32 = 32;
-const UP_MIX_THREADS: u32 = 256;
+const UP_MIX_ROWS: [u32; 2] = [64, 128];
 
 /// The values of K in a stage of `ares_q4_up_mix`'s tiles for a type (`AresQ4UpTile::KC`): the
 /// decoders of two types cut a row into items that lie 64 values apart.
@@ -2098,14 +2103,14 @@ fn up_mix_step(ty: GgmlType) -> u32 {
     if matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K) { 64 } else { 32 }
 }
 
-/// The dynamic shared memory of a block of `ares_q4_up_mix` (`AresQ4UpTile::BYTES`): three stages of
-/// 32 values of K, or two of 64, of the rows of the step and the weights as f16, and the type's
-/// table.
-fn up_mix_shared_bytes(ty: GgmlType) -> u32 {
+/// The dynamic shared memory of a block of `ares_q4_up_mix` of `rows` rows of the step
+/// (`AresQ4UpTile::BYTES`): three stages of 32 values of K in the wide shape and else two, of the
+/// rows and the weights as f16, and the type's table.
+fn up_mix_shared_bytes(ty: GgmlType, rows: u32) -> u32 {
     let step = up_mix_step(ty);
-    let stages = if step == 32 { 3 } else { 2 };
+    let stages = if step == 32 && rows == UP_MIX_ROWS[1] { 3 } else { 2 };
     let table = types::info(ty).map_or(0, |t| t.tile.table);
-    stages * (UP_MIX_ROWS + UP_MIX_STREAMS * UP_MIX_VALUES) * 2 * step + table
+    stages * (rows + UP_MIX_STREAMS * UP_MIX_VALUES) * 2 * step + table
 }
 /// The most rows a fused read takes (`ARES_MAX_BATCH`).
 const READ_MAX_ROWS: u32 = 8;

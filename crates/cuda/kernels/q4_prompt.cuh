@@ -238,26 +238,32 @@ extern "C" __global__ void __launch_bounds__(ARES_Q4_PROMPT_SQUASH_THREADS)
 // ---------------------------------------------------------------------------
 // The product of `up` with the gated mean.
 //
-// A block takes ARES_Q4_UP_ROWS rows of the step and ARES_Q4_UP_VALUES values of the mixed input,
-// so the rows of `up` of those values in every stream: 128 at four streams. The rows of the step
-// are the A operand of `mma` (16 rows) and the weights the B operand (8 columns); a warp has 32
-// rows and 16 values, all streams.
-#define ARES_Q4_UP_ROWS 128
+// A block takes ROWS rows of the step and ARES_Q4_UP_VALUES values of the mixed input, so the rows
+// of `up` of those values in every stream: 128 at four streams. The rows of the step are the A
+// operand of `mma` (16 rows) and the weights the B operand (8 columns); a warp has 32 rows and 16
+// values, all streams.
+//
+// ROWS is 128, or 64 for steps of up to 64 rows: half of a wide block's warps would have no rows
+// there, and two such blocks fill the registers of a multiprocessor, so the 64 blocks of a width
+// of 2048 did not all fit an RTX 3060 (28 of them) at once. Narrow blocks fit four times. The
+// sums are the same chains in both, bit for bit.
 #define ARES_Q4_UP_VALUES 32
 #define ARES_Q4_UP_WEIGHTS (ARES_Q4_PROMPT_STREAMS * ARES_Q4_UP_VALUES)
 
 // The tiles in shared memory: `KC` values of K a stage, rows without a gap. Two of the types cut
 // an item of 32 values into runs 32 values apart (mm.cuh), so their stages hold 64.
-template <class T>
+template <class T, int ROWS>
 struct AresQ4UpTile {
+    static constexpr int THREADS = ROWS * 2;
     static constexpr int KC = T::RUN_STRIDE == 16 ? 32 : 64;
-    static constexpr int STAGES = KC == 32 ? 3 : 2;
+    static constexpr int STAGES = KC == 32 && ROWS == 128 ? 3 : 2;
     static constexpr int ROW = KC * 2;  // bytes
     static constexpr int CHUNKS = ROW / 16;
-    static constexpr int STAGE = (ARES_Q4_UP_ROWS + ARES_Q4_UP_WEIGHTS) * ROW;
+    static constexpr int STAGE = (ROWS + ARES_Q4_UP_WEIGHTS) * ROW;
     static constexpr int BYTES = STAGES * STAGE + T::SMEM_BYTES;
-    // Blocks that fit a multiprocessor (its blocks share about 100 KB).
-    static constexpr int BLOCKS = STAGES * STAGE <= 49152 ? 2 : 1;
+    // Blocks that fit a multiprocessor: its blocks share about 100 KB, and at 128 registers a
+    // thread 512 threads.
+    static constexpr int BLOCKS = STAGES * STAGE <= 24576 ? 4 : STAGES * STAGE <= 49152 ? 2 : 1;
     // Where 16 bytes of a row are: their index is mixed with the row's, so that the eight rows an
     // `ldmatrix` reads lie in distinct banks.
     static __device__ __forceinline__ uint32_t at(uint32_t row, uint32_t chunk) {
@@ -285,20 +291,22 @@ static __device__ __forceinline__ float ares_q4_up_sigmoid(float x) {
 // act    the mixed input as quantized activations over rows * n values:
 //          m[row][i] = (1 / hc) * sum_c x[row][c][i] * sigmoid(sum_k up[c n + i][k] * lo[row][k])
 // rank and n are multiples of 32 (rank of 64 where a stage has as many), hc is at most
-// ARES_Q4_PROMPT_STREAMS. The grid is n / 32 blocks by a block for every ARES_Q4_UP_ROWS rows.
-template <class T>
+// ARES_Q4_PROMPT_STREAMS. The grid is n / 32 blocks by a block for every ROWS rows.
+template <class T, int ROWS>
 static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict__ lo16, const uint8_t* __restrict__ up,
                                                         const __half* __restrict__ x16, int8_t* __restrict__ act,
                                                         uint32_t rows, uint32_t hc, uint32_t n, uint32_t rank) {
-    using Tile = AresQ4UpTile<T>;
+    using Tile = AresQ4UpTile<T, ROWS>;
     constexpr int STAGES = Tile::STAGES, KC = Tile::KC, HC = ARES_Q4_PROMPT_STREAMS;
-    constexpr uint32_t THREADS = 256, A_BYTES = ARES_Q4_UP_ROWS * Tile::ROW;
-    constexpr int A_PIECES = ARES_Q4_UP_ROWS * Tile::CHUNKS / THREADS, ITEMS = KC / 32;
+    constexpr uint32_t THREADS = Tile::THREADS, A_BYTES = ROWS * Tile::ROW, ROW_WARPS = ROWS / 32;
+    constexpr int A_PIECES = ROWS * Tile::CHUNKS / THREADS, ITEMS = KC / 32;
+    // The items of 32 weights of a stage a thread decodes: one, or none in half of a wide block.
+    constexpr int DECODES = ARES_Q4_UP_WEIGHTS * ITEMS > THREADS ? ARES_Q4_UP_WEIGHTS * ITEMS / THREADS : 1;
     static_assert(!AresFactor<T>::value, "the mixers of these files have no factors");
     ares_check_smem(Tile::BYTES);
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint32_t wm = warp & 3, wn = warp >> 2;  // 32 rows of the step by 16 values
-    const uint32_t row0 = blockIdx.y * ARES_Q4_UP_ROWS, i0 = blockIdx.x * ARES_Q4_UP_VALUES;
+    const uint32_t wm = warp % ROW_WARPS, wn = warp / ROW_WARPS;  // 32 rows of the step by 16 values
+    const uint32_t row0 = blockIdx.y * ROWS, i0 = blockIdx.x * ARES_Q4_UP_VALUES;
     const uint32_t steps = rank / KC;
     // A warp without a row of the step decodes weights for the others and multiplies nothing.
     const bool live = row0 + wm * 32 < rows;
@@ -328,30 +336,48 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
         }
         ares_cp_commit();
     };
-    // The weights: an item of 32 values of a row a thread, read into registers and decoded into the
-    // tile after the products of the step before.
-    const uint32_t item = tid % ITEMS, weight = tid / ITEMS;
-    const uint32_t stream = weight / ARES_Q4_UP_VALUES;
-    const bool decodes = weight < ARES_Q4_UP_WEIGHTS && stream < hc;
-    const uint8_t* const w_row =
-        up + (static_cast<size_t>(stream) * n + i0 + ares_q4_up_value(weight % ARES_Q4_UP_VALUES)) * up_bytes;
-    auto load_weights = [&](uint32_t step, typename T::Raw& raw) {
-        if (decodes) {
-            const uint32_t g32 = step * ITEMS + item;
-            raw = ares_mm_load<T, true>(w_row, g32 >> 1, g32 & 1);
+    // The weights: items of 32 values of a row, read into registers and decoded into the tile after
+    // the products of the step before.
+    struct Held {
+        typename T::Raw raw[DECODES];
+    };
+    uint32_t item[DECODES], weight[DECODES];
+    const uint8_t* w_row[DECODES];
+    bool decodes[DECODES];
+#pragma unroll
+    for (int u = 0; u < DECODES; u++) {
+        const uint32_t id = tid + u * THREADS;
+        item[u] = id % ITEMS;
+        weight[u] = id / ITEMS;
+        const uint32_t stream = weight[u] / ARES_Q4_UP_VALUES;
+        decodes[u] = weight[u] < ARES_Q4_UP_WEIGHTS && stream < hc;
+        w_row[u] = up + (static_cast<size_t>(stream) * n + i0 + ares_q4_up_value(weight[u] % ARES_Q4_UP_VALUES)) * up_bytes;
+    }
+    auto load_weights = [&](uint32_t step, Held& held) {
+#pragma unroll
+        for (int u = 0; u < DECODES; u++) {
+            if (decodes[u]) {
+                const uint32_t g32 = step * ITEMS + item[u];
+                held.raw[u] = ares_mm_load<T, true>(w_row[u], g32 >> 1, g32 & 1);
+            }
         }
     };
-    auto store_weights = [&](uint32_t step, const typename T::Raw& raw) {
-        if (decodes) {
-            const uint32_t g32 = step * ITEMS + item;
-            uint32_t v[2][8];
-            ares_mm_decode_item<T>(raw, g32 >> 1, g32 & 1, table, true, v);
-            uint8_t* const to = ares_dyn_smem + (step % STAGES) * Tile::STAGE + A_BYTES;
+    auto store_weights = [&](uint32_t step, const Held& held) {
+        uint8_t* const to = ares_dyn_smem + (step % STAGES) * Tile::STAGE + A_BYTES;
 #pragma unroll
-            for (int run = 0; run < 2; run++) {
-                const uint32_t chunk = (item * T::ITEM_STRIDE + run * T::RUN_STRIDE) >> 3;
-                *reinterpret_cast<uint4*>(to + Tile::at(weight, chunk)) = make_uint4(v[run][0], v[run][1], v[run][2], v[run][3]);
-                *reinterpret_cast<uint4*>(to + Tile::at(weight, chunk + 1)) = make_uint4(v[run][4], v[run][5], v[run][6], v[run][7]);
+        for (int u = 0; u < DECODES; u++) {
+            if (decodes[u]) {
+                const uint32_t g32 = step * ITEMS + item[u];
+                uint32_t v[2][8];
+                ares_mm_decode_item<T>(held.raw[u], g32 >> 1, g32 & 1, table, true, v);
+#pragma unroll
+                for (int run = 0; run < 2; run++) {
+                    const uint32_t chunk = (item[u] * T::ITEM_STRIDE + run * T::RUN_STRIDE) >> 3;
+                    *reinterpret_cast<uint4*>(to + Tile::at(weight[u], chunk)) =
+                        make_uint4(v[run][0], v[run][1], v[run][2], v[run][3]);
+                    *reinterpret_cast<uint4*>(to + Tile::at(weight[u], chunk + 1)) =
+                        make_uint4(v[run][4], v[run][5], v[run][6], v[run][7]);
+                }
             }
         }
     };
@@ -378,7 +404,7 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
             }
         }
     }
-    typename T::Raw raw[STAGES - 1];
+    Held raw[STAGES - 1];
 #pragma unroll
     for (int s = 0; s < STAGES - 1; s++) {
         if (s < static_cast<int>(steps)) {
@@ -518,7 +544,7 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
             sum += __shfl_xor_sync(0xffffffffu, sum, 1);
             sum += __shfl_xor_sync(0xffffffffu, sum, 2);
             if (q == 0) {
-                shared[2 * (ARES_Q4_UP_ROWS + at) + wn] = sum;
+                shared[2 * (ROWS + at) + wn] = sum;
             }
             if (row < rows) {
                 const size_t chunk = (static_cast<size_t>(row) * n + i) >> 2;
@@ -539,7 +565,7 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
             for (int rh = 0; rh < 2; rh++) {
                 const uint32_t at = wm * 32 + mt * 16 + rh * 8 + g, row = row0 + at;
                 if (row < rows) {
-                    const float sum = shared[2 * (ARES_Q4_UP_ROWS + at)] + shared[2 * (ARES_Q4_UP_ROWS + at) + 1];
+                    const float sum = shared[2 * (ROWS + at)] + shared[2 * (ROWS + at) + 1];
                     const float d = scale[mt][rh];
                     reinterpret_cast<float2*>(base + ares_act_ds_offset(values))[(static_cast<size_t>(row) * n + i0) >> 5] =
                         make_float2(d, d * sum);
@@ -549,11 +575,15 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
     }
 }
 
-#define ARES_Q4_UP_MIX(NAME, T)                                                                                   \
-    extern "C" __global__ void __launch_bounds__(256, AresQ4UpTile<T>::BLOCKS)                                    \
-        ares_q4_up_mix_##NAME(const __half* lo16, const uint8_t* up, const __half* x16, int8_t* act, uint32_t rows, \
-                              uint32_t hc, uint32_t n, uint32_t rank) {                                           \
-        ares_q4_up_mix_t<T>(lo16, up, x16, act, rows, hc, n, rank);                                               \
+// The kernels of a type, `ares_q4_up_mix_<type>` and `ares_q4_up_mix_few_<type>` for few rows.
+#define ARES_Q4_UP_MIX_ROWS(NAME, T, ROWS)                                                                          \
+    extern "C" __global__ void __launch_bounds__(AresQ4UpTile<T, ROWS>::THREADS, AresQ4UpTile<T, ROWS>::BLOCKS) NAME( \
+        const __half* lo16, const uint8_t* up, const __half* x16, int8_t* act, uint32_t rows, uint32_t hc,          \
+        uint32_t n, uint32_t rank) {                                                                                \
+        ares_q4_up_mix_t<T, ROWS>(lo16, up, x16, act, rows, hc, n, rank);                                           \
     }
+#define ARES_Q4_UP_MIX(NAME, T)                       \
+    ARES_Q4_UP_MIX_ROWS(ares_q4_up_mix_##NAME, T, 128) \
+    ARES_Q4_UP_MIX_ROWS(ares_q4_up_mix_few_##NAME, T, 64)
 
 #endif  // !ARES_HIP
