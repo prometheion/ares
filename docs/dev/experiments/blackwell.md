@@ -406,6 +406,91 @@ are no near tie of it (`dev/0.2` with 24ffe22d, 2026-12-26).
   over: K of `down` in pieces of 1 024 values, and `inject` in the shader that norms the streams. Few
   rows would take two dispatches with a barrier, since no order between workgroups is promised.
 
+### A prompt's mixers without the gate in memory (2026-12-28)
+
+What lever 1 of `basalt.md` left: Basalt's `hc_read_kernel` and `gr_up_mix_q_kernel`, ported with the
+matrices in the file's type and f16 products (`kernels/q4_prompt.cuh`; what each launch does is in
+[`flash-next-prompts.md`](../architecture/flash-next-prompts.md), "Wide steps"). A is `dev/0.2` at
+9d73b94d, B the branch; both sets of kernels in one program, two rounds in turn (the 35B's mixers:
+Q8_0, four streams of 2 048, rank 256).
+
+A read in a model starts with a residual that has left the L2 cache, because the layer's other kernels
+ran since the last one. So this is a read behind a launch that sweeps the cache, us, A / B; back to back
+both are 5 to 15 % shorter (more for few rows):
+
+| Rows | RTX 5060 Ti | RTX 4070 | RTX 3060 |
+| --- | --- | --- | --- |
+| 9 | 71 / 55 | 71 / 56 | 108 / 87 |
+| 32 | 69 / 59 | 64 / 59 | 90 / 86 |
+| 64 | 83 / 72 | 81 / 70 | 126 / 108 |
+| 128 | 126 / 107 | 117 / 103 | 207 / 177 |
+| 512 | 322 / 276 | 286 / 246 | 663 / 510 |
+| 1 024 | 660 / 540 | 577 / 448 | 1 221 / 925 |
+
+(The 5060 Ti under an exclusive hold, load 1 to 2; the others beside builds, load 11 to 14, but for
+1 024 rows, which are from an exclusive hold before the last commit.) By launch, 512 rows, from time
+stamps, us:
+
+| | A: read, down, squash, up, mean | B: read, down, squash, up with the mean |
+| --- | --- | --- |
+| RTX 5060 Ti | 126, 73, 14, 82, 27 | 116, 74, 8, 78 |
+| RTX 4070 | 110, 75, 6, 73, 23 | 100, 78, 6, 61 |
+| RTX 3060 | 231, 145, 20, 169, 96 | 182, 146, 19, 156 |
+
+The 35B (UD-Q4_K_XL, one RTX 5060 Ti, 40 GiB of RAM, load 2 to 8), A B A B:
+
+| | A | B |
+| --- | --- | --- |
+| Mixers in a step of 64 rows, device time, ms | 5.00, 5.02 | 4.46, 4.48 |
+| In a step of 2 048 rows | 108.3, 108.5 | 85.0, 85.0 |
+| In a step of 8 192 rows | 442.6, 443.1 | 338.3, 338.2 |
+| Whole step of 8 192 rows, device time, ms | 3 956, 3 963 | 3 850, 3 847 |
+| Cold prompt of 15K tokens by the server, mean of four, tokens/s | 2 193, 2 196 | 2 226, 2 227 |
+| VRAM of the server, MiB | 15 632, 15 632 | 15 634, 15 634 |
+
+A read of 512 rows takes 342 us of device time in the model before and 261 after. A cold 16K prompt
+gains 1.5 %, 0.1 of 6.9 s, and not the 0.7 s that `basalt.md` estimated for this lever: that estimate counted
+from a read that still wrote the normed streams in f32, and took Basalt's 135 us as the aim. Those
+cannot be had with what a read of Ares keeps:
+
+- *The residual is f32.* The first launch moves 46 MB for 512 rows, 33.5 of them the residual in and out,
+  and runs at 400 GB/s. Basalt's residual is BF16. Holding the values in registers and fetching later
+  rows ahead changed nothing behind a sweep.
+- *The products are f16 with f32 sums*, which GeForce cards run at half rate: 41 us each for 512 rows at the
+  card's 52 TOPS. Basalt's are FP8 products of twice the rate, from rows made for them.
+
+**Step by step** (512 rows on the RTX 5060 Ti, behind a sweep): the port 322 to 299 us, the mean in it with
+cheaper arithmetic to 280, the squash to 277. A thread for every four values of a stream instead of
+Basalt's 256 threads a stream made the first launch by itself 68 to 58 us, and nothing behind a sweep.
+Blocks of 64 rows for steps of up to 64 took 5 us off a read of 64 rows there and 26 on the RTX 3060,
+whose 28 multiprocessors did not hold the 64 wide blocks at once and lost against A with them. Few
+rows find a mixer's weights in no cache: loading the norm's weights with the streams and asking L2 for
+`inject` before the first wait took 2 to 14 us off reads of 9 to 64 rows.
+
+**Tried and left out:**
+
+- *f16 sums over a block of Q8_0* (its codes are exact in f16, the block's scale follows in f32): twice the
+  tensor rate, but `up` took 108 instead of 75 us and the error of a product rose from 2.1e-4 to 2.5e-4 of
+  its rms.
+- *Blocks that walk several tiles*, the next tile's weights on their way during the last products of the
+  one before: the same bits, 85 instead of 75 us.
+- *`down` in the tile of `up`*: 61 instead of 66 us; not worth a kernel for every type.
+- *The weights asked into L2 at the start of a block*: 3 us slower.
+
+**What could follow.** Q8_0's codes fit the int8 cores, which run at four times the rate of f16 with f32 sums. A row of
+activations as two signed bytes a value (15 bits of the row's peak) would give exact sums in two products, half the
+tensor time with less error than f16 has (estimate, nothing built). It is a second kind of activation
+rows, and a decision of its own.
+
+**What follows for the other backends** (nothing built, nothing measured):
+
+- *AMD through HIP* keeps the five launches: `MixerKernels::mixes_in_up` is false there. The kernel's tiles need 48 KiB of
+  shared memory a block, which RDNA's 64 would hold once; the sums stay in another order there
+  (`kernels/hip/products.cuh`), so the epilogue would have to be written for it.
+- *Vulkan* reads a prompt's mixers with the pointwise shaders. A shader of `up` that takes the mean along
+  would save the same gate, 16 MiB written and read for 512 rows; it can be had with or without cooperative
+  matrices.
+
 **The sparse rows' attention, tried and dropped.** The third lever, for the rows of decode steps past 2 048
 cells, K and V in q8. By themselves (512 blocks of 4 cells a row, the merge with them), us:
 
