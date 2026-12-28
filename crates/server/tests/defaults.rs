@@ -516,3 +516,65 @@ async fn every_model_of_a_preset_file_has_its_own_defaults() {
 
     tokio::time::timeout(Duration::from_secs(10), models.shutdown()).await.unwrap();
 }
+
+#[tokio::test]
+async fn the_file_s_sampling_fields_sit_under_options_and_under_the_request() {
+    let dir = scratch("defaults-from-file");
+    let model = |name: &str, build: fn(ares_gguf::GgufBuilder) -> ares_gguf::GgufBuilder| {
+        let path = dir.join(name);
+        build(ares_gguf::GgufBuilder::new().str("general.architecture", "toy"))
+            .tensor_f32("w", &[1], &[0.0])
+            .write(&path)
+            .unwrap();
+        path
+    };
+    let with = model("with.gguf", |b| {
+        b.f32("general.sampling.temp", 1.0)
+            .u32("general.sampling.top_k", 20)
+            .f32("general.sampling.top_p", 0.95)
+            .f32("general.sampling.min_p", 0.005)
+    });
+    let plain = model("plain.gguf", |b| b);
+    let bad = model("bad.gguf", |b| {
+        b.f32("general.sampling.temp", 1.0).f32("general.sampling.top_p", 1.5)
+    });
+    let text = format!(
+        "[*]\nmax-tokens = 100\n[with]\nmodel = {}\ntop-p = 0.8\n\
+         [plain]\nmodel = {}\n[bad]\nmodel = {}\n",
+        with.display(),
+        plain.display(),
+        bad.display()
+    );
+    let presets = Presets::parse(&text, Path::new("models.ini"), &[], &|_| true).unwrap();
+    let loader = Scripted::default();
+    let clock = Arc::new(SystemClock::default());
+    let models = Arc::new(Models::start(presets, Arc::new(loader.clone()), clock));
+    let app = router_over(models.clone(), Config::default());
+    let chat = |model: &str, extra: Value| {
+        body(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}), extra)
+    };
+    let with = Sampling {
+        temperature: Some(1.0),
+        top_k: Some(20),
+        top_p: Some(0.8),
+        min_p: Some(0.005),
+        ..Sampling::default()
+    };
+    for (model, extra, expected) in [
+        // Nothing in the request: the option's top_p, the file's other fields.
+        ("with", json!({}), with.clone()),
+        // The request's temperature holds over the file's; the file's fields stay.
+        ("with", json!({"temperature": 0.5}), Sampling { temperature: Some(0.5), ..with.clone() }),
+        // Temperature 0 is greedy, and is a value.
+        ("with", json!({"temperature": 0}), Sampling { temperature: Some(0.0), ..with.clone() }),
+        // A file without the keys leaves the engine's own values in force.
+        ("plain", json!({}), Sampling::default()),
+        // A value outside the option's range is not taken; the load goes on.
+        ("bad", json!({}), Sampling { temperature: Some(1.0), ..Sampling::default() }),
+    ] {
+        let response = post(&app, CHAT, &chat(model, extra.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK, "{model} {extra}");
+        assert_eq!(loader.last(model).sampling, expected, "{model} {extra}");
+    }
+    tokio::time::timeout(Duration::from_secs(10), models.shutdown()).await.unwrap();
+}

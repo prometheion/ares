@@ -54,7 +54,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ares_api::{Engine, ModelCard};
+use ares_api::{Engine, ModelCard, Sampling};
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::ReasoningFormat;
@@ -309,8 +309,12 @@ struct Running {
 
 struct Entry {
     preset: Arc<Preset>,
-    /// The preset's, for the requests to take with their hold.
+    /// The preset's under the model file's sampling fields, for the requests to
+    /// take with their hold.
     defaults: Arc<Defaults>,
+    /// What the main model file says under `general.sampling.*`, read once
+    /// when the file is there; `None` until then.
+    file_sampling: Option<Sampling>,
     phase: Phase,
     loaded: Option<Running>,
     card: Option<ModelCard>,
@@ -801,6 +805,16 @@ impl Shared {
             let room = self.shared_room(&state, Some(index));
             let entry = &mut state.entries[index];
             entry.phase = Phase::Loading;
+            // A model by name that was fetched since the server started has
+            // its file now: its sampling keys are read once, here.
+            if entry.file_sampling.is_none()
+                && let Some(file) = crate::load::file_sampling(&entry.preset.options.load)
+            {
+                let mut defaults = entry.preset.options.defaults.clone();
+                defaults.under_file(&file);
+                entry.defaults = Arc::new(defaults);
+                entry.file_sampling = Some(file);
+            }
             self.say(entry, None);
             (entry.preset.clone(), site, room)
         };
@@ -1135,29 +1149,37 @@ impl Models {
             .models
             .into_iter()
             .zip(1u64..)
-            .map(|(preset, ticket)| Entry {
-                wanted: preset.load_on_startup.then_some(ticket),
-                asked: preset.load_on_startup,
-                fetching: None,
-                fetched: false,
-                defaults: Arc::new(preset.options.defaults.clone()),
-                preset: Arc::new(preset),
-                phase: Phase::Unloaded,
-                loaded: None,
-                last_load_seconds: None,
-                card: None,
-                leases: 0,
-                waiters: 0,
-                owed: 0,
-                loaded_at: 0,
-                last_used: Duration::ZERO,
-                blocked: None,
-                gives_way_to: None,
-                unload_asked: false,
-                broken: None,
-                attempts: 0,
-                failure: None,
-                said: "unloaded",
+            .map(|(preset, ticket)| {
+                let file_sampling = crate::load::file_sampling(&preset.options.load);
+                let mut defaults = preset.options.defaults.clone();
+                if let Some(file) = &file_sampling {
+                    defaults.under_file(file);
+                }
+                Entry {
+                    wanted: preset.load_on_startup.then_some(ticket),
+                    asked: preset.load_on_startup,
+                    fetching: None,
+                    fetched: false,
+                    defaults: Arc::new(defaults),
+                    file_sampling,
+                    preset: Arc::new(preset),
+                    phase: Phase::Unloaded,
+                    loaded: None,
+                    last_load_seconds: None,
+                    card: None,
+                    leases: 0,
+                    waiters: 0,
+                    owed: 0,
+                    loaded_at: 0,
+                    last_used: Duration::ZERO,
+                    blocked: None,
+                    gives_way_to: None,
+                    unload_asked: false,
+                    broken: None,
+                    attempts: 0,
+                    failure: None,
+                    said: "unloaded",
+                }
             })
             .collect();
         let shared = Arc::new(Shared {

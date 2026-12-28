@@ -738,6 +738,15 @@ pub fn load(options: &LoadOptions) -> Result<Loaded, LoadError> {
     load_at(options, &alone(options))
 }
 
+/// The sampling defaults the main model file of `options` names under
+/// `general.sampling.*`; `None` when its file cannot be opened (a model by
+/// name not downloaded yet, or a file the load refuses).
+pub(crate) fn file_sampling(options: &LoadOptions) -> Option<ares_api::Sampling> {
+    let options = crate::names::resolve(options).ok()?;
+    let gguf = Gguf::open(&options.model).ok()?;
+    Some(crate::defaults::from_file(&gguf))
+}
+
 /// What a model is, read from its file and its options without loading it:
 /// for `/props` of a model that is not loaded.
 #[derive(Debug, Clone)]
