@@ -3021,56 +3021,48 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
     // The stop wrote every checkpoint before the first page. A drive at 70 MB/s took the two
     // minutes it had for about fifty of them, most of them replaced by a later turn, and the next
     // start found none of four conversations (#482).
-    // The three drives run side by side, so the wait is one stop limit.
-    std::thread::scope(|scope| {
-        for (in_ram, behind) in [(false, false), (true, false), (false, true)] {
-            scope.spawn(move || {
-                let tag = format!("stop-late-{in_ram}-{behind}");
-                let told: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-                let mut f =
-                    Following::shaped(&tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
-                        min_cells: PER_PAGE,
-                        patience: Duration::from_secs(20),
-                        // As patient as the level's patience: a loaded machine writes the nine
-                        // records before the gate holds the writer, and still runs out of time there.
-                        stop_limit: Duration::from_secs(20),
-                        ..ssd
-                    });
-                // The log says that the time is over once what waited is dropped: the drive goes on
-                // then, and would write whatever is left.
-                let (sink, gate) = (told.clone(), f.gate.clone());
-                f.cache.ssd.as_mut().unwrap().log = Some(SsdLog(Arc::new(move |_, line| {
-                    if line.contains("a stop gives it") {
-                        gate.shut(false);
-                    }
-                    sink.lock().unwrap().push(line);
-                })));
-                let mut devices = Devices::default();
-                let turns: Vec<_> = (0..5).map(|i| two_turns(&mut f, i)).collect();
-                if in_ram {
-                    f.all_into_ram(&mut devices);
-                }
-                if behind {
-                    f.cache.ssd.as_mut().unwrap().short();
-                }
-                // Three pages and a checkpoint for each of two conversations, and a page more.
-                f.gate.open_for(9);
-                f.cache.drain(&mut f.pool, &mut devices);
-                let ssd = f.cache.ssd.as_ref().unwrap();
-                let whole: Vec<bool> = (turns.iter())
-                    .map(|(text, _)| {
-                        ssd.stored(Kind::State, text[2])
-                            && text.iter().all(|hash| ssd.stored(Kind::Page, *hash))
-                    })
-                    .collect();
-                assert_eq!(whole, [false, false, false, true, true], "{tag}");
-                assert!(turns.iter().all(|(_, first)| !ssd.stored(Kind::State, *first)), "{tag}");
-                assert_eq!(f.cache.ssd_counters().pending, 0, "nothing is left with the writer");
-                let told = told.lock().unwrap();
-                assert!(told.iter().any(|line| line.contains("2 of the 5")), "{told:?}");
-            });
+    for (in_ram, behind) in [(false, false), (true, false), (false, true)] {
+        let tag = format!("stop-late-{in_ram}-{behind}");
+        let told: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let mut f = Following::shaped(&tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
+            min_cells: PER_PAGE,
+            patience: Duration::from_secs(20),
+            stop_limit: Duration::from_secs(1),
+            ..ssd
+        });
+        // The log says that the time is over once what waited is dropped: the drive goes on then,
+        // and would write whatever is left.
+        let (sink, gate) = (told.clone(), f.gate.clone());
+        f.cache.ssd.as_mut().unwrap().log = Some(SsdLog(Arc::new(move |_, line| {
+            if line.contains("a stop gives it") {
+                gate.shut(false);
+            }
+            sink.lock().unwrap().push(line);
+        })));
+        let mut devices = Devices::default();
+        let turns: Vec<_> = (0..5).map(|i| two_turns(&mut f, i)).collect();
+        if in_ram {
+            f.all_into_ram(&mut devices);
         }
-    });
+        if behind {
+            f.cache.ssd.as_mut().unwrap().short();
+        }
+        // Three pages and a checkpoint for each of two conversations, and a page more.
+        f.gate.open_for(9);
+        f.cache.drain(&mut f.pool, &mut devices);
+        let ssd = f.cache.ssd.as_ref().unwrap();
+        let whole: Vec<bool> = (turns.iter())
+            .map(|(text, _)| {
+                ssd.stored(Kind::State, text[2])
+                    && text.iter().all(|hash| ssd.stored(Kind::Page, *hash))
+            })
+            .collect();
+        assert_eq!(whole, [false, false, false, true, true], "{tag}");
+        assert!(turns.iter().all(|(_, first)| !ssd.stored(Kind::State, *first)), "{tag}");
+        assert_eq!(f.cache.ssd_counters().pending, 0, "nothing is left with the writer");
+        let told = told.lock().unwrap();
+        assert!(told.iter().any(|line| line.contains("2 of the 5")), "{told:?}");
+    }
 }
 
 #[test]
