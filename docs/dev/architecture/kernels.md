@@ -939,12 +939,14 @@ of 128 steps, so this matters for windows
 ### Rows in host memory
 
 A row of a far entry that has no copy in VRAM is read over the link where it lies. How a kernel asks
-for it decides what that costs: `cp.async.cg`, which passes L1, asks the link of the RTX 5060 Ti for
-16 bytes at a time, and a cell of 544 bytes took 1250 ns, 16 times what the link needs for it.
-Through L1 a warp's pieces go together: `cp.async.ca` 85 to 109 ns, ordinary loads 88 to 111. A
-prefetch into L2 before `cp.async.cg` does not help. From VRAM `.ca` is 3 to 5 % slower than `.cg`,
-so the tensor-core kernel takes it only for the rows that `conv_rows` finds in host memory
-(`cp_async16_link`), and the prompt kernel for f16 cells of far entries. The direct kernel (up to 8
+for it decides what that costs. With `cp.async.cg`, which passes L1, a cell of 544 bytes took 1250 ns on the RTX
+5060 Ti, 16 times what the link needs for it; through L1 `cp.async.ca` takes 85 to 109 ns and ordinary
+loads 88 to 111. The times fit 16 bytes asked for alone against a warp's pieces asked for together; no
+counter was read. The RTX 3060 gains less (288 to 172 ns). A prefetch into L2 before `cp.async.cg` does not help.
+From VRAM `.ca` is 3 to 5 % slower than `.cg`, so the tensor-core kernel takes it only for the rows that
+`conv_rows` finds in host memory (`cp_async16_link`), and the prompt kernel for f16 cells of far
+entries; a step whose far pool is a copy in VRAM says so (`AttendBuffers::far_in_host`). Turing copies
+by ordinary loads past L1 (`ares_turing_copy16`) and was not measured. The direct kernel (up to 8
 query heads a KV head) loads through L1 anyway. `far_blocks.rs`
 (`cells_in_host_memory_cost_about_their_bytes_over_the_link`) holds both kernels to six times the
 link's time.

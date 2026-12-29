@@ -1666,6 +1666,7 @@ impl<B: Gpu> Group<B> {
             exact_pool: self.exact_pool(layer),
             converted_pool: pages.offset(layer.pool),
             far_pool,
+            far_in_host: far.is_none(),
             far_map: copies.map_or(DevicePtr::NULL, |c| c.map),
             far_blocks: copies.map_or(DevicePtr::NULL, |c| c.blocks),
             q,

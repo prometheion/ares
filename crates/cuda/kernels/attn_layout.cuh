@@ -50,9 +50,11 @@ struct AttnRow {
 // The geometry of the pools for one launch, decoded from the 64-bit config word:
 //   bits 0-3 K format, 4-7 V format, 8-15 H (kv heads in the pools), 16-23
 //   kv_total (kv heads of the model), 24-31 head0 (first kv head of this device),
-//   32-39 G (query heads per kv head), 40-51 D (head size).
+//   32-39 G (query heads per kv head), 40-51 D (head size), 52 the far pool lies in host
+//   memory (else it is a copy in VRAM).
 struct AttnGeo {
     int kf, vf, H, kv_total, head0, G, D;
+    bool far_host;
     int rbk, rbv, kmean, vmean;
     int k_rows_off, v_mean_off, v_rows_off;
     int head_c;
@@ -70,6 +72,7 @@ static __device__ __forceinline__ AttnGeo attn_geo(uint64_t cfg) {
     g.head0 = (int)((cfg >> 24) & 255);
     g.G = (int)((cfg >> 32) & 255);
     g.D = (int)((cfg >> 40) & 4095);
+    g.far_host = ((cfg >> 52) & 1) != 0;
     const int groups = g.D / 32;
     g.rbk = groups * fmt_group_bytes(g.kf);
     g.rbv = groups * fmt_group_bytes(g.vf);
@@ -106,5 +109,5 @@ static __device__ __forceinline__ bool conv_rows(
     const uint8_t* head = conv_entry(conv_pool, far_pool, ent, g.entry_c) + (size_t)h * g.head_c;
     kp = head + g.k_rows_off + (size_t)r * g.rbk;
     vp = head + g.v_rows_off + (size_t)r * g.rbv;
-    return (ent & ATTN_FAR_BIT) != 0;
+    return (ent & ATTN_FAR_BIT) != 0 && g.far_host;
 }

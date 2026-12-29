@@ -3468,6 +3468,7 @@ fn lists_reach_the_attention(
                         exact_pool: exact_pool.ptr(),
                         converted_pool: conv_pool.ptr(),
                         far_pool: ares_cuda::DevicePtr::NULL,
+                        far_in_host: false,
                         far_map: ares_cuda::DevicePtr::NULL,
                         far_blocks: ares_cuda::DevicePtr::NULL,
                         q: q_b.ptr(),

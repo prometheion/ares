@@ -31,7 +31,7 @@ from the prompt cache (8704 tokens of it).
 
 ## What a load books
 
-Machine A, with an expert profile of an earlier run. The context decides how many experts VRAM holds, since
+Machine A, with an expert profile of an earlier run, before the mend under "Far cells". The context decides how many experts VRAM holds, since
 the indexer's keys of all of it lie there: 256 bytes a cell and layer, 2.0 GiB for this model's own
 context of 1 048 576 tokens, which is its default.
 
@@ -72,8 +72,7 @@ day. The same card read one of the 35B's cells, which has twice the bytes and co
 ns, and through Vulkan one of this model's for 146. `far_attention_bench` reads the same 2048 cells with other
 numbers of query heads: with 8 a KV head (the 35B's; the direct kernel, ordinary loads) a single cell cost 116
 to 128 ns, with 12 or 16 (Flash-Next's and this model's; the tensor-core kernel) 1243 to 1265. That kernel took
-its rows by `cp.async.cg`, which passes L1 and asks that card's link for 16 bytes at a time; through L1
-(`cp.async.ca`) a warp's pieces go together ([kernels.md](../architecture/kernels.md#rows-in-host-memory)).
+its rows by `cp.async.cg`, which passes L1; it now takes them through L1 (`cp.async.ca`) ([kernels.md](../architecture/kernels.md#rows-in-host-memory)).
 A B A B, exclusive, load average 2 to 3, ns a cell more than from VRAM:
 
 | RTX 5060 Ti, `q8`, 2048 cells a row | before | after |
@@ -113,11 +112,12 @@ since its kernel is the other one. In the server, A B A B, exclusive, load avera
 | Decode behind it (ms a token) | 38.2, 41.0, 37.1; 39.1, 41.9, 39.3 | 38.6, 41.2, 36.6; 38.9, 41.4, 36.4 |
 
 Decode is 9 % faster at short prompts, 7 % behind 6000 tokens and level behind 407 028, where the far cells
-cost about what the slots spare (means). **Cold long prompts got 1.5 to 1.7 % slower**: a part of their pages lies
-in RAM now, where none did.
+cost about what the slots spare (means). **Cold long prompts got 1.5 to 1.7 % slower**, probably since a part of
+their pages lies in RAM now, where none did; no run took the causes apart. The rule for near pages weighs
+decode alone. It is accepted: decode at every depth ranks before cold long prompts.
 
 The 35B (UD-Q4_K_XL, `--ram 40G`, no drafts, one usage profile, the same machine, A B A B) is not slower: decode
-short 79.9 tokens/s before and 82.1 after, behind 6000 tokens 73.0 and 74.5, behind 120 771 tokens 16.3 to
+short 79.9 tokens/s before and 82.1 after, behind 6000 tokens 73.0 and 74.5, behind 120 771 tokens 16.0 to
 17.4 ms a token and 15.3 to 17.3; its prompts of 6000 2514 to 2638 tokens/s and 2563 to 2632.
 
 ## Speed
@@ -166,13 +166,13 @@ an expert and row on one core. The routers of later layers, applied early, do fo
 the experts they named, the layer's own router picked 55 % on machine A and 66 % on B. So a step is made of misses. What would shorten it, in this order: more slots
 (the default context), a kernel of the CPU for MXFP4, which has none written by hand, and drafts.
 
-## Several prompts in one pass: what it could win at most
+## Several prompts in one pass: what it could win
 
 2026-12-29, machine A, before any code for it (#172). Prompts that arrive together are read one after the
 other, each in a pass of its own. A: four prompts of 1500 new tokens, each behind a conversation of 8000
 cached tokens, sent at once. B: one prompt of 6000 new tokens behind such a conversation: the pass that all
 four would share. The texts are new each time (prose, code, output of tools), one token is asked for, and
-the tiers go on from one usage profile. A B A B A B in each of two loads (the 35B one), exclusive, load average 2 to 7.
+the tiers go on from one usage profile. A B A B A B in each load, two loads of Nano and one of the 35B, exclusive, load average 2 to 7.
 
 | | Nano, A: four of 1500 | Nano, B: one of 6000 | 35B (UD-Q4_K_XL), A | 35B, B |
 | --- | ---: | ---: | ---: | ---: |
@@ -182,6 +182,7 @@ the tiers go on from one usage profile. A B A B A B in each of two loads (the 35
 | Experts computed by the CPU | 15 517 to 15 836 | none | 5933 to 6105 | none |
 | Time waited for experts | 75 to 76 % | 69 to 70 % | 37 to 40 % | 33 % |
 
-**A joint pass could bring the last of four such prompts at most 29 % sooner on Nano and 21 % on the 35B
-(means), and the first two would wait longer for it: on Nano the first token of the first comes after 6.2 s
-instead of 2.2, the mean of the four after 6.2 instead of 5.5.**
+**By this test a joint pass would bring the last of four such prompts about 29 % sooner on Nano and 21 % on
+the 35B (means).** The first two would wait longer: on Nano the first token of the first comes after 6.2 s instead
+of 2.2, and the mean of the four after 6.2 instead of 5.5. It is no exact bound: the four short prompts have part of
+their experts computed by the CPU, the long one none, and a real joint pass would carry four caches and four states.

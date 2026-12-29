@@ -329,6 +329,7 @@ impl<'a, B: MixtureGpu> Bench<'a, B> {
             exact_pool: DevicePtr::NULL,
             converted_pool: self.pool.ptr(),
             far_pool: self.far_pool,
+            far_in_host: true,
             far_map: DevicePtr::NULL,
             far_blocks: DevicePtr::NULL,
             q: self.q.ptr(),

@@ -169,6 +169,7 @@ mod cuda {
             exact_pool,
             converted_pool,
             far_pool,
+            far_in_host: false,
             far_map: far_pool,
             far_blocks: far_pool,
             q,
