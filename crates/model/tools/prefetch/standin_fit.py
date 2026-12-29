@@ -943,6 +943,11 @@ def analyze_layer(layer_dir, verbose=True):
             for gname, (arr, share) in vals.items():
                 results[f"d_{way}_{int(round(frac * 100))}_{gname}"] = arr.astype(np.float32)
                 results[f"d_{way}_{int(round(frac * 100))}_{gname}_avail"] = np.asarray([share])
+    # A 1 % curve of the combined rule for the yardstick crossing.
+    for pct in range(1, 100):
+        vals = fraction_errors("combined", pct / 100.0)
+        for gname, (arr, _) in vals.items():
+            results[f"curve_combined_{pct}_{gname}"] = arr.astype(np.float32)
 
     # Yardstick 1: engine int8 activations against exact.
     Y_round = compute_picked_outputs(m_judge, picks_judge, dims, q6, quantized=True)
