@@ -15,6 +15,7 @@
 //! `placed`) and the jobs the conductor plans ([`ares_runtime::TowerJob`]).
 
 pub(crate) mod placed;
+pub(crate) mod reference;
 
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;

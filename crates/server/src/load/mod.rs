@@ -83,7 +83,7 @@ pub use vram::set_vram_cap;
 pub(crate) use vram::{room_before, vulkan_room_before};
 
 use crate::models::{LoadFailure, Loader, Site, Unit};
-use crate::plan::LoadOptions;
+use crate::plan::{self, LoadOptions};
 use crate::progress::fact;
 
 /// Memory of every device that the engine leaves unreserved: for what the
@@ -782,8 +782,9 @@ pub(crate) struct Described {
     pub chat_template: Option<String>,
     /// What the template declares, with the model's chat variables.
     pub format: ares_api::ChatFormat,
-    /// The context its options name (`--context`), else the longest the
-    /// model file declares; a load decides what fits the devices.
+    /// The context its options name (`--context`), else the smaller of the
+    /// file's context and the model's default wish; a load decides what fits
+    /// the devices.
     pub context_length: Option<u32>,
 }
 
@@ -799,7 +800,16 @@ pub(crate) fn read_described(options: &LoadOptions) -> Result<Described, LoadErr
     let format = ares_model::chat::chat_format(&tokenizer, &chat);
     let file =
         gguf.u64(&format!("{architecture}.context_length")).and_then(|n| u32::try_from(n).ok());
-    Ok(Described { chat_template, format, context_length: options.context.or(file) })
+    let context_length = match options.context {
+        Some(context) => Some(context),
+        None => file.map(|file| {
+            let default = ares_model::architectures::of(&gguf)
+                .and_then(|architecture| (architecture.shape)(&gguf).ok())
+                .and_then(|shape| shape.default_context);
+            plan::default_wish(file, default, options.parallel).tokens
+        }),
+    };
+    Ok(Described { chat_template, format, context_length })
 }
 
 /// What `ares --check-preset` asks of one model: everything a load refuses before it touches a
@@ -1019,6 +1029,7 @@ fn log_context(
     pages: u32,
     longest: u32,
     parallel: u32,
+    default_line: Option<&str>,
 ) {
     let longest = options.max_request_context.map_or(longest, |most| longest.min(most));
     let s = if parallel == 1 { "" } else { "s" };
@@ -1028,6 +1039,9 @@ fn log_context(
             "{context} tokens for {parallel} request{s} at once, at most {longest} for one"
         ),
     );
+    if let Some(line) = default_line {
+        tracing::info!("{line}");
+    }
     tracing::info!(
         event = "load_context",
         context_tokens = context,
@@ -1260,7 +1274,8 @@ mod tests {
     #[test]
     fn the_plans_line_of_the_context_has_its_figures_as_fields() {
         let options = LoadOptions::new("model.gguf");
-        let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+        let lines =
+            json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2, None));
         let [line] = lines.as_slice() else { panic!("{lines:?}") };
         let fields = &line["fields"];
         assert_eq!(fields["event"], "load_context");
@@ -1276,13 +1291,76 @@ mod tests {
         for (bound, most) in [(100_000, 100_000), (200_000, 131_072)] {
             let options =
                 LoadOptions { max_request_context: Some(bound), ..LoadOptions::new("model.gguf") };
-            let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+            let lines =
+                json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2, None));
             let fields = &lines[0]["fields"];
             assert_eq!(fields["request_max_tokens"], most);
             let message = fields["message"].as_str().unwrap();
             let said = format!("a request holds at most {most} tokens");
             assert!(message.contains(&said), "{message}");
         }
+    }
+
+    /// A load without `--context` says one line when the model has a default
+    /// context: the tokens, that it is the model's default, and that
+    /// `--context` changes it. A named `--context` says no such line.
+    #[test]
+    fn the_log_names_a_models_default_context() {
+        let options = LoadOptions::new("model.gguf");
+        let lines = json_lines(|| {
+            log_context(
+                &options,
+                131_072,
+                "the model's default context",
+                1024,
+                131_072,
+                1,
+                Some("context: 131072 tokens is this model's default; --context changes it"),
+            );
+        });
+        let messages: Vec<&str> =
+            lines.iter().filter_map(|line| line["fields"]["message"].as_str()).collect();
+        assert!(
+            messages.iter().any(|message| {
+                message == &"context: 131072 tokens is this model's default; --context changes it"
+            }),
+            "{messages:?}"
+        );
+        let named = LoadOptions { context: Some(131_072), ..LoadOptions::new("model.gguf") };
+        let lines = json_lines(|| log_context(&named, 131_072, "as asked", 1024, 131_072, 1, None));
+        let messages: Vec<&str> =
+            lines.iter().filter_map(|line| line["fields"]["message"].as_str()).collect();
+        assert!(
+            !messages.iter().any(|message| message.contains("this model's default")),
+            "{messages:?}"
+        );
+    }
+
+    /// `/props` of a model that is not loaded reports the smaller of the
+    /// file's context and the model's default wish, not the file's 1048576.
+    #[test]
+    fn an_unloaded_models_props_reports_the_smaller_context() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let dir = ares_testing::temp::TempDir::new("props-context");
+        let made = Synthetic {
+            shape: Made { n_ctx: 1_048_576, n_vocab: 288, byte_vocab: true, ..Made::small() },
+            ..Synthetic::small(1)
+        };
+        let path = dir.file("model.gguf", &made.bytes());
+        let options = LoadOptions::new(path.to_str().unwrap());
+        assert_eq!(read_described(&options).unwrap().context_length, Some(262_144));
+        let parallel = LoadOptions { parallel: Some(8), ..options.clone() };
+        assert_eq!(read_described(&parallel).unwrap().context_length, Some(524_288));
+        let named = LoadOptions { context: Some(100_000), ..options.clone() };
+        assert_eq!(read_described(&named).unwrap().context_length, Some(100_000));
+        // A dense Qwen4 has no default: its file's own context is reported.
+        let dense = Synthetic {
+            shape: Made { n_ctx: 1_048_576, n_vocab: 288, byte_vocab: true, ..Made::small_dense() },
+            ..Synthetic::small(2)
+        };
+        let dense_path = dir.file("dense.gguf", &dense.bytes());
+        let dense_options = LoadOptions::new(dense_path.to_str().unwrap());
+        assert_eq!(read_described(&dense_options).unwrap().context_length, Some(1_048_576));
     }
 
     /// `--help-json` lists these names and the loader asks the same table, so an

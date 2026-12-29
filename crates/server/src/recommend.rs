@@ -32,9 +32,10 @@ use crate::load::{DeviceFacts, LoadError, outlook, refuse};
 use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
 
 /// The rungs of a dense model, from the best: at least so many bits a weight, with room for at least
-/// so much context of all sequences together. 131072 is a long context the models serve (Muse
-/// Glimmer was trained for 1M); a quant that holds less than 65536 is not named (the owner,
-/// 2026-12-06: a realistic K and V, not a context on paper).
+/// so much context of all sequences together. 131072 is the long context the rungs ask for (Muse
+/// Glimmer's default context is 262144, but the outlook's context is the smaller of what fits and
+/// the wish); a quant that holds less than 65536 is not named (the owner, 2026-12-06: a realistic
+/// K and V, not a context on paper).
 const RUNGS: &[(f64, u32)] = &[(4.0, 131_072), (4.0, USEFUL_CONTEXT), (0.0, USEFUL_CONTEXT)];
 
 /// The least context a model is of use with: no quant is named that holds less, and no drafter
@@ -648,6 +649,57 @@ mod tests {
         found.quants.iter().find(|view| view.quant == quant).unwrap()
     }
 
+    /// The rows of the Qwen4 35B-A3B table in `docs/user/hardware.md`: the
+    /// largest quant whose experts all lie in VRAM and RAM, and the
+    /// recommendation, from the code for these four machines at the default
+    /// context.
+    #[test]
+    fn the_hardware_doc_rows_are_the_codes() {
+        let machines = [
+            (
+                "one 12 GiB card, 16 GiB of RAM",
+                machine(vec![rtx_4070(0, 11.3)], false, 16),
+                "UD-Q3_K_XL",
+                "UD-IQ4_XS",
+            ),
+            (
+                "one 12 GiB card, 31 GiB of RAM",
+                machine(vec![rtx_4070(0, 11.3)], false, 31),
+                "UD-Q6_K_XL",
+                "UD-Q6_K_XL",
+            ),
+            (
+                "two 12 GiB cards, 31 GiB of RAM",
+                machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], true, 31),
+                "UD-Q8_K_XL",
+                "UD-Q8_K_XL",
+            ),
+            (
+                "one 16 GiB card, 62 GiB of RAM",
+                machine(vec![rtx_4060_ti(0)], false, 62),
+                "UD-Q8_K_XL",
+                "UD-Q8_K_XL",
+            ),
+        ];
+        let named = ares_hub::table::named(QWEN4).unwrap();
+        for (name, machine, up_to, recommended) in machines {
+            let rec = of(QWEN4, &machine);
+            let held = named
+                .quants
+                .iter()
+                .filter_map(|quant| {
+                    let view = view(&rec, quant.name);
+                    let share = view.vram_share? + view.ram_share?;
+                    (share >= 1.0 - 1e-6).then_some((quant.name, quant.bytes()))
+                })
+                .max_by_key(|(_, bytes)| *bytes)
+                .map(|(quant, _)| quant)
+                .expect("a quant whose experts all lie in VRAM and RAM");
+            assert_eq!(held, up_to, "{name}");
+            assert_eq!(rec.quant, Some(recommended), "{name}: {}", rec.why);
+        }
+    }
+
     #[test]
     fn the_development_machine() {
         let machine = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], true, 31);
@@ -671,9 +723,10 @@ mod tests {
         assert!(chosen.text.contains("a pick from there waits about 0."), "{}", chosen.text);
 
         // Qwen4 35B-A3B: up to UD-Q8_K_XL, no cap by bits below it (#187), the largest whose
-        // experts VRAM and RAM hold beside the K and V of the context its plan gives.
+        // experts VRAM and RAM hold beside the K and V of the context its plan gives (its
+        // default 262144 tokens).
         let qwen4 = of(QWEN4, &machine);
-        assert_eq!(qwen4.quant, Some("UD-Q6_K_XL"), "{}", qwen4.why);
+        assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
         assert_eq!(qwen4.quants.len(), 23);
         assert!(view(&qwen4, "UD-IQ2_XXS").text.contains("experts: VRAM 100 %, RAM 0 %"));
 
@@ -683,6 +736,37 @@ mod tests {
         assert!(muse.quant.is_some(), "{}", muse.why);
         assert_eq!(muse.quants.len(), 16);
         assert!(muse.why.contains("bits a weight"), "{}", muse.why);
+    }
+
+    /// Muse Glimmer's pick by name on 24, 16 and 12 GiB is the same before and
+    /// after its default context changed from 131072 to 262144: the rungs stay
+    /// at 131072 and the outlook's context is the smaller of what fits and the
+    /// wish.
+    #[test]
+    fn muse_quant_does_not_change_with_the_new_default() {
+        const MUSE: &str = "muse-glimmer";
+        let machines = [
+            (
+                "24 GiB",
+                machine(vec![card(0, 23.2, 128, 384, 10_501, 24)], false, 64),
+                "UD-Q5_K_XL",
+                220_416,
+            ),
+            ("16 GiB", machine(vec![rtx_4060_ti(0)], false, 62), "UD-Q3_K_XL", 262_144),
+            ("12 GiB", machine(vec![rtx_4070(0, 11.3)], false, 31), "UD-IQ2_XXS", 148_096),
+        ];
+        for (name, machine, quant, context) in machines {
+            let after = of(MUSE, &machine);
+            assert_eq!(after.quant, Some(quant), "{name}: {}", after.why);
+            assert_eq!(view(&after, quant).context, Some(context), "{name}");
+            // Before the new default the outlook's context was capped at 131072.
+            let mut before = after.quants.clone();
+            for view in &mut before {
+                view.context = view.context.map(|tokens| tokens.min(131_072));
+            }
+            let (at, _) = choose_dense(&before, &options());
+            assert_eq!(before[at.expect("a quant is chosen")].quant, quant, "{name}");
+        }
     }
 
     #[test]
@@ -695,8 +779,8 @@ mod tests {
         // pick moves up because the VRAM that f16 keys free brings it above nine tenths.
         let mixture = of(MIXTURE, &machine);
         assert_eq!(mixture.quant, Some("UD-IQ4_XS"), "{}", mixture.why);
-        // The 35B: up to UD-Q8_K_XL, which VRAM and RAM hold beside the K and V of its own
-        // context of 1 048 576 tokens in RAM.
+        // The 35B: up to UD-Q8_K_XL, which VRAM and RAM hold beside the K and V of its
+        // default context of 262 144 tokens in RAM.
         let qwen4 = of(QWEN4, &machine);
         assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
     }

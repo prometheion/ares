@@ -30,15 +30,20 @@ prompt that starts with the BOS text still gets the added BOS and the text's BOS
 Four models can be named instead of a file. Ares fetches them; [options.md](options.md#a-model-by-name)
 says from where and how. `--quant` picks any quant unsloth publishes.
 
-| Name | Files of | Quants | Licence of the model |
-| --- | --- | --- | --- |
-| `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
-| `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
-| `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 |
-| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 16, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 |
+| Name | Files of | Quants | Licence of the model | Default context |
+| --- | --- | --- | --- | --- |
+| `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 | the model's own (262 144) |
+| `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | the model's own (262 144) |
+| `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 | 262 144 |
+| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 16, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 | 262 144 |
 
 `UD-IQ1_S` of Flash-Next does not load: the gates and ups of its experts are of two types. It is
 refused by name before anything is fetched.
+
+Without `--context`, a load takes the model's default context: the smaller of it, the model's own
+context and what memory holds. With `--parallel N` named, the default grows to N times 65 536
+tokens where that is more: Muse Glimmer is 262 144 without `--parallel` and 524 288 with
+`--parallel 8`. `--context N` and a preset's `context = N` keep their meaning.
 
 ### The recommended quant
 
@@ -56,7 +61,9 @@ other programs keep, or with `--vram`.
 <details><summary>The details of the rules</summary>
 
 - **Dense models.** A quant that holds less context than the last rung asks is not named: it
-  would run with a context on paper only.
+  would run with a context on paper only. The first rung stays at 131 072 tokens for every dense
+  model, Muse Glimmer included; the recommendation follows the smaller of what fits and the
+  model's default.
 - **Mixtures.** The planned context follows the RAM, and the tier of experts keeps its floor. RAM
   counts as three quarters of the machine's (or of its control group's limit), or `--ram` if
   that is less. A quant is not named when its planned context is too short or the RAM cannot

@@ -44,6 +44,7 @@ the release's notes.
 - Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#582)
 - A mixture that fits its cards takes a longer context where the RAM bounds it: experts with a slot in VRAM are no longer booked for the RAM (#582)
 - Tool calls that end with their JSON object (Mistral's form) are read and held to their schema, and reasoning_effort takes max where the template knows it (#585)
+- A model's default context without `--context`: Qwen4 35B-A3B and Muse Glimmer 1.5 30B 262 144 tokens (Muse grows to 524 288 with `--parallel 8`); the first start of the 35B on several cards compares the splits once more (#591)
 
 ### Performance
 

@@ -187,33 +187,16 @@ fn a_device_that_panics_in_a_step_is_named_and_the_start_ends() {
     names(&error, 1, "panicked in a step: injected panic in step 2");
 }
 
-/// The steps the warm-up of the runtime takes with this model: three of one row,
-/// then those that measure the price of a step for every row count the model's
-/// windows and pieces of prompt can have, so the number depends on the model's
-/// limits; a failure meant for a request's own step has to come after them.
-/// The calibration counts the measuring steps alone: until 2026-12-13 this
-/// left the three out, and the failure meant for the request's third step came
-/// in the warm-up's last.
-fn warm_up_steps(path: &Path) -> u64 {
-    let nothing = Fault { device: 99, step: 0, how: Failure::Error };
-    let runtime = start(path, nothing).expect("a start without a failure");
-    let calibration = runtime.snapshot().and_then(|snapshot| snapshot.calibration);
-    runtime.shutdown();
-    3 + u64::from(calibration.expect("the warm-up measured the price of a step").steps)
-}
-
 #[test]
 fn a_device_that_fails_while_serving_ends_the_request_with_an_error_and_the_runtime_stops() {
     let Some(path) = model_path() else { return };
-    // The request's own steps come after the warm-up's.
-    let step = warm_up_steps(&path) + 3;
     for device in [0, 1] {
-        let fault = Fault { device, step, how: Failure::Error };
+        let fault = Fault { device, step: 0, how: Failure::Serving };
         let runtime = start(&path, fault).expect("the warm-up steps do not fail");
         let error = say(&runtime, "Say hello.").unwrap_err();
         let EngineError::Internal(text) = &error else { panic!("{error:?}") };
         assert!(text.starts_with(&format!("device {device}: ")), "{text}");
-        assert!(text.contains(&format!("injected failure in step {step}")), "{text}");
+        assert!(text.contains("injected failure while serving"), "{text}");
         // Nothing else is accepted, and the shutdown ends.
         assert!(matches!(say(&runtime, "Again."), Err(EngineError::Internal(_))));
         let begun = Instant::now();
