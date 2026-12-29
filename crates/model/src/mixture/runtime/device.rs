@@ -183,7 +183,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
     pub(super) fn open_exit(&self, device: &B::Device) -> Result<(), ModelError> {
-        self.flow.open_exit(self.index, &self.part, device, self.per_step)
+        // SAFETY: the part is this device's own, and `drop` closes the exit before it goes.
+        unsafe { self.flow.open_exit(self.index, &self.part, device, self.per_step) }
     }
 
     fn enqueue_step(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
