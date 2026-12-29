@@ -98,7 +98,7 @@ the release's notes.
 - A tool whose schema is a union that names itself many times no longer holds the server for minutes (#562)
 - A JSON schema whose references go hundreds of schemas deep no longer ends the server (#562)
 - A schema, a GBNF grammar or tools too large for the grammar engine are refused with a 400; they ended the server (#562)
-- Control tokens spelled in message text, names, tool definitions and results, or template variables stay text in chat prompts (#0)
+- Control tokens spelled in message text, names, tool definitions and results, or template variables stay text in chat prompts (#599)
 - A context of a million tokens is written with both its spaces in the recommendation of a model (#562)
 - Muse Glimmer's tool calls reach the client under the tool's name when the model makes up a namespace, as `bash.bash` for `bash`, which it did in one of six first calls (#569)
 - `POST /models/load` for a model that is being unloaded loads it afterwards; the answer was success and nothing followed (#565)
