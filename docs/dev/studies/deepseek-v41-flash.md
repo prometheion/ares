@@ -989,18 +989,38 @@ tensors. The header corrected or completed these points of the study:
 compressed cache and two-level indexer, the Engram hash and block, the hyper-connections with every Sinkhorn
 round from the description, the `sqrt(softplus)` router and clamped routed and shared experts, entries for
 an Engram layer, a feed-forward half and an attention block, the sequence state with windows and a commit of
-a prefix, an optional packed trained cache (round8 window latents, round4 compressed cells, round4p index
-keys), and the half-layer shortcut of section 4. Each part takes the description and the weights by role and
-returns the values after every stage, with sums in `f64`. `crates/model/tests/deepseek41_reference.rs` and
-`deepseek41_attention.rs` hold each part to a plainly written calculation and the hash to llama.cpp's own
-`engram_hash` loop (`golden/deepseek41-engram.txt`); `deepseek41_windows.rs` holds the whole model to the
-same bits under cuts of 1, 3, 7 and uneven rows, a rejected window part, two sequences beside each other,
-texts ending inside a compression group, the packed option and the shortcut. `deepseek41_llama.rs` holds the
-whole made-up model to llama.cpp's CPU path on texts of 5, 14, 50 and 108 tokens, with and without Engram
-(`golden/deepseek41-tiny-logits.txt`, 354 rows): the worst relative RMS difference is 6.9e-6 against a bound
-of 2e-5. The DSpark drafter's block (section 5) is not built. llama.cpp's copied tree needed its hard-coded
-four streams in `deepseek4.cpp`, `ggml.c` and the CPU `dsv4_hc_comb` op made general to run the nine-stream
-made-up model; that is a limitation of that tree, not a numerical difference.
+a prefix, the half-layer shortcut of section 4, and three rounding options: plain `f32` storage (the option
+the kernels are held to), the packed trained cache (round8 window latents, round4 compressed cells, round4p
+index keys), and `as trained`, which adds the maker's roundings on the way (`round8` of the attention's
+output and of the matrix inputs, `round4p` of the indexer's queries) and shows what the rounding is worth.
+Each part takes the description and the weights by role and returns the values after every stage, with sums
+in `f64`. The choices of the indexer, the candidate blocks and the router report a tie at their border; a
+window may name its rows as image rows, which cut the hash, get a zero Engram gate and use the vision router
+bias, and the window keeps one state and replays the accepted rows at commit.
+`crates/model/tests/deepseek41_reference.rs` and `deepseek41_attention.rs` hold each part to a plainly
+written calculation and the hash to llama.cpp's own `engram_hash` loop
+(`golden/deepseek41-engram.txt`); the hash head names its llama.cpp source and commit, and
+`tools/deepseek41-reference/` holds that generator, the logits runner, the loader and the llama.cpp patch
+with their README. `deepseek41_windows.rs` holds the
+whole model to the same bits under cuts of 1, 3, 7 and uneven rows, a rejected window part, two sequences
+beside each other, texts ending inside a compression group, the packed and as-trained options, image rows
+and the shortcut. The comparison's angles use the maker's `f32` table and the packed rounding refuses
+non-finite values with the place named. `deepseek41_llama.rs` holds the whole made-up model to llama.cpp's
+CPU path on texts of 5, 14, 50 and 108 tokens and one of 948 tokens, with and without Engram
+(`golden/deepseek41-tiny-logits.txt`, 1302 rows) and asserts that no golden text has a tie at a choice
+border: the worst relative RMS difference is 7.3e-6, within 2e-5 for texts up to 108 tokens and 1.5e-5 for
+the 948-token text. llama.cpp's copied tree needed its hard-coded four streams in `deepseek4.cpp`, `ggml.c`
+and the CPU `dsv4_hc_comb` op made general to run the nine-stream made-up model; that is a limitation of
+that tree, not a numerical difference.
+
+The DSpark drafter (section 5) has its own CPU reference in `crates/model/src/deepseek41/dspark/`: its
+description reads its own `dflash` file and checks it against the main model's `deepseek41.dspark`
+geometry, the tensors load by role, a made-up drafter file matches the made-up main model, the ring seed,
+three-layer block (single-pass hyper-connections, window attention over the ring and all block rows, and
+its mixture) and the confidence and Markov heads have a plainly written second calculation in
+`deepseek41_dspark.rs`; the heads follow llama.cpp's `build_dspark_markov_head`. No pipeline, expert tier
+or server path runs the drafter yet.
+
 The sources disagreed in five places. R and llama.cpp cut the Engram n-gram at an image token, an id outside
 the token map and the start of the text, replacing that token and all older ones with the pad token; the
 contributor's hash had no cut for an image or an out-of-range id, and this reference follows R and llama.cpp.
@@ -1008,8 +1028,9 @@ R's `Gate.forward` and llama.cpp normalise the picked weights only when more tha
 contributor divided even for one pick, which the real model (six picks) never reaches; this reference follows
 R and llama.cpp. The contributor's oracle imitates R's bfloat16 and FP8/FP4 activation rounding, which
 llama.cpp and the other Ares references do not; the plain reference keeps `f32` storage with `f64` sums and
-matches llama.cpp, while the packed-cache option follows the study's stored-cache formats. R and the
-contributor multiply an unnormalised vector by the hyper-connection `hc_fn` and scale the result by its RMS,
+matches llama.cpp, the packed-cache option follows the study's stored-cache formats, and the as-trained
+option adds the roundings on the way. R and the contributor multiply an unnormalised vector by the
+hyper-connection `hc_fn` and scale the result by its RMS,
 while llama.cpp normalises the vector before the matrix; the two are equal in exact arithmetic and differ
 only in `f32` rounding, and this reference follows R. Finally llama.cpp and R leave the order of equal ties
 in the indexer's cell and candidate-block choices open; this reference takes the lower index for both, as
