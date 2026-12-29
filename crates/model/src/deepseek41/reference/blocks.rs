@@ -256,18 +256,37 @@ fn hc_norm_cols(comb: &mut [f64], hc: usize, eps: f64) {
 ///
 /// The mean is over all `hc * n_embd` values of `h`.
 pub fn hc_mix(config: &Config, mixer: &StreamMixer<'_>, h: &[f32]) -> Mixes {
-    let n = config.n_embd;
-    let hc = config.hyper_connection.count;
+    hc_mix_values(
+        config.n_embd,
+        config.hyper_connection.count,
+        config.rms_eps,
+        config.hyper_connection.epsilon,
+        config.hyper_connection.sinkhorn_iterations,
+        mixer,
+        h,
+    )
+}
+
+pub(crate) fn hc_mix_values(
+    n_embd: usize,
+    hc: usize,
+    rms_eps: f32,
+    epsilon: f32,
+    sinkhorn_iterations: usize,
+    mixer: &StreamMixer<'_>,
+    h: &[f32],
+) -> Mixes {
+    let n = n_embd;
     let wide = hc * n;
     assert_eq!(h.len(), wide, "one vector of hc * n_embd values");
     let n_mix = hc * (2 + hc);
     let mut z = matmul(1, &mixer.function, h, 1);
     assert_eq!(z.len(), n_mix, "one mix value per pre, post and matrix entry");
-    let rsqrt = rms_scale(h, config.rms_eps);
+    let rsqrt = rms_scale(h, rms_eps);
     for v in &mut z {
         *v = (f64::from(*v) * rsqrt) as f32;
     }
-    let eps = f64::from(config.hyper_connection.epsilon);
+    let eps = f64::from(epsilon);
     let scale = &mixer.scale;
     let base = &mixer.base;
     let mut pre = vec![0.0f32; hc];
@@ -299,7 +318,7 @@ pub fn hc_mix(config: &Config, mixer: &StreamMixer<'_>, h: &[f32]) -> Mixes {
         }
     }
     hc_norm_cols(&mut comb, hc, eps);
-    for _ in 1..config.hyper_connection.sinkhorn_iterations {
+    for _ in 1..sinkhorn_iterations {
         hc_norm_rows(&mut comb, hc, eps);
         hc_norm_cols(&mut comb, hc, eps);
     }
@@ -308,8 +327,11 @@ pub fn hc_mix(config: &Config, mixer: &StreamMixer<'_>, h: &[f32]) -> Mixes {
 
 /// Collapses the streams to one: `out = sum_s weight[s] * h[s]`.
 pub fn hc_read(config: &Config, h: &[f32], weight: &[f32]) -> Vec<f32> {
-    let n = config.n_embd;
-    let hc = config.hyper_connection.count;
+    hc_read_values(config.n_embd, config.hyper_connection.count, h, weight)
+}
+
+pub(crate) fn hc_read_values(n_embd: usize, hc: usize, h: &[f32], weight: &[f32]) -> Vec<f32> {
+    let n = n_embd;
     assert_eq!(h.len(), hc * n, "one row of n_embd per stream");
     assert_eq!(weight.len(), hc, "one weight per stream");
     let mut out = vec![0.0f32; n];
@@ -330,8 +352,18 @@ pub fn hc_read(config: &Config, h: &[f32], weight: &[f32]) -> Vec<f32> {
 /// out[t] = post[t] * y + sum_s C[s][t] * h[s]
 /// ```
 pub fn hc_write(config: &Config, h: &[f32], y: &[f32], post: &[f32], comb: &[f32]) -> Vec<f32> {
-    let n = config.n_embd;
-    let hc = config.hyper_connection.count;
+    hc_write_values(config.n_embd, config.hyper_connection.count, h, y, post, comb)
+}
+
+pub(crate) fn hc_write_values(
+    n_embd: usize,
+    hc: usize,
+    h: &[f32],
+    y: &[f32],
+    post: &[f32],
+    comb: &[f32],
+) -> Vec<f32> {
+    let n = n_embd;
     assert_eq!(h.len(), hc * n, "one row of n_embd per stream");
     assert_eq!(y.len(), n, "one sublayer output of n_embd values");
     assert_eq!(post.len(), hc, "one post weight per stream");

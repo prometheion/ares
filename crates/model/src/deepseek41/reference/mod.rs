@@ -24,6 +24,8 @@ pub use attention::{
 pub use model::{ChoiceTies, Reference, Window};
 pub use ops::Rounding;
 
+pub(crate) use blocks::{hc_mix_values, hc_read_values, hc_write_values};
+
 pub use blocks::{
     EngramStages, EngramToken, Mixes, MoeStages, Routed, engram_apply, engram_block, engram_gates,
     engram_gather, engram_hash, engram_project, engram_token, expert_ffn, final_mix, hc_mix,
