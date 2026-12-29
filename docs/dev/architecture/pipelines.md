@@ -50,8 +50,7 @@ ares-model
   qwen35/            config, weights, reference
   muse_glimmer/      config, weights, reference, the made-up models, the image tower (vision/)
   qwen4exp/          config, weights, reference, the made-up models (synthetic.rs)
-  nemochonk/         config, weights, reference and the made-up model of Mistral 5 Nano; no pipeline
-                     runs it yet
+  nemochonk/         config, weights, reference and the made-up model of Mistral 5 Nano
   qwen3vl/, dflash/  the image tower; the DFlash drafter, generic over the backend
   synthetic/         the made-up models by architecture, and those the suites run (cases.rs)
 ares-server
@@ -94,9 +93,10 @@ functions from a file to its description (`Shape`, `Tensors`), and its MTP block
 own holds it (`Block`: which files are one, which tensors, how it is read). The server's load, its
 check and outlook, `--help-json`, the drafters, the LoRA adapters and the self-check ask this table
 and compare no names. The shape decides the pipeline (`Shape::has_experts`), and what the dense
-pipeline does not run of a shape is refused by its name in one place (`Shape::check_dense`). An
-architecture no pipeline runs yet (`nemochonk`) has no row. The functions are called at load, never
-in a step.
+pipeline does not run of a shape is refused by its name in one place (`Shape::check_dense`). A
+row also says where a model's MTP block is one no pipeline runs yet (`unbuilt_block`, Mistral 5
+Nano's): a load leaves it in the file, neither booked nor read, and a load that asks for it is refused
+with that sentence. The functions are called at load, never in a step.
 
 A test (`no_shared_code_names_an_architecture`) fails when code under `blocks/`, `dense/`,
 `mixture/` or `pipeline/` names an architecture.

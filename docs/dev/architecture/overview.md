@@ -18,10 +18,7 @@ compatibility.
 | `qwen4exp` with experts | Qwen3.8-Flash-Next, Qwen4-35B-A3B | mixture: experts in VRAM slots, a RAM tier and the file on the SSD |
 | `qwen4exp` without experts | a dense Qwen4 (Qwen4-27B is announced, not released; the tests use made-up files) | dense |
 | `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer, and its image tower (`muse_glimmer::vision`, [images.md](images.md#muse-glimmers-projector)) | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter |
-
-`nemochonk` (Mistral 5 Nano, [study](../studies/mistral-5-nano.md)) is not among them yet: its
-configuration, its weights, a CPU reference and a made-up model exist
-(`crates/model/src/nemochonk/`), no pipeline runs it, and the server refuses its files by name.
+| `nemochonk` | Mistral 5 Nano ([study](../studies/mistral-5-nano.md), [what is its own](recurrent-kinds.md)); text, without its MTP block and its image tower | mixture |
 
 On the development machine (two 12 GB cards, 31 GB of RAM, a 63.5 GiB file) Flash-Next runs
 only with streaming, so the mixture without streaming has no measurements there.

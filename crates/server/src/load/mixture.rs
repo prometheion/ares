@@ -30,6 +30,7 @@ use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
+use ares_model::architectures::{self, Architecture};
 use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
@@ -338,7 +339,7 @@ impl Pipeline for MixtureLoad<'_> {
             parallel,
             context.default_line.as_deref(),
         );
-        log_drafting(&asked, draft_held.as_ref());
+        log_drafting(&asked, architectures::of(&gguf), draft_held.as_ref());
         for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
             let kv_per_1000 = per_page * 1000 / u64::from(CELLS_PER_PAGE);
             log_estimate(h.device.ordinal(), plan, kv_per_1000, h.room);
@@ -583,7 +584,7 @@ impl Asked {
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
         // nothing.
-        let architecture = ares_model::architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
+        let architecture = architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
         let files = drafter_files(options, architecture)?;
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
@@ -591,7 +592,7 @@ impl Asked {
             Some(found) => Some(found),
             None if in_model => {
                 let path = gguf.path(0).to_owned();
-                if !ares_model::architectures::carries_block(gguf) {
+                if !architectures::carries_block(gguf) {
                     return Err(refuse(
                         "--drafters mtp: this model file carries no MTP block; the server \
                          fetches the official one, and a file of one is named by its path",
@@ -2202,7 +2203,7 @@ pub(super) fn outlook(
 /// and its buffers (its experts are in the tiers, the rows of the embedding table it reads in
 /// page-locked RAM).
 pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
-    drafter_bytes(Some(gguf), None) - ares_model::architectures::block_bytes_but_experts(gguf)
+    drafter_bytes(Some(gguf), None) - architectures::block_bytes_but_experts(gguf)
 }
 
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
@@ -2397,7 +2398,7 @@ fn log_estimate(device: u32, plan: &DevicePlan, kv_per_1000: u64, room: u64) {
 }
 
 /// The plan's line of the formats of K and V and of the drafters.
-fn log_drafting(asked: &Asked, draft: Option<&Held>) {
+fn log_drafting(asked: &Asked, architecture: Option<&Architecture>, draft: Option<&Held>) {
     super::log_formats(asked.kv);
     let window = asked.window;
     let on = match draft {
@@ -2414,10 +2415,7 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
         plan::format_name(asked.kv.1),
         plan::key_format_name(plan::SERVED_KEYS),
         match (&asked.mtp, &asked.dflash) {
-            (None, None) =>
-                "no speculation: the model drafts with its MTP block (--drafters mtp), \
-                             and earlier text alone is not a drafter"
-                    .to_owned(),
+            (None, None) => no_speculation(architecture),
             (block, dflash) => format!(
                 "{}{}{} draft{}, {on}: windows of up to {window} rows a sequence, {MAX_ROWS} \
                  rows a step, as long as they pay; the n-gram drafter joins",
@@ -2434,6 +2432,16 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
             ),
         },
     );
+}
+
+/// Why a model of `architecture` drafts with nothing: it could with its MTP block, or Ares has none
+/// of its architecture.
+fn no_speculation(architecture: Option<&Architecture>) -> String {
+    let why = match architecture.filter(|architecture| architecture.block.is_none()) {
+        Some(architecture) => architecture.described_block(),
+        None => "the model drafts with its MTP block (--drafters mtp)".to_owned(),
+    };
+    format!("no speculation: {why}, and earlier text alone is not a drafter")
 }
 
 /// Says what a prompt read alone takes once the parts are open: the rows the
@@ -2952,6 +2960,18 @@ mod tests {
         assert!(message.contains("recurrent state 63.0 MiB per sequence"), "{message}");
     }
 
+    /// A model whose MTP block Ares does not run is not told to draft with it.
+    #[test]
+    fn a_model_without_a_drafter_is_not_offered_one() {
+        let of = |name| no_speculation(architectures::named(name));
+        assert!(of("qwen4exp").contains("(--drafters mtp)"));
+        let nano = of("nemochonk");
+        assert!(
+            nano.contains("does not run the MTP block") && !nano.contains("--drafters"),
+            "{nano}"
+        );
+    }
+
     /// What the drafter's load measured is told under the device it was measured on: the one with
     /// the head, or the drafter's own.
     #[test]
@@ -3015,7 +3035,9 @@ mod tests {
             prune: None,
             projector: None,
         };
-        let lines = crate::load::json_lines(|| log_drafting(&asked, None));
+        let lines = crate::load::json_lines(|| {
+            log_drafting(&asked, architectures::named("qwen4exp"), None)
+        });
         let [line] = lines.as_slice() else { panic!("{lines:?}") };
         let fields = &line["fields"];
         assert_eq!(fields["event"], "load_formats");

@@ -61,6 +61,7 @@ macro_rules! changed {
         Architecture {
             name: qwen4exp::config::ARCHITECTURE,
             block: None,
+            unbuilt_block: false,
             shape: |gguf| Ok(described(gguf, $change).0),
             tensors: |gguf| Ok(described(gguf, $change).1),
         }
@@ -69,19 +70,6 @@ macro_rules! changed {
 
 static CLAMPED: Architecture = changed!(clamped_experts);
 static NARROW: Architecture = changed!(narrow_experts);
-/// Mistral 5 Nano, which has no row in the table yet: what its load still lacks is not the
-/// pipeline's (`docs/dev/architecture/recurrent-kinds.md`).
-static NEMOCHONK: Architecture = Architecture {
-    name: nemochonk::config::ARCHITECTURE,
-    block: None,
-    shape: |gguf| Ok(nemochonk::Config::from_gguf(gguf).map_err(architectures::Error::of)?.shape()),
-    tensors: |gguf| {
-        let config = nemochonk::Config::from_gguf(gguf).map_err(architectures::Error::of)?;
-        let weights = nemochonk::Weights::load(gguf, &config);
-        Ok(weights.map_err(architectures::Error::of)?.into())
-    },
-};
-
 /// The description of the model whose file is open as `gguf`, with `change`.
 fn described<'g>(gguf: &'g Gguf, change: fn(&mut Shape, &mut Tensors<'_>)) -> (Shape, Tensors<'g>) {
     let architecture = architectures::of(gguf).unwrap();
@@ -147,8 +135,7 @@ const LAYERS_WITHIN: f64 = 1e-2;
 pub const PICKS_WITHIN: f64 = 0.13;
 
 /// The made-up models of `architecture`, by its name in the table
-/// ([`crate::architectures::ARCHITECTURES`]), and those of `nemochonk`, which has no row there yet
-/// and is run by the description of its file. An architecture without any fails the suites.
+/// ([`crate::architectures::ARCHITECTURES`]). An architecture without any fails the suites.
 pub fn made_up(architecture: &str) -> Vec<Case> {
     match architecture {
         qwen35::config::ARCHITECTURE => qwen35_cases(),
@@ -465,7 +452,7 @@ fn qwen4exp_cases() -> Vec<Case> {
 /// and once in the types of the published files, with queries, keys and values of three types.
 fn nemochonk_cases() -> Vec<Case> {
     use nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
-    let run = |gguf: &Gguf, _: &crate::pipeline::Shape, _: &Tensors<'_>, tokens: &[u32]| {
+    let run = |gguf: &Gguf, tokens: &[u32]| {
         use nemochonk::{Config, LogitRows, Reference, SequenceState, Weights};
         let config = Config::from_gguf(gguf).unwrap();
         let weights = Weights::load(gguf, &config).unwrap();
@@ -482,7 +469,7 @@ fn nemochonk_cases() -> Vec<Case> {
         layers_within,
         grouped_picks_within: PICKS_WITHIN,
         by_layers_alone,
-        held_to: HeldTo::Description { change: |_, _| {}, run, row: Some(&NEMOCHONK) },
+        held_to: HeldTo::Architecture(run),
     };
     vec![
         case(

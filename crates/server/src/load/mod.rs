@@ -1369,7 +1369,7 @@ mod tests {
     #[test]
     fn the_model_architectures_are_the_loaders_dispatch_table() {
         let names: Vec<&str> = architectures().collect();
-        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer"]);
+        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer", "nemochonk"]);
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
