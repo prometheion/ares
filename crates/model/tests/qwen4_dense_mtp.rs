@@ -56,7 +56,10 @@ fn a_dense_file_gives_its_block_to_the_dense_pipeline_as_a_layer_of_its_own_kind
     assert!(block.layer.streams.is_some(), "the block's halves read the streams");
     assert_eq!(block.inbound.norm_hidden.len(), config.wide());
     assert_eq!(block.inbound.norm_embedding.len(), config.n_embd);
-    assert!(block.output_mixer.inject.is_none(), "the final mixer writes nothing back");
+    assert!(
+        block.output_mixer.low_rank().unwrap().inject.is_none(),
+        "the final mixer writes nothing back"
+    );
     let shape = config.shape();
     let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
     assert_eq!(placement.mtp().map(|d| d.device), Some(0));

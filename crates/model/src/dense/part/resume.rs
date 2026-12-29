@@ -48,14 +48,7 @@ pub fn state_slot_bytes(c: &Shape, placement: &Placement, index: usize, state: S
             }
             continue;
         }
-        let n_k = slice.heads.len() as u32;
-        let shape = ares_cuda::RecurrentShape {
-            n_k_heads: n_k,
-            n_v_heads: n_k * (r.n_v_heads / r.n_k_heads) as u32,
-            head_dim: r.head_k_dim as u32,
-            conv_kernel: r.conv_kernel as u32,
-        };
-        recurrent::place(&shape, state, &mut slot);
+        recurrent::place(&r.kernel_shape(slice.heads.len()), state, &mut slot);
     }
     slot.bytes()
 }

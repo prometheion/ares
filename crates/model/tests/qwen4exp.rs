@@ -194,6 +194,7 @@ fn the_tensors_by_role_are_the_files_tensors() {
         assert_eq!((a.ty(), a.rows(), a.cols()), (b.ty(), b.rows(), b.cols()), "{what}");
     };
     let mixer = |a: &StreamMixerTensors<'_>, b: &weights::StreamMixer<'_>, what: &str| {
+        let a = a.low_rank().expect("a mixer of low rank");
         assert_eq!(a.norm, b.norm, "{what}");
         matrix(&a.down, &b.down, what);
         matrix(&a.up, &b.up, what);
@@ -207,7 +208,7 @@ fn the_tensors_by_role_are_the_files_tensors() {
         assert!(a.mixer_norm.is_empty() && a.ffn_norm.is_empty() && a.post_ffn_norm.is_none());
         match (&a.mixer, &b.mixer) {
             (MixerTensors::Recurrent(a), weights::Mixer::Recurrent(b)) => {
-                matrix(&a.qkv, &b.qkv, what);
+                matrix(a.qkv.one(), &b.qkv, what);
                 matrix(&a.gate, &b.gate, what);
                 matrix(&a.beta, &b.beta, what);
                 matrix(&a.alpha, &b.alpha, what);

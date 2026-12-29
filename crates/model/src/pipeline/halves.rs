@@ -7,7 +7,7 @@
 //! mixture's in `mixture/part/halves.rs`), so that one layer graph runs in both.
 //!
 //! - A recurrent layer: the projections of the input to the queries, keys and values (one
-//!   matrix), the output gate `z`, beta and the decay's input; the convolution and the gated
+//!   matrix, or three), the output gate `z`, beta and the decay's input; the convolution and the gated
 //!   delta rule over the block's state; the gated norm with `z`; the output projection.
 //! - An attention layer: the query with its output gate per head (and the indexer's query),
 //!   the keys and the values (and the indexer's keys); the norms of the query and key heads
@@ -22,12 +22,12 @@
 //! ([`Ops::independent`]). The feed-forward half is the pipeline's: SwiGLU in the dense
 //! pipeline (`dense/halves.rs`), the experts in the mixture's.
 
-use ares_gpu::{AttentionShape, DevicePtr, RecurrentShape};
+use ares_gpu::{AttentionShape, DevicePtr};
 use ares_runtime::ModelError;
 
 use crate::blocks::recurrent::Inputs;
 use crate::pipeline::shape::QueryNorm;
-use crate::pipeline::weights::{AttentionW, GateW, IndexerW, Mat, RecurrentW};
+use crate::pipeline::weights::{AttentionW, GateW, IndexerW, Mat, ProjectionW, RecurrentW};
 
 /// A scratch buffer of the step's rows a half writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +143,7 @@ pub(crate) trait Ops {
         &self,
         env: &Self::Env<'_>,
         at: &Self::RecurrentAt,
-        shape: RecurrentShape,
+        r: &RecurrentW,
     ) -> Result<Inputs, ModelError>;
     /// The convolution and the gated delta rule of the step's rows over the block's state.
     #[allow(clippy::too_many_arguments)]
@@ -252,7 +252,7 @@ pub(crate) fn recurrent<P: Ops>(
     at: &P::RecurrentAt,
 ) -> Result<(), ModelError> {
     let shape = r.shape;
-    let io = part.recurrent_inputs(env, at, shape)?;
+    let io = part.recurrent_inputs(env, at, r)?;
     let (z, o) =
         (part.buffer(Buffer::Z, shape.value_dim())?, part.buffer(Buffer::Out, shape.value_dim())?);
     let q = part.buffer(Buffer::Query, shape.key_dim())?;
@@ -260,7 +260,15 @@ pub(crate) fn recurrent<P: Ops>(
     // (the trait's contract); the kept buffers of a step that verifies drafts hold its rows.
     unsafe {
         part.prepare_input(env)?;
-        part.product_two(env, &r.qkv, io.qkv, &r.z, z, Input::Half)?;
+        match &r.qkv {
+            ProjectionW::One(qkv) => part.product_two(env, qkv, io.qkv, &r.z, z, Input::Half)?,
+            ProjectionW::Apart([mq, mk, mv]) => {
+                let [to_q, to_k, to_v] = io.parts(shape);
+                part.product_two(env, mq, to_q, mk, to_k, Input::Half)?;
+                part.independent(env);
+                part.product_two(env, mv, to_v, &r.z, z, Input::Half)?;
+            }
+        }
         part.independent(env);
         part.product_two(env, &r.beta, io.beta, &r.alpha, io.alpha, Input::Half)?;
         part.mark(env, Mark::Products)?;

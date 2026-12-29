@@ -11,6 +11,7 @@
 #include "layer_delta.cuh"
 #include "layer_act_f16.cuh"
 #include "layer_merge.cuh"
+#include "layer_streams.cuh"
 
 // The delta rule for the head width of both architectures (128): two lanes per
 // row of the matrix (64 values each in registers), 64 rows per block, 16 rows
@@ -18,7 +19,12 @@
 // row, 16 to 128 rows per block, 8 or 16 rows staged; examples/layers_bench.rs
 // before 2026-11-24) the best for prompt rows on both development GPUs, equal
 // for decode rows. src/layers.rs launches it with these numbers.
-ARES_DELTA_KERNELS(d128, 128, 2, 64, 16)
+ARES_DELTA_KERNELS(d128, 128, 128, 1, 2, 64, 16)
+// The delta product of Mistral 5 Nano: values of 64 and three updates a row, whose
+// keys take three times the shared memory, so fewer rows are staged at a time.
+// Four lanes a row of S: the fastest walk of one row on classes 8.6, 8.9 and 12.0, with
+// half the registers two lanes take (docs/dev/experiments/recurrent-kinds.md).
+ARES_DELTA_KERNELS(d128_v64_u3, 128, 64, 3, 4, 32, 8)
 
 // The chunked delta rule of prompts (layer_delta_chunk.cuh) for stripes of 16,
 // 32 and 64 value columns a block; src/layers.rs picks the width from the

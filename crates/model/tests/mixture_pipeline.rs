@@ -18,7 +18,9 @@
 //! start with `RES` are measurements.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Once;
 
 use ares_core::BiasOn;
 use ares_cuda::CacheFormat;
@@ -49,11 +51,13 @@ struct Model {
     _dir: common::TempDir,
 }
 
-/// The made-up models with experts of every architecture.
+/// The made-up models with experts of every architecture, and those of Mistral 5 Nano, which has no
+/// row in the table yet.
 fn models() -> Vec<Model> {
     let mut models = Vec::new();
-    for architecture in ARCHITECTURES {
-        for case in made_up(architecture.name) {
+    let named = ARCHITECTURES.iter().map(|architecture| architecture.name);
+    for name in named.chain(["nemochonk"]) {
+        for case in made_up(name) {
             let dir = common::TempDir::new("mixture-suite");
             let path = dir.file("model.gguf", &case.file);
             let gguf = Gguf::open(&path).unwrap();
@@ -61,7 +65,7 @@ fn models() -> Vec<Model> {
             if !shape.has_experts() {
                 continue;
             }
-            let label = format!("{}, {}", architecture.name, case.name);
+            let label = format!("{name}, {}", case.name);
             models.push(Model { label, path, case, shape, _dir: dir });
         }
     }
@@ -96,16 +100,29 @@ impl Model {
 enum Placement {
     One,
     Layers,
+    /// By layers, with the split behind a layer that is its mixer alone.
+    LayersAtMixer,
     /// Both devices on every layer.
     Shared,
 }
 
-fn placements<D: TestDevice>(model: &Model) -> Vec<Placement> {
+/// The placements of a model on every backend that has a device. With `at_mixer`, a model whose
+/// middle layer is its mixer alone also splits behind that layer: the test of the layers by
+/// themselves, where the pending write crosses the split.
+fn placements<D: TestDevice>(model: &Model, at_mixer: bool) -> Vec<Placement> {
     if D::count() < 2 {
         eprintln!("one device: the splits are not tested on {}", D::Gpu::NAME);
         return vec![Placement::One];
     }
     let mut all = vec![Placement::One, Placement::Layers];
+    // A layer that is its mixer alone has no experts behind it; its write crosses the split.
+    let half = model.shape.n_layer() / 2;
+    if at_mixer
+        && model.shape.n_layer() > half + 1
+        && matches!(&model.shape.ff[half], ares_model::pipeline::shape::FeedForward::None)
+    {
+        all.push(Placement::LayersAtMixer);
+    }
     // What two devices share a layer by is built on CUDA, as the tensor split of a dense model. Its
     // kernels wait in a step for the host, which a step split at the experts must not.
     let shares = D::TENSOR_SPLIT && !split_at_experts() && model.shares_layers();
@@ -164,6 +181,10 @@ fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
     // The layers a device has experts of, and the devices a layer's experts lie on.
     let (layers, owners) = match placement {
         Placement::Layers => (c.moe_range(0..c.n_layer() / 2).len(), 1),
+        Placement::LayersAtMixer => {
+            let split = c.n_layer() / 2 + 1;
+            (c.moe_range(0..split).len().max(c.moe_range(split..c.n_layer()).len()), 1)
+        }
         Placement::One => (c.n_moe(), 1),
         Placement::Shared => (c.n_moe(), 2),
     };
@@ -190,7 +211,11 @@ fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
                 },
                 _ => Spread::Layers,
             },
-            bounds: (placement == Placement::Layers).then(|| vec![0, c.n_layer() / 2, c.n_layer()]),
+            bounds: match placement {
+                Placement::Layers => Some(vec![0, c.n_layer() / 2, c.n_layer()]),
+                Placement::LayersAtMixer => Some(vec![0, c.n_layer() / 2 + 1, c.n_layer()]),
+                _ => None,
+            },
             // None is to be evicted between steps.
             reserve: Some(0),
             cpu_workers: Some(2),
@@ -203,7 +228,10 @@ fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
             ..ModelOptions::default()
         },
         ram_tier: Some(match experts {
-            Experts::Drive | Experts::InSmallRam => (4 * c.n_moe() * owners) as u64 * (64 << 10),
+            Experts::Drive | Experts::InSmallRam => {
+                let slot = model.slot_bytes(&gguf, 1, 1).next_multiple_of(4 << 10).max(64 << 10);
+                (4 * c.n_moe() * owners) as u64 * slot
+            }
             _ => 64 << 20,
         }),
         ..SessionOptions::default()
@@ -237,14 +265,17 @@ fn bits(rows: &[Vec<f32>]) -> Vec<Vec<u32>> {
 /// Runs `$check::<Device>(model, placement)` for every model, backend and placement.
 macro_rules! everywhere {
     ($check:ident) => {
+        everywhere!($check, false);
+    };
+    ($check:ident, $at_mixer:literal) => {
         for model in &models() {
             if enabled() {
-                for placement in placements::<ares_cuda::Device>(model) {
+                for placement in placements::<ares_cuda::Device>(model, $at_mixer) {
                     $check::<ares_cuda::Device>(model, placement);
                 }
             }
             if vulkan_enabled() {
-                for placement in placements::<ares_vulkan::Device>(model) {
+                for placement in placements::<ares_vulkan::Device>(model, $at_mixer) {
                     $check::<ares_vulkan::Device>(model, placement);
                 }
             }
@@ -466,6 +497,9 @@ fn the_whole_pass_matches_the_reference() {
 }
 
 fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    if model.case.by_layers_alone {
+        return;
+    }
     let tokens = model.tokens(model.case.cells, 9);
     let (got, _) =
         with_session::<D, _>(model, placement, Experts::Vram, |session| read(session, &tokens));
@@ -589,10 +623,11 @@ impl Probe for ByLayer<'_> {
 /// at a near tie is further off, and few are; a part that is wrong moves every row of its layers.
 #[test]
 fn every_layer_by_itself_matches_the_reference() {
-    everywhere!(layers_match);
+    everywhere!(layers_match, true);
 }
 
 fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    report_failures_directly();
     let tokens = model.tokens(model.case.cells, 53);
     let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
     let few = [vec![8; 4], vec![4; 4], vec![1; 16]].concat();
@@ -603,6 +638,9 @@ fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placem
             (Experts::Uploaded, Serve::Stream),
             (Experts::Uploaded, Serve::Cpu),
         ] {
+            let name = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
+            let what = format!("{name}, steps of {rows} rows, {experts:?}, {serve:?}");
+            say(&format!("RUN {what}"));
             let run = |session: &mut Session<'_, D::Gpu>| {
                 let off = vec![Vec::new(); model.shape.n_layer()];
                 let mut probe = ByLayer { trace: &trace, rows: 0..0, off };
@@ -610,31 +648,55 @@ fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placem
                     probe.rows = probe.rows.end..probe.rows.end + rows;
                     let tokens = &tokens[probe.rows.clone()];
                     let rows = Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last };
-                    session.step_probed(&[rows], &mut probe).unwrap();
+                    session
+                        .step_probed(&[rows], &mut probe)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
                 }
                 probe.off
             };
             let (off, _) = with_session_of::<D, _>(model, placement, experts, (rows, serve), run);
-            let name = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
-            let what = format!("{name}, steps of {rows} rows, {experts:?}, {serve:?}");
+            let within = model.case.layers_within;
             let mut near = 0;
             let mut medians = Vec::new();
-            for (layer, mut off) in off.into_iter().enumerate() {
-                near += off.iter().filter(|off| **off > 2e-2).count();
+            for mut off in off {
+                near += off.iter().filter(|off| **off > 2.0 * within).count();
                 off.sort_by(f64::total_cmp);
-                let median = off[off.len() / 2];
-                medians.push(format!("{median:.1e}"));
-                assert!(median < 1e-2, "{what}: layer {layer} is {median:.1e} off");
+                medians.push(off[off.len() / 2]);
             }
             let all = tokens.len() * model.shape.n_layer();
             eprintln!(
                 "RES {what}: the layers by themselves are {} off in the middle, {near} of {all} \
-                 rows by more than 2e-2",
-                medians.join(" ")
+                 rows by more than {:.0e}",
+                medians.iter().map(|m| format!("{m:.1e}")).collect::<Vec<_>>().join(" "),
+                2.0 * within
             );
+            for (layer, median) in medians.iter().enumerate() {
+                assert!(*median < within, "{what}: layer {layer} is {median:.1e} off");
+            }
             assert!(near * 20 <= all, "{what}: {near} of {all} rows are off");
         }
     }
+}
+
+/// Writes `line` to the real stderr, which the test harness does not capture, and flushes it:
+/// a test that hangs or dies before the harness prints its summary still leaves its last line.
+fn say(line: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// Writes a failed test's panic on the real stderr before it unwinds, so that it says so even
+/// when other threads stand still or a drop cannot finish.
+fn report_failures_directly() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            say(&format!("panicked: {info}"));
+            default(info);
+        }));
+    });
 }
 
 /// A text read on the many-row kernels, in steps of 40 and 16 rows, and written on a token at a
@@ -646,6 +708,9 @@ fn steps_of_many_rows_match_the_reference() {
 }
 
 fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    if model.case.by_layers_alone {
+        return;
+    }
     let tokens = model.tokens(model.case.cells, 41);
     let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
     let runs = [
@@ -757,7 +822,8 @@ fn factors_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
     // The model's own file has no part in it: one round is enough, and one with experts that have
     // no gate, whose up matrix lies in the places of two.
     let gated = model.shape.experts().activation.has_gate();
-    if gated && model.label != models()[0].label {
+    let file = Gguf::open(&model.path).unwrap();
+    if gated && model.label != models()[0].label || file.architecture() != Some("qwen4exp") {
         return;
     }
     let mut made = qwen4exp::Synthetic::small_kernels(11);
@@ -854,7 +920,9 @@ fn windows_equal_rows<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: 
         "RES {what}: {windows} windows up to cell {at}, within {worst:.2e} of the rows alone"
     );
     assert!(windows >= 8 && at >= 30, "{what}");
-    assert!(worst < 5e-2, "{what}: {worst:.2e}");
+    // A model that spreads a rounding far does so with this one too.
+    let within = if model.case.by_layers_alone { 0.15 } else { 5e-2 };
+    assert!(worst < within, "{what}: {worst:.2e}");
 }
 
 /// Layers of decode steps that run as CUDA graphs compute what their launches compute, to the bit,
@@ -874,7 +942,7 @@ fn a_layer_in_a_graph_gives_the_bits_of_its_launches() {
     }
     let experts = if split_at_experts() { Experts::InRam } else { Experts::Uploaded };
     for model in &models() {
-        for placement in placements::<ares_cuda::Device>(model) {
+        for placement in placements::<ares_cuda::Device>(model, false) {
             let tokens = model.tokens(64, 37);
             let run = |graphs: bool| {
                 let run = |session: &mut Session<'_, ares_gpu::Cuda>| {

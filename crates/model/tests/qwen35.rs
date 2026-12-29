@@ -119,7 +119,7 @@ fn the_tensors_by_role_are_the_files_tensors() {
                 assert!(same(&ffn.down, &file.block.ffn_down));
                 match (&role.mixer, &file.mixer) {
                     (MixerTensors::Recurrent(r), Mixer::Recurrent(f)) => {
-                        assert!(same(&r.qkv, &f.qkv) && same(&r.gate, &f.gate));
+                        assert!(same(r.qkv.one(), &f.qkv) && same(&r.gate, &f.gate));
                         assert!(same(&r.beta, &f.beta) && same(&r.alpha, &f.alpha));
                         assert!(same(&r.out, &f.out));
                         assert_eq!((&r.conv, &r.dt_bias, &r.a), (&f.conv, &f.dt_bias, &f.a));

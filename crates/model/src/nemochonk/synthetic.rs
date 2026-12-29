@@ -145,6 +145,9 @@ pub struct Shape {
     pub expert_ff: usize,
     /// The inner width of the dense parts.
     pub dense_ff: usize,
+    /// How large the weights of the norm behind the routed experts' sum are, which is what these
+    /// give beside the shared expert.
+    pub routed_gain: f32,
 }
 
 impl Shape {
@@ -188,6 +191,38 @@ impl Shape {
             latent: 128,
             expert_ff: 128,
             dense_ff: 256,
+            routed_gain: 1.0,
+        }
+    }
+
+    /// The tiny model's layers with sizes of which no two are equal, but for those the kernels fix
+    /// (keys of 128 and values of 64 in the recurrent heads, attention heads of 256): for the
+    /// device kernels, where a size in the place of another must show.
+    ///
+    /// It has one layer more, a recurrent one with experts in front of the last, so that two devices
+    /// that take half of the layers each have as many with experts.
+    pub fn kernels() -> Self {
+        let mut layers = Self::tiny().layers;
+        layers.insert(6, Kind { attention: false, second: Second::Experts });
+        Self {
+            layers,
+            n_embd: 384,
+            n_vocab: 640,
+            delta_heads: 4,
+            n_head: 3,
+            // More than a step of eight rows can pick, so that a tier smaller than all misses some.
+            n_expert: 72,
+            n_expert_used: 5,
+            // Experts so large that their slots can lend the scratch of a wide step.
+            latent: 256,
+            expert_ff: 512,
+            dense_ff: 768,
+            // The kernels round what an expert reads and its hidden values. With experts as strong as
+            // the tiny model's that alone moves the logits of the row in the middle by 0.01 to 0.16
+            // of their size, with these by 0.003 to 0.015 (the reference with llama.cpp's rounding,
+            // eight seeds and two texts, 2026-12-29).
+            routed_gain: 0.25,
+            ..Self::tiny()
         }
     }
 
@@ -230,6 +265,12 @@ pub enum Types {
     /// matrices in Q8_0, the router, the weights of the indexer's heads and
     /// every vector in `f32`.
     Shipped,
+    /// The experts as in the published file, everything else `f32`: products that round no
+    /// activation around those that do.
+    FloatsAndExperts,
+    /// The types of the published file, but queries, keys and values of the recurrent layers in
+    /// three of their own and the decay's input in BF16, as the smaller published files have them.
+    Mixed,
 }
 
 /// What of a model a file holds.
@@ -479,7 +520,7 @@ impl Synthetic {
         // The sum of an ordinary layer's picks has an RMS of about 1.
         let down = if s.faint().routed == Some(at) { DOWN_GAIN * 3.0 * FAINT } else { DOWN_GAIN };
         file.matrix(&name("ffn_down_exps.weight"), &[ff, latent, s.n_expert], down);
-        file.vector(&name("ffn_routed_norm.weight"), latent, NORM);
+        file.vector(&name("ffn_routed_norm.weight"), latent, NORM.times(s.routed_gain));
         file.matrix(&name("ffn_latent_up.weight"), &[latent, n], 1.0);
         file.matrix(&name("ffn_up_shexp.weight"), &[n, ff], UP_GAIN);
         file.matrix(&name("ffn_down_shexp.weight"), &[ff, n], DOWN_GAIN);
@@ -524,10 +565,14 @@ impl File<'_> {
     fn matrix(&mut self, name: &str, dims: &[usize], gain: f32) {
         let ty = match self.of.types {
             Types::F32 => GgmlType::F32,
-            Types::Shipped if name.ends_with("_exps.weight") => GgmlType::MXFP4,
-            Types::Shipped if name.ends_with("ffn_gate_inp.weight") => GgmlType::F32,
-            Types::Shipped if name.ends_with("indexer.proj.weight") => GgmlType::F32,
-            Types::Shipped => GgmlType::Q8_0,
+            _ if name.ends_with("_exps.weight") => GgmlType::MXFP4,
+            Types::FloatsAndExperts => GgmlType::F32,
+            _ if name.ends_with("ffn_gate_inp.weight") => GgmlType::F32,
+            _ if name.ends_with("indexer.proj.weight") => GgmlType::F32,
+            Types::Mixed if name.ends_with("attn_k.weight") => GgmlType::Q4_0,
+            Types::Mixed if name.ends_with("attn_v.weight") => GgmlType::Q5_0,
+            Types::Mixed if name.ends_with("ssm_alpha.weight") => GgmlType::BF16,
+            Types::Mixed | Types::Shipped => GgmlType::Q8_0,
         };
         let rms = gain / (dims[0] as f32).sqrt();
         let count: usize = dims.iter().product();

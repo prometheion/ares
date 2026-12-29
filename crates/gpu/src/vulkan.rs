@@ -12,9 +12,9 @@ use crate::{
     Activation, ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result,
 };
 use crate::{
-    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
-    NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
-    WeightLayout, WeightPtr, Wire,
+    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, GatedNorm,
+    MergeNorm, NormKind, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
+    StreamRead, WeightLayout, WeightPtr, Wire,
 };
 
 /// The Vulkan backend (`ares-vulkan`).
@@ -1005,15 +1005,6 @@ fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
     }
 }
 
-fn vk_recurrent_shape(s: RecurrentShape) -> ares_vulkan::RecurrentShape {
-    ares_vulkan::RecurrentShape {
-        n_k_heads: s.n_k_heads,
-        n_v_heads: s.n_v_heads,
-        head_dim: s.head_dim,
-        conv_kernel: s.conv_kernel,
-    }
-}
-
 fn vk_state_format(f: StateFormat) -> ares_vulkan::StateFormat {
     match f {
         StateFormat::F32 => ares_vulkan::StateFormat::F32,
@@ -1026,13 +1017,6 @@ fn vk_commit_set(c: CommitSet) -> ares_vulkan::CommitSet {
         CommitSet::Deferred => ares_vulkan::CommitSet::Deferred,
         CommitSet::Direct => ares_vulkan::CommitSet::Direct,
         CommitSet::All => ares_vulkan::CommitSet::All,
-    }
-}
-
-fn vk_output_gate(g: OutputGate) -> ares_vulkan::OutputGate {
-    match g {
-        OutputGate::Silu => ares_vulkan::OutputGate::Silu,
-        OutputGate::Sigmoid => ares_vulkan::OutputGate::Sigmoid,
     }
 }
 
@@ -1242,7 +1226,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         l2_eps: Option<f32>,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         taps: DevicePtr,
         conv_state: DevicePtr,
         conv_slot_stride: u64,
@@ -1256,9 +1240,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 stream,
                 vk(step),
                 vk_dims(dims),
-                vk_recurrent_shape(shape),
+                shape,
                 l2_eps,
-                vk(qkv),
+                (vk(qkv), apart),
                 vk(taps),
                 vk(conv_state),
                 conv_slot_stride,
@@ -1294,7 +1278,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 stream,
                 vk(step),
                 vk_dims(dims),
-                vk_recurrent_shape(shape),
+                shape,
                 vk_state_format(format),
                 vk(q),
                 vk(kv),
@@ -1333,7 +1317,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 stream,
                 vk(step),
                 vk_dims(dims),
-                vk_recurrent_shape(shape),
+                shape,
                 vk_state_format(format),
                 vk(kv),
                 vk(alpha),
@@ -1353,7 +1337,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         which: CommitSet,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         conv_state: DevicePtr,
         conv_slot_stride: u64,
     ) -> Result<()> {
@@ -1364,9 +1348,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 stream,
                 vk(step),
                 vk_dims(dims),
-                vk_recurrent_shape(shape),
+                shape,
                 vk_commit_set(which),
-                vk(qkv),
+                (vk(qkv), apart),
                 vk(conv_state),
                 conv_slot_stride,
             )
@@ -1380,7 +1364,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         format: StateFormat,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         kv: DevicePtr,
         alpha: DevicePtr,
         beta_in: DevicePtr,
@@ -1398,9 +1382,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 stream,
                 vk(step),
                 vk_dims(dims),
-                vk_recurrent_shape(shape),
+                shape,
                 vk_state_format(format),
-                vk(qkv),
+                (vk(qkv), apart),
                 vk(kv),
                 vk(alpha),
                 vk(beta_in),
@@ -1414,13 +1398,43 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         }?)
     }
 
+    unsafe fn stream_step(
+        &self,
+        stream: &Stream,
+        streams: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        reads: &[StreamRead],
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        let reads: Vec<ares_vulkan::StreamRead> = reads
+            .iter()
+            .map(|r| ares_vulkan::StreamRead { read: vk(r.read), norm: vk(r.norm), act: vk(r.act) })
+            .collect();
+        let write = write.map(|(update, by)| (vk(update), vk(by)));
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::stream_step(
+                self,
+                stream,
+                vk(streams),
+                write,
+                &reads,
+                rows,
+                sizes,
+                eps,
+            )
+        }?)
+    }
+
     unsafe fn gated_norm_quant(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        (weight, weight_heads): (DevicePtr, u32),
         act: DevicePtr,
         items: u32,
         width: u32,
@@ -1432,10 +1446,10 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::gated_norm_quant(
                 self,
                 stream,
-                vk_output_gate(gate),
+                norm,
                 vk(o),
                 vk(z),
-                vk(weight),
+                (vk(weight), weight_heads),
                 vk(act),
                 items,
                 width,
@@ -1471,10 +1485,10 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     unsafe fn gated_norm_f16(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        (weight, weight_heads): (DevicePtr, u32),
         act: DevicePtr,
         n_rows: u32,
         n_heads: u32,
@@ -1487,10 +1501,10 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::gated_norm_f16(
                 self,
                 stream,
-                vk_output_gate(gate),
+                norm,
                 vk(o),
                 vk(z),
-                vk(weight),
+                (vk(weight), weight_heads),
                 vk(act),
                 n_rows,
                 n_heads,
@@ -2960,12 +2974,6 @@ mod tests {
             assert_eq!(vk_commit_set(from), to);
         }
         for (from, to) in [
-            (OutputGate::Silu, ares_vulkan::OutputGate::Silu),
-            (OutputGate::Sigmoid, ares_vulkan::OutputGate::Sigmoid),
-        ] {
-            assert_eq!(vk_output_gate(from), to);
-        }
-        for (from, to) in [
             (crate::KeyFormat::F32, ares_vulkan::KeyFormat::F32),
             (crate::KeyFormat::F16, ares_vulkan::KeyFormat::F16),
         ] {
@@ -3050,20 +3058,6 @@ mod tests {
                 head_dim: 256,
                 separate_gate: false,
                 normal_rope: false
-            }
-        );
-        assert_eq!(
-            vk_recurrent_shape(RecurrentShape {
-                n_k_heads: 16,
-                n_v_heads: 48,
-                head_dim: 128,
-                conv_kernel: 4
-            }),
-            ares_vulkan::RecurrentShape {
-                n_k_heads: 16,
-                n_v_heads: 48,
-                head_dim: 128,
-                conv_kernel: 4
             }
         );
         let geo = CacheGeometry {

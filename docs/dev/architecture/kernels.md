@@ -699,7 +699,7 @@ per 32 values, as the device does:
 
 `kernels/layers.cu`, `ares_cuda::LayerKernels`. Everything a `qwen35` block does between its
 products; the same kernels serve `qwen4exp`, whose recurrent layers differ only in the output
-norm's gate.
+norm's gate, and the delta product of Mistral 5 Nano ([recurrent-kinds.md](recurrent-kinds.md)).
 
 | Kernel | What |
 | --- | --- |
@@ -707,6 +707,7 @@ norm's gate.
 | `head_norm` | norms per head |
 | `conv_window`, `conv_commit` | causal convolution with its window of earlier rows |
 | `delta_window`, `delta_commit` | gated delta rule: a window that reads the state, a commit that writes the accepted prefix. A step with a draft-tree segment runs `delta_tree` in place of the window (the same rows, plus the tree walk): the walk costs registers (213 and 198 against 167 and 168 on sm_89), which would cost every other step blocks per SM |
+| `stream_step` | the write of a half into streams that constants mix, with up to two reads behind it ([recurrent-kinds.md](recurrent-kinds.md#streams-that-constants-mix)) |
 | `gated_norm_quant`, `hidden_quant` (and `_f16`) | gated output norm and SwiGLU fused with the quantization of the next product's activations |
 | `rope_table`, `attn_prep` | rotary table and the preparation of queries and keys |
 

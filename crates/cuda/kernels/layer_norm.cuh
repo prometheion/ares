@@ -279,15 +279,67 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
 }
 
 // ---------------------------------------------------------------------------
-// The gated norm of the recurrent block with the quantization of what follows:
-// for every (row, head) of `w` values (w a multiple of 32, at most 256):
-//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (gate_kind 0) or sigmoid (1)
-// and y quantized for the output projection into `q` in the layout of
-// ares_quantize_act over all rows * heads * w values, and, when `f32_out` is
-// not null, y itself in f32 at `f32_out` (which may be `o`). One warp per item.
+// How the gated norm of the recurrent block gates (`gate_kind`): the function, and
+// whether the gate stands in front of the norm, which then norms the gated values.
+#define ARES_GATE_SIGMOID 1u
+#define ARES_GATE_IN_FRONT 2u
+
+static __device__ __forceinline__ float4 ares_gate4(float4 z, uint32_t gate_kind) {
+    return (gate_kind & ARES_GATE_SIGMOID) == 0
+               ? make_float4(ares_silu(z.x), ares_silu(z.y), ares_silu(z.z), ares_silu(z.w))
+               : make_float4(ares_sigmoid(z.x), ares_sigmoid(z.y), ares_sigmoid(z.z), ares_sigmoid(z.w));
+}
+
+// The gated norm of one (row, head) item of `w` values, for the lane's one or
+// two float4 chunks: y = o / sqrt(mean(o^2) + eps) * weight * gate(z), or with the
+// gate in front y = x / sqrt(mean(x^2) + eps) * weight of x = o * gate(z). Every
+// lane of the warp must call it.
+static __device__ __forceinline__ void ares_gated_norm_item(const float4* orow, const float4* zrow,
+                                                            const float* weight, uint32_t chunks, uint32_t w,
+                                                            float eps, uint32_t gate_kind, float4* y) {
+    const uint32_t lane = threadIdx.x & 31;
+    const bool front = (gate_kind & ARES_GATE_IN_FRONT) != 0;
+    float4 v[2];
+    float ssq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const uint32_t c = lane + 32 * k;
+        v[k] = c < chunks ? orow[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (front && c < chunks) {
+            const float4 g = ares_gate4(zrow[c], gate_kind);
+            v[k] = make_float4(v[k].x * g.x, v[k].y * g.y, v[k].z * g.z, v[k].w * g.w);
+        }
+        ssq += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+    }
+    ssq = ares_warp_sum(ssq);
+    const float scale = rsqrtf(ssq / static_cast<float>(w) + eps);
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const uint32_t c = lane + 32 * k;
+        y[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (c < chunks) {
+            const float4 wt = reinterpret_cast<const float4*>(weight)[c];
+            const float4 vv = v[k];
+            y[k] = make_float4(vv.x * scale * wt.x, vv.y * scale * wt.y, vv.z * scale * wt.z, vv.w * scale * wt.w);
+            if (!front) {
+                const float4 g = ares_gate4(zrow[c], gate_kind);
+                y[k] = make_float4(y[k].x * g.x, y[k].y * g.y, y[k].z * g.z, y[k].w * g.w);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The gated norm of the recurrent block (ares_gated_norm_item) with the
+// quantization of what follows: for every (row, head) of `w` values (w a multiple
+// of 32, at most 256) y, quantized for the output projection into `q` in the
+// layout of ares_quantize_act over all rows * heads * w values, and, when
+// `f32_out` is not null, y itself in f32 at `f32_out` (which may be `o`). `weight`
+// has `w` values for each of `weight_heads` heads, which a row's heads take in
+// turn: 1, or as many as a row has. One warp per item.
 ARES_KERNEL ares_gated_norm_quant(const float* o, const float* z, const float* weight, int8_t* q,
                                   uint32_t items, uint32_t w, float eps, uint32_t gate_kind,
-                                  float* f32_out) {
+                                  uint32_t weight_heads, float* f32_out) {
     const uint32_t lane = threadIdx.x & 31;
     const size_t item = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     // Whole warps stay in the shuffles; a warp past the end does nothing at all.
@@ -296,37 +348,16 @@ ARES_KERNEL ares_gated_norm_quant(const float* o, const float* z, const float* w
     }
     const uint32_t chunks = w >> 2;
     const size_t n_values = static_cast<size_t>(items) * w;
-    const float4* orow = reinterpret_cast<const float4*>(o + item * w);
-    const float4* zrow = reinterpret_cast<const float4*>(z + item * w);
-    float4 v[2];
-    float ssq = 0.0f;
+    const uint32_t head = weight_heads > 1 ? static_cast<uint32_t>(item) % weight_heads : 0;
+    float4 y[2];
+    ares_gated_norm_item(reinterpret_cast<const float4*>(o + item * w), reinterpret_cast<const float4*>(z + item * w),
+                         weight + static_cast<size_t>(head) * w, chunks, w, eps, gate_kind, y);
 #pragma unroll
     for (int k = 0; k < 2; k++) {
         const uint32_t c = lane + 32 * k;
-        v[k] = c < chunks ? orow[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        ssq += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
-    }
-    ssq = ares_warp_sum(ssq);
-    const float scale = rsqrtf(ssq / static_cast<float>(w) + eps);
-#pragma unroll
-    for (int k = 0; k < 2; k++) {
-        const uint32_t c = lane + 32 * k;
-        float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (c < chunks) {
-            const float4 zz = zrow[c];
-            const float4 wt = reinterpret_cast<const float4*>(weight)[c];
-            const float4 vv = v[k];
-            if (gate_kind == 0) {
-                y = make_float4(vv.x * scale * wt.x * ares_silu(zz.x), vv.y * scale * wt.y * ares_silu(zz.y),
-                                vv.z * scale * wt.z * ares_silu(zz.z), vv.w * scale * wt.w * ares_silu(zz.w));
-            } else {
-                y = make_float4(vv.x * scale * wt.x * ares_sigmoid(zz.x), vv.y * scale * wt.y * ares_sigmoid(zz.y),
-                                vv.z * scale * wt.z * ares_sigmoid(zz.z), vv.w * scale * wt.w * ares_sigmoid(zz.w));
-            }
-        }
-        ares_quant_chunk(y, c < chunks, item * chunks + c, q, n_values);
+        ares_quant_chunk(y[k], c < chunks, item * chunks + c, q, n_values);
         if (f32_out != nullptr && c < chunks) {
-            reinterpret_cast<float4*>(f32_out + item * w)[c] = y;
+            reinterpret_cast<float4*>(f32_out + item * w)[c] = y[k];
         }
     }
 }

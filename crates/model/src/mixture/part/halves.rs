@@ -5,7 +5,7 @@
 //! attention layer reads its indexer's window, commit and selection (`blocks/indexer.rs`) and, on lent VRAM or in a pass, the K and
 //! V beyond VRAM from a stage.
 
-use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr, RecurrentShape};
+use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr};
 use ares_runtime::ModelError;
 
 use super::{AttentionAt, Part, Phase, RecurrentAt, StepEnv, kv_layer};
@@ -157,7 +157,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
         &self,
         env: &StepEnv<'_, B>,
         at: &RecurrentAt,
-        _shape: RecurrentShape,
+        r: &RecurrentW,
     ) -> Result<Inputs, ModelError> {
         let s = self.f.s;
         let deferred = env.segments.iter().any(|s| !s.direct);
@@ -165,6 +165,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
         // other step uses the scratch every layer shares.
         let scratch = Inputs {
             qkv: self.at(s.w1),
+            apart: r.qkv.is_apart().then(|| env.record.dims().n_rows),
             kv: self.at(s.kv),
             alpha: self.at(s.alpha),
             beta: self.at(s.beta),
@@ -191,7 +192,6 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 step,
                 env.record.dims(),
                 at,
-                self.eps,
                 io,
                 q,
                 out,
@@ -213,7 +213,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
         z: DevicePtr,
     ) -> Result<(), ModelError> {
         let (stream, rows, s, shape) = (env.stream, env.record.dims().n_rows, self.f.s, r.shape);
-        let norm = self.w.at(r.ssm_norm);
+        let weight = (self.w.at(r.ssm_norm), r.norm_heads);
         // An adapted output projection reads the gated norm's f32 values as its low-rank
         // delta's input; the fused kernels write them too when this matrix is adapted.
         let f32_out = (r.out.lora != crate::pipeline::weights::NO_LORA
@@ -225,14 +225,14 @@ impl<B: MixtureGpu> Ops for Part<B> {
             if self.wide_f16(rows) {
                 self.layers.gated_norm_f16(
                     stream,
-                    self.gate,
+                    self.recurrent_norm,
                     o,
                     z,
-                    norm,
+                    weight,
                     self.at(s.out_f16),
                     rows,
                     shape.n_v_heads,
-                    shape.head_dim,
+                    shape.head_v_dim,
                     self.eps,
                     f32_out,
                 )?;
@@ -240,13 +240,13 @@ impl<B: MixtureGpu> Ops for Part<B> {
             if self.reads_int8(rows, &r.out) {
                 self.layers.gated_norm_quant(
                     stream,
-                    self.gate,
+                    self.recurrent_norm,
                     o,
                     z,
-                    norm,
+                    weight,
                     self.at(s.act),
                     rows * shape.n_v_heads,
-                    shape.head_dim,
+                    shape.head_v_dim,
                     self.eps,
                     f32_out,
                 )?;
@@ -291,7 +291,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 step,
                 env.record.dims(),
                 shape,
-                self.rope.dim,
+                if a.rope { self.rope.dim } else { 0 },
                 self.eps,
                 qg,
                 k_raw,

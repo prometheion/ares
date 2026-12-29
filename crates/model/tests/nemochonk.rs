@@ -102,6 +102,85 @@ fn the_tiny_model_loads_as_described() {
     assert!((6_000_000..10_000_000).contains(&values), "{values} values");
 }
 
+/// What the pipelines read of a file: the shape with the kinds of the architecture, which the mixture
+/// runs, and tensors that agree with it. What does not agree is refused by its layer.
+#[test]
+fn the_description_of_the_tiny_model_is_one_the_mixture_runs() {
+    use ares_model::pipeline::shape::StreamMix;
+    use ares_model::pipeline::{
+        LayerStreams, MixerTensors, Projection, StreamMixerTensors, Tensors,
+    };
+    let model = Synthetic { types: Types::Mixed, shape: Shape::kernels(), seed: 2 };
+    let gguf = open("described", &model.bytes(Holds::Model));
+    let config = Config::from_gguf(&gguf).expect("config");
+    let shape = config.shape();
+    assert_eq!(shape.check_mixture(), Ok(()));
+    let r = &shape.recurrent;
+    assert_eq!((r.updates, r.head_k_dim, r.head_v_dim), (3, 128, 64));
+    assert_eq!((r.key_eps, shape.rms_eps, r.norm.in_front), (L2_EPS, 1e-5, true));
+    assert_eq!((shape.stream_mix, shape.experts().early), (StreamMix::Fixed, true));
+    assert_eq!(r.conv_dim(), 4 * 128 * 4 + 3 * 4 * 64);
+    let tensors: Tensors<'_> = Weights::load(&gguf, &config).expect("weights").into();
+    tensors.check_feed_forward(&shape).expect("the feed-forward parts are the shape's");
+    tensors.check_mixers(&shape).expect("the mixers are the shape's");
+    let MixerTensors::Recurrent(first) = &tensors.layers[0].mixer else { panic!("recurrent") };
+    let types: Vec<GgmlType> = first.qkv.matrices().map(|m| m.ty()).collect();
+    assert_eq!(types, [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q5_0]);
+
+    // The read in front of the mixer that nobody takes, or that the experts miss.
+    let refused = |change: &dyn Fn(&mut Tensors<'_>)| {
+        let mut tensors = tensors.clone();
+        change(&mut tensors);
+        let checked =
+            tensors.check_feed_forward(&shape).and_then(|()| tensors.check_mixers(&shape));
+        checked.expect_err("the tensors are not the shape's")
+    };
+    fn streams<'g>(t: &Tensors<'g>, layer: usize) -> LayerStreams<'g> {
+        t.layers[layer].streams.clone().expect("a layer reads the streams")
+    }
+    let routed = refused(&|t| {
+        let mut own = streams(t, 2);
+        own.routed = None;
+        t.layers[2].streams = Some(own);
+    });
+    assert!(routed.contains("layer 2") && routed.contains("in front of the layer's mixer"));
+    // A half that writes nothing back, and the head's that would.
+    let silent = refused(&|t| {
+        let mut own = streams(t, 1);
+        let StreamMixerTensors::Fixed(mixer) = &mut own.mixer else { panic!("constants") };
+        mixer.write.clear();
+        t.layers[1].streams = Some(own);
+    });
+    assert!(silent.contains("layer 1") && silent.contains("stream mixers"), "{silent}");
+    let head = refused(&|t| t.head_mixer = Some(streams(t, 0).mixer));
+    assert!(head.contains("the head's"), "{head}");
+    // Keys and values in each other's place.
+    let swapped = refused(&|t| {
+        let MixerTensors::Recurrent(r) = &mut t.layers[0].mixer else { panic!("recurrent") };
+        if let Projection::Apart(parts) = &mut r.qkv {
+            parts.swap(1, 2);
+        }
+    });
+    assert!(swapped.contains("layer 0, recurrent block"), "{swapped}");
+    // Mixers of another kind, a layer without its streams, no head mixer, one layer too few.
+    let wrong_kind = refused(&|t| {
+        let (a, b) = t.layers.split_at_mut(2);
+        std::mem::swap(&mut a[1].mixer, &mut b[0].mixer);
+    });
+    assert!(wrong_kind.contains("layer 1") && wrong_kind.contains("kind"), "{wrong_kind}");
+    let missing_streams = refused(&|t| t.layers[1].streams = None);
+    assert!(
+        missing_streams.contains("layer 1") && missing_streams.contains("streams"),
+        "{missing_streams}"
+    );
+    let missing_head = refused(&|t| t.head_mixer = None);
+    assert!(missing_head.contains("head"), "{missing_head}");
+    let fewer = refused(&|t| {
+        t.layers.pop();
+    });
+    assert!(fewer.contains("layers"), "{fewer}");
+}
+
 #[test]
 fn a_block_in_a_file_of_its_own_is_the_block_in_the_model() {
     let model = Synthetic::tiny(1);

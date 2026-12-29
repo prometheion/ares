@@ -43,6 +43,7 @@ use ares_runtime::ModelError;
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::Shape;
+use crate::pipeline::shape::StreamMix;
 use ares_gpu::Cuda;
 
 /// The most rows of a chunk: how many times a round reads its experts' weights in a long pass
@@ -210,7 +211,8 @@ pub fn chunks_of(micro: &[(u32, u32)], cap: u32) -> Vec<Range<usize>> {
 pub struct PassSizes {
     /// Whether the part holds the residual streams (all but a worker do).
     streams: bool,
-    /// Values of a row of the streams, of a stream, and the streams.
+    /// Values of a row of the streams and of a stream, and a row's inject values: one a stream, or
+    /// none where constants mix the streams.
     wide: u64,
     n: u64,
     hc: u64,
@@ -244,7 +246,10 @@ impl PassSizes {
             streams: role != Role::Worker,
             wide: c.wide() as u64,
             n: c.n_embd as u64,
-            hc: c.n_stream as u64,
+            hc: match c.stream_mix {
+                StreamMix::LowRank { .. } => c.n_stream as u64,
+                StreamMix::Fixed => 0,
+            },
             shape: c.experts().shape(c.n_embd, GgmlType::IQ2_S, GgmlType::Q2_0),
             far_entry: 0,
         }
@@ -755,18 +760,9 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         self.pass_enter(env, m, plan, self.first && i == 0)?;
         if self.attention.is_some() && self.f.attention.get(i).is_some_and(Option::is_some) {
-            let dims = env.record.dims();
             // SAFETY: the record of the micro-batch is in the inbox, the rotary table in
             // the own scratch, which holds its rows.
-            unsafe {
-                self.layers.rope_table(
-                    env.stream,
-                    self.inbox_at(self.f.inbox.record),
-                    dims,
-                    self.at(self.f.s.rope),
-                    self.rope,
-                )?;
-            }
+            unsafe { self.rotary_rows(env.stream, env.record.dims())? };
         }
         let result = self.enqueue_layer(env, i);
         self.pass_leave(env.stream, m, plan)?;
@@ -827,7 +823,11 @@ impl<B: MixtureGpu> Part<B> {
         state.redirects.clear();
         if self.role != Role::Worker {
             state.redirects.push((s.r, u64::from(n) * wide * 4, c.r.offset(row * wide * 4)));
-            state.redirects.push((s.inj_f, u64::from(n) * hc * 4, c.inj.offset(row * hc * 4)));
+            // Streams mixed by constants have no inject values, nor room for them.
+            if !self.fixed {
+                let inj = c.inj.offset(row * hc * 4);
+                state.redirects.push((s.inj_f, u64::from(n) * hc * 4, inj));
+            }
         }
         state.redirects.push((s.out, u64::from(n) * n_embd * 4, c.out.offset(row * n_embd * 4)));
         state.running = Some(m);

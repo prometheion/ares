@@ -7,7 +7,7 @@ use ares_gguf::Gguf;
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
 use crate::muse_glimmer::error::{Error, Result};
-use crate::pipeline::shape::{Attention, FeedForward, LayerKind, Rope, Shape};
+use crate::pipeline::shape::{Attention, FeedForward, LayerKind, Rope, Shape, StreamMix};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "muse-glimmer";
@@ -186,7 +186,7 @@ impl Config {
             layers,
             n_embd: self.n_embd,
             n_stream: 1,
-            mixer_rank: 0,
+            stream_mix: StreamMix::NONE,
             ff: vec![FeedForward::swiglu(self.n_ff); self.n_layer],
             lookup: None,
             n_vocab: self.n_vocab,
@@ -201,7 +201,9 @@ impl Config {
                 n_v_heads: 0,
                 head_k_dim: 0,
                 head_v_dim: 0,
-                gate: ares_gpu::OutputGate::Silu,
+                updates: 1,
+                key_eps: self.rms_eps,
+                norm: ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Silu),
             },
             windows,
             rotary,

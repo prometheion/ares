@@ -178,7 +178,7 @@ impl Survey {
             recurrent_at: Vec::new(),
             attention_at: Vec::new(),
             slot: SlotLayout::new(),
-            rec_layout: recurrent::Layout::new(opts.state, opts.window_rows),
+            rec_layout: recurrent::Layout::new(opts.state, opts.window_rows, c.recurrent.key_eps),
             pool: 0,
             rings: c.rings(opts.kv, opts.max_rows),
             ring_pool: 0,
@@ -360,7 +360,7 @@ impl Scratch {
             w.lora_groups.iter().flat_map(|g| g.entries.iter()).map(|e| e.rank).max().unwrap_or(0);
         s.lora = if lora_rank > 0 { take(rows * u64::from(lora_rank) * 4) } else { 0 };
         if c.n_stream > 1 {
-            let (hc, rank) = (c.n_stream as u32, c.mixer_rank as u32);
+            let (hc, rank) = (c.n_stream as u32, c.stream_mix.rank() as u32);
             let piece = u64::from(READ_ROWS.min(opts.max_rows));
             s.x2 = take(rows * wide * 4);
             let act = |n: u64| ares_quant::act::Layout::of(n).bytes;

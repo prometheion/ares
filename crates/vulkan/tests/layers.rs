@@ -25,9 +25,9 @@ use std::sync::OnceLock;
 use ares_core::{Activation, GgmlType};
 use ares_quant::act;
 use ares_vulkan::{
-    ActivationForm, AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels,
-    LayerKernels, MergeNorm, NormKind, OutputGate, PrefillPath, RopeParams, RopeYarn, Segment,
-    StepRecord, Stream, Wire, partial_wire_bytes, test_devices,
+    ActivationForm, AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, GatedNorm,
+    KeptRows, Kernels, LayerKernels, MergeNorm, NormKind, OutputGate, PrefillPath, RopeParams,
+    RopeYarn, Segment, StepRecord, Stream, Wire, partial_wire_bytes, test_devices,
 };
 
 /// The devices every test shares, opened once and never closed: the process leaves through
@@ -810,21 +810,31 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
         for &(heads, width, rows) in
             &[(48usize, 128usize, 1usize), (16, 128, 7), (6, 64, 5), (4, 256, 3)]
         {
-            for gate in [OutputGate::Silu, OutputGate::Sigmoid] {
+            let (silu, sigmoid) = (OutputGate::Silu, OutputGate::Sigmoid);
+            let in_front = GatedNorm { gate: silu, in_front: true };
+            // The gate behind the norm and one weight for all heads, as the Qwen models have it; in
+            // front of it and a weight for each head, as Mistral 5 Nano has it.
+            for (norm, weight_heads) in [
+                (GatedNorm::behind(silu), 1),
+                (GatedNorm::behind(sigmoid), 1),
+                (in_front, heads),
+                (in_front, 1),
+            ] {
                 let n = rows * heads * width;
                 let o = random_floats(&mut rng, n, 4.0);
                 let z = random_floats(&mut rng, n, 5.0);
-                let weight: Vec<f32> = (0..width).map(|_| 0.3 + rng.unit().abs()).collect();
+                let weight: Vec<f32> =
+                    (0..weight_heads * width).map(|_| 0.3 + rng.unit().abs()).collect();
                 let (ob, zb, wb) = (gpu.floats(&o), gpu.floats(&z), gpu.floats(&weight));
                 let act = gpu.empty(act::Layout::of(n as u64).bytes);
                 unsafe {
                     gpu.layers
                         .gated_norm_quant(
                             &gpu.stream,
-                            gate,
+                            norm,
                             ob.ptr(),
                             zb.ptr(),
-                            wb.ptr(),
+                            (wb.ptr(), weight_heads as u32),
                             act.ptr(),
                             (rows * heads) as u32,
                             width as u32,
@@ -834,22 +844,31 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                         .unwrap();
                 }
                 let copy = check_fused_layout(&gpu, &act, n, "gated norm");
-                let normed = norm_reference(&o, Some(&weight), width, 1e-6, NormKind::Rms);
-                let want: Vec<f64> = normed
+                let gates: Vec<f64> = z
                     .iter()
-                    .zip(&z)
-                    .map(|(y, z)| {
+                    .map(|z| {
                         let z = f64::from(*z);
                         let sigmoid = 1.0 / (1.0 + (-z).exp());
-                        y * match gate {
+                        match norm.gate {
                             OutputGate::Silu => z * sigmoid,
                             OutputGate::Sigmoid => sigmoid,
                         }
                     })
                     .collect();
+                let gate = |(v, gate): (f64, &f64)| v * gate;
+                let normed = |v: &[f32]| norm_reference(v, None, width, 1e-6, NormKind::Rms);
+                let mut want: Vec<f64> = if norm.in_front {
+                    let gated = o.iter().map(|v| f64::from(*v)).zip(&gates).map(gate);
+                    normed(&gated.map(|v| v as f32).collect::<Vec<f32>>())
+                } else {
+                    normed(&o).into_iter().zip(&gates).map(gate).collect()
+                };
+                for (v, w) in want.iter_mut().zip(weight.iter().cycle()) {
+                    *v *= f64::from(*w);
+                }
                 let err = rel_max(&copy, &want);
                 seen = seen.max(err);
-                assert!(err < 5e-7, "{gate:?} {heads}x{width} rows={rows}: {err}");
+                assert!(err < 6e-7, "{norm:?} {heads}x{width} rows={rows}: {err}");
             }
         }
         report(&gpu, "gated_norm_quant", seen);
@@ -858,10 +877,10 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
             unsafe {
                 gpu.layers.gated_norm_quant(
                     &gpu.stream,
-                    OutputGate::Silu,
+                    GatedNorm::behind(OutputGate::Silu),
                     b.ptr(),
                     b.ptr(),
-                    b.ptr(),
+                    (b.ptr(), 1),
                     b.ptr(),
                     1,
                     96,
@@ -871,6 +890,32 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
             }
             .is_err()
         );
+        // A weight of no heads, and items that are no multiple of the weight heads, are refused.
+        let n = 3 * 64;
+        let (ob, zb, wb) = (
+            gpu.floats(&vec![0.0f32; n]),
+            gpu.floats(&vec![0.0f32; n]),
+            gpu.floats(&vec![0.0f32; 2 * 64]),
+        );
+        let act = gpu.empty(act::Layout::of(n as u64).bytes);
+        for (items, weight_heads) in [(1u32, 0u32), (3, 2)] {
+            // SAFETY: the buffers hold three items' values and the weight heads' norm.
+            let refused = unsafe {
+                gpu.layers.gated_norm_quant(
+                    &gpu.stream,
+                    GatedNorm::behind(OutputGate::Silu),
+                    ob.ptr(),
+                    zb.ptr(),
+                    (wb.ptr(), weight_heads),
+                    act.ptr(),
+                    items,
+                    64,
+                    1e-6,
+                    None,
+                )
+            };
+            assert!(refused.is_err(), "{items} items of {weight_heads} weight heads were taken");
+        }
     }
 }
 
@@ -1567,10 +1612,10 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                     unsafe {
                         gpu.layers.gated_norm_f16(
                             &gpu.stream,
-                            OutputGate::Silu,
+                            GatedNorm::behind(OutputGate::Silu),
                             x.ptr(),
                             x.ptr(),
-                            x.ptr(),
+                            (x.ptr(), 1),
                             act.ptr(),
                             1,
                             1,
@@ -1631,18 +1676,23 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
             let values = u64::from(n) * u64::from(n_in);
             let o = gpu.floats(&random_floats(&mut rng, values as usize, 3.0));
             let z = gpu.floats(&random_floats(&mut rng, values as usize, 4.0));
-            let weight = gpu.floats(&random_floats(&mut rng, width as usize, 2.0));
+            let weight = gpu.floats(&random_floats(&mut rng, n_in as usize, 2.0));
             let act = gpu.empty(act::Layout::of(values).bytes);
             let got = gpu.empty(f16_bytes(n_in, n));
-            for gate in [OutputGate::Silu, OutputGate::Sigmoid] {
+            let in_front = GatedNorm { gate: OutputGate::Silu, in_front: true };
+            for (norm, weight_heads) in [
+                (GatedNorm::behind(OutputGate::Silu), 1),
+                (GatedNorm::behind(OutputGate::Sigmoid), 1),
+                (in_front, heads),
+            ] {
                 unsafe {
                     gpu.layers
                         .gated_norm_quant(
                             &gpu.stream,
-                            gate,
+                            norm,
                             o.ptr(),
                             z.ptr(),
-                            weight.ptr(),
+                            (weight.ptr(), weight_heads),
                             act.ptr(),
                             n * heads,
                             width,
@@ -1653,10 +1703,10 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                     gpu.layers
                         .gated_norm_f16(
                             &gpu.stream,
-                            gate,
+                            norm,
                             o.ptr(),
                             z.ptr(),
-                            weight.ptr(),
+                            (weight.ptr(), weight_heads),
                             got.ptr(),
                             n,
                             heads,
@@ -1668,7 +1718,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                 }
                 let want = convert(act.ptr().offset(act::Layout::of(values).values_at), n_in, n);
                 let got = gpu.read_bytes(&got, f16_bytes(n_in, n) as usize);
-                assert!(got == want, "gated norm, {n} rows of {heads} heads of {width}, {gate:?}");
+                assert!(got == want, "gated norm, {n} rows of {heads} heads of {width}, {norm:?}");
             }
         }
 

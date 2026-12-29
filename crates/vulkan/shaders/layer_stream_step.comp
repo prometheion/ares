@@ -1,0 +1,115 @@
+#version 450
+#include "layer_common.glsl"
+
+// The residual of several streams that a layer's halves read and write with constants, a
+// number a stream (`StreamMix::Fixed` in the description, CUDA's `layer_streams.cuh`):
+//   write:  h[s] = keep[s] * h[s] + write[s] * u         for every stream s
+//   read:   y    = rms(sum_s read[s] * h[s]) * norm      of the streams behind the write
+// with rms(x) = x / sqrt(mean(x^2) + eps), up to two reads, written in the layout of
+// quantize_act.comp with the f32 values behind (layer_common.glsl). After Basalt's
+// `step_rows_kernel` (https://github.com/jesdga95/basalt, MIT, commit 14a54d72,
+// src/models/mistral5/kernels/streams.cu), a workgroup a row whose invocations hold their
+// values of every stream.
+//
+// An invocation takes every 256th chunk of 4 values of the row. Rows of up to HELD * 1024
+// values. Grid: rows workgroups.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t streams;  // [rows][hc][n], written in place
+    uint64_t update;   // [rows][n]; zero: no write
+    uint64_t by;       // keep[hc], then write[hc]
+    uint64_t read0;    // [hc]; zero: no read
+    uint64_t norm0;    // [n]
+    uint64_t act0;
+    uint64_t read1;
+    uint64_t norm1;
+    uint64_t act1;
+    uint rows;
+    uint hc;
+    uint n;
+    float eps;
+} pc;
+
+const uint STREAMS_MAX = 4;
+const uint HELD = 8;
+
+shared float partial[2][8];
+
+void main() {
+    const uint64_t group = ares_group();
+    if (group >= uint64_t(pc.rows)) {
+        return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+    const uint chunks = pc.n >> 2;
+    const bool writes = pc.update != 0;
+    const uint reads = pc.read0 == 0 ? 0u : pc.read1 == 0 ? 1u : 2u;
+    float keep[STREAMS_MAX];
+    float write[STREAMS_MAX];
+    vec2 weight[STREAMS_MAX];
+    [[unroll]] for (uint s = 0; s < STREAMS_MAX; s++) {
+        const bool there = s < pc.hc;
+        keep[s] = writes && there ? ldf(pc.by + 4 * s) : 0.0;
+        write[s] = writes && there ? ldf(pc.by + 4 * (pc.hc + s)) : 0.0;
+        weight[s] = vec2(reads > 0 && there ? ldf(pc.read0 + 4 * s) : 0.0,
+                         reads > 1 && there ? ldf(pc.read1 + 4 * s) : 0.0);
+    }
+    const uint64_t h = pc.streams + 16 * (group * pc.hc * chunks);
+    const uint64_t u = pc.update + 16 * (group * chunks);
+
+    vec4 y0[HELD];
+    vec4 y1[HELD];
+    precise vec2 ssq = vec2(0.0);
+    [[unroll]] for (uint k = 0; k < HELD; k++) {
+        const uint c = tid + k * 256;
+        y0[k] = vec4(0.0);
+        y1[k] = vec4(0.0);
+        if (c < chunks) {
+            const vec4 add = writes ? ldv4(u + 16 * c) : vec4(0.0);
+            [[unroll]] for (uint s = 0; s < STREAMS_MAX; s++) {
+                if (s < pc.hc) {
+                    const uint64_t at = h + 16 * (uint64_t(s) * chunks + c);
+                    vec4 v = ldv4(at);
+                    if (writes) {
+                        v = fma(add, vec4(write[s]), v * keep[s]);
+                        LVec4(at).v[0] = v;
+                    }
+                    y0[k] = fma(vec4(weight[s].x), v, y0[k]);
+                    y1[k] = fma(vec4(weight[s].y), v, y1[k]);
+                }
+            }
+            ssq += vec2(dot(y0[k], y0[k]), dot(y1[k], y1[k]));
+        }
+    }
+    if (reads == 0) {
+        return;
+    }
+    // The sums of the clusters of 32 in their order.
+    ssq = subgroupClusteredAdd(ssq, 32);
+    if ((tid & 31u) == 0u) {
+        partial[0][tid >> 5] = ssq.x;
+        partial[1][tid >> 5] = ssq.y;
+    }
+    barrier();
+    precise vec2 sum = vec2(0.0);
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        sum += vec2(partial[0][i], partial[1][i]);
+    }
+    const vec2 scale = inversesqrt(sum / float(pc.n) + pc.eps);
+    const uint64_t n_values = uint64_t(pc.rows) * pc.n;
+    const uint64_t first = group * chunks;
+    [[unroll]] for (uint k = 0; k < HELD; k++) {
+        const uint c = tid + k * 256;
+        const bool live = c < chunks;
+        // A chunk no invocation of the workgroup has needs no code.
+        if (k * 256 < chunks) {
+            const vec4 a = live ? y0[k] * scale.x * ldv4(pc.norm0 + 16 * c) : vec4(0.0);
+            quant_chunk(a, live, first + c, pc.act0, n_values);
+            if (reads > 1) {
+                const vec4 b = live ? y1[k] * scale.y * ldv4(pc.norm1 + 16 * c) : vec4(0.0);
+                quant_chunk(b, live, first + c, pc.act1, n_values);
+            }
+        }
+    }
+}

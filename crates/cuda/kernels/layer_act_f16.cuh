@@ -22,44 +22,8 @@
 #include "common.cuh"
 #include "expert_act.cuh"
 #include "layer_math.cuh"
+#include "layer_norm.cuh"
 #include "quantize_act.cuh"
-
-// The gated norm of one (row, head) item of `w` values, for the lane's one or
-// two float4 chunks: y = o / sqrt(mean(o^2) + eps) * weight * gate(z). The
-// arithmetic of ares_gated_norm_quant. Every lane of the warp must call it.
-static __device__ __forceinline__ void ares_gated_norm_item(const float4* orow, const float4* zrow,
-                                                            const float* weight, uint32_t chunks, uint32_t w,
-                                                            float eps, uint32_t gate_kind, float4* y) {
-    const uint32_t lane = threadIdx.x & 31;
-    float4 v[2];
-    float ssq = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 2; k++) {
-        const uint32_t c = lane + 32 * k;
-        v[k] = c < chunks ? orow[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        ssq += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
-    }
-    ssq = ares_warp_sum(ssq);
-    const float scale = rsqrtf(ssq / static_cast<float>(w) + eps);
-#pragma unroll
-    for (int k = 0; k < 2; k++) {
-        const uint32_t c = lane + 32 * k;
-        y[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (c < chunks) {
-            const float4 zz = zrow[c];
-            const float4 wt = reinterpret_cast<const float4*>(weight)[c];
-            const float4 vv = v[k];
-            if (gate_kind == 0) {
-                y[k] = make_float4(vv.x * scale * wt.x * ares_silu(zz.x), vv.y * scale * wt.y * ares_silu(zz.y),
-                                   vv.z * scale * wt.z * ares_silu(zz.z), vv.w * scale * wt.w * ares_silu(zz.w));
-            } else {
-                y[k] =
-                    make_float4(vv.x * scale * wt.x * ares_sigmoid(zz.x), vv.y * scale * wt.y * ares_sigmoid(zz.y),
-                                vv.z * scale * wt.z * ares_sigmoid(zz.z), vv.w * scale * wt.w * ares_sigmoid(zz.w));
-            }
-        }
-    }
-}
 
 // Heads of a row a warp of ares_gated_norm_f16 keeps in registers. A block of
 // 1024 threads leaves a thread 64 registers, which two heads of two float4
@@ -70,9 +34,9 @@ static __device__ __forceinline__ void ares_gated_norm_item(const float4* orow, 
 // The gated norm of the recurrent block as f16 activations for the output
 // projection: for each of `n_rows` rows its `n_heads` heads of `w` values (w a
 // multiple of 32, at most 256),
-//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (gate_kind 0) or sigmoid (1)
-// written as `n_rows` rows of `n_heads * w` f16 values. One block per row; a
-// warp takes the heads `warp`, `warp + warps`, ... and keeps them in registers
+// y as ares_gated_norm_item gives it, with `w` weights for all heads or for each of
+// them (`weight_heads` 1 or `n_heads`), written as `n_rows` rows of `n_heads * w`
+// f16 values. One block per row; a warp takes the heads `warp`, `warp + warps`, ... and keeps them in registers
 // between the row's largest magnitude and the write, so every value is loaded
 // once: `n_heads <= ARES_GATED_NORM_F16_HEADS * blockDim.x / 32`. When `f32_out`
 // is not null, y is also written there in f32 (it may be `o`).
@@ -80,7 +44,7 @@ extern "C" __global__ void __launch_bounds__(1024) ares_gated_norm_f16(const flo
                                                                        const float* weight, __half* out,
                                                                        uint32_t n_rows, uint32_t n_heads, uint32_t w,
                                                                        float eps, uint32_t gate_kind,
-                                                                       float* f32_out) {
+                                                                       uint32_t weight_heads, float* f32_out) {
     __shared__ float partial[32];
     const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n_warps = blockDim.x >> 5;
     const uint32_t row = blockIdx.x;
@@ -99,7 +63,8 @@ extern "C" __global__ void __launch_bounds__(1024) ares_gated_norm_f16(const flo
         // The same for every lane of the warp, which the item's sum needs.
         if (h < n_heads) {
             ares_gated_norm_item(orow + static_cast<size_t>(h) * chunks, zrow + static_cast<size_t>(h) * chunks,
-                                 weight, chunks, w, eps, gate_kind, y[k]);
+                                 weight + (weight_heads > 1 ? static_cast<size_t>(h) * w : 0), chunks, w, eps,
+                                 gate_kind, y[k]);
             m = fmaxf(m, fmaxf(ares_f16_act_max4(y[k][0]), ares_f16_act_max4(y[k][1])));
         }
     }

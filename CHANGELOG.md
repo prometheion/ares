@@ -142,3 +142,4 @@ the release's notes.
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
 - The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
 - The step profile counts the wait for the card and for missing experts as one number, and not partly as the expert store's work, and on AMD cards through HIP says what a step asks of HIP (#572)
+- The recurrent layers, residual streams and early router of Mistral 5 Nano run in the mixture pipeline, on CUDA and Vulkan, on made-up models; the model itself is not loaded yet (#597)

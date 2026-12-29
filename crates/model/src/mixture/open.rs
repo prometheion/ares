@@ -38,7 +38,7 @@ use crate::pipeline::{Shape, Tensors};
 /// `placement` places it, with the token rows it stages a step's rows from.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_part<B: MixtureGpu>(
-    name: &'static str,
+    name: &str,
     c: &Shape,
     w: &Tensors<'_>,
     opts: &Options,
