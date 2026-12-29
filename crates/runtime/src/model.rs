@@ -1134,6 +1134,14 @@ pub trait Model: Send + Sync + 'static {
     /// each time the conductor finds nothing to do.
     fn idle(&self) {}
 
+    /// Whether the start of the next record still reads what the last step left in memory that
+    /// [`Model::idle`] gives back (an MTP block that follows the rows of a prompt's step, from
+    /// VRAM borrowed for it). The conductor then runs a record without rows before it calls
+    /// `idle`. Asked on the conductor's thread while no step runs; false by default.
+    fn follow_is_due(&self) -> bool {
+        false
+    }
+
     /// Builds device part `cx.index`. Called on that device's thread.
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError>;
 

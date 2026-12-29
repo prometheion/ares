@@ -118,6 +118,57 @@ fn a_limit_with_no_room_for_a_piece_leaves_the_tier_as_it_is_on_the_device() {
     assert_eq!(rig.store.ram_bytes().0, held);
 }
 
+/// #568: past the cap of the memory the device reaches the engine's locker gives the tier's
+/// pieces ordinary memory. The device never gets an address in them, the experts go up and down
+/// through staging with the file's bytes, K and V find their room under the cap, and the tier goes on beside them in ordinary memory.
+#[test]
+fn past_the_cap_the_tier_goes_on_in_ordinary_memory_on_the_device() {
+    let Some(device) = vulkan() else { return };
+    let tune = |config: &mut ares_runtime::expert_store::StoreConfig| {
+        recent_first(config);
+        config.staging_slots = 4;
+    };
+    let whole = {
+        let probe = PinnedRam::new(1 << 30);
+        rig_locked(3, 8, (3, 9), probe.expert_pieces(device), tune).store.ram_bytes().0
+    };
+    let ram = PinnedRam::new(1 << 30);
+    ram.cap_visible(whole / 2);
+    let mut rig = rig_locked(3, 8, (3, 9), ram.expert_pieces(device), tune);
+    assert_eq!(rig.store.ram_bytes().0, whole, "all of it, as without the cap");
+    let ordinary = rig.store.ordinary_slots().1;
+    assert!(ordinary >= whole / 2 && ordinary < whole, "{ordinary} of {whole}");
+    assert_eq!((ram.experts(), ram.experts_ordinary()), (whole, ordinary));
+    let steps = |rig: &mut Rig| {
+        for pair in [[0, 1], [2, 3], [4, 5], [6, 7], [0, 1], [4, 5], [2, 3], [6, 7], [0, 1]] {
+            rig.step(&[&pair[..], &pair[..], &pair[..]]);
+        }
+    };
+    steps(&mut rig);
+    let stats = rig.store.take_stats();
+    assert!(stats.staged_uploads > 0 && stats.miss_from_ram > 0, "{stats:?}");
+
+    // K and V take half of what the tier has under the cap.
+    let need = rig.store.visible_bytes() / 2;
+    ram.set_context_target(need);
+    rig.store.set_visible_target(ram.experts_visible_most());
+    assert!(rig.store.shrink_ram(Duration::from_secs(5)).unwrap() > 0);
+    drop(rig.store.take_released());
+    let region = ram.context_region(device, need as usize).unwrap();
+    let locks = match region.in_place() {
+        true => region.lock(0, need as usize).map(|lock| vec![lock]),
+        false => region.lock_piece(&[(0, need as usize)]),
+    };
+    let locks = locks.unwrap_or_else(|e| panic!("{e:?}"));
+    rig.store.set_ram_target(whole);
+    rig.store.grow_ram(usize::MAX).unwrap();
+    assert_eq!(rig.store.ram_bytes().0, whole);
+    assert!(rig.store.ordinary_slots().1 > ordinary);
+    steps(&mut rig);
+    drop((locks, region, rig));
+    assert_eq!((ram.used(), ram.experts_ordinary()), (0, 0), "all of it is given back");
+}
+
 /// The K/V beyond VRAM: a piece over the layers of a far pool is locked the way the device takes
 /// it, one lock per layer (a lock each where it takes host pages, a share of one allocation of
 /// the driver's where it takes none, #438). The device reads and writes each lock's bytes at the

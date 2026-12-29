@@ -286,3 +286,90 @@ fn a_multiple_the_engine_can_follow_is_held() {
     }});
     assert!(accepts_json(&toy, &apart, r#"{"a":9973,"b":9967}"#));
 }
+
+/// `count` definitions that each hold what `item` makes of the name of the next one, the last of
+/// the name of the first.
+fn circle(count: usize, item: impl Fn(String) -> Value) -> Value {
+    let definitions: serde_json::Map<_, _> = (0..count)
+        .map(|at| (format!("a{at}!!!"), item(format!("a{}", (at + 1) % count))))
+        .collect();
+    json!({"$ref": "#/$defs/a0!!!", "$defs": definitions})
+}
+
+/// A list of what `reference` names.
+fn list_of(reference: String) -> Value {
+    json!({"type": "array", "items": {"$ref": reference}})
+}
+
+/// The engine calls itself for every schema that a schema refers to, and once more for every
+/// other spelling of a reference. Until 2026-12-26 a circle of 400 definitions, 20 KB of a
+/// request, was more than its stack held, which ended the server.
+#[test]
+fn a_schema_deep_over_its_references_is_followed_or_refused() {
+    let toy = toy();
+    for count in [2000, 12_000] {
+        let schema = circle(count, |next| list_of(format!("#/$defs/{next}!!!")));
+        assert!(accepts_json(&toy, &schema, "[[[]]]"), "{count}");
+        assert!(!accepts_json(&toy, &schema, "[[1]]"), "{count}");
+    }
+    let spellings = ["!!!", "%21!!", "!%21!", "!!%21", "%21%21!", "%21!%21", "!%21%21"];
+    let every_spelling = |next: String| {
+        let named = spellings.map(|end| json!({"$ref": format!("#/$defs/{next}{end}")}));
+        json!({"anyOf": named})
+    };
+    for schema in [
+        circle(20_000, |next| list_of(format!("#/$defs/{next}!!!"))),
+        circle(20_000, |next| list_of(format!("json-schema:///#/$defs/{next}!!!"))),
+        circle(20_000, |next| list_of(format!("/#/$defs/{next}!!!"))),
+        circle(3500, every_spelling),
+        // The least that the engine counts for each schema inside another.
+        circle(60_000, |next| json!({"const": null, "$ref": format!("#/$defs/{next}!!!")})),
+    ] {
+        let refused = toy.compiler.compile(Source::JsonSchema(&schema.to_string()));
+        let Err(Error::Compile(message)) = refused else {
+            panic!("{:.80} is refused", schema.to_string())
+        };
+        assert!(message.contains("too large"), "{message}");
+    }
+}
+
+/// The engine numbers the symbols of a grammar with 16 bits and panics when they are too many,
+/// which ends a server built for release. In a test it catches that itself, so it is the message
+/// that says who refused the grammar. Until 2026-12-27 these were 540 KB of a request.
+#[test]
+fn a_grammar_of_more_symbols_than_the_engine_can_number_is_refused_by_name() {
+    let toy = toy();
+    let chain = |count: usize| {
+        let definitions: serde_json::Map<_, _> = (0..count)
+            .map(|at| {
+                let next = format!("#/$defs/a{}", (at + 1) % count);
+                let object = json!({"type": "object", "properties": {"a": {"$ref": next}}});
+                (format!("a{at}"), object)
+            })
+            .collect();
+        json!({"$ref": "#/$defs/a0", "$defs": definitions}).to_string()
+    };
+    let rules = |count: usize| {
+        let mut text = String::from("root ::= a0\n");
+        for at in 0..count {
+            text.push_str(&format!("a{at} ::= \"a\" a{} | \"z\"\n", (at + 1) % count));
+        }
+        text
+    };
+    let choice = (0..70_000).map(|at| format!("\"q{at}\"")).collect::<Vec<_>>().join(" | ");
+    let (many_schemas, many_rules) = (chain(8000), rules(40_000));
+    let choices = format!("start: {choice}\n");
+    for source in
+        [Source::JsonSchema(&many_schemas), Source::Gbnf(&many_rules), Source::Lark(&choices)]
+    {
+        let refused = toy.compiler.compile(source);
+        let Err(Error::Compile(message)) = refused else { panic!("{refused:?}") };
+        assert!(message.contains("symbols"), "{message:.300}");
+        assert!(!message.contains("panic"), "{message:.300}");
+    }
+    let mut most = toy.grammar(Source::JsonSchema(&chain(6000)));
+    assert!(accepts(&toy, &mut most, r#"{"a":{"a":{}}}"#));
+    assert!(!accepts(&toy, &mut most, r#"{"a":1}"#));
+    let mut most = toy.grammar(Source::Gbnf(&rules(20_000)));
+    assert!(accepts(&toy, &mut most, "aaaz") && !accepts(&toy, &mut most, "aaa"));
+}

@@ -389,6 +389,44 @@ Below the limit, the engine holds what the machine has available less a small he
 other programs need memory, it gives memory back between steps, the prompt cache first, and takes
 it again when it is free.
 
+### On Vulkan the driver sets a second limit
+
+Memory that a Vulkan device reads lies in a heap of the driver's, which is smaller than the RAM.
+The engine page-locks no more than that heap less a rest, whatever `--ram` says; the load's log
+names the heap and what may be locked. CUDA has no such heap.
+
+| Driver | The heap | What the engine page-locks of it |
+| --- | --- | --- |
+| NVIDIA's own | three quarters of the RAM | all but 512 MiB |
+| AMD's on Linux (RADV, AMDVLK) | half of the RAM | three quarters of the heap |
+| others | the driver's | three quarters of the heap |
+
+K and V beyond VRAM, the prompt cache and the step buffers must fit there, and a dense model's RAM
+ends there. **A mixture's experts go on past it, in ordinary RAM**, up to `--ram` and what the
+machine has: the CPU computes them as it computes the others, and one that goes to the card is
+copied once more on its way. The load's log says how many lie there (`... the devices do not
+reach`).
+
+The server locks that RAM, so that the system does not write it to swap, where it is allowed to.
+Most systems allow a program 8 MiB; the log then warns, and warns again if experts do go to swap.
+To allow it: `LimitMEMLOCK=infinity` in the systemd unit, `--ulimit memlock=-1` for a container, or
+`ulimit -l unlimited` in the shell. In an unprivileged LXC container the host has to allow it.
+Without swap there is nothing to do.
+
+**On AMD under Linux the heap can be made larger**, which keeps more of the experts and of a long
+context where the card reads them. The heap (the kernel calls it GTT) takes its size from the
+kernel's limit of memory for GPUs, half of the RAM unless `ttm.pages_limit` says otherwise, in
+pages of 4 KiB. For 48 GiB, 48 x 262144 pages, add this to the kernel's command line and restart:
+
+```
+ttm.pages_limit=12582912
+```
+
+Leave the system some GiB: memory the card uses cannot be taken back in a hurry. The older
+`amdgpu.gttsize` (in MiB) still works but is
+[deprecated](https://docs.kernel.org/gpu/amdgpu/module-parameters.html), and the driver's log
+asks for `ttm.pages_limit` instead. Ares has not been run with either.
+
 ### Several models
 
 With a preset file (`--models-preset`) several models can be loaded at once. How to write the

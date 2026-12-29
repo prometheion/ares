@@ -280,6 +280,9 @@ impl Model for Templated {
     fn idle(&self) {
         self.inner.idle();
     }
+    fn follow_is_due(&self) -> bool {
+        self.inner.follow_is_due()
+    }
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError> {
         self.inner.open(cx)
     }

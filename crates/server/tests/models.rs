@@ -73,6 +73,12 @@ struct Machine {
     log: Mutex<Vec<String>>,
     /// Loads that wait for the test.
     latches: Mutex<HashMap<String, Gate>>,
+    /// Unloads that wait for the test.
+    unload_latches: Mutex<HashMap<String, Gate>>,
+    /// Loads that wait for the test before they look for room.
+    plans: Mutex<HashMap<String, Gate>>,
+    /// Looks for what is to be fetched that wait for the test.
+    looks: Mutex<HashMap<String, Gate>>,
     /// Models whose file is broken.
     broken_files: Mutex<HashSet<String>>,
     /// Models whose load fails with an error that takes the devices from the
@@ -111,6 +117,29 @@ impl Machine {
     fn latch(&self, model: &str) -> Gate {
         let latch = Gate::default();
         self.latches.lock().unwrap().insert(model.to_owned(), latch.clone());
+        latch
+    }
+
+    /// The model's next load looks for room once the test opens the gate; it logs that it
+    /// has begun.
+    fn plan_latch(&self, model: &str) -> Gate {
+        let latch = Gate::default();
+        self.plans.lock().unwrap().insert(model.to_owned(), latch.clone());
+        latch
+    }
+
+    /// The look for what the model's next load has to fetch lasts until the test opens the
+    /// gate; it logs that it has begun.
+    fn look_latch(&self, model: &str) -> Gate {
+        let latch = Gate::default();
+        self.looks.lock().unwrap().insert(model.to_owned(), latch.clone());
+        latch
+    }
+
+    /// The model's next unload lasts until the test opens the gate.
+    fn unload_latch(&self, model: &str) -> Gate {
+        let latch = Gate::default();
+        self.unload_latches.lock().unwrap().insert(model.to_owned(), latch.clone());
         latch
     }
 
@@ -158,6 +187,10 @@ impl Unit for Running {
     }
 
     fn unload(self: Box<Self>) {
+        let latch = self.machine.unload_latches.lock().unwrap().remove(&self.id);
+        if let Some(latch) = latch {
+            latch.wait();
+        }
         let mut free = self.machine.free.lock().unwrap();
         for (device, units) in &self.taken {
             free[*device] += units;
@@ -171,6 +204,11 @@ impl Loader for Loads {
         let machine = &self.0;
         let id = preset.id.clone();
         machine.sites.lock().unwrap().push((id.clone(), *site));
+        let plan = machine.plans.lock().unwrap().remove(&id);
+        if let Some(latch) = plan {
+            machine.log.lock().unwrap().push(format!("plan {id}"));
+            latch.wait();
+        }
         if machine.broken_files.lock().unwrap().contains(&id) {
             return Err(LoadFailure::Failed(format!("the file of {id} is not a model")));
         }
@@ -235,6 +273,11 @@ impl Loader for Loads {
     }
 
     fn fetches(&self, preset: &Preset, _: Option<u64>) -> Option<String> {
+        let look = self.0.looks.lock().unwrap().remove(&preset.id);
+        if let Some(latch) = look {
+            self.0.log.lock().unwrap().push(format!("look for {}", preset.id));
+            latch.wait();
+        }
         let absent = self.0.absent.lock().unwrap().contains_key(&preset.id);
         absent.then(|| format!("the files of {}", preset.id))
     }
@@ -1017,6 +1060,227 @@ async fn a_load_whose_failure_lost_the_devices_asks_for_a_restart() {
 }
 
 // --- start and shutdown -----------------------------------------------------------
+
+#[tokio::test]
+async fn a_load_asked_for_while_the_model_is_unloaded_follows_the_unload() {
+    let w = world(THREE, &[10, 10]);
+    drop(w.models.acquire("a").await.expect("a loads"));
+    let (_, mut events) = w.models.watch();
+    let latch = w.machine.unload_latch("a");
+    w.models.ask_unload("a").expect("a preset");
+    w.until("a", "unloading").await;
+    w.models.ask_load("a").expect("a preset");
+    assert!(w.is("a", "unloading"), "the unload that runs is ended first");
+    latch.open();
+    w.until("a", "loaded").await;
+    assert_eq!(w.machine.log(), ["load a", "unload a", "load a"]);
+    let mut said = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        said.push(event.status);
+    }
+    assert_eq!(said, ["unloading", "unloaded", "loading", "loaded"]);
+    // It was for that unload alone: the next one leaves the model unloaded.
+    w.models.ask_unload("a").expect("a preset");
+    w.until("a", "unloaded").await;
+    drop(w.models.acquire("b").await.expect("b loads"));
+    assert!(w.is("a", "unloaded"));
+}
+
+#[tokio::test]
+async fn an_unload_takes_back_the_load_asked_for_while_the_model_is_unloaded() {
+    let w = world(THREE, &[10, 10]);
+    drop(w.models.acquire("a").await.expect("a loads"));
+    let latch = w.machine.unload_latch("a");
+    w.models.ask_unload("a").expect("a preset");
+    w.until("a", "unloading").await;
+    w.models.ask_load("a").expect("a preset");
+    w.models.ask_unload("a").expect("a preset");
+    latch.open();
+    w.until("a", "unloaded").await;
+    // The manager does one thing at a time: a load of a would come before b's.
+    drop(w.models.acquire("b").await.expect("b loads"));
+    assert!(w.is("a", "unloaded"));
+    assert_eq!(w.machine.log(), ["load a", "unload a", "load b"]);
+}
+
+/// Two models that do not fit the device together.
+const EITHER: &str = "[a]\nmodel = /a.gguf\ncontext = 8\n[b]\nmodel = /b.gguf\ncontext = 8\n";
+
+#[tokio::test]
+async fn a_load_asked_for_while_the_model_loads_outlives_the_request_that_began_it() {
+    let w = world(EITHER, &[10]);
+    let on_b = w.models.acquire("b").await.expect("b loads");
+    let plan = w.machine.plan_latch("a");
+    let gone = w.request("a");
+    w.until_logged("plan a").await;
+    w.models.ask_load("a").expect("a preset");
+    gone.abort();
+    let _ = gone.await;
+    // It finds no room beside b, which is busy, and waits for it.
+    plan.open();
+    eventually("a to wait for room", || w.status("a").1.is_some()).await;
+    drop(on_b);
+    w.until("a", "loaded").await;
+    assert_eq!(w.machine.log(), ["load b", "plan a", "unload b", "load a"]);
+}
+
+/// Loads `d` and unloads it again: the manager has then done whatever stood before it.
+async fn round(w: &World) {
+    drop(w.models.acquire("d").await.expect("d loads"));
+    w.models.ask_unload("d").expect("a preset");
+    while !w.is("d", "unloaded") {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Lets a little time pass, another amount every time: the manager is at another place then.
+fn pause(turn: u32) {
+    for _ in 0..turn % 64 * 8 {
+        std::hint::spin_loop();
+    }
+}
+
+// The next two look for a moment of the manager that no test can hold: they meet it in some
+// of their turns.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_asked_for_right_after_an_unload_is_never_lost() {
+    let w = world(THREE, &[10, 10]);
+    drop(w.models.acquire("a").await.expect("a loads"));
+    for turn in 0..4000 {
+        w.models.ask_unload("a").expect("a preset");
+        pause(turn);
+        w.models.ask_load("a").expect("a preset");
+        round(&w).await;
+        // d may have come before it in the line, so its load may still run.
+        assert!(!w.is("a", "unloaded"), "turn {turn}: the load was lost");
+        drop(w.models.acquire("a").await.expect("a loads"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_is_never_unloaded_under_a_request_that_comes_when_its_idle_time_ends() {
+    let w = world(&THREE.replace("[b]", "idle-unload = 5\n[b]"), &[10, 10]);
+    for turn in 0..4000 {
+        drop(w.models.acquire("a").await.expect("a loads"));
+        w.clock.advance(5);
+        pause(turn);
+        let lease = w.models.acquire("a").await.expect("a loads");
+        round(&w).await;
+        assert!(w.is("a", "loaded"), "turn {turn}: a is {:?}", w.status("a"));
+        drop(lease);
+    }
+}
+
+#[tokio::test]
+async fn an_unload_takes_back_a_load_that_is_about_to_begin() {
+    // With its files there, and with files that are to be fetched first.
+    for absent in [false, true] {
+        let w = world(THREE, &[10, 10]);
+        if absent {
+            w.machine.absent("a", Ok(())).open();
+        }
+        let look = w.machine.look_latch("a");
+        w.models.ask_load("a").expect("a preset");
+        w.until_logged("look for a").await;
+        w.models.ask_unload("a").expect("a preset");
+        look.open();
+        w.until("a", "unloaded").await;
+        drop(w.models.acquire("d").await.expect("d loads"));
+        assert_eq!(w.machine.log(), ["look for a", "load d"], "files absent: {absent}");
+        // A request loads it all the same.
+        assert_eq!(w.models.acquire("a").await.expect("a loads").id(), "a");
+    }
+}
+
+#[tokio::test]
+async fn an_unload_asked_for_during_a_load_that_fails_is_not_the_next_loads() {
+    let w = world(THREE, &[10, 10]);
+    w.machine.broken_files.lock().unwrap().insert("a".into());
+    let plan = w.machine.plan_latch("a");
+    w.models.ask_load("a").expect("a preset");
+    w.until_logged("plan a").await;
+    w.models.ask_unload("a").expect("a preset");
+    plan.open();
+    w.until("a", "failed").await;
+    // The file is good again, and the model stays after the request that loads it.
+    w.machine.broken_files.lock().unwrap().clear();
+    drop(w.models.acquire("a").await.expect("a loads"));
+    drop(w.models.acquire("d").await.expect("d loads"));
+    assert!(w.is("a", "loaded"));
+    assert_eq!(w.machine.log(), ["plan a", "load a", "load d"]);
+}
+
+#[tokio::test]
+async fn an_unload_asked_for_during_a_load_that_finds_no_room_yet_comes_after_the_request() {
+    let w = world(EITHER, &[10]);
+    drop(w.models.acquire("b").await.expect("b loads"));
+    let plan = w.machine.plan_latch("a");
+    let request = w.request("a");
+    w.until_logged("plan a").await;
+    w.models.ask_unload("a").expect("a preset");
+    // b makes room, and the load runs again for the request that still waits.
+    plan.open();
+    drop(request.await.expect("no panic").expect("a loads"));
+    w.until("a", "unloaded").await;
+    assert_eq!(w.machine.log(), ["load b", "plan a", "unload b", "load a", "unload a"]);
+}
+
+#[tokio::test]
+async fn an_unload_asked_for_during_a_load_that_nobody_wants_any_more_is_not_the_next_loads() {
+    let w = world(EITHER, &[10]);
+    let on_b = w.models.acquire("b").await.expect("b loads");
+    let plan = w.machine.plan_latch("a");
+    let gone = w.request("a");
+    w.until_logged("plan a").await;
+    w.models.ask_unload("a").expect("a preset");
+    plan.open();
+    // It waits for b, which is busy, and its only request goes away.
+    eventually("a to wait for room", || w.status("a").1.is_some()).await;
+    gone.abort();
+    let _ = gone.await;
+    w.until("a", "unloaded").await;
+    drop(on_b);
+    // The next request's model stays.
+    drop(w.models.acquire("a").await.expect("a loads"));
+    w.models.ask_unload("b").expect("a preset");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(w.is("a", "loaded"));
+    assert_eq!(w.machine.log(), ["load b", "plan a", "unload b", "load a"]);
+}
+
+#[tokio::test]
+async fn a_load_asked_for_while_the_model_is_to_make_room_comes_after_the_other_load() {
+    let w = world(EITHER, &[10]);
+    let on_a = w.models.acquire("a").await.expect("a loads");
+    let for_b = w.request("b");
+    eventually("b to wait for room", || w.status("b").1.is_some()).await;
+    w.models.ask_load("a").expect("a preset");
+    drop(on_a);
+    drop(for_b.await.expect("no panic").expect("b loads"));
+    w.until("a", "loaded").await;
+    assert_eq!(w.machine.log(), ["load a", "unload a", "load b", "unload b", "load a"]);
+}
+
+#[tokio::test]
+async fn a_load_asked_for_while_the_model_is_to_make_room_is_done_when_it_need_not() {
+    let w = world(&EITHER.replace("[b]", "idle-unload = 5\n[b]"), &[10]);
+    let on_a = w.models.acquire("a").await.expect("a loads");
+    let gone = w.request("b");
+    eventually("b to wait for room", || w.status("b").1.is_some()).await;
+    w.models.ask_load("a").expect("a preset");
+    gone.abort();
+    let _ = gone.await;
+    w.until("b", "unloaded").await;
+    // a stays loaded, so its idle time ends as ever, and no load follows.
+    drop(on_a);
+    w.clock.advance(5);
+    w.until_logged("unload a").await;
+    w.until("a", "unloaded").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(w.is("a", "unloaded"));
+    assert_eq!(w.machine.log(), ["load a", "unload a"]);
+}
 
 #[tokio::test]
 async fn models_marked_for_it_are_loaded_at_start_and_one_model_alone_is_never_unloaded() {

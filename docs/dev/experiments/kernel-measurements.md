@@ -757,6 +757,36 @@ The pairs of types the files have, as their layers do (now; the same run):
   261, alternating twice at load 15), jobs of one row about the same (7 % slower at 10
   experts).
 
+## CPU experts: MXFP4 and the gate kernels of 32-value types (2026-12-29)
+
+Measured 2026-12-29 with `ares-runtime`'s `examples/expert_cpu_types pairs` on an i5-13400F
+(16 logical cores, AVX2 and AVX-VNNI, 9 workers as the engine places them), the build before
+and the build after started alternately A B A B under `quiet.sh exclusive` (with `settled.sh`),
+load average 4.5 to 5.6; microseconds per job of one expert, median of the two runs of each
+build. The before build decoded all seven gate types of 32 values a block and MXFP4 down with
+the reference; the after build runs the written kernels. The gate rows use Q2_0 down, whose
+kernel is the same in both builds, at Qwen3.8-Flash-Next's widths; Mistral 5 Nano's pair has
+its widths and its `SquaredRelu` (bound 16) form (768 in, 4096 inside).
+
+| gate and up / down | one thread, 1 row: before | after | one thread, 8 rows: before | after | pool, 1 row: before | after | pool, 8 rows: before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mxfp4 / mxfp4 (Mistral 5 Nano, 768 x 4096) | 2120 | 302 | 3968 | 1349 | 382 | 88 | 813 | 324 |
+| q4_0 / q2_0 (gate of 32 values, 2560 x 640) | 933 | 271 | 1951 | 826 | 211 | 73 | 480 | 213 |
+| q4_1 / q2_0 (gate of 32 values, 2560 x 640) | 1041 | 289 | 2047 | 934 | 232 | 75 | 502 | 244 |
+| q5_0 / q2_0 (gate of 32 values, 2560 x 640) | 1363 | 286 | 2373 | 913 | 303 | 73 | 575 | 238 |
+| q5_1 / q2_0 (gate of 32 values, 2560 x 640) | 1408 | 307 | 2403 | 1008 | 313 | 77 | 581 | 251 |
+| q8_0 / q2_0 (gate of 32 values, 2560 x 640) | 581 | 281 | 1576 | 779 | 136 | 95 | 402 | 201 |
+| iq4_nl / q2_0 (gate of 32 values, 2560 x 640) | 1198 | 275 | 2216 | 812 | 281 | 72 | 538 | 212 |
+| mxfp4 / q2_0 (gate of 32 values, 2560 x 640) | 1142 | 177 | 2133 | 765 | 256 | 59 | 520 | 213 |
+
+The pairs that had kernels before (13 of the Flash-Next files), old and new three times in turn, load average 9 falling: with one
+row the medians differ by -4 to +3 %, as the runs do among themselves. With 8 rows the pairs with IQ4_NL as down take about 3 %
+longer (IQ4_XS with it 215 to 221 us on the pool, 1036 to 1069 on one thread); their code is the same, so probably where it lies.
+
+Mistral's pair is 7.0 times as fast on one thread at one row (and 4.3 times on the pool);
+every gate type is faster than its decoded path (2.1 to 6.4 times at one row on one thread,
+1.4 to 4.3 on the pool), so all seven keep the written kernel.
+
 ## Layer kernels (2026-11-10, 2026-12-09)
 
 Measured 2026-11-10 at the shapes of Qwen3.8-27B. A decode row costs a

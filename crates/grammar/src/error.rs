@@ -16,4 +16,7 @@ pub enum Error {
     /// The vocabulary cannot be used: no tokens, or an end token past its end.
     #[error("{0}")]
     Vocabulary(String),
+    /// The machine has no room to compile the grammar. The grammar may be right.
+    #[error("{0}")]
+    Machine(String),
 }

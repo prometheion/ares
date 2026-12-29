@@ -498,7 +498,7 @@ impl<B: MixtureGpu> Mixture<B> {
             &self.placement,
             &reader,
             vram,
-            ram_start,
+            (ram_start, ram.experts_visible_most().unwrap_or(u64::MAX)),
             &build.room,
             build
                 .devices
@@ -573,6 +573,12 @@ impl<B: MixtureGpu> Mixture<B> {
             for line in &lines {
                 log(line);
             }
+        }
+        if let Some(log) = &self.log
+            && let Some(most) = ram.experts_visible_most().filter(|most| *most < reach)
+            && !store.can_stage()
+        {
+            log(&ends_at_the_cap_line(most, reach));
         }
         let ram_fixed = store.ram_fixed_bytes();
         self.lend(build, &store)?;
@@ -1023,7 +1029,7 @@ fn balance_line(
 /// (#246, #501).
 fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     use ares_core::units::Bytes;
-    let RamShrink { pieces, bytes, held, target, at_floor } = *shrink;
+    let RamShrink { pieces, bytes, held, target, at_floor, visible, goes_on } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
     let conversations = match (kept.far + kept.own, kept.conversations) {
         (0, _) => String::new(),
@@ -1034,12 +1040,36 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
             Bytes(kept.far + kept.own),
         ),
     };
+    let to = match visible {
+        true if goes_on => {
+            "to what else the engine keeps in the memory the devices reach, whose cap is full \
+             (its place in ordinary RAM is taken next)"
+        }
+        true => "to what else the engine keeps in the memory the devices reach, whose cap is full",
+        false => "back to the machine",
+    };
     format!(
-        "the tier of experts in RAM gave {pieces} piece(s), {}, back to the machine: it holds {} \
-         and may hold {}{floor}{conversations}",
+        "the tier of experts in RAM gave {pieces} piece(s), {}, {to}: it holds {} and may hold \
+         {}{floor}{conversations}",
         Bytes(bytes),
         Bytes(held),
         Bytes(target),
+    )
+}
+
+/// The log line of a tier of experts that takes no ordinary RAM past the `most` bytes the devices
+/// reach, though it can use `want`: it has no page-locked buffers for copies from there, because
+/// they would take more than an eighth of the devices' part, or the cap became smaller after the
+/// plan of the load, which does not know the staging, said it would ([`ExpertStore::can_stage`]).
+fn ends_at_the_cap_line(most: u64, want: u64) -> String {
+    use ares_core::units::Bytes;
+    format!(
+        "the tier of experts ends at the {} of RAM the devices reach, of the {} it can use, and \
+         takes no ordinary RAM as the plan has it: it has no page-locked buffers for copies from \
+         there (they would take more than an eighth of the devices' part, or the cap became \
+         smaller after the plan). The other experts are read from the drive",
+        Bytes(most),
+        Bytes(want),
     )
 }
 
@@ -1065,6 +1095,14 @@ mod tests {
         assert_eq!(layer_name(&shared, 1, 2, 4), "layer 1");
     }
 
+    #[test]
+    fn the_line_of_a_tier_without_staging_says_where_it_ends() {
+        let line = ends_at_the_cap_line(1 << 30, 5 << 30);
+        assert!(line.contains("1.00 GiB") && line.contains("5.00 GiB"), "{line}");
+        assert!(line.contains("no ordinary RAM"), "{line}");
+        assert!(line.contains("after the plan"), "{line}");
+    }
+
     /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
     /// holds nothing the tier could have had is not named.
     #[test]
@@ -1075,6 +1113,8 @@ mod tests {
             held: 1 << 30,
             target: 1 << 30,
             at_floor: false,
+            visible: false,
+            goes_on: false,
         };
         let kept = |far| ares_runtime::Kept {
             conversations: 3,
@@ -1085,5 +1125,23 @@ mod tests {
         assert!(!shrink_line(&shrink, kept(0)).contains("conversation"));
         let line = shrink_line(&shrink, kept(1 << 29));
         assert!(line.contains("3 conversation(s)") && line.contains("512.0 MiB"), "{line}");
+    }
+
+    /// A shrink to what else the engine keeps in the memory the devices reach says that the tier's
+    /// place in ordinary RAM is taken next only where the tier may go on there.
+    #[test]
+    fn the_line_of_a_shrink_says_whether_the_tier_goes_on_in_ordinary_ram() {
+        let shrink = |goes_on| RamShrink {
+            pieces: 1,
+            bytes: 1 << 26,
+            held: 1 << 30,
+            target: 1 << 30,
+            at_floor: false,
+            visible: true,
+            goes_on,
+        };
+        let kept = ares_runtime::Kept::default();
+        assert!(shrink_line(&shrink(true), kept).contains("ordinary RAM"));
+        assert!(!shrink_line(&shrink(false), kept).contains("ordinary RAM"));
     }
 }

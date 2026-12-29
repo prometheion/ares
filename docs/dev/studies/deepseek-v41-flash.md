@@ -351,8 +351,8 @@ same bytes.
   types of the table have CUDA kernels.
 - **New.** The scoring and the bias in the pick; the clamps, in every path, or a miss on the CPU gives
   another result than the card; no gate on the shared expert.
-- **The gap that costs speed.** The CPU has no written kernel for IQ1_S, IQ2_XS, Q1_0 or MXFP4 as gate and
-  up, and none for any type of the table as down (`docs/dev/architecture/kernels.md`, "Experts on the
+- **The gap that costs speed.** The CPU has no written kernel for IQ1_S, IQ2_XS or Q1_0 as gate and
+  up (MXFP4 has one since 2026-12-29), and none for any type of the table as down (`docs/dev/architecture/kernels.md`, "Experts on the
   CPU"): they decode each row to f32. As down that is every layer of every file. Caldera has kernels for
   the IQ types and MXFP4 (C `src/kernels/cpu/iq1_avx2.cpp`, `iq_avx2.cpp`, `iq_avx512.cpp`, `mxfp4_*.cpp`),
   MIT. For Q1_0 none was found there.

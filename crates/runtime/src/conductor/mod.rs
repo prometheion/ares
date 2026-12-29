@@ -1168,6 +1168,11 @@ impl Conductor {
                 // Nothing runs. With nobody in line either, sleep until
                 // somebody asks for something.
                 if self.waiting.is_empty() {
+                    // What the last step left for the start of the next record is read before
+                    // the model gives its memory back.
+                    if self.failed.is_none() && self.model.follow_is_due() {
+                        self.record_alone();
+                    }
                     self.model.idle();
                 }
                 let command = if self.waiting.is_empty() && !moving {

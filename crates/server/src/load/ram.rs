@@ -91,6 +91,9 @@ pub(crate) enum Rest {
 pub(crate) struct Budget {
     /// The most RAM the engine may use.
     pub ram: u64,
+    /// The cap of the devices' host heap on what of it is page-locked for them, where it is below
+    /// the limit: what of the tier of experts does not fit there takes ordinary RAM (#568).
+    visible: Option<u64>,
     /// Why the limit is what it is, for the log.
     why: String,
     /// What the engine page-locks to run ([`required_ram`]): its step
@@ -175,6 +178,7 @@ impl Budget {
         let floor = place + durable.as_ref().map_or(0, SsdConfig::floor_pages);
         let mut budget = Self {
             ram: 0,
+            visible: None,
             why: String::new(),
             required,
             table,
@@ -196,8 +200,10 @@ impl Budget {
     }
 
     /// Cuts what the engine page-locks to the cap of the devices' host heap on Vulkan, and says
-    /// so in one line (`named`: whether `--ram` named the limit); refused when the cap is below
-    /// what the engine needs to run, which beside other models at `site` is no room (theirs
+    /// so in one line (`named`: whether `--ram` named the limit). The limit of a mixture stays: its
+    /// tier of experts goes on in ordinary RAM, which the devices do not reach; but on a pool the
+    /// device shares with the host, whose cap holds all RAM of the engine. Refused when the cap is
+    /// below what the engine needs to run, which beside other models at `site` is no room (theirs
     /// may be what the cap left out).
     fn cut_to(&mut self, cap: &HeapCap, site: &Site, named: bool) -> Result<(), LoadError> {
         // On a pool the ordinary memory in transit is the same RAM; on a heap of its own it is
@@ -216,6 +222,25 @@ impl Budget {
         if ram < needs.iter().map(|(_, bytes)| bytes).sum() {
             let refused = refuse(format!("{}; {}", plan::too_little_ram(ram, &needs), cap.why()));
             return Err(short(site, refused));
+        }
+        // A pool has no RAM past its cap: what the engine holds there is the device's memory too.
+        if self.rest == Rest::Experts && cap.pool.is_none() {
+            tracing::info!(
+                "plan: of the {} the engine may hold, {} at most are page-locked: {}. What of the \
+                 tier of experts does not fit there lies in ordinary RAM, which the devices do \
+                 not reach: the CPU computes those experts where they lie, and one that goes to \
+                 a device is copied through page-locked memory",
+                Bytes(self.lockable()),
+                Bytes(cap.cap),
+                cap.why()
+            );
+            self.why = format!(
+                "{}; at most {} of it page-locked for the devices",
+                self.why,
+                Bytes(cap.cap)
+            );
+            self.visible = Some(cap.cap);
+            return Ok(());
         }
         let page_locked = ram - self.transit;
         tracing::info!(
@@ -238,14 +263,26 @@ impl Budget {
         self.rest
     }
 
-    /// What the engine may page-lock: the limit less the buffers in transit.
+    /// What the engine may hold beside the buffers in transit: page-locked, but for what of the
+    /// tier of experts lies past the cap of the devices' host heap.
     pub(crate) fn lockable(&self) -> u64 {
         self.ram - self.transit
     }
 
-    /// What the limit leaves the tier of experts and the prompt cache in RAM.
+    /// What of it may be memory the devices reach, where their host heap has a cap below it.
+    pub(crate) fn visible(&self) -> Option<u64> {
+        self.visible
+    }
+
+    /// The most the engine page-locks for the devices.
+    pub(crate) fn page_locked(&self) -> u64 {
+        self.visible.unwrap_or_else(|| self.lockable())
+    }
+
+    /// What the limit leaves the tier of experts and the prompt cache in page-locked RAM: the most
+    /// the prompt cache can hold.
     pub(crate) fn cache_ram(&self) -> u64 {
-        self.lockable() - self.required
+        self.page_locked() - self.required
     }
 
     /// The engine's own step buffers.
@@ -399,7 +436,7 @@ impl Budget {
             step_buffer_bytes = self.step_buffers(),
             table_bytes = self.table,
             tower_bytes = self.tower,
-            rest_bytes = self.cache_ram(),
+            rest_bytes = self.lockable() - self.required,
             rest_for = match self.rest {
                 Rest::Cache => "prompt_cache",
                 Rest::Experts => "experts",
@@ -494,8 +531,9 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
-    /// The tester's RX 9070 XT on a machine of 64 GB (#346): heap 0, the GTT, 31.35 GiB, of which
-    /// the process holds 40 MiB; with what the loaded models booked of it (`others`).
+    /// The tester's RX 9070 XT (RADV, driver 3) on a machine of 64 GB (#346): heap 0, the GTT,
+    /// 31.35 GiB, of which the process holds 40 MiB; with what the loaded models booked of it
+    /// (`others`).
     fn gtt(others: u64) -> HeapCap {
         let size = (31.35 * GIB as f64) as u64;
         let heap = HeapState {
@@ -505,7 +543,7 @@ mod tests {
             usage: Some(40 * MIB),
             device_local: false,
         };
-        HeapCap::of(0, heap, others)
+        HeapCap::of((0, 3), heap, others)
     }
 
     /// A budget that may page-lock `lockable`, of which the engine needs `required` to run, with
@@ -514,6 +552,7 @@ mod tests {
         let transit = 512 * MIB;
         Budget {
             ram: lockable + transit,
+            visible: None,
             why: "what the machine has".to_owned(),
             required,
             table: 0,
@@ -558,11 +597,35 @@ mod tests {
         assert_eq!(lines[0]["fields"]["rest_for"], "prompt_cache");
     }
 
+    /// #568: the limit of a mixture is not cut. What it page-locks is, and the prompt cache with
+    /// it; the tier of experts goes on in ordinary RAM.
+    #[test]
+    fn a_mixture_keeps_its_limit_past_the_heap() {
+        let cap = gtt(0);
+        let mut plan = budget(60 * GIB, 2 * GIB);
+        let lines = crate::load::json_lines(|| {
+            plan.cut_to(&cap, &site(false), true).unwrap();
+            plan.log();
+        });
+        assert_eq!((plan.lockable(), plan.ram), (60 * GIB, 60 * GIB + plan.transit));
+        assert_eq!((plan.visible(), plan.page_locked()), (Some(cap.cap), cap.cap));
+        assert_eq!(plan.cache_ram(), cap.cap - 2 * GIB);
+        let said = |line: usize| lines[line]["fields"]["message"].as_str().unwrap();
+        assert!(said(0).contains("23.47 GiB at most are page-locked"), "{}", said(0));
+        assert!(said(0).contains("lies in ordinary RAM"), "{}", said(0));
+        assert!(said(1).contains("at most 23.47 GiB of it page-locked"), "{}", said(1));
+        // Within the cap nothing is said of ordinary RAM.
+        let mut within = budget(16 * GIB, 2 * GIB);
+        within.cut_to(&cap, &site(false), true).unwrap();
+        assert_eq!((within.visible(), within.page_locked()), (None, 16 * GIB));
+    }
+
     #[test]
     fn the_testers_plan_of_33_gib_is_cut_to_the_heap() {
-        // No --ram: the plan took what the machine had, and the tier alone came to 33.39 GiB.
+        // No --ram: the plan took what the machine had. A model without experts locks all it
+        // holds.
         let cap = gtt(0);
-        let mut plan = budget((33.4 * GIB as f64) as u64, 2 * GIB);
+        let mut plan = Budget { rest: Rest::Cache, ..budget((33.4 * GIB as f64) as u64, 2 * GIB) };
         plan.cut_to(&cap, &site(false), false).unwrap();
         // What the engine page-locks (the runtime's limit) is the cap; the buffers in transit
         // are ordinary memory on top of it.
@@ -586,10 +649,30 @@ mod tests {
         let mut plan = budget(30 * GIB, 2 * GIB);
         plan.cut_to(&cap, &site(false), false).unwrap();
         assert_eq!(plan.ram, cap.cap);
-        let mut off = budget(30 * GIB, 2 * GIB);
+        assert_eq!((plan.visible(), plan.page_locked()), (None, cap.cap - plan.transit));
+        let mut off = Budget { rest: Rest::Cache, ..budget(30 * GIB, 2 * GIB) };
         let heap = gtt(0);
         off.cut_to(&heap, &site(false), false).unwrap();
         assert_eq!(off.ram, heap.cap + off.transit);
+    }
+
+    /// #568 beside #207: the tier of a mixture goes on in ordinary RAM past a heap of the card's
+    /// own, and never past a pool, whose memory the plan has given the device already.
+    #[test]
+    fn a_mixture_has_no_ordinary_ram_past_a_pool() {
+        let own = gtt(0);
+        let pool = crate::load::pool::Pool { bytes: 52 * GIB, host: 13 * GIB };
+        // Also where the cap is that of a card's own heap beside the pool.
+        for beside in [u64::MAX, own.cap] {
+            let cap = HeapCap { pool: Some((0, pool)), beside, ..own };
+            let mut plan = Budget { transit: 0, ram: 60 * GIB, ..budget(60 * GIB, 2 * GIB) };
+            plan.cut_to(&cap, &site(false), true).unwrap();
+            assert_eq!((plan.visible(), plan.lockable()), (None, cap.cap));
+            assert_eq!((plan.ram, plan.page_locked()), (cap.cap, cap.cap));
+        }
+        let mut plan = budget(60 * GIB, 2 * GIB);
+        plan.cut_to(&own, &site(false), true).unwrap();
+        assert_eq!((plan.visible(), plan.lockable()), (Some(own.cap), 60 * GIB));
     }
 
     /// A context plan on a pool reserves the checkpoints in transit to the drive as well; without

@@ -97,6 +97,11 @@ mod vocab;
 
 pub use chat::{ChatError, ChatOptions, ChatTemplate, Message};
 pub use error::{Error, Result};
+
+/// White space as the templates' `trim` cuts it (Python's `str.isspace()`).
+pub fn is_template_space(c: char) -> bool {
+    jinja::is_space(c)
+}
 pub use fingerprint::fingerprint;
 pub use tokenizer::{EncodeOptions, TokenKind, Tokenizer};
 pub use vocab::SpecialTokens;

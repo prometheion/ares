@@ -1063,6 +1063,22 @@ mod hybrid {
         cpu_computes_what_a_step_misses(rig);
     }
 
+    /// The test above with a RAM tier the device reaches next to nothing of (#568): the CPU
+    /// computes from ordinary memory, and the promotion goes up through staging.
+    #[test]
+    fn the_cpu_computes_what_a_step_misses_from_memory_the_device_does_not_reach() {
+        let locker = ares_runtime::testing::CappedLocker::new(0);
+        let seen = locker.clone();
+        let mut rig = rig_in(4, 4, Serve::Cpu, 2, |plan| {
+            // Staging alone.
+            locker.set_cap(plan.ram_bytes() - 4 * LAYERS * plan.ram_slot_bytes(0) as usize);
+            HostRegion::elastic(plan.ram_bytes(), plan.ram_bytes(), Box::new(locker)).unwrap()
+        });
+        assert_eq!(rig.store.ordinary_slots().0, 4 * LAYERS);
+        rig.store.device_mut(0).reaches(&seen);
+        cpu_computes_what_a_step_misses(rig);
+    }
+
     fn cpu_computes_what_a_step_misses(mut rig: Rig) {
         fast_link(&mut rig);
         let act = rig.act.clone();
@@ -2785,6 +2801,8 @@ fn the_tier_gives_pieces_back(mut rig: Rig, held: impl Fn() -> Option<u64>) {
         held: locked,
         target: whole / 2,
         at_floor: false,
+        visible: false,
+        goes_on: false,
     };
     assert_eq!(*heard.lock().unwrap(), [want]);
     let released = rig.store.take_released();

@@ -796,6 +796,9 @@ pub struct KvRam {
     pub per_page: u64,
     /// The first pages of the pool, whose K and V lie in VRAM ([`ares_runtime::worth::near_pages`]).
     pub near: u32,
+    /// RAM past `free`, past the cap of the devices' host heap, which the tier of experts alone can
+    /// use (#568): 0 without such a cap.
+    pub ordinary: u64,
 }
 
 impl KvRam {
@@ -818,12 +821,18 @@ impl KvRam {
             tier_floor: tier_floor.min(tier),
             per_page,
             near: 1,
+            ordinary: 0,
         }
     }
 
     /// The same with the first `near` pages of the pool in VRAM ([`ares_runtime::worth::near_pages`]).
     pub fn with_near(self, near: u32) -> Self {
         Self { near: near.max(1), ..self }
+    }
+
+    /// The same with `ordinary` bytes of RAM beside it that the tier of experts alone can use.
+    pub fn with_ordinary(self, ordinary: u64) -> Self {
+        Self { ordinary, ..self }
     }
 
     /// The RAM the K and V of the context get when the operator names no context: what the tier
@@ -857,7 +866,7 @@ impl KvRam {
         if self.tier == 0 {
             return 1.0;
         }
-        let left = self.free.saturating_sub(self.bytes(pages)).max(self.tier_floor);
+        let left = self.free.saturating_sub(self.bytes(pages)).max(self.tier_floor) + self.ordinary;
         (left as f64 / self.tier as f64).min(1.0)
     }
 
@@ -875,10 +884,14 @@ impl KvRam {
             want => format!(
                 " (the tier of experts can use {}, {})",
                 Bytes(want),
-                if left >= want {
-                    "all of it".to_owned()
-                } else {
-                    format!("{} of it", Bytes(left))
+                match (left + self.ordinary >= want, self.ordinary) {
+                    (true, _) => "all of it".to_owned(),
+                    (_, 0) => format!("{} of it", Bytes(left)),
+                    (_, more) => format!(
+                        "{} of it, with {} of RAM the devices do not reach",
+                        Bytes((left + more).min(want)),
+                        Bytes(more.min(want - left))
+                    ),
                 }
             ),
         };
@@ -1611,6 +1624,7 @@ mod tests {
             tier_floor: 0,
             per_page,
             near: 1,
+            ordinary: 0,
         });
         let default = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
         assert_eq!(default.context(), 262_144);
@@ -1697,6 +1711,7 @@ mod tests {
             tier_floor: 0,
             per_page,
             near: 1,
+            ordinary: 0,
         });
         // The default: context is the model's default.
         let default = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
@@ -1774,6 +1789,7 @@ mod tests {
             tier_floor: 0,
             per_page,
             near: 1,
+            ordinary: 0,
         });
         let ram = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, little);
         let held = ram.context();
@@ -1903,7 +1919,15 @@ mod tests {
         // slot take 12 GiB.
         let per_page = 1_392_640;
         let ram = |free, tier| {
-            Some(KvRam { free, from: RamFrom::Named, tier, tier_floor: 0, per_page, near: 1 })
+            Some(KvRam {
+                free,
+                from: RamFrom::Named,
+                tier,
+                tier_floor: 0,
+                per_page,
+                near: 1,
+                ordinary: 0,
+            })
         };
         let own_plan = |ram| ContextPlan::new(None, own(262_144), u32::MAX, 1, ram);
         // `--ram 8G`: the tier wants more than the 7.8 GiB that are free, so K and V get half,
@@ -1985,6 +2009,14 @@ mod tests {
         let free = short.free - 8 * (128 << 20);
         assert!((held - free as f64 / (12 * gib) as f64).abs() < 1e-12, "{held}");
         assert_eq!(short.tier_held(1_000_000), 1.0 / 12.0, "the tier's floor stays");
+        // RAM past the cap of the devices' heap is the tier's alone (#568): it holds more, and the
+        // K and V of the context have what they had.
+        let past = short.with_ordinary(6 * gib);
+        assert_eq!(past.tier_held(1_000_000), 7.0 / 12.0);
+        assert_eq!((past.share(), past.pages_in(gib)), (short.share(), short.pages_in(gib)));
+        let said = past.verdict(1).unwrap().said;
+        assert!(said.contains("6.00 GiB of RAM the devices do not reach"), "{said}");
+        assert!(short.with_ordinary(20 * gib).verdict(1).unwrap().said.contains("all of it"));
         assert_eq!(KvRam::new((4 * gib, RamFrom::Named), 0, (0, 0), 1).tier_held(9), 1.0);
     }
 
