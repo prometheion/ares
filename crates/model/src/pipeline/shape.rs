@@ -153,6 +153,17 @@ impl Recurrent {
             conv_kernel: self.conv_kernel as u32,
         }
     }
+
+    /// Whether the kernels of both kinds take these shapes: the gated delta rule has one update
+    /// with keys and values of one width, and the delta product three updates with 128-wide keys
+    /// and 64-wide values.
+    fn kernels_take(&self) -> bool {
+        match (self.updates, self.head_k_dim, self.head_v_dim) {
+            (1, keys, values) => keys == values,
+            (3, 128, 64) => true,
+            _ => false,
+        }
+    }
 }
 
 /// How an indexer's query heads score a block, each with the product `u . key` cut to 0 where it
@@ -609,6 +620,8 @@ impl Shape {
             what
         } else if attention().any(|layer| self.window(layer).is_some()) {
             "a sliding window"
+        } else if self.n_attention_layers() < self.n_layer() && !self.recurrent.kernels_take() {
+            "a recurrent block whose keys, values and updates no kernel has"
         } else if self.post_norm_eps != 0.0 {
             "a norm behind the halves of a layer"
         } else if self.embedding_norm {
@@ -908,6 +921,16 @@ mod tests {
             query_norm: QueryNorm::Heads,
         };
         let mut taken = sliding_shape(1 << 20);
+        taken.recurrent = Recurrent {
+            conv_kernel: 4,
+            n_k_heads: 2,
+            n_v_heads: 2,
+            head_k_dim: 128,
+            head_v_dim: 128,
+            updates: 1,
+            key_eps: 1e-6,
+            norm: GatedNorm::behind(ares_gpu::OutputGate::Silu),
+        };
         taken.layers = vec![LayerKind::Attention { indexer: Some(indexer) }; 4];
         taken.layers[0] = LayerKind::Recurrent;
         taken.ff = vec![FeedForward::Experts(EXPERTS); 4];
@@ -958,6 +981,20 @@ mod tests {
         others.rotary = vec![true, true, true, false];
         (others.recurrent.head_v_dim, others.recurrent.updates) = (64, 3);
         assert_eq!(others.check_mixture(), Ok(()));
+        // Sizes of a recurrent layer that no kernel takes are refused at the load.
+        for (head_k_dim, head_v_dim, updates) in
+            [(64usize, 64usize, 3usize), (128, 32, 3), (128, 64, 2), (128, 128, 3)]
+        {
+            let mut shape = taken.clone();
+            (shape.recurrent.head_k_dim, shape.recurrent.head_v_dim, shape.recurrent.updates) =
+                (head_k_dim, head_v_dim, updates);
+            let error =
+                shape.check_mixture().expect_err("a recurrent block no kernel takes").to_string();
+            assert!(
+                error.contains("recurrent block"),
+                "{head_k_dim}/{head_v_dim}/{updates}: {error}"
+            );
+        }
         refused(|s| s.layers = vec![LayerKind::Recurrent; 4], "without attention layers");
         refused(|s| s.layers[2] = LayerKind::Attention { indexer: None }, "without an indexer");
         let with = |s: &mut Shape, query_norm| {

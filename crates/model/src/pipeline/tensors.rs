@@ -53,28 +53,50 @@ impl<'g> Tensors<'g> {
     /// Refuses recurrent blocks and stream mixers that are not those `shape` describes, as
     /// [`Tensors::check_feed_forward`] does the feed-forward parts.
     pub fn check_mixers(&self, shape: &Shape) -> Result<(), String> {
+        if self.layers.len() != shape.n_layer() {
+            return Err(format!(
+                "{} layers of tensors for {} layers of the shape",
+                self.layers.len(),
+                shape.n_layer()
+            ));
+        }
         let (n_stream, n_embd) = (shape.n_stream, shape.n_embd);
-        let kind = |m: &StreamMixerTensors<'_>, writes: bool| {
+        let mixer_kind = |m: &StreamMixerTensors<'_>, writes: bool| {
             m.is(shape.stream_mix, n_stream, n_embd, writes)
         };
-        for (i, layer) in self.layers.iter().enumerate() {
-            if let (MixerTensors::Recurrent(r), LayerKind::Recurrent) =
-                (&layer.mixer, shape.layers[i])
-            {
-                r.check(shape).map_err(|what| format!("layer {i}, recurrent block: {what}"))?;
+        for (i, (layer, layer_kind)) in self.layers.iter().zip(&shape.layers).enumerate() {
+            match (&layer.mixer, layer_kind) {
+                (MixerTensors::Recurrent(r), LayerKind::Recurrent) => {
+                    r.check(shape).map_err(|what| format!("layer {i}, recurrent block: {what}"))?;
+                }
+                (MixerTensors::Attention(_), LayerKind::Attention { .. }) => {}
+                (MixerTensors::Recurrent(_), _) => {
+                    return Err(format!(
+                        "layer {i}: a recurrent block for a layer of another kind"
+                    ));
+                }
+                (MixerTensors::Attention(_), _) => {
+                    return Err(format!("layer {i}: attention for a layer of another kind"));
+                }
             }
-            let Some(streams) = &layer.streams else { continue };
+            let Some(streams) = &layer.streams else {
+                if n_stream > 1 {
+                    return Err(format!("layer {i}: the streams are missing"));
+                }
+                continue;
+            };
             let halves = [Some(&streams.mixer), streams.ffn.as_ref()];
-            if !halves.into_iter().flatten().all(|m| kind(m, true))
+            if !halves.into_iter().flatten().all(|m| mixer_kind(m, true))
                 || streams.routed.as_ref().is_some_and(|read| !read.is(n_stream, n_embd))
             {
                 return Err(format!("layer {i}: its stream mixers are not {:?}", shape.stream_mix));
             }
         }
         match &self.head_mixer {
-            Some(mixer) if !kind(mixer, false) => {
+            Some(mixer) if !mixer_kind(mixer, false) => {
                 Err(format!("the head's stream mixer is not {:?}", shape.stream_mix))
             }
+            None if n_stream > 1 => Err("the head's stream mixer is missing".into()),
             _ => Ok(()),
         }
     }

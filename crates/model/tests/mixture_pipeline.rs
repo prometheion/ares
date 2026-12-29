@@ -98,6 +98,8 @@ impl Model {
 enum Placement {
     One,
     Layers,
+    /// By layers, with the split behind a layer that is its mixer alone.
+    LayersAtMixer,
     /// Both devices on every layer.
     Shared,
 }
@@ -108,6 +110,13 @@ fn placements<D: TestDevice>(model: &Model) -> Vec<Placement> {
         return vec![Placement::One];
     }
     let mut all = vec![Placement::One, Placement::Layers];
+    // A layer that is its mixer alone has no experts behind it; its write crosses the split.
+    let half = model.shape.n_layer() / 2;
+    if model.shape.n_layer() > half + 1
+        && matches!(&model.shape.ff[half], ares_model::pipeline::shape::FeedForward::None)
+    {
+        all.push(Placement::LayersAtMixer);
+    }
     // What two devices share a layer by is built on CUDA, as the tensor split of a dense model. Its
     // kernels wait in a step for the host, which a step split at the experts must not.
     let shares = D::TENSOR_SPLIT && !split_at_experts() && model.shares_layers();
@@ -166,6 +175,10 @@ fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
     // The layers a device has experts of, and the devices a layer's experts lie on.
     let (layers, owners) = match placement {
         Placement::Layers => (c.moe_range(0..c.n_layer() / 2).len(), 1),
+        Placement::LayersAtMixer => {
+            let split = c.n_layer() / 2 + 1;
+            (c.moe_range(0..split).len().max(c.moe_range(split..c.n_layer()).len()), 1)
+        }
         Placement::One => (c.n_moe(), 1),
         Placement::Shared => (c.n_moe(), 2),
     };
@@ -192,7 +205,11 @@ fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
                 },
                 _ => Spread::Layers,
             },
-            bounds: (placement == Placement::Layers).then(|| vec![0, c.n_layer() / 2, c.n_layer()]),
+            bounds: match placement {
+                Placement::Layers => Some(vec![0, c.n_layer() / 2, c.n_layer()]),
+                Placement::LayersAtMixer => Some(vec![0, c.n_layer() / 2 + 1, c.n_layer()]),
+                _ => None,
+            },
             // None is to be evicted between steps.
             reserve: Some(0),
             cpu_workers: Some(2),

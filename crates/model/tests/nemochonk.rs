@@ -162,6 +162,23 @@ fn the_description_of_the_tiny_model_is_one_the_mixture_runs() {
         }
     });
     assert!(swapped.contains("layer 0, recurrent block"), "{swapped}");
+    // Mixers of another kind, a layer without its streams, no head mixer, one layer too few.
+    let wrong_kind = refused(&|t| {
+        let (a, b) = t.layers.split_at_mut(2);
+        std::mem::swap(&mut a[1].mixer, &mut b[0].mixer);
+    });
+    assert!(wrong_kind.contains("layer 1") && wrong_kind.contains("kind"), "{wrong_kind}");
+    let missing_streams = refused(&|t| t.layers[1].streams = None);
+    assert!(
+        missing_streams.contains("layer 1") && missing_streams.contains("streams"),
+        "{missing_streams}"
+    );
+    let missing_head = refused(&|t| t.head_mixer = None);
+    assert!(missing_head.contains("head"), "{missing_head}");
+    let fewer = refused(&|t| {
+        t.layers.pop();
+    });
+    assert!(fewer.contains("layers"), "{fewer}");
 }
 
 #[test]
