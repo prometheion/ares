@@ -38,7 +38,7 @@ pub mod pieces {
         engram_token, expert_ffn, final_mix, hc_mix, hc_read, hc_write, moe, norm, output_head,
         routed_experts, router, router_pick, router_scores, shared_expert, swiglu_clamped,
     };
-    pub use super::ops::{rope_apply, rope_frequencies};
+    pub use super::ops::{rope_apply, rope_frequencies, round4, round4p, round8};
     pub use crate::reference::{matmul, rms_norm, rms_scale, sigmoid, silu, softplus};
 }
 

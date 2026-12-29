@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 
 use ares_gguf::Gguf;
-use ares_model::deepseek41::reference::{LogitRows, Reference, SequenceState};
+use ares_model::deepseek41::reference::pieces::{round4, round4p, round8};
+use ares_model::deepseek41::reference::{
+    LogitRows, Reference, RowSelections, SequenceState, attention_block,
+};
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::{Config, Weights};
 
@@ -153,6 +156,64 @@ fn two_sequences_beside_each_other_stay_independent() {
     }
     assert_eq!(state_a, alone_a);
     assert_eq!(state_b, alone_b);
+}
+
+#[test]
+fn the_packed_cache_option_rounds_what_is_stored() {
+    let gguf = open("packed", 10);
+    let (config, weights) = load(&gguf);
+    let plain = Reference::new(&config, &weights);
+    let packed = Reference::new(&config, &weights).packed(true);
+    let text = tokens(6, 11);
+    let mut plain_state = SequenceState::new(&config);
+    plain.forward(&mut plain_state, &text, LogitRows::None);
+    let mut packed_state = SequenceState::new(&config);
+    packed.forward(&mut packed_state, &text, LogitRows::None);
+
+    let hd = config.attention.head_dim;
+    let kd = config.attention.indexer.key_dim;
+
+    // Layer 0 reads only the embedding, so its window latent is the same in
+    // both runs and the packed one is its round8.
+    let mut want = plain_state.window(0).to_vec();
+    for row in want.chunks_mut(hd) {
+        round8(row);
+    }
+    assert_eq!(packed_state.window(0), want, "layer 0 window latents");
+
+    // The compressed cache of layer 2 with the same inputs: round4 for the
+    // cells, round4p for the keys, round8 for the window.
+    let n = config.n_embd;
+    let mut plain_attn = SequenceState::new(&config);
+    let mut packed_attn = SequenceState::new(&config);
+    for pos in 0..text.len() {
+        let m: Vec<f32> =
+            (0..n).map(|i| (((pos * 13 + i * 7) % 31) as f32 - 15.0) * 0.04).collect();
+        let mut sp = RowSelections::new(&config);
+        let mut sk = RowSelections::new(&config).packed(true);
+        attention_block(&config, &weights, 2, &mut plain_attn, pos, &m, &mut sp);
+        attention_block(&config, &weights, 2, &mut packed_attn, pos, &m, &mut sk);
+    }
+    let mut want = plain_attn.compressed(2).to_vec();
+    for cell in want.chunks_mut(hd) {
+        round4(cell);
+    }
+    assert_eq!(packed_attn.compressed(2), want, "compressed cells");
+    let mut want = plain_attn.index_keys(2).to_vec();
+    for key in want.chunks_mut(kd) {
+        round4p(key);
+    }
+    assert_eq!(packed_attn.index_keys(2), want, "index keys");
+    let mut want = plain_attn.window(2).to_vec();
+    for row in want.chunks_mut(hd) {
+        round8(row);
+    }
+    assert_eq!(packed_attn.window(2), want, "layer 2 window latents");
+
+    let more = tokens(12, 11);
+    let plain_window = plain.forward(&mut SequenceState::new(&config), &more, LogitRows::All);
+    let packed_window = packed.forward(&mut SequenceState::new(&config), &more, LogitRows::All);
+    assert_ne!(plain_window.logits, packed_window.logits);
 }
 
 #[test]

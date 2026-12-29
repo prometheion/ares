@@ -5,7 +5,7 @@
 
 use crate::deepseek41::config::Config;
 use crate::deepseek41::reference::blocks::{EngramToken, norm};
-use crate::deepseek41::reference::ops::{rope_apply, rope_frequencies};
+use crate::deepseek41::reference::ops::{rope_apply, rope_frequencies, round4, round4p, round8};
 use crate::deepseek41::weights::Weights;
 use crate::reference::{dot, matmul, widen};
 
@@ -85,12 +85,19 @@ impl SequenceState {
 pub struct RowSelections {
     pub(crate) top_k: Vec<Option<Vec<usize>>>,
     pub(crate) candidate: Option<Vec<bool>>,
+    pub(crate) packed: bool,
 }
 
 impl RowSelections {
-    /// Empty selections for one row.
+    /// Empty selections for one row, with plain `f32` caches.
     pub fn new(config: &Config) -> Self {
-        Self { top_k: vec![None; config.n_layer], candidate: None }
+        Self { top_k: vec![None; config.n_layer], candidate: None, packed: false }
+    }
+
+    /// Whether the attention block stores the packed trained cache formats.
+    pub fn packed(mut self, packed: bool) -> Self {
+        self.packed = packed;
+        self
     }
 }
 
@@ -199,6 +206,9 @@ fn layer_freqs(config: &Config, ratio: usize) -> Vec<f64> {
 /// `pos`, advancing the layer's caches in `state` and returning the values
 /// after each stage. Texts with no more visible compressed cells than the
 /// indexer's `top_k` read every visible cell; longer ones need the indexer.
+/// With `RowSelections::packed`, the stored cache values are rounded as the
+/// trained formats of the study: window latents with `round8`, compressed
+/// cells with `round4`, index keys with `round4p`.
 pub fn attention_block(
     config: &Config,
     weights: &Weights<'_>,
@@ -208,6 +218,7 @@ pub fn attention_block(
     m: &[f32],
     selections: &mut RowSelections,
 ) -> AttentionStages {
+    let packed = selections.packed;
     let a = &config.attention;
     let lw = &weights.layers[layer];
     let kind = &config.layers[layer];
@@ -227,6 +238,9 @@ pub fn attention_block(
     let kv_raw = norm(config, &matmul(1, &lw.kv, m, 1), &lw.kv_a_norm);
     let mut kv = kv_raw;
     rope_apply(&mut kv[hd - rd..], &freqs, pos, false);
+    if packed {
+        round8(&mut kv);
+    }
 
     let window = &mut state.layers[layer].window;
     window.extend_from_slice(&kv);
@@ -278,9 +292,15 @@ pub fn attention_block(
             let k_raw = matmul(1, k_w, &unrotated, 1);
             let mut index_key = norm(config, &k_raw, k_norm);
             rope_apply(&mut index_key[kd - rd..], &freqs, rot_pos, false);
+            if packed {
+                round4p(&mut index_key);
+            }
 
             let mut cell = unrotated.clone();
             rope_apply(&mut cell[hd - rd..], &freqs, rot_pos, false);
+            if packed {
+                round4(&mut cell);
+            }
             state.layers[layer].index_keys.extend_from_slice(&index_key);
             state.layers[layer].compressed.extend_from_slice(&cell);
             latent = Some(unrotated);

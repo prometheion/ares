@@ -62,17 +62,27 @@ pub struct Reference<'a, 'g> {
     config: &'a Config,
     weights: &'a Weights<'g>,
     keep_residual: bool,
+    packed: bool,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
     /// A reference for `weights`, loaded for `config`.
     pub fn new(config: &'a Config, weights: &'a Weights<'g>) -> Self {
-        Self { config, weights, keep_residual: true }
+        Self { config, weights, keep_residual: true, packed: false }
     }
 
     /// Whether windows keep the residual after every layer.
     pub fn keep_residual(mut self, keep: bool) -> Self {
         self.keep_residual = keep;
+        self
+    }
+
+    /// Whether the caches store the packed trained formats (section 3.2 and
+    /// 3.3): the window latent with `round8`, the compressed latent with
+    /// `round4`, the index key with `round4p`. Off by default, the plain
+    /// `f32` cache.
+    pub fn packed(mut self, packed: bool) -> Self {
+        self.packed = packed;
         self
     }
 
@@ -161,7 +171,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         }
         let mut pre = vec![0.0f32; hc];
         pre[0] = 1.0;
-        let mut selections = RowSelections::new(c);
+        let mut selections = RowSelections::new(c).packed(self.packed);
 
         for layer in 0..c.n_layer {
             let lw = &self.weights.layers[layer];
