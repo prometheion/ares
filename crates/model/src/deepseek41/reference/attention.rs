@@ -86,12 +86,18 @@ pub struct RowSelections {
     pub(crate) top_k: Vec<Option<Vec<usize>>>,
     pub(crate) candidate: Option<Vec<bool>>,
     pub(crate) packed: bool,
+    pub(crate) source_complete: bool,
 }
 
 impl RowSelections {
     /// Empty selections for one row, with plain `f32` caches.
     pub fn new(config: &Config) -> Self {
-        Self { top_k: vec![None; config.n_layer], candidate: None, packed: false }
+        Self {
+            top_k: vec![None; config.n_layer],
+            candidate: None,
+            packed: false,
+            source_complete: false,
+        }
     }
 
     /// Whether the attention block stores the packed trained cache formats.
@@ -119,6 +125,10 @@ pub struct AttentionStages {
     pub index_key: Option<Vec<f32>>,
     /// The compressed cells the row read, ascending.
     pub selected: Vec<usize>,
+    /// Whether the indexer's cell choice had a tie at its border.
+    pub indexer_tie: bool,
+    /// Whether the candidate-block choice had a tie at its border.
+    pub candidate_tie: bool,
     /// The indexer queries before packing, `n_head * key_dim`, when the
     /// indexer ran.
     pub index_query: Option<Vec<f32>>,
@@ -136,23 +146,36 @@ pub struct AttentionStages {
 
 /// The `top_k` cells of the largest score, largest first and equal scores by
 /// lower index, returned in ascending cell order. Fewer cells than `top_k`
-/// returns all of them.
-pub fn pick_cells(scores: &[f64], top_k: usize) -> Vec<usize> {
+/// returns all of them. The flag says whether the choice had a tie at its
+/// border: an unchosen cell has the score of the last chosen one.
+pub fn pick_cells(scores: &[f64], top_k: usize) -> (Vec<usize>, bool) {
     let mut order: Vec<usize> = (0..scores.len()).collect();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-    let mut chosen = order[..top_k.min(scores.len())].to_vec();
+    let take = top_k.min(scores.len());
+    let tie = if take == 0 || take == scores.len() {
+        false
+    } else {
+        let border = scores[order[take - 1]];
+        order[take..].iter().any(|&i| scores[i] == border)
+    };
+    let mut chosen = order[..take].to_vec();
     chosen.sort_unstable();
-    chosen
+    (chosen, tie)
 }
 
 /// The candidate-block mask of one row over its visible cells: blocks of
 /// `block_size` cells scored by their best cell, the block with the newest
 /// visible cell pinned in, and the `topk_blocks` best blocks kept. Equal block
-/// scores keep the lower block.
-pub fn candidate_blocks(scores: &[f64], topk_blocks: usize, block_size: usize) -> Vec<bool> {
+/// scores keep the lower block. The flag says whether the choice had a tie at
+/// its border between reachable blocks.
+pub fn candidate_blocks(
+    scores: &[f64],
+    topk_blocks: usize,
+    block_size: usize,
+) -> (Vec<bool>, bool) {
     let width = scores.len();
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let blocks = width.div_ceil(block_size);
     let mut best = vec![f64::NEG_INFINITY; blocks];
@@ -166,8 +189,15 @@ pub fn candidate_blocks(scores: &[f64], topk_blocks: usize, block_size: usize) -
     best[last] = f64::INFINITY;
     let mut order: Vec<usize> = (0..blocks).collect();
     order.sort_by(|&a, &b| best[b].total_cmp(&best[a]).then(a.cmp(&b)));
+    let take = topk_blocks.min(blocks);
+    let tie = if take == 0 || take == blocks {
+        false
+    } else {
+        let border = best[order[take - 1]];
+        border > f64::NEG_INFINITY && order[take..].iter().any(|&b| best[b] == border)
+    };
     let mut keep = vec![false; width];
-    for b in order.into_iter().take(topk_blocks.min(blocks)) {
+    for b in order.into_iter().take(take) {
         if best[b] > f64::NEG_INFINITY {
             let end = ((b + 1) * block_size).min(width);
             for v in &mut keep[b * block_size..end] {
@@ -175,10 +205,10 @@ pub fn candidate_blocks(scores: &[f64], topk_blocks: usize, block_size: usize) -
             }
         }
     }
-    keep
+    (keep, tie)
 }
 
-pub(crate) fn layer_freqs(config: &Config, ratio: usize) -> Vec<f64> {
+pub(crate) fn layer_freqs(config: &Config, ratio: usize) -> Vec<f32> {
     let a = &config.attention;
     let s = &a.rope_scaling;
     if ratio > 0 {
@@ -313,14 +343,23 @@ pub fn attention_block(
     let mut index_query = None;
     let mut index_weights = None;
     let mut candidate_mask = None;
+    let mut indexer_tie = false;
+    let mut candidate_tie = false;
     let selected: Vec<usize> = match src {
         Some(source) => {
             let visible = (pos + 1) / ratio;
             let cells = state.layers[source].compressed.len() / hd;
-            assert!(
-                cells >= visible,
-                "the source layer has {cells} cells, fewer than the {visible} visible at {pos}"
-            );
+            if selections.source_complete {
+                assert!(
+                    cells >= visible,
+                    "the source layer has {cells} cells, fewer than the {visible} visible at {pos}"
+                );
+            } else {
+                assert_eq!(
+                    cells, visible,
+                    "the source layer has one cell per visible group at {pos}"
+                );
+            }
             if config.is_indexer_source(layer) {
                 let picked = if visible <= a.indexer.top_k {
                     (0..visible).collect::<Vec<_>>()
@@ -349,11 +388,12 @@ pub fn attention_block(
                         }
                     }
                     if layer == a.indexer.candidate_source_layer {
-                        let mask = candidate_blocks(
+                        let (mask, tie) = candidate_blocks(
                             &scores,
                             a.indexer.candidate_top_k_blocks,
                             a.indexer.candidate_block_size,
                         );
+                        candidate_tie = tie;
                         candidate_mask = Some(mask.clone());
                         selections.candidate = Some(mask);
                     } else if a.indexer.candidate_source_layer < layer {
@@ -368,7 +408,9 @@ pub fn attention_block(
                     }
                     index_query = Some(qi);
                     index_weights = Some(weights.iter().map(|&v| v as f32).collect());
-                    pick_cells(&scores, a.indexer.top_k)
+                    let (chosen, tie) = pick_cells(&scores, a.indexer.top_k);
+                    indexer_tie = tie;
+                    chosen
                 };
                 selections.top_k[layer] = Some(picked.clone());
                 picked
@@ -444,6 +486,8 @@ pub fn attention_block(
         cell: cell_stage,
         index_key: index_stage,
         selected,
+        indexer_tie,
+        candidate_tie,
         index_query,
         index_weights,
         candidate_mask,

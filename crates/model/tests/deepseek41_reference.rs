@@ -476,12 +476,9 @@ fn the_router_chooses_by_biased_score_and_weighs_by_score() {
     close(&routed.scores, &scores, "scores");
     close(&router_scores(moe_w, &x), &scores, "router_scores");
 
-    // The bias picks, the score weighs.
-    let mut biased: Vec<(usize, f64)> = scores
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (i, f64::from(s) + f64::from(moe_w.router_bias[i])))
-        .collect();
+    // The bias picks, the score weighs; the biased score sums in f32.
+    let mut biased: Vec<(usize, f32)> =
+        scores.iter().enumerate().map(|(i, &s)| (i, s + moe_w.router_bias[i])).collect();
     biased.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let want_ids: Vec<u32> = biased.iter().take(config.experts.used).map(|p| p.0 as u32).collect();
     assert_eq!(routed.ids, want_ids);
@@ -494,11 +491,8 @@ fn the_router_chooses_by_biased_score_and_weighs_by_score() {
 
     // An image token uses the vision bias.
     let image = router(&config, moe_w, &x, true);
-    let mut vision: Vec<(usize, f64)> = scores
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (i, f64::from(s) + f64::from(moe_w.router_bias_vl[i])))
-        .collect();
+    let mut vision: Vec<(usize, f32)> =
+        scores.iter().enumerate().map(|(i, &s)| (i, s + moe_w.router_bias_vl[i])).collect();
     vision.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let want_vl: Vec<u32> = vision.iter().take(config.experts.used).map(|p| p.0 as u32).collect();
     assert_eq!(image.ids, want_vl);
@@ -512,8 +506,9 @@ fn equal_scores_pick_the_lower_ids_and_the_bias_does_not_weigh() {
     let used = config.experts.used;
     let scores = vec![0.75f32; count];
     let bias = vec![0.0f32; count];
-    let (ids, weights) = router_pick(&config, &scores, &bias);
+    let (ids, weights, tie) = router_pick(&config, &scores, &bias);
     assert_eq!(ids, (0..used as u32).collect::<Vec<_>>());
+    assert!(tie, "all equal has a tie at the border");
     let want = f64::from(config.experts.weights_scale) * 0.75 / (0.75 * used as f64 + 1e-20);
     for w in weights {
         assert!((f64::from(w) - want).abs() < 1e-6, "{w} against {want}");
@@ -523,11 +518,29 @@ fn equal_scores_pick_the_lower_ids_and_the_bias_does_not_weigh() {
     let mut tie_bias = vec![0.0f32; count];
     tie_bias[7] = 1.0;
     tie_bias[3] = 1.0;
-    let (ids, weights) = router_pick(&config, &scores, &tie_bias);
+    let (ids, weights, tie) = router_pick(&config, &scores, &tie_bias);
     assert_eq!((ids[0], ids[1]), (3, 7));
+    assert!(tie);
     for w in weights {
         assert!((f64::from(w) - want).abs() < 1e-6, "bias changed the weight: {w}");
     }
+}
+
+#[test]
+fn the_router_order_sums_the_bias_in_f32() {
+    let gguf = open("router-f32-order", 1);
+    let (config, _) = load(&gguf);
+    let count = config.experts.count;
+    let mut scores = vec![0.0f32; count];
+    let mut bias = vec![0.0f32; count];
+    scores[0] = 1.0;
+    scores[1] = 1.0;
+    // In f64 expert 1 is larger (1.0 + 1e-8); in f32 both sums are 1.0, so
+    // the lower id 0 wins and the border is a tie.
+    bias[1] = 1e-8;
+    let (ids, _, tie) = router_pick(&config, &scores, &bias);
+    assert_eq!(&ids[..2], &[0, 1]);
+    assert!(tie);
 }
 
 #[test]

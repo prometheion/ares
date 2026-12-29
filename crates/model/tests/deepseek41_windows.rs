@@ -43,7 +43,8 @@ fn a_text_cut_into_windows_has_the_same_logits_and_state() {
         let tokens = tokens(length, length);
         let mut whole_state = SequenceState::new(&config);
         let whole = reference.forward(&mut whole_state, &tokens, LogitRows::All);
-        assert_eq!(whole.logits_of(0).map(bits), whole.logits_of(0).map(bits));
+        assert_eq!(whole.logits.len(), length * config.n_vocab);
+        assert!(whole.logits_of(0).is_some());
         let patterns: [&[usize]; 4] = [&[1], &[3], &[7], &[1, 2, 5, 3, 11, 1, 4]];
         for pattern in patterns {
             let mut state = SequenceState::new(&config);

@@ -63,35 +63,39 @@ fn plain_frequencies(
     factor: f64,
     beta_fast: f64,
     beta_slow: f64,
-) -> Vec<f64> {
-    let mut freqs: Vec<f64> =
-        (0..dim / 2).map(|i| 1.0 / base.powf(2.0 * i as f64 / dim as f64)).collect();
+) -> Vec<f32> {
+    let base32 = base as f32;
+    let dim32 = dim as f32;
+    let mut freqs: Vec<f32> =
+        (0..dim / 2).map(|i| 1.0f32 / base32.powf((2 * i) as f32 / dim32)).collect();
     if original_context > 0 {
         let corrected = |rot: f64| -> f64 {
             dim as f64 * (original_context as f64 / (rot * 2.0 * std::f64::consts::PI)).ln()
                 / (2.0 * base.ln())
         };
-        let low = corrected(beta_fast).floor().max(0.0);
-        let high = corrected(beta_slow).ceil().min((dim - 1) as f64);
+        let low = corrected(beta_fast).floor().max(0.0) as f32;
+        let high = corrected(beta_slow).ceil().min((dim - 1) as f64) as f32;
         let den = (high - low).max(1e-3);
+        let factor32 = factor as f32;
         for (i, f) in freqs.iter_mut().enumerate() {
-            let ramp = ((i as f64 - low) / den).clamp(0.0, 1.0);
-            let smooth = 1.0 - ramp;
-            *f = *f * factor.recip() * (1.0 - smooth) + *f * smooth;
+            let ramp = ((i as f32 - low) / den).clamp(0.0, 1.0);
+            let smooth = 1.0f32 - ramp;
+            *f = *f / factor32 * (1.0f32 - smooth) + *f * smooth;
         }
     }
     freqs
 }
 
-fn plain_rope(x: &mut [f32], freqs: &[f64], pos: usize, inverse: bool) {
+fn plain_rope(x: &mut [f32], freqs: &[f32], pos: usize, inverse: bool) {
     assert_eq!(x.len(), 2 * freqs.len());
-    let sign = if inverse { -1.0 } else { 1.0 };
+    let pos = pos as f32;
     for (i, &freq) in freqs.iter().enumerate() {
-        let angle = pos as f64 * freq * sign;
+        let angle = pos * freq;
         let (sin, cos) = angle.sin_cos();
-        let (x0, x1) = (f64::from(x[2 * i]), f64::from(x[2 * i + 1]));
-        x[2 * i] = (x0 * cos - x1 * sin) as f32;
-        x[2 * i + 1] = (x0 * sin + x1 * cos) as f32;
+        let sin = if inverse { -sin } else { sin };
+        let (x0, x1) = (x[2 * i], x[2 * i + 1]);
+        x[2 * i] = x0 * cos - x1 * sin;
+        x[2 * i + 1] = x0 * sin + x1 * cos;
     }
 }
 
@@ -405,19 +409,28 @@ fn the_attention_below_the_indexer_limit_matches_a_plain_calculation() {
 }
 
 #[test]
-fn the_two_choices_break_ties_by_the_lower_index() {
+fn the_two_choices_break_ties_by_the_lower_index_and_say_when_they_did() {
     let scores = [1.0, 5.0, 5.0, 2.0, -3.0];
-    assert_eq!(pick_cells(&scores, 3), vec![1, 2, 3]);
-    assert_eq!(pick_cells(&scores, 2), vec![1, 2]);
-    assert_eq!(pick_cells(&scores, 9), vec![0, 1, 2, 3, 4]);
-    assert_eq!(pick_cells(&[2.0; 4], 2), vec![0, 1]);
+    assert_eq!(pick_cells(&scores, 3), (vec![1, 2, 3], false));
+    assert_eq!(pick_cells(&scores, 2), (vec![1, 2], false));
+    assert_eq!(pick_cells(&scores, 1), (vec![1], true));
+    assert_eq!(pick_cells(&scores, 9), (vec![0, 1, 2, 3, 4], false));
+    assert_eq!(pick_cells(&[2.0; 4], 2), (vec![0, 1], true));
+    assert_eq!(pick_cells(&[3.0, 2.0, 1.0], 1), (vec![0], false));
 
     let blocks = [5.0, 0.0, 5.0, 0.0, 1.0, 1.0];
-    assert_eq!(candidate_blocks(&blocks, 2, 2), vec![true, true, false, false, true, true]);
-    assert_eq!(candidate_blocks(&blocks, 5, 2), vec![true; 6]);
+    assert_eq!(candidate_blocks(&blocks, 2, 2), (vec![true, true, false, false, true, true], true));
+    assert_eq!(candidate_blocks(&blocks, 5, 2), (vec![true; 6], false));
     assert_eq!(
         candidate_blocks(&[10.0, 0.0, 9.0, 0.0, 1.0, 0.0], 1, 2),
-        vec![false, false, false, false, true, true]
+        (vec![false, false, false, false, true, true], false)
+    );
+    // Two blocks tie at the border for the second pick: lower block wins and
+    // the choice says so.
+    let tied_blocks = [5.0, 0.0, 5.0, 0.0, 9.0, 0.0];
+    assert_eq!(
+        candidate_blocks(&tied_blocks, 2, 2),
+        (vec![true, true, false, false, true, true], true)
     );
 }
 

@@ -2,7 +2,8 @@
 //! reference.
 
 /// The frequencies `1 / base^(2 i / dim)` of the rotary embedding, with the
-/// YaRN correction when `original_context` is non-zero. `dim / 2` values.
+/// YaRN correction when `original_context` is non-zero, as the maker's
+/// `precompute_freqs_cis` makes the `f32` table: `dim / 2` values.
 pub fn rope_frequencies(
     dim: usize,
     original_context: usize,
@@ -10,37 +11,42 @@ pub fn rope_frequencies(
     factor: f64,
     beta_fast: f64,
     beta_slow: f64,
-) -> Vec<f64> {
-    let mut freqs: Vec<f64> =
-        (0..dim / 2).map(|i| 1.0 / base.powf(2.0 * i as f64 / dim as f64)).collect();
+) -> Vec<f32> {
+    let base32 = base as f32;
+    let dim32 = dim as f32;
+    let mut freqs: Vec<f32> =
+        (0..dim / 2).map(|i| 1.0f32 / base32.powf((2 * i) as f32 / dim32)).collect();
     if original_context > 0 {
         let corrected = |rotations: f64| -> f64 {
             dim as f64 * (original_context as f64 / (rotations * 2.0 * std::f64::consts::PI)).ln()
                 / (2.0 * base.ln())
         };
-        let low = corrected(beta_fast).floor().max(0.0);
-        let high = corrected(beta_slow).ceil().min((dim - 1) as f64);
+        let low = corrected(beta_fast).floor().max(0.0) as f32;
+        let high = corrected(beta_slow).ceil().min((dim - 1) as f64) as f32;
         let den = (high - low).max(1e-3);
+        let factor32 = factor as f32;
         for (i, f) in freqs.iter_mut().enumerate() {
-            let ramp = ((i as f64 - low) / den).clamp(0.0, 1.0);
-            let smooth = 1.0 - ramp;
-            *f = *f / factor * (1.0 - smooth) + *f * smooth;
+            let ramp = ((i as f32 - low) / den).clamp(0.0, 1.0);
+            let smooth = 1.0f32 - ramp;
+            *f = *f / factor32 * (1.0f32 - smooth) + *f * smooth;
         }
     }
     freqs
 }
 
 /// Rotates `x`, the last `2 * freqs.len()` values of a head, by the adjacent
-/// pairs at position `pos`. `inverse` conjugates the rotation.
-pub fn rope_apply(x: &mut [f32], freqs: &[f64], pos: usize, inverse: bool) {
+/// pairs at position `pos`, in `f32` angles and products as the maker and
+/// llama.cpp do. `inverse` conjugates the rotation.
+pub fn rope_apply(x: &mut [f32], freqs: &[f32], pos: usize, inverse: bool) {
     assert_eq!(x.len(), 2 * freqs.len(), "x must be one head's rotated pairs");
-    let sign = if inverse { -1.0 } else { 1.0 };
+    let pos = pos as f32;
     for (i, &freq) in freqs.iter().enumerate() {
-        let angle = pos as f64 * freq * sign;
+        let angle = pos * freq;
         let (sin, cos) = angle.sin_cos();
-        let (x0, x1) = (f64::from(x[2 * i]), f64::from(x[2 * i + 1]));
-        x[2 * i] = (x0 * cos - x1 * sin) as f32;
-        x[2 * i + 1] = (x0 * sin + x1 * cos) as f32;
+        let sin = if inverse { -sin } else { sin };
+        let (x0, x1) = (x[2 * i], x[2 * i + 1]);
+        x[2 * i] = x0 * cos - x1 * sin;
+        x[2 * i + 1] = x0 * sin + x1 * cos;
     }
 }
 
@@ -112,6 +118,9 @@ fn power_of_two_ceil(amax: f32, max: f32) -> f64 {
 /// E4M3 values. A trailing group shorter than 32 values is rounded as one
 /// group of its own. The stored values are the dequantized `f32` values.
 pub fn round8(values: &mut [f32]) {
+    for (i, v) in values.iter().enumerate() {
+        assert!(v.is_finite(), "round8: values[{i}] is {v}, not finite");
+    }
     for group in values.chunks_mut(32) {
         let amax = group.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-4);
         let scale = power_of_two_ceil(amax, 448.0);
@@ -126,6 +135,9 @@ pub fn round8(values: &mut [f32]) {
 /// `max(max|x|, 6 * 2^-9) / 6` and E2M1 values. A trailing group shorter
 /// than 16 values is rounded as one group of its own.
 pub fn round4(values: &mut [f32]) {
+    for (i, v) in values.iter().enumerate() {
+        assert!(v.is_finite(), "round4: values[{i}] is {v}, not finite");
+    }
     for group in values.chunks_mut(16) {
         let amax = group.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(6.0 * 2f32.powi(-9));
         let scale = e4m3_round(f64::from(amax / 6.0));
@@ -141,6 +153,9 @@ pub fn round4(values: &mut [f32]) {
 /// values. A trailing group shorter than 32 values is rounded as one group of
 /// its own.
 pub fn round4p(values: &mut [f32]) {
+    for (i, v) in values.iter().enumerate() {
+        assert!(v.is_finite(), "round4p: values[{i}] is {v}, not finite");
+    }
     for group in values.chunks_mut(32) {
         let amax = group.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(6.0 * 2f32.powi(-126));
         let scale = power_of_two_ceil(amax, 6.0);
@@ -192,6 +207,50 @@ mod tests {
         assert_eq!(ties[1], 1.0);
         assert_eq!(ties[2], 1.25);
         assert_eq!(ties[3], -1.0);
+    }
+
+    #[test]
+    fn the_angles_are_the_f32_table_of_the_maker() {
+        let wants: [&[u32]; 3] = [
+            &[0x3f80_0000, 0x3e1d_6b4f, 0x3c99_9999, 0x3a37_2dbf],
+            &[0x3f80_0000, 0x3f30_0a3a, 0x3ef2_1c1f, 0x3ea6_7d01],
+            &[0x3f80_0000, 0x3dcc_cccd, 0x3c23_d70a, 0x3a83_126f],
+        ];
+        let params = [
+            (16, 512, 160_000.0, 16.0, 32.0, 2.0),
+            (64, 65_536, 160_000.0, 16.0, 32.0, 1.0),
+            (8, 0, 10_000.0, 16.0, 32.0, 2.0),
+        ];
+        for (want, args) in wants.into_iter().zip(params) {
+            let got = rope_frequencies(args.0, args.1, args.2, args.3, args.4, args.5);
+            let bits: Vec<u32> = got[..want.len()].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(bits, want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn rounded_groups_refuse_a_value_that_is_not_finite() {
+        let rounds: [fn(&mut [f32]); 3] = [round8, round4, round4p];
+        let names = ["round8", "round4", "round4p"];
+        for (name, round) in names.into_iter().zip(rounds) {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut values = vec![1.0f32; 32];
+                values[3] = bad;
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    round(&mut values);
+                }))
+                .expect_err("a non-finite value must be refused");
+                let text = if let Some(s) = caught.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = caught.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else {
+                    String::new()
+                };
+                assert!(text.contains(name), "{name}: {text}");
+                assert!(text.contains("[3]"), "{name}: {text}");
+            }
+        }
     }
 
     #[test]

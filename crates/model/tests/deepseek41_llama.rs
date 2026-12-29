@@ -84,8 +84,10 @@ fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
     (err / norm.max(1e-30)).sqrt()
 }
 
-/// The worst logit difference allowed, relative to the row's norm.
-const BOUND: f64 = 2e-5;
+/// The worst logit difference allowed, relative to the row's norm, for the
+/// golden texts of at most 108 tokens, and for the 948-token text.
+const BOUND_108: f64 = 2e-5;
+const BOUND_948: f64 = 1.5e-5;
 
 #[test]
 fn the_whole_model_logits_match_llama_cpp() {
@@ -94,7 +96,7 @@ fn the_whole_model_logits_match_llama_cpp() {
     let with_engram = open("with-engram", true);
     let without_engram = open("without-engram", false);
     let cases = parse_golden(include_str!("golden/deepseek41-tiny-logits.txt"));
-    assert!(cases.len() >= 6, "the golden file has the cases of the brief");
+    assert!(cases.len() >= 7, "the golden file has the cases of the brief");
     let mut worst = 0.0f64;
     let mut total = 0.0f64;
     let mut rows = 0usize;
@@ -107,11 +109,25 @@ fn the_whole_model_logits_match_llama_cpp() {
         let mut state = SequenceState::new(&config);
         let window = reference.forward(&mut state, &case.tokens, LogitRows::All);
         assert_eq!(window.rows(), case.rows.len(), "{}", case.name);
+        assert!(
+            window.ties.indexer.is_empty()
+                && window.ties.candidate.is_empty()
+                && window.ties.router.is_empty(),
+            "{} has a tie at a choice border: {:?}",
+            case.name,
+            window.ties
+        );
+        let bound = if case.tokens.len() <= 108 { BOUND_108 } else { BOUND_948 };
         let (mut case_worst, mut case_sum) = (0.0f64, 0.0f64);
         for (row, want) in case.rows.iter().enumerate() {
             let got = window.logits_of(row).expect("every row has logits");
             assert_eq!(got.len(), want.len());
             let diff = relative_rms(got, want);
+            assert!(
+                diff <= bound,
+                "{} row {row}: relative difference {diff:.3e} is above {bound:.1e}",
+                case.name
+            );
             case_worst = case_worst.max(diff);
             case_sum += diff;
             worst = worst.max(diff);
@@ -119,13 +135,13 @@ fn the_whole_model_logits_match_llama_cpp() {
             rows += 1;
         }
         eprintln!(
-            "{} with_engram={} rows={} worst={case_worst:.3e} mean={:.3e}",
+            "{} with_engram={} tokens={} rows={} worst={case_worst:.3e} mean={:.3e}",
             case.name,
             case.with_engram,
+            case.tokens.len(),
             case.rows.len(),
             case_sum / case.rows.len() as f64
         );
     }
     eprintln!("all rows={rows} worst={worst:.3e} mean={:.3e}", total / rows as f64);
-    assert!(worst <= BOUND, "worst relative difference {worst:.3e} is above {BOUND:.1e}");
 }

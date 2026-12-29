@@ -341,6 +341,10 @@ pub struct Routed {
     pub ids: Vec<u32>,
     /// The weight of every pick, from the score without the bias.
     pub weights: Vec<f32>,
+    /// Whether the choice had a tie at its border: an unpicked expert has
+    /// the biased score of the last pick, summed in `f32` as the maker and
+    /// kernels do.
+    pub tie: bool,
 }
 
 /// The values of a feed-forward mix after each stage.
@@ -367,37 +371,41 @@ pub fn router_scores(moe: &MoeWeights<'_>, x: &[f32]) -> Vec<f32> {
 /// largest first and equal ones by lower id first, and weighs them with
 /// `scale * score / (sum of picked scores + 1e-20)` (the division is left out
 /// for a single pick, as in the model's `Gate.forward`). The bias picks and
-/// does not weigh.
-pub fn router_pick(config: &Config, scores: &[f32], bias: &[f32]) -> (Vec<u32>, Vec<f32>) {
+/// does not weigh. The biased scores are summed in `f32`; the last flag is
+/// whether the choice had a tie at its border.
+pub fn router_pick(config: &Config, scores: &[f32], bias: &[f32]) -> (Vec<u32>, Vec<f32>, bool) {
     let e = &config.experts;
     assert_eq!(scores.len(), e.count, "one score per expert");
     assert_eq!(bias.len(), e.count, "one bias per expert");
     assert!(e.used > 0 && e.used <= e.count, "the number of picks must fit the experts");
-    let biased = |id: u32| f64::from(scores[id as usize]) + f64::from(bias[id as usize]);
+    let biased = |id: u32| scores[id as usize] + bias[id as usize];
     let mut order: Vec<u32> = (0..e.count as u32).collect();
     order.sort_by(|&a, &b| biased(b).total_cmp(&biased(a)).then(a.cmp(&b)));
     let ids = order[..e.used].to_vec();
-    let scale = f64::from(e.weights_scale);
-    if e.used > 1 {
-        let sum: f64 = ids.iter().map(|&id| f64::from(scores[id as usize])).sum();
-        let weights = ids
-            .iter()
-            .map(|&id| (scale * f64::from(scores[id as usize]) / (sum + 1e-20)) as f32)
-            .collect();
-        (ids, weights)
+    let tie = if e.used == e.count {
+        false
     } else {
-        let weights =
-            ids.iter().map(|&id| (scale * f64::from(scores[id as usize])) as f32).collect();
-        (ids, weights)
-    }
+        let border = biased(order[e.used - 1]);
+        order[e.used..].iter().any(|&id| biased(id) == border)
+    };
+    let scale = f64::from(e.weights_scale);
+    let weights = if e.used > 1 {
+        let sum: f64 = ids.iter().map(|&id| f64::from(scores[id as usize])).sum();
+        ids.iter()
+            .map(|&id| (scale * f64::from(scores[id as usize]) / (sum + 1e-20)) as f32)
+            .collect()
+    } else {
+        ids.iter().map(|&id| (scale * f64::from(scores[id as usize])) as f32).collect()
+    };
+    (ids, weights, tie)
 }
 
 /// The router of one row. The vision bias is used inside an image.
 pub fn router(config: &Config, moe: &MoeWeights<'_>, x: &[f32], image: bool) -> Routed {
     let scores = router_scores(moe, x);
     let bias = if image { &moe.router_bias_vl } else { &moe.router_bias };
-    let (ids, weights) = router_pick(config, &scores, bias);
-    Routed { scores, ids, weights }
+    let (ids, weights, tie) = router_pick(config, &scores, bias);
+    Routed { scores, ids, weights, tie }
 }
 
 /// The SwiGLU activation with the clamps of a layer: the gate is clamped from
