@@ -1462,11 +1462,12 @@ fn the_chunked_delta_rule_holds_to_the_row_walk() {
     }
 }
 
-/// A step with no tree segment runs the window kernel that has no tree walk: it keeps the
-/// registers and the shared memory of the row walk, which the kernel that walks draft trees does
-/// not (the review of #437 measured 167 and 168 registers against 213 and 198 on an RTX 4070,
-/// where the blocks an SM holds fall from three to two). The tree kernel, launched by a step
-/// that names a tree scratch, runs the chains beside the trees as the chain kernel does.
+/// A step with no tree segment runs the window kernel that has no tree walk. What tells is the shared
+/// memory: the arrays of the tree's nodes are there where the walk is. And an SM holds no fewer blocks
+/// of it than of the kernel that walks draft trees (the review of #437 measured 167 and 168 registers
+/// against 213 and 198 on an RTX 4070, three blocks against two; the compiler gives other kernels a
+/// few registers more or less either way). The tree kernel, launched by a step that names a tree
+/// scratch, runs the chains beside the trees as the chain kernel does.
 #[test]
 fn a_step_without_trees_runs_the_window_kernel_without_the_tree_walk() {
     let Some(gpus) = gpus() else { return };
@@ -1479,13 +1480,16 @@ fn a_step_without_trees_runs_the_window_kernel_without_the_tree_walk() {
             let [(chain_registers, chain_shared), (tree_registers, tree_shared)] =
                 gpu.layers.delta_window_resources(shape, format).unwrap();
             assert!(
-                chain_registers < tree_registers,
-                "{format:?}: the chain window kernel has {chain_registers} registers, the tree \
-                 kernel {tree_registers}: the tree walk is back in the chain kernel"
-            );
-            assert!(
                 chain_shared < tree_shared,
-                "{format:?}: {chain_shared} bytes of shared memory against {tree_shared}"
+                "{format:?}: {chain_shared} bytes of shared memory against {tree_shared}: the tree \
+                 walk is back in the chain kernel"
+            );
+            // Both walks have 128 threads a block, and an SM 65536 registers, given out by eight.
+            let blocks = |registers: u32| 65536 / (registers.next_multiple_of(8) * 128);
+            assert!(
+                blocks(chain_registers) >= blocks(tree_registers),
+                "{format:?}: the chain window kernel has {chain_registers} registers, the tree \
+                 kernel {tree_registers}"
             );
             let mut rng = Rng(0x7EE_C0DE);
             let case = DeltaStep::of(
