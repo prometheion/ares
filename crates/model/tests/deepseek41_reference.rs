@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use ares_gguf::Gguf;
 use ares_model::deepseek41::reference::{
-    EngramToken, engram_hash, engram_layer, engram_token, hc_mix, hc_read, hc_write,
+    EngramToken, engram_hash, engram_layer, engram_token, hc_mix, hc_read, hc_write, moe,
+    routed_experts, router, router_pick, router_scores, shared_expert, swiglu_clamped,
 };
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::weights::EngramWeights;
@@ -406,6 +407,233 @@ fn one_sinkhorn_round_is_not_twenty() {
     let apart: f32 =
         one.comb.iter().zip(&twenty.comb).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(apart > 1e-4, "one Sinkhorn round gave the same matrix as twenty: {apart}");
+}
+
+/// A matrix times a vector with plain sequential `f64` sums over decoded
+/// rows.
+fn plain_matvec(w: &ares_model::deepseek41::weights::Matrix<'_>, x: &[f32]) -> Vec<f32> {
+    assert_eq!(w.cols(), x.len());
+    let data = w.decode();
+    let mut out = vec![0.0f32; w.rows()];
+    for (r, o) in out.iter_mut().enumerate() {
+        let mut sum = 0.0f64;
+        for (i, &x) in x.iter().enumerate() {
+            sum += f64::from(data[r * w.cols() + i]) * f64::from(x);
+        }
+        *o = sum as f32;
+    }
+    out
+}
+
+fn plain_scores(logits: &[f32]) -> Vec<f32> {
+    logits
+        .iter()
+        .map(|&l| {
+            let l = f64::from(l);
+            let softplus = if l > 34.0 { l } else { l.exp().ln_1p() };
+            softplus.sqrt() as f32
+        })
+        .collect()
+}
+
+fn plain_swiglu(gate: &[f32], up: &[f32], limit: f32) -> Vec<f32> {
+    gate.iter()
+        .zip(up)
+        .map(|(&g, &u)| {
+            let g = if g > limit { limit } else { g };
+            let u = u.clamp(-limit, limit);
+            let silu = f64::from(g) / (1.0 + (-f64::from(g)).exp());
+            (silu * f64::from(u)) as f32
+        })
+        .collect()
+}
+
+fn plain_ffn(
+    gate: &ares_model::deepseek41::weights::Matrix<'_>,
+    up: &ares_model::deepseek41::weights::Matrix<'_>,
+    down: &ares_model::deepseek41::weights::Matrix<'_>,
+    x: &[f32],
+    limit: f32,
+) -> Vec<f32> {
+    let g = plain_matvec(gate, x);
+    let u = plain_matvec(up, x);
+    let act = plain_swiglu(&g, &u, limit);
+    plain_matvec(down, &act)
+}
+
+#[test]
+fn the_router_chooses_by_biased_score_and_weighs_by_score() {
+    let gguf = open("router", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let x: Vec<f32> = (0..n).map(|i| ((i * 19 % 37) as f32 - 18.0) * 0.04).collect();
+    let layer = 1;
+    let moe_w = &weights.layers[layer].moe;
+    let routed = router(&config, moe_w, &x, false);
+    let logits = plain_matvec(&moe_w.router, &x);
+    let scores = plain_scores(&logits);
+    close(&routed.scores, &scores, "scores");
+    close(&router_scores(moe_w, &x), &scores, "router_scores");
+
+    // The bias picks, the score weighs.
+    let mut biased: Vec<(usize, f64)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (i, f64::from(s) + f64::from(moe_w.router_bias[i])))
+        .collect();
+    biased.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let want_ids: Vec<u32> = biased.iter().take(config.experts.used).map(|p| p.0 as u32).collect();
+    assert_eq!(routed.ids, want_ids);
+    let sum: f64 = want_ids.iter().map(|&id| f64::from(scores[id as usize])).sum();
+    for (&id, &w) in routed.ids.iter().zip(&routed.weights) {
+        let want = f64::from(config.experts.weights_scale) * f64::from(scores[id as usize])
+            / (sum + 1e-20);
+        assert!((f64::from(w) - want).abs() < 2e-5, "{w} against {want}");
+    }
+
+    // An image token uses the vision bias.
+    let image = router(&config, moe_w, &x, true);
+    let mut vision: Vec<(usize, f64)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (i, f64::from(s) + f64::from(moe_w.router_bias_vl[i])))
+        .collect();
+    vision.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let want_vl: Vec<u32> = vision.iter().take(config.experts.used).map(|p| p.0 as u32).collect();
+    assert_eq!(image.ids, want_vl);
+}
+
+#[test]
+fn equal_scores_pick_the_lower_ids_and_the_bias_does_not_weigh() {
+    let gguf = open("router-ties", 1);
+    let (config, _) = load(&gguf);
+    let count = config.experts.count;
+    let used = config.experts.used;
+    let scores = vec![0.75f32; count];
+    let bias = vec![0.0f32; count];
+    let (ids, weights) = router_pick(&config, &scores, &bias);
+    assert_eq!(ids, (0..used as u32).collect::<Vec<_>>());
+    let want = f64::from(config.experts.weights_scale) * 0.75 / (0.75 * used as f64 + 1e-20);
+    for w in weights {
+        assert!((f64::from(w) - want).abs() < 1e-6, "{w} against {want}");
+    }
+
+    // A bias that ties the top two keeps the lower id first; the weight is unchanged.
+    let mut tie_bias = vec![0.0f32; count];
+    tie_bias[7] = 1.0;
+    tie_bias[3] = 1.0;
+    let (ids, weights) = router_pick(&config, &scores, &tie_bias);
+    assert_eq!((ids[0], ids[1]), (3, 7));
+    for w in weights {
+        assert!((f64::from(w) - want).abs() < 1e-6, "bias changed the weight: {w}");
+    }
+}
+
+#[test]
+fn the_experts_and_shared_expert_clamp_apart_and_match_a_plain_calculation() {
+    let gguf = open("experts", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let x: Vec<f32> = (0..n).map(|i| ((i * 23 % 43) as f32 - 21.0) * 0.03).collect();
+    let layer = 1;
+    let moe_w = &weights.layers[layer].moe;
+    let clamped = {
+        let mut c = config.clone();
+        c.layers[layer].clamp_exp = 0.02;
+        c.layers[layer].clamp_shexp = 0.05;
+        c
+    };
+
+    // Clamps that hit: small limits cut values far past them.
+    let gate = [20.0f32, -20.0, 5.0];
+    let up = [-20.0f32, 20.0, 5.0];
+    let limit = 10.0f32;
+    let bent = swiglu_clamped(&gate, &up, limit);
+    assert_eq!(bent, plain_swiglu(&gate, &up, limit));
+    let silu10 = 10.0 / (1.0 + (-10.0f64).exp());
+    let silu_neg20 = -20.0 / (1.0 + 20.0f64.exp());
+    let want = [-silu10 * 10.0, silu_neg20 * 10.0, 5.0 / (1.0 + (-5.0f64).exp()) * 5.0];
+    for (b, w) in bent.iter().zip(want) {
+        assert!((f64::from(*b) - w).abs() < 1e-5, "{b} against {w}");
+    }
+
+    for expert in [0usize, 5, config.experts.count - 1] {
+        let got = ares_model::deepseek41::reference::expert_ffn(&clamped, layer, moe_w, expert, &x);
+        let want = plain_ffn(
+            &moe_w.gate_exps.expert(expert),
+            &moe_w.up_exps.expert(expert),
+            &moe_w.down_exps.expert(expert),
+            &x,
+            clamped.layers[layer].clamp_exp,
+        );
+        close(&got, &want, "expert");
+        let unclamped = {
+            let mut c = clamped.clone();
+            c.layers[layer].clamp_exp = 1e9;
+            ares_model::deepseek41::reference::expert_ffn(&c, layer, moe_w, expert, &x)
+        };
+        assert_ne!(got, unclamped, "the expert clamp did not hit");
+    }
+
+    let shared = shared_expert(&clamped, layer, moe_w, &x);
+    let want_shared = plain_ffn(
+        &moe_w.shared_gate,
+        &moe_w.shared_up,
+        &moe_w.shared_down,
+        &x,
+        clamped.layers[layer].clamp_shexp,
+    );
+    close(&shared, &want_shared, "shared");
+    let unclamped_shared = {
+        let mut c = clamped.clone();
+        c.layers[layer].clamp_shexp = 1e9;
+        shared_expert(&c, layer, moe_w, &x)
+    };
+    assert_ne!(shared, unclamped_shared, "the shared clamp did not hit");
+}
+
+#[test]
+fn the_mixture_matches_a_plain_calculation() {
+    let gguf = open("moe", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let x: Vec<f32> = (0..n).map(|i| ((i * 29 % 47) as f32 - 23.0) * 0.02).collect();
+    let layer = 1;
+    let moe_w = &weights.layers[layer].moe;
+    let stages = moe(&config, layer, moe_w, &x, false);
+    let scores = plain_scores(&plain_matvec(&moe_w.router, &x));
+    let mut biased: Vec<(usize, f64)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (i, f64::from(s) + f64::from(moe_w.router_bias[i])))
+        .collect();
+    biased.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let ids: Vec<u32> = biased.iter().take(config.experts.used).map(|p| p.0 as u32).collect();
+    assert_eq!(stages.routing.ids, ids);
+    let sum: f64 = ids.iter().map(|&id| f64::from(scores[id as usize])).sum();
+    let weights: Vec<f32> = ids
+        .iter()
+        .map(|&id| {
+            (f64::from(config.experts.weights_scale) * f64::from(scores[id as usize])
+                / (sum + 1e-20)) as f32
+        })
+        .collect();
+    let plain_routed = routed_experts(&config, layer, moe_w, &x, &ids, &weights);
+    close(&stages.routed, &plain_routed, "routed");
+    let plain_shared = plain_ffn(
+        &moe_w.shared_gate,
+        &moe_w.shared_up,
+        &moe_w.shared_down,
+        &x,
+        config.layers[layer].clamp_shexp,
+    );
+    close(&stages.shared, &plain_shared, "shared");
+    let plain_out: Vec<f32> = plain_routed
+        .iter()
+        .zip(&plain_shared)
+        .map(|(&r, &s)| (f64::from(r) + f64::from(s)) as f32)
+        .collect();
+    close(&stages.output, &plain_out, "moe output");
 }
 
 #[test]

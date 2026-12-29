@@ -4,8 +4,8 @@
 //! with one rounding per result. No rounding of another engine is imitated.
 
 use crate::deepseek41::config::{Config, Engram};
-use crate::deepseek41::weights::{EngramWeights, Matrix, StreamMixer};
-use crate::reference::{matmul, rms_scale, sigmoid};
+use crate::deepseek41::weights::{EngramWeights, Matrix, MoeWeights, StreamMixer};
+use crate::reference::{matmul, rms_scale, sigmoid, silu, softplus};
 
 /// One token as the Engram hash sees it: its id and whether it is an image
 /// token, which cuts the n-gram and gets no Engram contribution.
@@ -330,4 +330,159 @@ pub fn hc_write(config: &Config, h: &[f32], y: &[f32], post: &[f32], comb: &[f32
         }
     }
     out
+}
+
+/// The router's scores and choice for one row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Routed {
+    /// `sqrt(softplus(logit))` of every expert, in expert order.
+    pub scores: Vec<f32>,
+    /// The picked experts, strongest first and equal biased scores by lower id.
+    pub ids: Vec<u32>,
+    /// The weight of every pick, from the score without the bias.
+    pub weights: Vec<f32>,
+}
+
+/// The values of a feed-forward mix after each stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeStages {
+    /// The router's scores, picks and weights.
+    pub routing: Routed,
+    /// The weighted sum of the routed experts.
+    pub routed: Vec<f32>,
+    /// The shared expert's output.
+    pub shared: Vec<f32>,
+    /// The routed sum plus the shared expert.
+    pub output: Vec<f32>,
+}
+
+/// The router's score of every expert: `sqrt(softplus(router @ x))`, in
+/// expert order.
+pub fn router_scores(moe: &MoeWeights<'_>, x: &[f32]) -> Vec<f32> {
+    let logits = matmul(1, &moe.router, x, 1);
+    logits.into_iter().map(|logit| softplus(f64::from(logit)).sqrt() as f32).collect()
+}
+
+/// Picks the `config.experts.used` experts with the largest `score + bias`,
+/// largest first and equal ones by lower id first, and weighs them with
+/// `scale * score / (sum of picked scores + 1e-20)` (the division is left out
+/// for a single pick, as in the model's `Gate.forward`). The bias picks and
+/// does not weigh.
+pub fn router_pick(config: &Config, scores: &[f32], bias: &[f32]) -> (Vec<u32>, Vec<f32>) {
+    let e = &config.experts;
+    assert_eq!(scores.len(), e.count, "one score per expert");
+    assert_eq!(bias.len(), e.count, "one bias per expert");
+    assert!(e.used > 0 && e.used <= e.count, "the number of picks must fit the experts");
+    let biased = |id: u32| f64::from(scores[id as usize]) + f64::from(bias[id as usize]);
+    let mut order: Vec<u32> = (0..e.count as u32).collect();
+    order.sort_by(|&a, &b| biased(b).total_cmp(&biased(a)).then(a.cmp(&b)));
+    let ids = order[..e.used].to_vec();
+    let scale = f64::from(e.weights_scale);
+    if e.used > 1 {
+        let sum: f64 = ids.iter().map(|&id| f64::from(scores[id as usize])).sum();
+        let weights = ids
+            .iter()
+            .map(|&id| (scale * f64::from(scores[id as usize]) / (sum + 1e-20)) as f32)
+            .collect();
+        (ids, weights)
+    } else {
+        let weights =
+            ids.iter().map(|&id| (scale * f64::from(scores[id as usize])) as f32).collect();
+        (ids, weights)
+    }
+}
+
+/// The router of one row. The vision bias is used inside an image.
+pub fn router(config: &Config, moe: &MoeWeights<'_>, x: &[f32], image: bool) -> Routed {
+    let scores = router_scores(moe, x);
+    let bias = if image { &moe.router_bias_vl } else { &moe.router_bias };
+    let (ids, weights) = router_pick(config, &scores, bias);
+    Routed { scores, ids, weights }
+}
+
+/// The SwiGLU activation with the clamps of a layer: the gate is clamped from
+/// above, the up branch on both sides, then `silu(gate) * up`.
+pub fn swiglu_clamped(gate: &[f32], up: &[f32], limit: f32) -> Vec<f32> {
+    assert_eq!(gate.len(), up.len(), "one gate and up value each");
+    assert!(limit > 0.0 && limit.is_finite(), "the clamp must be positive and finite");
+    gate.iter()
+        .zip(up)
+        .map(|(&g, &u)| {
+            let g = if g > limit { limit } else { g };
+            let u = u.clamp(-limit, limit);
+            (silu(f64::from(g)) * f64::from(u)) as f32
+        })
+        .collect()
+}
+
+fn ffn(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32], limit: f32) -> Vec<f32> {
+    let g = matmul(1, gate, x, 1);
+    let u = matmul(1, up, x, 1);
+    let act = swiglu_clamped(&g, &u, limit);
+    matmul(1, down, &act, 1)
+}
+
+/// One routed expert of `layer`: `down @ (silu(min(gate @ x, clamp)) *
+/// clamp(up @ x, -clamp, clamp))`.
+pub fn expert_ffn(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    expert: usize,
+    x: &[f32],
+) -> Vec<f32> {
+    assert!(expert < moe.gate_exps.n_expert(), "expert {expert} is outside the layer");
+    ffn(
+        &moe.gate_exps.expert(expert),
+        &moe.up_exps.expert(expert),
+        &moe.down_exps.expert(expert),
+        x,
+        config.layers[layer].clamp_exp,
+    )
+}
+
+/// The shared expert of `layer`, with no gate and its own clamp: `down @
+/// (silu(min(gate @ x, clamp_shexp)) * clamp(up @ x, -clamp_shexp,
+/// clamp_shexp))`.
+pub fn shared_expert(config: &Config, layer: usize, moe: &MoeWeights<'_>, x: &[f32]) -> Vec<f32> {
+    ffn(&moe.shared_gate, &moe.shared_up, &moe.shared_down, x, config.layers[layer].clamp_shexp)
+}
+
+/// The weighted sum of the routed experts, in pick order: `sum_i weight[i] *
+/// expert(ids[i], x)`.
+pub fn routed_experts(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    x: &[f32],
+    ids: &[u32],
+    weights: &[f32],
+) -> Vec<f32> {
+    assert_eq!(ids.len(), weights.len(), "one weight per picked expert");
+    let n = config.n_embd;
+    let mut sum = vec![0.0f64; n];
+    for (&id, &weight) in ids.iter().zip(weights) {
+        let out = expert_ffn(config, layer, moe, id as usize, x);
+        for (s, &v) in sum.iter_mut().zip(&out) {
+            *s += f64::from(weight) * f64::from(v);
+        }
+    }
+    sum.into_iter().map(|v| v as f32).collect()
+}
+
+/// The mixture of experts of one row: the router's picks, their weighted sum
+/// and the shared expert, returning the values after every stage.
+pub fn moe(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    x: &[f32],
+    image: bool,
+) -> MoeStages {
+    let routing = router(config, moe, x, image);
+    let routed = routed_experts(config, layer, moe, x, &routing.ids, &routing.weights);
+    let shared = shared_expert(config, layer, moe, x);
+    let output =
+        routed.iter().zip(&shared).map(|(&r, &s)| (f64::from(r) + f64::from(s)) as f32).collect();
+    MoeStages { routing, routed, shared, output }
 }
