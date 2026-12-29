@@ -162,6 +162,8 @@ pub struct LayerForms {
     pub activations: Vec<Activation>,
     /// Whether constants mix the residual streams, in a step of their own between the halves.
     pub fixed_streams: bool,
+    /// Whether the model rotates queries or keys; otherwise no step computes a rotary table.
+    pub rotates: bool,
 }
 
 #[cfg(test)]

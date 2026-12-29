@@ -209,7 +209,8 @@ pub(crate) fn layer_forms<'a>(
             activations.push(activation);
         }
     }
-    LayerForms { recurrent, activations, fixed_streams: c.stream_mix == StreamMix::Fixed }
+    let rotates = (0..c.n_layer()).any(|layer| c.is_attention(layer) && c.rotates(layer));
+    LayerForms { recurrent, activations, fixed_streams: c.stream_mix == StreamMix::Fixed, rotates }
 }
 
 /// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
@@ -598,6 +599,37 @@ mod tests {
         // B is stored transposed: two output rows of rank 3 become three rows of two.
         let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         assert_eq!(transpose_lora_b(&b, 2, 3), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    /// The forms say whether the model rotates positions: the made-up Mistral 5 Nano rotates
+    /// none and the made-up Qwen4 all its attention layers.
+    #[test]
+    fn the_layer_forms_say_whether_the_model_rotates_positions() {
+        use ares_gguf::Gguf;
+
+        use crate::architectures;
+
+        let shape_of = |name: &str, bytes: Vec<u8>| {
+            let path = std::env::temp_dir().join(format!("{name}-{}.gguf", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            let shape = (architectures::read(&gguf).unwrap().shape)(&gguf).unwrap();
+            let _ = std::fs::remove_file(&path);
+            shape
+        };
+        let nano = shape_of(
+            "rotates-nano",
+            crate::nemochonk::synthetic::Synthetic::tiny(1)
+                .bytes(crate::nemochonk::synthetic::Holds::Model),
+        );
+        let forms = layer_forms(&nano, std::iter::empty::<&MixerW>(), StateFormat::F32);
+        assert!(!forms.rotates, "Mistral 5 Nano rotates no positions");
+        let qwen = shape_of(
+            "rotates-qwen",
+            crate::qwen4exp::synthetic::Synthetic::small_kernels(1).bytes(),
+        );
+        let forms = layer_forms(&qwen, std::iter::empty::<&MixerW>(), StateFormat::F32);
+        assert!(forms.rotates, "a Qwen4 rotates its positions");
     }
 
     /// A set of one adapter with one rank-1 pair on a tensor `w` of 5 rows and 4 columns: the

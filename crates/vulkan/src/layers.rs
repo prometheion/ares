@@ -789,13 +789,8 @@ impl LayerKernels {
     /// device that does.
     pub fn prepare(&self, forms: &LayerForms) -> Result<()> {
         let f16 = self.device.has_float16();
-        let mut all = vec![
-            &self.embed_gather,
-            &self.head_norm,
-            &self.gather_rows,
-            &self.rope_table,
-            &self.attn_prep,
-        ];
+        let mut all = vec![&self.embed_gather, &self.gather_rows, &self.attn_prep];
+        all.extend(forms.rotates.then_some(&self.rope_table));
         for activation in &forms.activations {
             all.extend(self.hidden_quant.of(*activation));
             all.extend(self.hidden_f16.of(*activation).iter().filter(|_| f16));
@@ -2080,6 +2075,7 @@ mod tests {
                 }),
                 activations: vec![squared],
                 fixed_streams: true,
+                rotates: false,
             };
             let qwen = LayerForms {
                 recurrent: Some(RecurrentForm {
@@ -2090,6 +2086,7 @@ mod tests {
                 }),
                 activations: vec![Activation::PLAIN],
                 fixed_streams: false,
+                rotates: true,
             };
             for (forms, is_nano) in [(&nano, true), (&qwen, false)] {
                 let k = LayerKernels::load(&kernels).unwrap();
@@ -2097,7 +2094,9 @@ mod tests {
                 let rule = &k.delta[k.delta_selected].1;
                 let what = format!("{}, Mistral's: {is_nano}", device.info().name);
                 assert!(made(&k.embed_gather) && made(&k.conv_window), "{what}");
+                assert!(!made(&k.head_norm), "{what}: the head norm is launched by nothing");
                 for (lazy, name, of_nano) in [
+                    (&k.rope_table, "the rope table", false),
                     (&k.product.window_f32, "the product's window", true),
                     (&k.product.commit_f32, "the product's commit", true),
                     (&k.gated_norm_quant[1], "the norm behind the gate", true),

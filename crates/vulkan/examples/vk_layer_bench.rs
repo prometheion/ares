@@ -689,6 +689,7 @@ fn main() -> Result<()> {
                 recurrent: Some(RecurrentForm { shape: block, state_f16, norm, norm_heads }),
                 activations: vec![Activation::PLAIN],
                 fixed_streams: false,
+                rotates: true,
             })?;
         }
         if which == "all" || which == "decode" {
