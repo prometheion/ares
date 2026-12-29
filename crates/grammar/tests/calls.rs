@@ -4,7 +4,7 @@
 mod common;
 
 use ares_api::{DsmlFormat, Interrupt, Json, Shape, Start, Structure, ToolFormat};
-use ares_grammar::calls::{CallRule, Callable};
+use ares_grammar::calls::{CallRule, Callable, ValueTypes};
 use ares_grammar::{Error, Source};
 use common::*;
 use serde_json::{Value, json};
@@ -1122,4 +1122,556 @@ fn a_dsml_json_value_may_hold_the_closing_tag_inside_a_string() {
         let call = dsml_call("f", &[("cfg", value.as_str(), false)]);
         assert!(is_sentence(&toy, &lark, &call), "{value}\n{lark}");
     }
+}
+
+/// The grammar of calls of one tool `t` whose arguments have the schema `parameters`.
+fn grammar_of(parameters: &Json) -> Result<String, Error> {
+    let format = format();
+    let tools = [Callable { name: "t", parameters: Some(parameters) }];
+    CallRule { format: &format, tools: &tools, parallel: true, triggered: false }.lark()
+}
+
+/// An argument `key` of a tool with the schema `parameters`, and values of it that are and are
+/// not sentences.
+struct Held {
+    parameters: Value,
+    key: &'static str,
+    are: &'static [&'static str],
+    are_not: &'static [&'static str],
+}
+
+impl Held {
+    fn check(self) {
+        let toy = toy();
+        let lark = grammar_of(&schema(self.parameters)).expect("a grammar");
+        // The one argument any of the tools requires.
+        let before = if lark.contains("<parameter=n>") { &[("n", "1")][..] } else { &[] };
+        let sentence =
+            |value| is_sentence(&toy, &lark, &call("t", &[before, &[(self.key, value)]].concat()));
+        for value in self.are {
+            assert!(sentence(value), "{value}\n{lark}");
+        }
+        for value in self.are_not {
+            assert!(!sentence(value), "{value}\n{lark}");
+        }
+    }
+}
+
+/// An object with the number `x` alone, and `more` members of its schema.
+fn point(more: Value) -> Value {
+    let mut point = json!({
+        "type": "object",
+        "properties": {"x": {"type": "number"}},
+        "required": ["x"],
+        "additionalProperties": false,
+    });
+    point.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    point
+}
+
+/// A list of what `reference` names.
+fn list_of(reference: &str) -> Value {
+    json!({"type": "array", "items": {"$ref": reference}})
+}
+
+const POINTS: &[&str] = &[r#"[{"x": 1}]"#];
+const NO_POINTS: &[&str] = &[r#"[{"y": 1}]"#, r#"["x"]"#];
+
+/// A reference names a place in the whole schema of the tool, wherever that is: a schema
+/// that generators write once and name where it comes again (`#/properties/from`), the
+/// tool's own (`#`), and definitions under any name, also beside definitions of the
+/// argument's own. Until 2026-12-26 only `$defs` and `definitions` were found: the other
+/// references refused the request, and `#` was the argument in place of the tool.
+#[test]
+fn a_reference_names_a_place_in_the_schema_of_the_tool() {
+    let point = point(json!({}));
+    let cases = [
+        Held {
+            parameters: json!({"properties": {"from": point, "to": {"$ref": "#/properties/from"}}}),
+            key: "to",
+            are: &[r#"{"x": 1}"#],
+            are_not: &[r#"{"y": 1}"#, "3"],
+        },
+        Held {
+            parameters: json!({"properties": {"from": point, "path": list_of("#/properties/from")}}),
+            key: "path",
+            are: &[r#"[{"x": 1}, {"x": 2}]"#, "[]"],
+            are_not: &["[1]"],
+        },
+        Held {
+            parameters: json!({
+                "$id": "https://example.org/tool",
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {"n": {"type": "integer"}, "child": {"$ref": "#"}},
+                "required": ["n"],
+                "additionalProperties": false,
+            }),
+            key: "child",
+            are: &[r#"{"n": 1}"#, r#"{"n": 1, "child": {"n": 2}}"#],
+            are_not: &[r#"{"child": {"n": 2}}"#, r#"{"m": 1}"#],
+        },
+        Held {
+            parameters: json!({
+                "properties": {"a": {"$ref": "#/components/schemas/a~1b%20c"}},
+                "components": {"schemas": {"a/b c": point}},
+            }),
+            key: "a",
+            are: &[r#"{"x": 1}"#],
+            are_not: &[r#"{"y": 1}"#],
+        },
+        Held {
+            parameters: json!({
+                "properties": {"a": {
+                    "type": "object",
+                    "properties": {"q": {"$ref": "#/$defs/list"}},
+                    "additionalProperties": false,
+                    "$defs": {"other": {"type": "string"}},
+                }},
+                "$defs": {"list": list_of("#/$defs/point"), "point": point},
+            }),
+            key: "a",
+            are: &[r#"{"q": [{"x": 1}]}"#],
+            are_not: &[r#"{"q": [{"y": 1}]}"#],
+        },
+        // An argument that was a document of its own, and another that refers to it.
+        Held {
+            parameters: json!({"properties": {
+                "a": {"type": "array", "items": {"$ref": "#/$defs/p"}, "$defs": {"p": point}},
+                "b": list_of("#/properties/a"),
+            }}),
+            key: "b",
+            are: &[r#"[[{"x": 1}]]"#],
+            are_not: &[r#"[[{"y": 1}]]"#],
+        },
+        // A name that looks like a reference is a name, and a constant is a value.
+        Held {
+            parameters: json!({"properties": {"a": {
+                "type": "object",
+                "properties": {
+                    "$ref": {"type": "integer"},
+                    "k": {"const": {"$ref": "#/properties/a"}},
+                },
+                "additionalProperties": false,
+            }}}),
+            key: "a",
+            are: &[r##"{"$ref": 1, "k": {"$ref": "#/properties/a"}}"##],
+            are_not: &[r#"{"$ref": "x"}"#],
+        },
+    ];
+    cases.into_iter().for_each(Held::check);
+}
+
+/// A reference may name a schema by its `$id`, whole or relative to the one around it, or by its
+/// `$anchor`, in the definitions of the tool and in an argument's own.
+#[test]
+fn a_reference_names_a_schema_by_its_address_or_its_anchor() {
+    let in_tool = |reference: &str, names: Value| json!({"properties": {"a": list_of(reference)}, "$defs": {"p": point(names)}});
+    let in_argument = |reference: &str, id: Value, names: Value| {
+        let mut argument = list_of(reference);
+        argument["$defs"] = json!({"p": point(names)});
+        argument.as_object_mut().unwrap().extend(id.as_object().unwrap().clone());
+        json!({"properties": {"a": argument}})
+    };
+    let id = "https://example.org/point";
+    let mut tool = in_tool("https://example.org/tool#/$defs/p", json!({}));
+    tool["$id"] = json!("https://example.org/tool");
+    let cases = [
+        in_tool("#point", json!({"$anchor": "point"})),
+        in_tool(id, json!({"$id": id})),
+        in_tool("/point", json!({"$id": "/point"})),
+        in_tool("point", json!({"$id": "point"})),
+        tool,
+        in_argument("#point", json!({}), json!({"$anchor": "point"})),
+        in_argument(
+            "https://example.org/a#/$defs/p",
+            json!({"$id": "https://example.org/a"}),
+            json!({}),
+        ),
+        in_argument("point", json!({"$id": "https://example.org/a"}), json!({"$id": id})),
+    ];
+    for parameters in cases {
+        Held { parameters, key: "a", are: POINTS, are_not: NO_POINTS }.check();
+    }
+}
+
+/// An argument may name itself by its address, and a reference may name a `$dynamicAnchor`.
+#[test]
+fn an_argument_names_itself_by_its_address() {
+    Held {
+        parameters: json!({"properties": {"a": {
+            "$id": "T0",
+            "type": "object",
+            "properties": {"n": {"type": "array", "items": {"$ref": "T0"}}},
+            "required": ["n"],
+            "additionalProperties": false,
+        }}}),
+        key: "a",
+        are: &[r#"{"n": []}"#, r#"{"n": [{"n": []}]}"#],
+        are_not: &[r#"{"n": [1]}"#, r#"{"n": [{}]}"#],
+    }
+    .check();
+    Held {
+        parameters: json!({
+            "properties": {"a": list_of("#point")},
+            "$defs": {"p": point(json!({"$dynamicAnchor": "point"}))},
+        }),
+        key: "a",
+        are: POINTS,
+        are_not: NO_POINTS,
+    }
+    .check();
+}
+
+/// The copies of what an argument reaches are numbered. A reference that names nothing is
+/// refused in every spelling, also when its name is the number of a copy, or an anchor that
+/// stands in a schema with an address of its own.
+#[test]
+fn a_reference_that_names_nothing_is_refused() {
+    let toy = toy();
+    for reference in [
+        "#/$defs/0",
+        "#/$defs/1",
+        "#/$defs/gone",
+        "#/%24defs/0",
+        "/#/$defs/0",
+        "json-schema:///#/$defs/0",
+        "JSON-SCHEMA:///x/..#/%24defs/0",
+        "other#/$defs/0",
+        "#gone",
+        "#inside",
+        "gone",
+        "https://example.org/gone#/$defs/0",
+        "not an address",
+    ] {
+        let parameters = schema(json!({
+            "properties": {"a": {
+                "type": "object",
+                "properties": {
+                    "p": {"$ref": "#/$defs/p"},
+                    "q": {"$ref": "#/$defs/q"},
+                    "other": {"$ref": "other"},
+                    "gone": {"$ref": reference},
+                },
+            }},
+            "$defs": {
+                "p": point(json!({})),
+                "q": {"type": "integer"},
+                "other": {"$id": "other", "items": {"$anchor": "inside", "type": "integer"}},
+            },
+        }));
+        let lark = grammar_of(&parameters).expect("a grammar");
+        assert!(toy.compiler.compile(Source::Lark(&lark)).is_err(), "{reference}\n{lark}");
+    }
+}
+
+/// The document that has no address is `json-schema:///` to the engine. A reference may write
+/// that out, and may name a dialect, which the engine knows.
+#[test]
+fn a_reference_may_write_out_the_address_of_the_document() {
+    for reference in ["json-schema:///#/$defs/p", "/#/$defs/p", "/#point"] {
+        let definitions = json!({"p": point(json!({"$anchor": "point"}))});
+        let mut own = list_of(reference);
+        own["$defs"] = definitions.clone();
+        for parameters in [
+            json!({"properties": {"a": list_of(reference)}, "$defs": definitions}),
+            json!({"properties": {"a": own}}),
+        ] {
+            Held { parameters, key: "a", are: POINTS, are_not: NO_POINTS }.check();
+        }
+    }
+    Held {
+        parameters: json!({"properties": {"a": list_of("http://json-schema.org/draft-07/schema#")}}),
+        key: "a",
+        are: &[r#"[{"type": "string"}]"#],
+        are_not: &["[1]"],
+    }
+    .check();
+}
+
+/// An argument may be written in an older dialect than the tool. Draft 4 calls the address `id`.
+#[test]
+fn an_argument_keeps_its_dialect() {
+    let draft_4 = "http://json-schema.org/draft-04/schema#";
+    let named = |id: &str| json!({"p": point(json!({"id": id}))});
+    let mut cases = Vec::new();
+    for (id, reference) in [
+        ("point", "point"),
+        ("#point", "#point"),
+        ("https://example.org/point", "https://example.org/point"),
+    ] {
+        let mut argument = list_of(reference);
+        argument["$schema"] = json!(draft_4);
+        argument["definitions"] = named(id);
+        cases.push(json!({"properties": {"a": argument}}));
+        cases.push(json!({
+            "$schema": draft_4,
+            "properties": {"a": list_of(reference)},
+            "definitions": named(id),
+        }));
+    }
+    let mut own = list_of("#/definitions/p");
+    own["$schema"] = json!(draft_4);
+    own["id"] = json!("https://example.org/a");
+    own["definitions"] = named("point");
+    cases.push(json!({"properties": {"a": own}, "definitions": {"p": {"type": "string"}}}));
+    // The engine finds a schema by the newer `$id` in any dialect.
+    cases.push(json!({
+        "properties": {"a": list_of("point")},
+        "$defs": {"p": point(json!({"$schema": draft_4, "$id": "point"}))},
+    }));
+    for parameters in cases {
+        Held { parameters, key: "a", are: POINTS, are_not: NO_POINTS }.check();
+    }
+    // `prefixItems` came with 2020-12: it says nothing in an older dialect. One that nobody knows
+    // is the newest one.
+    let (tuples, lists): (&[&str], &[&str]) = (&["[1, true]", "[1]"], &["[true, false]", "[true]"]);
+    for (dialect, are, are_not) in [
+        ("http://json-schema.org/draft-07/schema#", lists, tuples),
+        ("https://example.org/dialect", tuples, lists),
+    ] {
+        let parameters = json!({
+            "properties": {"a": {
+                "$schema": dialect,
+                "type": "array",
+                "prefixItems": [{"$ref": "#/$defs/first"}],
+                "items": {"$ref": "#/$defs/rest"},
+            }},
+            "$defs": {"first": {"type": "integer"}, "rest": {"type": "boolean"}},
+        });
+        Held { parameters, key: "a", are, are_not }.check();
+    }
+}
+
+/// What a schema says to its readers alone is not copied, so long descriptions do not fill the
+/// room of the tools.
+#[test]
+fn descriptions_are_not_copied() {
+    let words = "x".repeat(30_000);
+    let told = |more: Value| {
+        let mut told = point(json!({
+            "title": words, "description": words, "$comment": words, "examples": [words],
+            "default": {"x": words},
+        }));
+        told["properties"]["description"] = json!({"type": "integer"});
+        told.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        told
+    };
+    let mut properties = serde_json::Map::new();
+    for at in 0..600 {
+        properties.insert(format!("a{at}"), list_of("#/$defs/p"));
+    }
+    let parameters = json!({"properties": properties, "$defs": {"p": told(json!({}))}});
+    let lark = grammar_of(&schema(parameters)).expect("a grammar");
+    assert!(lark.len() < 600 * 1000, "{}", lark.len());
+    Held {
+        parameters: json!({"properties": {"a": list_of("#/$defs/p")}, "$defs": {"p": told(json!({}))}}),
+        key: "a",
+        are: &[r#"[{"x": 1, "description": 2}]"#],
+        are_not: &[r#"[{"x": 1, "description": "y"}]"#, r#"[{"description": 2}]"#],
+    }
+    .check();
+}
+
+/// Inside a schema with an `$id` of its own, `#` is that schema: a definition of the same name
+/// in the tool is another one. An `$id` that is no address changes nothing.
+#[test]
+fn a_reference_starts_at_the_nearest_schema_with_an_address() {
+    let text = json!({"type": "string"});
+    let own = json!({
+        "$id": "https://example.org/a",
+        "type": "array",
+        "items": {"$ref": "#/$defs/p"},
+        "$defs": {"p": point(json!({}))},
+    });
+    let mut no_address = list_of("#/$defs/p");
+    no_address["$id"] = json!("not an address");
+    let cases = [
+        json!({"properties": {"a": own}, "$defs": {"p": text}}),
+        json!({"properties": {"a": {"$ref": "#/$defs/list"}}, "$defs": {"p": text, "list": own}}),
+        json!({"properties": {"a": {"$ref": "#/$defs/list/$defs/again"}}, "$defs": {"p": text, "list": {
+            "$id": "list",
+            "$defs": {"p": point(json!({})), "again": list_of("#/$defs/p")},
+        }}}),
+        json!({"properties": {"a": no_address}, "$defs": {"p": point(json!({}))}}),
+    ];
+    for parameters in cases {
+        Held { parameters, key: "a", are: POINTS, are_not: NO_POINTS }.check();
+    }
+}
+
+/// A place that an argument reaches in two ways is one place: the limit on `multipleOf` counts it
+/// once.
+#[test]
+fn a_place_reached_in_two_ways_counts_once() {
+    Held {
+        parameters: json!({
+            "properties": {"a": {
+                "type": "object",
+                "properties": {
+                    "whole": {"$ref": "#/$defs/b"},
+                    "part": {"$ref": "#/$defs/b/properties/n"},
+                },
+                "additionalProperties": false,
+            }},
+            "$defs": {"b": {
+                "type": "object",
+                "properties": {"n": {"type": "integer", "multipleOf": 600_000}},
+                "additionalProperties": false,
+            }},
+        }),
+        key: "a",
+        are: &[r#"{"whole": {"n": 600000}, "part": 1200000}"#],
+        are_not: &[r#"{"part": 7}"#, r#"{"whole": {"n": 7}}"#],
+    }
+    .check();
+}
+
+/// `count` arguments that each list the next one, the last the first.
+fn ring(count: usize) -> Json {
+    let argument =
+        |at: usize| (format!("a{at}"), list_of(&format!("#/properties/a{}", (at + 1) % count)));
+    let properties: serde_json::Map<_, _> = (0..count).map(argument).collect();
+    schema(json!({"type": "object", "properties": properties}))
+}
+
+/// Every argument takes along what it refers to, so arguments that refer to each other take the
+/// square of their number: up to a limit, past which the tools are refused by name.
+#[test]
+fn tools_whose_arguments_refer_to_too_much_are_refused() {
+    let small = ring(100);
+    let written = serde_json::to_string(&small).unwrap().len();
+    assert!(grammar_of(&small).expect("a grammar").len() < 110 * written);
+    let started = std::time::Instant::now();
+    let error = grammar_of(&ring(4000)).unwrap_err().to_string();
+    assert!(error.contains("16 MiB together"), "{error}");
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// The kinds of a union that names itself many times are worked out once for each place, not for
+/// every way through it. Before, ten names took 14 s and each more half as long again.
+#[test]
+fn a_union_of_itself_takes_no_time() {
+    let mut kinds = vec![json!({"$ref": "#/$defs/a"}); 40];
+    kinds.push(json!({"type": "integer"}));
+    let parameters = schema(json!({
+        "properties": {"a": {"$ref": "#/$defs/a"}},
+        "$defs": {"a": {"anyOf": kinds}},
+    }));
+    let started = std::time::Instant::now();
+    let kinds = ValueTypes::of(Some(&parameters), "a");
+    assert!(kinds.allows(&Json::Int(1)) && !kinds.has_string());
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+/// The engine tells at most 256 kinds of white space apart and panics at one more, which ends a
+/// server built for release.
+#[test]
+fn schemas_with_too_many_options_of_their_own_are_refused_by_name() {
+    let toy = toy();
+    let own = |at: usize| json!({"whitespace_pattern": format!("[ ]{{0,{}}}", at + 1)});
+    let lark = |count: usize, format: &ToolFormat| {
+        // As many arguments of one tool, or as many tools.
+        let arguments: serde_json::Map<_, _> = (0..count)
+            .map(|at| (format!("a{at}"), json!({"type": "array", "x-guidance": own(at)})))
+            .collect();
+        let one = [schema(json!({"type": "object", "properties": arguments}))];
+        let many: Vec<Json> =
+            (0..count).map(|at| schema(json!({"type": "object", "x-guidance": own(at)}))).collect();
+        let schemas = if format.json_arguments() { &many[..] } else { &one[..] };
+        let names: Vec<String> = (0..schemas.len()).map(|at| format!("f{at}")).collect();
+        let tools: Vec<_> = (names.iter().zip(schemas))
+            .map(|(name, schema)| Callable { name, parameters: Some(schema) })
+            .collect();
+        CallRule { format, tools: &tools, parallel: false, triggered: false }.lark()
+    };
+    for format in [format(), json_format()] {
+        let error = lark(300, &format).expect_err("the engine would panic");
+        assert!(matches!(&error, Error::Schema(m) if m.contains("x-guidance")), "{error:?}");
+        toy.grammar(Source::Lark(&lark(100, &format).unwrap()));
+    }
+}
+
+/// The grammar of DSML calls of one tool `t` whose arguments have the schema `parameters`.
+fn dsml_grammar_of(parameters: &Json) -> Result<String, Error> {
+    let format = dsml_format();
+    let tools = [Callable { name: "t", parameters: Some(parameters) }];
+    CallRule { format: &format, tools: &tools, parallel: true, triggered: false }.lark()
+}
+
+/// The DSML form follows references as the tagged one does: to a place in the tool's schema, to
+/// an anchor, to the tool itself, and to a string, which is written as text and not as JSON.
+#[test]
+fn a_dsml_argument_follows_its_references() {
+    let toy = toy();
+    let point = point(json!({"$anchor": "point"}));
+    let parameters = schema(json!({
+        "type": "object",
+        "properties": {
+            "from": point,
+            "to": {"$ref": "#/properties/from"},
+            "path": list_of("#point"),
+            "child": {"$ref": "#"},
+            "unit": {"$ref": "#/components/unit"},
+        },
+        "additionalProperties": false,
+        "components": {"unit": {"type": "string", "enum": ["metre", "mile"]}},
+    }));
+    let lark = dsml_grammar_of(&parameters).expect("a grammar");
+    let sentence = |key: &str, value: &str, is_string: bool| {
+        is_sentence(&toy, &lark, &dsml_call("t", &[(key, value, is_string)]))
+    };
+    for (key, value) in [
+        ("to", r#"{"x": 1}"#),
+        ("path", r#"[{"x": 1}, {"x": 2}]"#),
+        ("child", r#"{"to": {"x": 1}, "unit": "mile"}"#),
+    ] {
+        assert!(sentence(key, value, false), "{key} {value}\n{lark}");
+        assert!(!sentence(key, value, true), "{key} {value} as text\n{lark}");
+    }
+    for (key, value) in
+        [("to", r#"{"y": 1}"#), ("path", r#"["x"]"#), ("child", r#"{"unit": "inch"}"#)]
+    {
+        assert!(!sentence(key, value, false), "{key} {value}\n{lark}");
+    }
+    assert!(sentence("unit", "mile", true) && !sentence("unit", "inch", true), "{lark}");
+    assert!(!sentence("unit", "\"mile\"", false), "{lark}");
+
+    // A reference that names nothing is refused, also by the number of a copy.
+    for reference in ["#/$defs/0", "#/$defs/gone", "#gone"] {
+        let parameters = schema(json!({
+            "properties": {"a": {"properties": {
+                "p": {"$ref": "#/$defs/p"},
+                "gone": {"$ref": reference},
+            }}},
+            "$defs": {"p": point},
+        }));
+        let lark = dsml_grammar_of(&parameters).expect("a grammar");
+        assert!(toy.compiler.compile(Source::Lark(&lark)).is_err(), "{reference}\n{lark}");
+    }
+}
+
+/// The limits on what the tools of a request may take hold in the DSML form too, over all of its
+/// tools.
+#[test]
+fn dsml_tools_past_the_limits_are_refused_by_name() {
+    let error = dsml_grammar_of(&ring(4000)).unwrap_err().to_string();
+    assert!(error.contains("16 MiB together"), "{error}");
+    let format = dsml_format();
+    let lark = |count: usize| {
+        let own = |at: usize| json!({"whitespace_pattern": format!("[ ]{{0,{}}}", at + 1)});
+        let schemas: Vec<Json> = (0..count)
+            .map(|at| {
+                schema(json!({"properties": {"a": {"type": "array", "x-guidance": own(at)}}}))
+            })
+            .collect();
+        let names: Vec<String> = (0..count).map(|at| format!("f{at}")).collect();
+        let tools: Vec<_> = (names.iter().zip(&schemas))
+            .map(|(name, schema)| Callable { name, parameters: Some(schema) })
+            .collect();
+        CallRule { format: &format, tools: &tools, parallel: false, triggered: false }.lark()
+    };
+    let error = lark(300).expect_err("the engine would panic");
+    assert!(matches!(&error, Error::Schema(m) if m.contains("x-guidance")), "{error:?}");
+    toy().grammar(Source::Lark(&lark(100).unwrap()));
 }

@@ -74,6 +74,7 @@
 //! that was given no cost says nothing, and the conductor measures what the
 //! host needs for a step.
 
+mod capped;
 mod displaced;
 mod faulty;
 mod machine;
@@ -91,6 +92,7 @@ use crate::sync::{WakeCounts, Woke};
 use crate::synthetic::SyntheticModel;
 use crate::timing::DeviceTimes;
 
+pub use capped::CappedLocker;
 pub use displaced::DisplacedLocker;
 pub use faulty::{Failure, Fault, Faulty};
 pub use machine::TestMachine;

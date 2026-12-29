@@ -218,7 +218,7 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) own_rows: u32,
     pub(super) lent: Vec<Vec<u64>>,
     pub(super) lent_at: Vec<Option<Pieces>>,
-    /// Whether the running step runs on the loan.
+    /// Whether the running step, or the last one while none runs, runs on the loan.
     pub(super) on_loan: AtomicBool,
     /// Whether a loan holds slots of the MTP block's experts
     /// ([`ExpertStore::drafter_on_loan`](ares_runtime::expert_store::ExpertStore::drafter_on_loan)):
@@ -261,6 +261,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) pass_choice: Mutex<Option<Choice>>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
+    /// For tests with [`WorkerLag::AwaitAsk`]: whether the hold is on
+    /// ([`Mixture::set_await_ask`](super::Mixture::set_await_ask)).
+    pub(super) await_ask_armed: AtomicBool,
     /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
     pub(super) layers_lag_at: AtomicBool,
     /// The far pools of the parts and of the MTP block (`blocks/far.rs`), what
@@ -442,6 +445,7 @@ impl<B: MixtureGpu> Flow<B> {
             hand_over: HandOver::Measured,
             pass_choice: Mutex::new(None),
             worker_lag: None,
+            await_ask_armed: AtomicBool::new(true),
             layers_lag_at: AtomicBool::new(false),
             far: FarPools::default(),
             far_totals: Vec::new(),
@@ -522,6 +526,7 @@ impl<B: MixtureGpu> Flow<B> {
     pub(super) fn follow_ram(&self, ram: &PinnedRam, allowance: u64) {
         let mut feed = self.lock_feed();
         feed.store.set_ram_target(allowance);
+        feed.store.set_visible_target(ram.experts_visible_most());
         if feed.store.waiting() > 0 {
             return;
         }
@@ -529,8 +534,8 @@ impl<B: MixtureGpu> Flow<B> {
             self.fail();
         }
         drop(feed.store.take_released());
-        if feed.store.ram_at_floor() {
-            ram.experts_floor(feed.store.ram_bytes().0);
+        if let Some(floor) = feed.store.ram_floor() {
+            ram.experts_floor(floor);
         }
         let begun = Instant::now();
         while begun.elapsed() < GROW_SLICE && !feed.store.in_step() {
@@ -660,13 +665,12 @@ impl<B: MixtureGpu> Flow<B> {
     /// busy for at most [`PLACES_WAIT`] ([`ares_runtime::Model::make_room_for_places`]).
     pub(super) fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
         let ram = &self.ram;
-        let unbooked = || ram.limit().saturating_sub(ram.used());
-        let wanted = unbooked().saturating_add(short);
+        let wanted = ram.unbooked().saturating_add(short);
         let mut feed = self.lock_feed();
         let mut tier = TierYield::new(&mut feed, true);
         let started = Instant::now();
         loop {
-            let lacks = wanted.saturating_sub(unbooked());
+            let lacks = wanted.saturating_sub(ram.unbooked());
             if lacks == 0 || tier.give(ram, lacks, false)? || started.elapsed() > PLACES_WAIT {
                 return Ok(());
             }
@@ -1018,9 +1022,27 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Part `index` is open, and `exit` lets its kernels go.
-    pub(super) fn open_exit(&self, index: usize, exit: Exit<B>) {
-        *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+    /// Part `index`, on `device`, is open: an exit lets its kernels go that wait for the other
+    /// part's flags, in steps that number `per_step` exchanges.
+    ///
+    /// # Safety
+    ///
+    /// `part` must be the flow's part `index`, on `device`, and live until [`Flow::close_exit`] has
+    /// been called for `index` or the flow has been dropped.
+    pub(super) unsafe fn open_exit(
+        &self,
+        index: usize,
+        part: &Part<B>,
+        device: &B::Device,
+        per_step: u32,
+    ) -> Result<(), ModelError> {
+        if let Some((flags, n)) = part.exchange_flags()? {
+            // SAFETY: the flags (and the mailbox's) are the part's, on its device, and the
+            // caller keeps the part until the exit is closed.
+            let exit = unsafe { Exit::new(device, flags, n, per_step)? };
+            *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+        }
+        Ok(())
     }
 
     /// Part `index` closes: its flags go.
@@ -1031,7 +1053,9 @@ impl<B: MixtureGpu> Flow<B> {
     /// Nothing runs and nobody waits ([`Model::idle`](ares_runtime::Model::idle)):
     /// VRAM lent for wide steps and for a pass that has read its rows goes back
     /// now, so that the tiers have their slots while the engine idles, not at
-    /// the next step. No step follows to read what the last one left there.
+    /// the next step. What the last step left there has been read: where the MTP block still
+    /// has to follow its rows, the conductor runs a record without rows first
+    /// ([`Model::follow_is_due`](ares_runtime::Model::follow_is_due)).
     /// A pass that has not read all its rows keeps its loan.
     pub(super) fn idle(&self) {
         let mut feed = self.lock_feed();
@@ -1402,19 +1426,27 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         // The tier gives up what its allowance no longer has room for. It tries again what it
         // found busy before: what is free now goes.
         let store = &mut self.feed.store;
-        let allowance = tier_target(ram.experts_allowance(), store.ram_bytes().0, short, self.past);
+        // Where only the devices' memory is short, no ordinary piece goes for it.
+        let short_of_all = ram.short_of_limit(short);
+        let held = store.ram_bytes().0;
+        let allowance = tier_target(ram.experts_allowance(), held, short_of_all, self.past);
         store.set_ram_target(allowance);
+        // Of the memory the devices reach likewise: K and V need that, and no other helps them.
+        let visible = ram
+            .experts_visible_most()
+            .map(|most| tier_target(most, store.visible_bytes(), short, self.past));
+        store.set_visible_target(visible);
         store.retry_floor();
         let given = store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
         self.gave += given;
         drop(store.take_released());
-        if store.ram_at_floor() {
-            ram.experts_floor(store.ram_bytes().0);
+        if let Some(floor) = store.ram_floor() {
+            ram.experts_floor(floor);
         }
         // Nothing more comes from the tier: it holds no more than its allowance, or has
         // nothing left it can give.
         let held = store.ram_bytes().0;
-        let settled = given == 0 && (held <= allowance || store.ram_at_floor());
+        let settled = given == 0 && (!store.ram_is_over() || store.ram_at_floor());
         self.last = Some((short, held, allowance, settled));
         Ok(settled)
     }
@@ -1425,14 +1457,15 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         // locks as it is handed over: the tier gives the difference now, before that lock (it
         // waits for none).
         let store = &mut self.feed.store;
-        let allowance = ram.experts_allowance();
-        if store.ram_bytes().0 > allowance {
+        let (allowance, visible) = (ram.experts_allowance(), ram.experts_visible_most());
+        if store.ram_bytes().0 > allowance || visible.is_some_and(|v| store.visible_bytes() > v) {
             store.set_ram_target(allowance);
+            store.set_visible_target(visible);
             store.retry_floor();
             store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
             drop(store.take_released());
-            if store.ram_at_floor() {
-                ram.experts_floor(store.ram_bytes().0);
+            if let Some(floor) = store.ram_floor() {
+                ram.experts_floor(floor);
             }
         }
         Ok(())

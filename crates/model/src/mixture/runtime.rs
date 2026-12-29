@@ -749,6 +749,15 @@ impl<B: MixtureGpu> Mixture<B> {
         Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// For tests with [`WorkerLag::AwaitAsk`](super::WorkerLag::AwaitAsk): turns the hold of a pass on or off, so
+    /// that a pass before the one a request must cut into (one that warms a checkpoint)
+    /// can run free.
+    pub fn set_await_ask(&self, on: bool) {
+        if let Some(flow) = self.flow.get() {
+            flow.await_ask_armed.store(on, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// For tests with the layers lag: whether the last part of a split by layers has
     /// reached its hold; `None` before the parts are open.
     pub fn layers_lag_at(&self) -> Option<bool> {
@@ -859,6 +868,11 @@ impl<B: MixtureGpu> Mixture<B> {
         });
         let ram_bytes = feed.store.ram_bytes().0;
         Some((vram, ram, ram_bytes))
+    }
+
+    /// Of the RAM tier, the slots in ordinary memory, which no device reaches, and their bytes.
+    pub fn ordinary_slots(&self) -> Option<(usize, u64)> {
+        Some(self.flow.get()?.lock_feed().store.ordinary_slots())
     }
 
     /// What the expert store measured of serving a miss on this machine: per
@@ -1225,6 +1239,15 @@ impl<B: MixtureGpu> Model for Mixture<B> {
         if let Some(flow) = self.flow.get() {
             flow.idle();
         }
+    }
+
+    /// The MTP block follows the rows of a step at the start of the next record, from the
+    /// residual the step left: in a step wider than the parts' own scratch that lies in the
+    /// VRAM the expert slots lent, which goes back when the engine idles. (A pass copies the
+    /// rows its block has not followed to the own scratch.)
+    fn follow_is_due(&self) -> bool {
+        self.mtp.is_some()
+            && self.flow.get().is_some_and(|f| f.on_loan.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn measuring(&self, on: bool) {

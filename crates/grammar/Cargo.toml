@@ -12,6 +12,7 @@ ares-api = { path = "../api" }
 ares-sampler.workspace = true
 llguidance.workspace = true
 toktrie.workspace = true
+referencing.workspace = true
 # The properties of a tool's schema keep their order: it is the order of the
 # arguments of a call when they are too many to be accepted in any order.
 serde_json = { version = "1", features = ["preserve_order"] }

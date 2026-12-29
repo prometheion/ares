@@ -1648,3 +1648,93 @@ fn random_damaged_json_calls_stream_whole_and_keep_the_next_call() {
         assert_eq!(cut, whole, "round {round}: {text:?} cut at {cuts:?}");
     }
 }
+
+/// The form of Muse Glimmer's calls.
+fn channel_format() -> ToolFormat {
+    ToolFormat {
+        call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+        name_close: "\">\n".into(),
+        param_open: "<atem:parameter name=\"".into(),
+        key_close: "\">".into(),
+        param_close: "</atem:parameter>\n".into(),
+        call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+        dsml: None,
+    }
+}
+
+/// What a call of `name` with the argument `text` 5 comes to, when the request offers `tools`,
+/// each with a text that is a string.
+fn called(name: &str, tools: &[&str]) -> (String, String, String) {
+    let schema: Json =
+        serde_json::from_value(json!({"properties": {"text": {"type": "string"}}})).unwrap();
+    let tools: HashMap<_, _> =
+        tools.iter().map(|name| ((*name).to_owned(), schema.clone())).collect();
+    let text = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter \
+         name=\"text\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    );
+    let sorted = |pieces: &[&str]| {
+        let mut splitter = CallSplitter::new(channel_format(), tools.clone(), true, "call_".into());
+        let mut sorted = Sorted::default();
+        pieces.iter().for_each(|piece| sorted.take(splitter.push(piece)));
+        sorted.take(splitter.finish());
+        sorted
+    };
+    let whole = sorted(&[&text]);
+    for cut in every_cut(&text) {
+        assert_eq!(sorted(&[&text[..cut], &text[cut..]]), whole, "cut at {cut}");
+    }
+    assert_eq!((whole.content.as_str(), whole.calls.len()), ("", 1));
+    calls(&whole).remove(0)
+}
+
+/// A namespace the model made up goes: the call is one of the tool before the first dot, or else
+/// behind `functions.`, with the arguments of its schema.
+#[test]
+fn a_made_up_namespace_is_taken_off_the_name_of_a_tool() {
+    let made_up = ["bash.bash", "functions.bash", "bash.exec", "bash.", "bash.run.it"];
+    for name in ["bash"].into_iter().chain(made_up) {
+        assert_eq!(called(name, &["bash", "read"]), call("bash", "{\"text\":\"5\"}"), "{name}");
+    }
+    let offered = ["web.search", "bash"];
+    assert_eq!(called("functions.web.search", &offered), call("web.search", "{\"text\":\"5\"}"));
+}
+
+/// A name with a dot the client offers is that tool, also beside a tool of its bare name; and a
+/// name the request does not know stays as the model wrote it.
+#[test]
+fn a_namespace_the_client_offers_stays_and_so_does_an_unknown_name() {
+    let offered = ["shell.bash", "bash", "files.read"];
+    for name in ["shell.bash", "bash", "files.read"] {
+        assert_eq!(called(name, &offered), call(name, "{\"text\":\"5\"}"));
+    }
+    // Without a schema the value is the JSON it reads as.
+    for name in ["read", "files.write", "files.", ".", "", "Bash", "shell.run"] {
+        assert_eq!(called(name, &offered), call(name, "{\"text\":5}"), "{name}");
+    }
+    // A tool that is a namespace too: its unknown member is not the tool.
+    let offered = ["web", "web.search"];
+    assert_eq!(called("web.fetch", &offered), call("web.fetch", "{\"text\":5}"));
+    assert_eq!(called("web.web", &offered), call("web", "{\"text\":\"5\"}"));
+}
+
+/// The part behind the dot never takes a call from the tool before it, nor from a namespace the
+/// client offers, where the model may mean a member that is missing.
+#[test]
+fn a_call_does_not_go_to_another_tool_behind_the_dot() {
+    for (name, offered) in
+        [("bash.exec", &["bash", "exec"][..]), ("bash.ls", &["bash", "ls", "read"])]
+    {
+        assert_eq!(called(name, offered), call("bash", "{\"text\":\"5\"}"), "{name}");
+    }
+    for (name, offered) in [
+        ("github.delete", &["github.create_issue", "delete"][..]),
+        ("web.fetch", &["web", "web.search", "fetch"]),
+        ("todo.write", &["write", "todo_write"]),
+        ("functions.write", &["write", "functions.read"]),
+    ] {
+        assert_eq!(called(name, offered), call(name, "{\"text\":5}"), "{name}");
+    }
+}

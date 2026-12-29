@@ -2,10 +2,12 @@
 //! engine's worker pool (`LayerJob`, `CpuPool` as the engine places it), with every type once
 //! as the type of gate and up (down as Q2_0) and once as the type of down (gate and up as
 //! IQ2_S), next to the types that have kernels written for them; then the pairs of types of
-//! the Flash-Next files, on the pool and on one thread alone.
+//! the Flash-Next files, of Mistral 5 Nano and of the six other types of 32 values a block as
+//! gate, on the pool and on one thread alone.
 //!
 //! The layer has the widths of Qwen3.8-Flash-Next (2560 and 640; 768 for a type of down whose
-//! block does not divide 640). A job is timed from its creation to its last task, which is
+//! block does not divide 640) and of Mistral 5 Nano (768 and 4096, without a gate). A job is
+//! timed from its creation to its last task, which is
 //! what the cost model of the store times (`CostModel::record_job`); the experts are 48 that
 //! take turns (about 100 MB, more than the caches of a desktop CPU hold), so that a job reads
 //! its bytes from memory as the engine's jobs do from the RAM tier.
@@ -25,7 +27,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_cuda::{ExpertForm, ExpertShape};
 use ares_runtime::expert_store::cpu::{
     CpuExpert, CpuPool, Features, LayerJob, MAX_ROWS, Placement, Topology, quantize_activations,
@@ -139,7 +141,7 @@ fn time_layer(
 /// Jobs of several experts of UD-Q3_K_XL's most common pair of types, as a layer of a decode
 /// step has them: the job's time and when its gate and up products ended.
 fn layers(pool: &CpuPool) -> Result<(), String> {
-    let shape = shape(640, GgmlType::IQ3_XXS, GgmlType::Q5_0);
+    let shape = shape(2560, 640, GgmlType::IQ3_XXS, GgmlType::Q5_0);
     println!("| experts x rows (IQ3_XXS / Q5_0) | job, us | gate and up done, us | per pair, us |");
     println!("| --- | ---: | ---: | ---: |");
     for (n_experts, rows) in [(1, 1), (2, 1), (3, 1), (6, 1), (10, 1), (3, 4), (6, 4), (10, 8)] {
@@ -150,16 +152,56 @@ fn layers(pool: &CpuPool) -> Result<(), String> {
     Ok(())
 }
 
-fn shape(n_ff: u32, gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
-    ExpertShape {
-        n_embd: 2560,
-        n_ff,
-        n_experts: 64,
-        top_k: 8,
-        gate_ty,
-        down_ty,
-        form: ExpertForm::PLAIN,
-    }
+fn shape(n_embd: u32, n_ff: u32, gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
+    shape_with(n_embd, n_ff, gate_ty, down_ty, ExpertForm::PLAIN)
+}
+
+fn shape_with(
+    n_embd: u32,
+    n_ff: u32,
+    gate_ty: GgmlType,
+    down_ty: GgmlType,
+    form: ExpertForm,
+) -> ExpertShape {
+    ExpertShape { n_embd, n_ff, n_experts: 64, top_k: 8, gate_ty, down_ty, form }
+}
+
+/// The pairs of types the example times: the Flash-Next files' pairs, Mistral 5 Nano's
+/// experts and the types of 32 values a block as gate, with Q2_0 down so that the time is the
+/// gate kernel's alone.
+fn timed_pairs() -> Vec<(&'static str, ExpertShape)> {
+    use GgmlType::*;
+    let mistral = shape_with(
+        768,
+        4096,
+        MXFP4,
+        MXFP4,
+        ExpertForm { activation: Activation::SquaredRelu { bound: 16.0 }, ..ExpertForm::PLAIN },
+    );
+    let gate = |ty| shape(2560, 640, ty, Q2_0);
+    vec![
+        ("iq3_xxs / q5_0 (UD-Q3_K_XL)", shape(2560, 640, IQ3_XXS, Q5_0)),
+        ("iq3_xxs / iq4_nl (UD-Q3_K_XL)", shape(2560, 640, IQ3_XXS, IQ4_NL)),
+        ("iq4_xs / iq4_nl (UD-Q3_K_XL)", shape(2560, 640, IQ4_XS, IQ4_NL)),
+        ("iq4_xs / q5_0 (UD-Q3_K_XL)", shape(2560, 640, IQ4_XS, Q5_0)),
+        ("iq2_s / q5_0 (IQ2_XS)", shape(2560, 640, IQ2_S, Q5_0)),
+        ("iq2_s / iq4_nl (IQ2_XS)", shape(2560, 640, IQ2_S, IQ4_NL)),
+        ("iq2_s / q2_0 (IQ2_XS)", shape(2560, 640, IQ2_S, Q2_0)),
+        ("iq2_xxs / q2_0 (IQ2_XS)", shape(2560, 640, IQ2_XXS, Q2_0)),
+        ("iq1_m / q2_0 (IQ2_XS)", shape(2560, 640, IQ1_M, Q2_0)),
+        ("q4_K / q5_1 (UD-Q4_K_XL)", shape(2560, 640, Q4_K, Q5_1)),
+        ("q4_K / q8_0 (UD-Q4_K_XL)", shape(2560, 640, Q4_K, Q8_0)),
+        ("q5_K / q5_1 (UD-Q4_K_XL)", shape(2560, 640, Q5_K, Q5_1)),
+        ("q6_K / q8_0 (UD-Q4_K_XL)", shape(2560, 640, Q6_K, Q8_0)),
+        ("mxfp4 / mxfp4 (Mistral 5 Nano)", mistral),
+        ("q4_0 / q2_0 (gate of 32 values)", gate(Q4_0)),
+        ("q4_1 / q2_0 (gate of 32 values)", gate(Q4_1)),
+        ("q5_0 / q2_0 (gate of 32 values)", gate(Q5_0)),
+        ("q5_1 / q2_0 (gate of 32 values)", gate(Q5_1)),
+        ("q8_0 / q2_0 (gate of 32 values)", gate(Q8_0)),
+        ("iq4_nl / q2_0 (gate of 32 values)", gate(IQ4_NL)),
+        ("mxfp4 / q2_0 (gate of 32 values)", gate(MXFP4)),
+    ]
 }
 
 /// Every weight type as gate and up and as down, on the pool.
@@ -169,8 +211,8 @@ fn every_type(pool: &CpuPool) -> Result<(), String> {
     for ty in ExpertShape::types() {
         let n_ff = if 640 % ty.block_values() == 0 { 640 } else { 768 };
         for (role, shape) in [
-            ("gate and up", shape(640, ty, GgmlType::Q2_0)),
-            ("down", shape(n_ff, GgmlType::IQ2_S, ty)),
+            ("gate and up", shape(2560, 640, ty, GgmlType::Q2_0)),
+            ("down", shape(2560, n_ff, GgmlType::IQ2_S, ty)),
         ] {
             let bits = 8.0 * f64::from(ty.block_bytes()) / f64::from(ty.block_values());
             let mut line = format!("| {ty} | {role} ({} x {}) | {bits:.2} |", 2560, shape.n_ff);
@@ -183,34 +225,18 @@ fn every_type(pool: &CpuPool) -> Result<(), String> {
     Ok(())
 }
 
-/// The pairs of types of the Flash-Next files (UD-Q3_K_XL, IQ2_XS, UD-Q4_K_XL), on the pool
-/// and on one thread; for one thread also the rate over the expert's bytes.
+/// The pairs of types of the Flash-Next files (UD-Q3_K_XL, IQ2_XS, UD-Q4_K_XL), of Mistral 5
+/// Nano and of the types of 32 values a block as gate, on the pool and on one thread; for
+/// one thread also the rate over the expert's bytes.
 fn file_pairs(pool: &CpuPool) -> Result<(), String> {
-    use GgmlType::*;
-    let pairs = [
-        (IQ3_XXS, Q5_0),
-        (IQ3_XXS, IQ4_NL),
-        (IQ4_XS, IQ4_NL),
-        (IQ4_XS, Q5_0),
-        (IQ2_S, Q5_0),
-        (IQ2_S, IQ4_NL),
-        (IQ2_S, Q2_0),
-        (IQ2_XXS, Q2_0),
-        (IQ1_M, Q2_0),
-        (Q4_K, Q5_1),
-        (Q4_K, Q8_0),
-        (Q5_K, Q5_1),
-        (Q6_K, Q8_0),
-    ];
     println!(
         "| gate and up / down | pool, 1 row, us | 2 rows | 4 rows | 8 rows | one thread, 1 row, us | GB/s | 8 rows, us |"
     );
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-    for (gate_ty, down_ty) in pairs {
-        let shape = shape(640, gate_ty, down_ty);
+    for (label, shape) in timed_pairs() {
         let gate = shape.pair_bytes().ok_or("gate size")?;
         let bytes = (2 * gate + shape.down_bytes().ok_or("down size")?) as f64;
-        let mut line = format!("| {gate_ty} / {down_ty} |");
+        let mut line = format!("| {label} |");
         for rows in [1, 2, 4, 8] {
             line.push_str(&format!(" {:.0} |", time(Runner::Pool(pool), &shape, rows)?));
         }
@@ -222,31 +248,19 @@ fn file_pairs(pool: &CpuPool) -> Result<(), String> {
     Ok(())
 }
 
-/// The pairs of types of the Flash-Next files on the calling thread alone, without a pool:
-/// the kernels' rate on one core.
+/// The same pairs on the calling thread alone, without a pool: the kernels' rate on one
+/// core, and when the gate and up products end.
 fn alone() -> Result<(), String> {
-    use GgmlType::*;
     println!(
         "| gate and up / down | one thread, 1 row, us | GB/s | gate and up done, us | 4 rows, us |"
     );
     println!("| --- | ---: | ---: | ---: | ---: |");
-    for (gate_ty, down_ty) in [
-        (IQ3_XXS, Q5_0),
-        (IQ3_XXS, IQ4_NL),
-        (IQ4_XS, IQ4_NL),
-        (Q4_K, Q5_1),
-        (IQ2_S, Q2_0),
-        (Q2_0, Q2_0),
-    ] {
-        let shape = shape(640, gate_ty, down_ty);
+    for (label, shape) in timed_pairs() {
         let gate = shape.pair_bytes().ok_or("gate size")?;
         let bytes = (2 * gate + shape.down_bytes().ok_or("down size")?) as f64;
         let (one, gate_up) = time_layer(Runner::Alone, &shape, 1, 1)?;
         let (four, _) = time_layer(Runner::Alone, &shape, 1, 4)?;
-        println!(
-            "| {gate_ty} / {down_ty} | {one:.0} | {:.1} | {gate_up:.0} | {four:.0} |",
-            bytes / one / 1e3
-        );
+        println!("| {label} | {one:.0} | {:.1} | {gate_up:.0} | {four:.0} |", bytes / one / 1e3);
     }
     Ok(())
 }

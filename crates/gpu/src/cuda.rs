@@ -866,6 +866,10 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         Ok(ares_cuda::LayerKernels::load(kernels.device())?)
     }
 
+    fn prepare(&self, _: &crate::LayerForms) -> Result<()> {
+        Ok(())
+    }
+
     fn device(&self) -> &ares_cuda::Device {
         ares_cuda::LayerKernels::device(self)
     }

@@ -25,6 +25,7 @@
 
 use ares_api::{DsmlFormat, Json, ToolFormat};
 
+use crate::references::{Document, Place, Room};
 use crate::schema::with_options;
 use crate::{Error, strings};
 
@@ -73,18 +74,17 @@ impl ValueTypes {
     /// kind for a property the schema does not describe.
     pub fn of(parameters: Option<&Json>, key: &str) -> Self {
         let Some(root) = parameters else { return Self(Self::ALL) };
-        match property(root, key) {
-            Some(schema) => Self::of_schema(schema, root),
-            None => Self(Self::ALL),
-        }
+        let document = Document::new(root);
+        property(&document, key)
+            .map_or(Self(Self::ALL), |schema| Self::of_schema(schema, &document))
     }
 
-    /// The kinds `schema` allows, inside the tool's schema `root`. A schema
+    /// The kinds `schema` allows, inside the tool's schema `document`. A schema
     /// that contradicts itself allows no kind and no value; it is read as
     /// one that says nothing, so that the grammar and the reader of the reply
     /// agree on how its value is written.
-    fn of_schema(schema: &Json, root: &Json) -> Self {
-        match types(schema, root, 0) {
+    fn of_schema<'a>(schema: Place<'a>, document: &Document<'a>) -> Self {
+        match types(schema, document, 0) {
             0 => Self(Self::ALL),
             kinds => Self(kinds),
         }
@@ -114,13 +114,13 @@ impl ValueTypes {
 /// grammar holds a call to them, the reader of a call written without one
 /// does not.
 pub fn admits(parameters: Option<&Json>, key: &str, value: &Json) -> bool {
-    if !ValueTypes::of(parameters, key).allows(value) {
+    let Some(root) = parameters else { return true };
+    let document = Document::new(root);
+    let Some(argument) = property(&document, key) else { return true };
+    if !ValueTypes::of_schema(argument, &document).allows(value) {
         return false;
     }
-    let Some(root) = parameters else { return true };
-    let Some(schema) = property(root, key).and_then(|schema| resolve(schema, root, 0)) else {
-        return true;
-    };
+    let Some(Place { schema, .. }) = resolve(argument, &document, 0) else { return true };
     if let Some(options) = schema.get("enum").and_then(Json::as_array)
         && !options.iter().any(|option| option == value)
     {
@@ -173,18 +173,16 @@ fn kind(value: &Json) -> u8 {
 }
 
 /// The schema of the property `key`.
-fn property<'a>(root: &'a Json, key: &str) -> Option<&'a Json> {
-    resolve(root, root, 0)?.get("properties")?.get(key)
+fn property<'a>(document: &Document<'a>, key: &str) -> Option<Place<'a>> {
+    let object = resolve(document.root(), document, 0)?;
+    Some(object.argument(object.schema.get("properties")?.get(key)?))
 }
 
-/// `schema` with a chain of local `$ref` followed.
-fn resolve<'a>(schema: &'a Json, root: &'a Json, depth: u8) -> Option<&'a Json> {
-    match schema.get("$ref").and_then(Json::as_str) {
+/// `schema` with a chain of `$ref` into the document followed.
+fn resolve<'a>(schema: Place<'a>, document: &Document<'a>, depth: u8) -> Option<Place<'a>> {
+    match schema.schema.get("$ref").and_then(Json::as_str) {
         Some(_) if depth > 16 => None,
-        Some(reference) => {
-            let target = root.pointer(reference.strip_prefix('#')?)?;
-            resolve(target, root, depth + 1)
-        }
+        Some(reference) => resolve(document.target(reference, schema)?, document, depth + 1),
         None => Some(schema),
     }
 }
@@ -193,14 +191,28 @@ fn resolve<'a>(schema: &'a Json, root: &'a Json, depth: u8) -> Option<&'a Json> 
 /// `const`, `enum`, `type`, a `$ref`, the union of `anyOf` and `oneOf` and the
 /// intersection of `allOf`. A schema that says none of it allows every kind; a
 /// reference that cannot be followed allows none.
-fn types(schema: &Json, root: &Json, depth: u8) -> u8 {
-    if !matches!(schema, Json::Object(_)) {
+///
+/// Each schema is worked out once for a depth: a union that names itself many
+/// times would otherwise be followed along every way through it.
+fn types<'a>(schema: Place<'a>, document: &Document<'a>, depth: u8) -> u8 {
+    if !matches!(schema.schema, Json::Object(_)) {
         return ValueTypes::ALL;
     }
-    let members = schema;
     if depth > 16 {
         return 0;
     }
+    let known = (schema.key(), depth);
+    if let Some(kinds) = document.kinds.borrow().get(&known) {
+        return *kinds;
+    }
+    let kinds = types_of_members(schema, document, depth);
+    document.kinds.borrow_mut().insert(known, kinds);
+    kinds
+}
+
+fn types_of_members<'a>(schema: Place<'a>, document: &Document<'a>, depth: u8) -> u8 {
+    let members = schema.schema;
+    let inside = |child: &'a Json| types(schema.inside(child), document, depth + 1);
     let mut allowed = ValueTypes::ALL;
     if let Some(value) = members.get("const") {
         allowed &= kind(value);
@@ -223,25 +235,23 @@ fn types(schema: &Json, root: &Json, depth: u8) -> u8 {
         None => {}
     }
     if let Some(reference) = members.get("$ref").and_then(Json::as_str) {
-        allowed &= reference
-            .strip_prefix('#')
-            .and_then(|pointer| root.pointer(pointer))
-            .map_or(0, |target| types(target, root, depth + 1));
+        let target = document.target(reference, schema);
+        allowed &= target.map_or(0, |target| types(target, document, depth + 1));
     }
     for union in ["anyOf", "oneOf"] {
         if let Some(Json::Array(children)) = members.get(union) {
-            allowed &= children.iter().fold(0, |all, c| all | types(c, root, depth + 1));
+            allowed &= children.iter().fold(0, |all, child| all | inside(child));
         }
     }
     if let Some(Json::Array(children)) = members.get("allOf") {
-        allowed &= children.iter().fold(ValueTypes::ALL, |all, c| all & types(c, root, depth + 1));
+        allowed &= children.iter().fold(ValueTypes::ALL, |all, child| all & inside(child));
     }
     allowed
 }
 
 /// The strings a string-only schema is limited to by `enum` or `const`.
-fn choices(schema: &Json, root: &Json) -> Option<Vec<String>> {
-    let schema = resolve(schema, root, 0)?;
+fn choices<'a>(schema: Place<'a>, document: &Document<'a>) -> Option<Vec<String>> {
+    let Place { schema, .. } = resolve(schema, document, 0)?;
     let strings = |values: &[Json]| -> Option<Vec<String>> {
         values.iter().map(|v| v.as_str().map(str::to_owned)).collect()
     };
@@ -275,6 +285,7 @@ impl CallRule<'_> {
         let format = self.format;
         let mut rules = Vec::new();
         let mut uses_text = false;
+        let mut room = Room::new();
         let (mut first, mut next) = (Vec::new(), Vec::new());
         for (index, tool) in self.tools.iter().enumerate() {
             let name = tool.name;
@@ -286,10 +297,10 @@ impl CallRule<'_> {
                 )));
             }
             let body = if format.json_arguments() {
-                rules.push(format!("a{index}: %json {}", arguments_schema(tool)?));
+                rules.push(format!("a{index}: %json {}", arguments_schema(tool, &mut room)?));
                 format!("a{index} ")
             } else {
-                self.body(index, tool, &mut rules, &mut uses_text)?
+                self.body(index, tool, &mut rules, &mut uses_text, &mut room)?
             };
             // A call whose end is empty ends with its JSON object: nothing
             // stands after the body.
@@ -328,6 +339,7 @@ impl CallRule<'_> {
     fn lark_dsml(&self, format: &DsmlFormat) -> Result<String, Error> {
         let mut rules = Vec::new();
         let mut uses_text = false;
+        let mut room = Room::new();
         let mut calls = Vec::new();
         for (index, tool) in self.tools.iter().enumerate() {
             let name = tool.name;
@@ -340,7 +352,8 @@ impl CallRule<'_> {
                     "the tool name {name:?} cannot be written in the model's format for calls"
                 )));
             }
-            let body = self.body_dsml(index, tool, format, &mut rules, &mut uses_text)?;
+            let body =
+                self.body_dsml(index, tool, format, &mut rules, &mut uses_text, &mut room)?;
             let header = literal(&format!("{}{}{}", format.invoke_open, name, format.name_close));
             rules.push(format!("c{index}: {header} WS? {body}{}", literal(&format.invoke_close)));
             calls.push(format!("c{index}"));
@@ -377,14 +390,14 @@ impl CallRule<'_> {
         format: &DsmlFormat,
         rules: &mut Vec<String>,
         uses_text: &mut bool,
+        room: &mut Room,
     ) -> Result<String, Error> {
-        let root = tool.parameters.unwrap_or(&Json::Null);
-        let object = resolve(root, root, 0);
-        let properties =
-            object.and_then(|o| o.get("properties")).and_then(Json::as_object).unwrap_or(&[]);
+        let document = Document::new(tool.parameters.unwrap_or(&Json::Null));
+        let object = resolve(document.root(), &document, 0)
+            .unwrap_or_else(|| Document::new(&Json::Null).root());
+        let properties = object.schema.get("properties").and_then(Json::as_object).unwrap_or(&[]);
         let is_required = |key: &str| {
-            object
-                .and_then(|o| o.get("required"))
+            (object.schema.get("required"))
                 .and_then(Json::as_array)
                 .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(key)))
         };
@@ -402,12 +415,13 @@ impl CallRule<'_> {
                 )));
             }
             let open = literal(&format!("{}{key}{}", format.param_open, format.key_close));
-            let kinds = ValueTypes::of_schema(schema, root);
+            let schema = object.argument(schema);
+            let kinds = ValueTypes::of_schema(schema, &document);
             let mut alternatives = Vec::new();
             if kinds.has_string() {
                 let string_open = literal(&format!("{}{}", format.string_value, format.value_open));
                 let value = if let Some(strings) =
-                    choices(schema, root).filter(|_| kinds.only_string())
+                    choices(schema, &document).filter(|_| kinds.only_string())
                 {
                     if let Some(bad) = strings.iter().find(|s| s.contains(&format.param_close)) {
                         return Err(Error::Schema(format!(
@@ -420,9 +434,9 @@ impl CallRule<'_> {
                     format!("({})", strings.iter().map(closed).collect::<Vec<_>>().join(" | "))
                 } else if let Some(held) = kinds
                     .only_string()
-                    .then(|| resolve(schema, root, 0))
+                    .then(|| resolve(schema, &document, 0))
                     .flatten()
-                    .map(strings::rules)
+                    .map(|string| strings::rules(string.schema))
                     .transpose()?
                     .flatten()
                 {
@@ -440,7 +454,7 @@ impl CallRule<'_> {
                 alternatives.push(format!("{open} {string_open} {value}"));
             }
             if !kinds.only_string() {
-                rules.push(format!("j{index}_{at}: %json {}", embedded(schema, root)?));
+                rules.push(format!("j{index}_{at}: %json {}", embedded(schema, &document, room)?));
                 let json_open = literal(&format!("{}{}", format.json_value, format.value_open));
                 alternatives.push(format!(
                     "{open} {json_open} j{index}_{at} {}",
@@ -491,15 +505,15 @@ impl CallRule<'_> {
         tool: &Callable<'_>,
         rules: &mut Vec<String>,
         uses_text: &mut bool,
+        room: &mut Room,
     ) -> Result<String, Error> {
         let format = self.format;
-        let root = tool.parameters.unwrap_or(&Json::Null);
-        let object = resolve(root, root, 0);
-        let properties =
-            object.and_then(|o| o.get("properties")).and_then(Json::as_object).unwrap_or(&[]);
+        let document = Document::new(tool.parameters.unwrap_or(&Json::Null));
+        let object = resolve(document.root(), &document, 0)
+            .unwrap_or_else(|| Document::new(&Json::Null).root());
+        let properties = object.schema.get("properties").and_then(Json::as_object).unwrap_or(&[]);
         let is_required = |key: &str| {
-            object
-                .and_then(|o| o.get("required"))
+            (object.schema.get("required"))
                 .and_then(Json::as_array)
                 .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(key)))
         };
@@ -513,11 +527,13 @@ impl CallRule<'_> {
                 )));
             }
             let open = literal(&format!("{}{key}{}", format.param_open, format.key_close));
-            let kinds = ValueTypes::of_schema(schema, root);
+            let schema = object.argument(schema);
+            let kinds = ValueTypes::of_schema(schema, &document);
             let value = if !kinds.has_string() {
-                rules.push(format!("j{index}_{at}: %json {}", embedded(schema, root)?));
+                rules.push(format!("j{index}_{at}: %json {}", embedded(schema, &document, room)?));
                 format!("j{index}_{at} {}", literal(&format.param_close))
-            } else if let Some(strings) = choices(schema, root).filter(|_| kinds.only_string()) {
+            } else if let Some(strings) = choices(schema, &document).filter(|_| kinds.only_string())
+            {
                 if let Some(bad) = strings.iter().find(|s| s.contains(&format.param_close)) {
                     return Err(Error::Schema(format!(
                         "the value {bad:?} of the argument {key:?} of the tool {:?} holds the \
@@ -529,9 +545,9 @@ impl CallRule<'_> {
                 format!("({})", strings.iter().map(closed).collect::<Vec<_>>().join(" | "))
             } else if let Some(held) = kinds
                 .only_string()
-                .then(|| resolve(schema, root, 0))
+                .then(|| resolve(schema, &document, 0))
                 .flatten()
-                .map(strings::rules)
+                .map(|string| strings::rules(string.schema))
                 .transpose()?
                 .flatten()
             {
@@ -585,7 +601,7 @@ impl CallRule<'_> {
 /// The schema of the arguments of a tool as one JSON object, as the engine
 /// reads it inside a grammar: an object whose properties are the tool's, with
 /// no other unless the schema allows them.
-fn arguments_schema(tool: &Callable<'_>) -> Result<String, Error> {
+fn arguments_schema(tool: &Callable<'_>, room: &mut Room) -> Result<String, Error> {
     let mut schema = match tool.parameters {
         Some(parameters @ Json::Object(_)) => parameters.clone(),
         _ => Json::Object(Vec::new()),
@@ -599,25 +615,23 @@ fn arguments_schema(tool: &Callable<'_>) -> Result<String, Error> {
     if !composed.iter().any(|member| schema.get(member).is_some()) {
         schema.insert("additionalProperties", Json::Bool(false));
     }
+    room.note_options(&schema)?;
     Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
 }
 
 /// The schema of one argument as the engine reads it inside a grammar: with
-/// the definitions of the tool's schema, which its references point into, and
-/// with the options every schema of a request is read with.
-fn embedded(schema: &Json, root: &Json) -> Result<String, Error> {
-    let mut schema = schema.clone();
-    if matches!(schema, Json::Object(_)) {
-        for definitions in ["$defs", "definitions"] {
-            if let Some(shared) = root.get(definitions)
-                && schema.get(definitions).is_none()
-            {
-                schema.insert(definitions, shared.clone());
-            }
-        }
-    } else if schema == Json::Bool(true) {
-        schema = Json::Object(Vec::new());
-    }
+/// what its references name in the tool's schema, and with the options every
+/// schema of a request is read with.
+fn embedded<'a>(
+    schema: Place<'a>,
+    document: &Document<'a>,
+    room: &mut Room,
+) -> Result<String, Error> {
+    let schema = match schema.schema {
+        Json::Bool(true) => Json::Object(Vec::new()),
+        _ => document.taken_out(schema, room)?,
+    };
+    room.note_options(&schema)?;
     Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
 }
 

@@ -14,7 +14,7 @@ use crate::tables::KVALUES_MXFP4;
 /// `ggml_e8m0_to_fp32_half`). The `/ 2` is there because the table holds the
 /// E2M1 levels doubled. `e = 0` is the subnormal `2^-128`; `e = 255`, which the
 /// OCP spec reserves for NaN, is treated as the large finite `2^127`.
-fn e8m0_to_f32_half(e: u8) -> f32 {
+pub fn e8m0_to_f32_half(e: u8) -> f32 {
     let bits = if e < 2 { 0x0020_0000u32 << e } else { u32::from(e - 1) << 23 };
     f32::from_bits(bits)
 }

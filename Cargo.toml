@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -28,6 +28,8 @@ ares-hub = { path = "crates/hub" }
 # this engine does not use.
 llguidance = { version = "1.9", default-features = false, features = ["lark", "referencing", "ahash"] }
 toktrie = "1.9"
+# The addresses of schemas are read as llguidance reads them, so this is the version it uses.
+referencing = { version = "0.29", default-features = false }
 
 thiserror = "2"
 memmap2 = "0.9"

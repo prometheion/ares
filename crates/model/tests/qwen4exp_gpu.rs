@@ -997,6 +997,7 @@ fn run_attention(
                     exact_pool: layer.exact_pool.ptr(),
                     converted_pool: layer.conv_pool.ptr(),
                     far_pool: ares_cuda::DevicePtr::NULL,
+                    far_in_host: false,
                     far_map: ares_cuda::DevicePtr::NULL,
                     far_blocks: ares_cuda::DevicePtr::NULL,
                     q: q.ptr(),

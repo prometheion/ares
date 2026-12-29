@@ -67,6 +67,18 @@ impl Meminfo {
         lower(Self::field("MemTotal:"), Self::group_limit())
     }
 
+    /// Bytes of this process that the kernel has written to swap.
+    pub fn swapped() -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = text.lines().find_map(|line| line.strip_prefix("VmSwap:"))?;
+        line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1024)
+    }
+
+    /// Whether the machine has swap to write to.
+    pub fn has_swap() -> bool {
+        Self::field("SwapTotal:").is_some_and(|bytes| bytes > 0)
+    }
+
     /// The memory limit of the control group the process runs in (the lowest of its group and
     /// the groups above it: `memory.max` or `memory.high` of cgroup v2, `memory.limit_in_bytes`
     /// of v1), when one has a limit.

@@ -509,6 +509,8 @@ pub struct AttendBuffers {
     pub converted_pool: DevicePtr,
     /// The converted slots of entries with [`FAR_ENTRY`] (null when no entry has it).
     pub far_pool: DevicePtr,
+    /// Whether `far_pool` lies in host memory, which a kernel reads over the link another way.
+    pub far_in_host: bool,
     /// The copies in VRAM of the far pool's blocks a step reads, [`FarBlocks::map`] and
     /// [`FarBlocks::blocks`] (null when the layer has none or the step reads them elsewhere).
     pub far_map: DevicePtr,
@@ -659,6 +661,7 @@ impl AttentionKernels {
         let st_acc = buffers.scratch;
         let st_lse = buffers.scratch.offset(acc_bytes);
         let gate = buffers.gate.unwrap_or(DevicePtr::NULL);
+        let config = geo.config() | u64::from(buffers.far_in_host) << 52;
         for (shape, first, count, max_rows, direct, sliding) in &plan.groups {
             let vecs = max_rows * geo.q_per_kv;
             let quantized = *direct && geo.k != CacheFormat::F16 && geo.v != CacheFormat::F16;
@@ -688,7 +691,7 @@ impl AttentionKernels {
                     .ptr(buffers.out)
                     .ptr(st_acc)
                     .ptr(st_lse)
-                    .u64(geo.config())
+                    .u64(config)
                     .f32(scale * std::f32::consts::LOG2_E);
                 // SAFETY: the caller's contract.
                 unsafe {
@@ -772,7 +775,7 @@ impl AttentionKernels {
                 .ptr(buffers.out)
                 .ptr(st_acc)
                 .ptr(st_lse)
-                .u64(geo.config())
+                .u64(config)
                 .f32(scale * std::f32::consts::LOG2_E)
                 .u32(shape.rawcap(d, self.turing));
             // SAFETY: the caller's contract.
@@ -800,7 +803,7 @@ impl AttentionKernels {
                 .ptr(st_lse)
                 .ptr(gate)
                 .ptr(buffers.out)
-                .u64(geo.config());
+                .u64(config);
             // SAFETY: the caller's contract.
             unsafe {
                 function.launch(

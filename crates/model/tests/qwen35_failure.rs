@@ -47,19 +47,13 @@ fn model_path() -> Option<common::ModelFile> {
     Some(common::synthetic_qwen35_path())
 }
 
-fn model(path: &Path, fault: Fault) -> Faulty<Dense> {
-    // The server's products: with them the tensor split exchanges its halves
-    // through the f16 wire, the path whose merge waits on flags and hangs when
-    // a part fails. Two sequences beside each other and alone then give the
-    // same tokens and log-probabilities up to the rounding of the products,
-    // which `assert_logprobs_close` allows.
-    let options = Options {
-        precision: Precision::Fast,
-        max_rows: 64,
-        logit_rows: 4,
-        window_rows: 0,
-        ..Options::default()
-    };
+fn model(path: &Path, fault: Fault, precision: Precision) -> Faulty<Dense> {
+    // The server's products (`Precision::Fast`): the tensor split exchanges
+    // its halves through the f16 wire, the path whose merge waits on flags and
+    // hangs when a part fails. The exact precision keeps the partials in f32
+    // and every product on the f16 path with f32 sums.
+    let options =
+        Options { precision, max_rows: 64, logit_rows: 4, window_rows: 0, ..Options::default() };
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let inner =
@@ -75,7 +69,17 @@ fn start(path: &Path, fault: Fault) -> Result<Runtime, RuntimeError> {
 
 /// [`start`] with `slots` sequences.
 fn start_with(path: &Path, fault: Fault, slots: u32) -> Result<Runtime, RuntimeError> {
-    let model = std::sync::Arc::new(model(path, fault));
+    start_with_precision(path, fault, slots, Precision::Fast)
+}
+
+/// [`start_with`] with the products' and exchange's `precision`.
+fn start_with_precision(
+    path: &Path,
+    fault: Fault,
+    slots: u32,
+    precision: Precision,
+) -> Result<Runtime, RuntimeError> {
+    let model = std::sync::Arc::new(model(path, fault, precision));
     let (tx, rx) = mpsc::channel();
     let begun = Instant::now();
     std::thread::spawn(move || {
@@ -283,6 +287,12 @@ fn ask(
 /// mixture's n-gram feed or pass loan would) ends that request alone (#291): on the tensor
 /// split the fault one device reports reaches the conductor, the failed request gets an
 /// error, the two beside it answer as they do alone, and the engine answers the next request.
+///
+/// How close "as alone" is depends on the products. The exact ones differ only in the order a
+/// row's sums are added, at most 0.0019 nats over 20 runs, so 0.01 shows that no request reads
+/// another's rows. The fast ones, whose halves cross in f16, take their kernels by the step's row
+/// count, which moved a log-probability by up to 0.15 nats over 40 runs: their bound is wide, and
+/// finds a row of another request by its tokens.
 #[test]
 fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
     let Some(path) = model_path() else { return };
@@ -292,9 +302,11 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
     // No `g` in the two good prompts, and `giraffe` in the failed one.
     let poison = *tokenizer.encode("g", options).last().unwrap();
     let good = ["Count from one to ten in words.", "Name the days of the week, in order."];
-    for (text, after) in [("Say something about a giraffe.", 0)] {
-        let fault = Fault { device: 1, step: 0, how: Failure::Sequence { token: poison, after } };
-        let runtime = start_with(&path, fault, 3).expect("the warm-up steps hold no fault");
+    for (precision, bound) in [(Precision::Fast, 5e-1), (Precision::Exact, 1e-2)] {
+        let fault =
+            Fault { device: 1, step: 0, how: Failure::Sequence { token: poison, after: 0 } };
+        let runtime = start_with_precision(&path, fault, 3, precision)
+            .expect("the warm-up steps hold no fault");
         let alone: Vec<Answer> = good
             .iter()
             .enumerate()
@@ -302,29 +314,30 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
             .collect();
         let beside: Vec<_> =
             good.iter().enumerate().map(|(i, q)| ask(&runtime, 10 + i as u64, q, 40)).collect();
-        let failed = ask(&runtime, 20, text, 40).recv().unwrap();
+        let failed = ask(&runtime, 20, "Say something about a giraffe.", 40).recv().unwrap();
         let got: Vec<Answer> =
             beside.into_iter().map(|rx| rx.recv().unwrap().expect("an answer")).collect();
         let next = ask(&runtime, 30, good[0], 40).recv().unwrap().expect("the next answer");
         let counters = runtime.snapshot().expect("the runtime runs").counters;
-        assert!(runtime.failure().is_none(), "after {after}: the engine failed");
+        assert!(runtime.failure().is_none(), "{precision:?}: the engine failed");
         runtime.shutdown();
         let error = failed.expect_err("the request whose sequence is wrong fails");
         let EngineError::Internal(message) = &error else { panic!("{error:?}") };
         assert!(message.contains(&format!("hold token {poison}")), "{message}");
-        assert_eq!(counters.requests_faulted, 1, "after {after}");
+        assert_eq!(counters.requests_faulted, 1, "{precision:?}");
         let pairs = [(&alone[0], &got[0]), (&alone[1], &got[1]), (&alone[0], &next)];
         for (i, (alone, got)) in pairs.into_iter().enumerate() {
+            let what = format!("{precision:?}, request {i}");
             eprintln!(
-                "RES after {after}, request {i}: {} characters, {} log-probabilities beside",
+                "RES {what}: {} characters, {} log-probabilities beside",
                 got.text.chars().count(),
                 got.logprobs.len()
             );
             crate::common::helpers::assert_logprobs_close(
-                &format!("after {after}, request {i}"),
+                &what,
                 &got.logprobs,
                 &alone.logprobs,
-                1e-1,
+                bound,
             );
         }
     }

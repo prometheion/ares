@@ -297,6 +297,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.idle();
     }
 
+    fn follow_is_due(&self) -> bool {
+        self.inner.follow_is_due()
+    }
+
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError> {
         let fails = cx.index == self.fault.device;
         let inner = self.inner.open(cx)?;

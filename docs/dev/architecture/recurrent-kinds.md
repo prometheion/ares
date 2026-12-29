@@ -152,22 +152,37 @@ reference, so an error of the kernels shows. In the published files' types, with
 values of three, each layer is within the rounding of its activations. Its logits say nothing there:
 the reference itself, with llama.cpp's rounding, has another token in every third row.
 
+## In the server
+
+The architecture has its row in the table ([`pipelines.md`](pipelines.md#what-an-architecture-provides)),
+and the load of a mixture takes the file like any other: nothing in it asks for a model. The real file
+(UD-Q4_K_XL) answers on one card and on two split by layers; what it said and how fast is in
+[experiments/mistral-5-nano.md](../experiments/mistral-5-nano.md).
+
+- **Against llama.cpp's CPU** the best token behind 57 rows of three texts is the same in 56 on an
+  RTX 5060 Ti and in 55 on an RTX 4070 with an RTX 3060. The others are near ties there too.
+- **Past 2048 picks**: a fact near the start of 8700 tokens is found, also when the prompt comes from the
+  prompt cache.
+- **The plan books what the parts take**, kind by kind: a test holds the two against each other on both
+  backends (`a_plan_books_what_the_parts_take`).
+- **The draft block.** The published quants do not hold it; a file that does loads the same way, with the
+  same plan. No load books or reads it, and `--drafters mtp` is refused with the reason
+  (`Architecture::unbuilt_block`).
+- **Copies of far cells** are weighed with the units of both: a pick is one cell, a copy four
+  (`FarCopies` in `ares_runtime::worth`), and what a far cell costs a row is measured with single cells.
+  They pay on an RTX 5060 Ti and not on an RTX 4070 with an RTX 3060; of the blocks a row reads they hold 91 %
+  there, although the picks are single cells.
+- **On Vulkan** a load makes the pipelines of the layers its model has
+  (`LayerKernels::prepare` with `ares_core::LayerForms`): of this model the product, the gated norm with
+  the gate in front, its activation and the step of the streams, and none of the rule's.
+
 ## What is left
 
-**The real file** ran (UD-Q4_K_XL, 40 layers, 16 random tokens, against the CPU reference, K/V q8):
-the description passes every check. Each layer from the reference's residual has medians 2e-4 to
-1.4e-2. The whole pass in steps of 8: logits 0.02 to 0.12 off; the best token agreed in all 16 rows
-on one card and in 15 on two (split at 22). A step of 16 rows, last row's logits: 0.05 to 0.06, one
-card and two. Not run: past 2048 cells, passes, the prompt cache, the server.
-
-- **The row in the table of architectures**, the tokenizer and the template with it, and the hub's
-  row ([the study](../studies/mistral-5-nano.md), section 9, step 8).
-- **The draft block**, a layer with a plain residual; and what a load does with a file that holds the
-  draft block (`n_nextn` 1, `mtp: None`).
-- **Pipelines at the load.** On Vulkan those of the product, of its gated norm and of the streams' step
-  are made when a step first needs them. The first step of a model pays for that; `prepare` is to learn
-  the shape.
-- **On the real file**: a text past 2048 picks; whether copies of far cells pay with single cells;
-  whether the next routers foretell anything from the early rows.
-- **Speed**, each with its own measurement: the product in chunks for prompts; a step of the streams
-  that is cut over several blocks for few rows; the router's record in front of the mixer.
+- **The draft block**, a layer with a plain residual, and the image tower.
+- **What the first runs showed** ([experiments](../experiments/mistral-5-nano.md)), none of it a matter of this
+  model alone: the trial of a split by layers does not see that one device may be left with empty VRAM;
+  the default context of a million tokens takes 2 GiB of VRAM for the indexer's keys; single far cells cost
+  an RTX 5060 Ti six times what the 35B's cost it.
+- **Speed**, each with its own measurement: a kernel of the CPU for MXFP4 experts, which compute most
+  misses today; the product in chunks for prompts; a step of the streams that is cut over several blocks
+  for few rows; the router's record in front of the mixer.

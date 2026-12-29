@@ -3,15 +3,19 @@
 //! `FAR_ENTRY`: the K and V of a context beyond VRAM), and what a copy of the layer's K and V
 //! from host memory to VRAM takes instead.
 //!
-//! Two shapes: Qwen3.8-27B's attention layers (head size 256, 4 KV heads, 6 query heads per
-//! KV head; dense: a row reads every cell) and Qwen3.8-Flash-Next's (2 KV heads, 12 query heads
-//! per KV head; a row past 2051 cells reads 512 blocks of 4 cells the indexer picks and its
-//! tail, here picked at random). K and V in `q8`, one sequence; the time is that of one layer
-//! (the 27B has 16 such layers, Flash-Next 12).
+//! The shapes, all with a head size of 256: Qwen3.8-27B's attention layers (`27b`: 4 KV heads, 6
+//! query heads per KV head; dense: a row reads every cell), and those of models with an indexer,
+//! whose rows past 2051 cells read 2048 cells picked at random in blocks, and their tail:
+//! Qwen3.8-Flash-Next (`flash`: 2 KV heads, 12 query heads each, blocks of 4), Qwen4-35B-A3B
+//! (`35b`: 2, 8, blocks of 4) and Mistral 5 Nano (`nano`: 1, 16, single cells). Any other is
+//! named by its numbers, `<KV heads>x<query heads each>x<cells of a block>`. One sequence, K and V in
+//! `q8` unless `--format` says another; the time is that of one layer. `--rows` gives a dense shape
+//! that many rows (a prompt's, from 33 vectors a KV head on by the prompt kernel).
 //!
 //! ```sh
 //! cargo run --release -p ares-cuda --example far_attention_bench -- \
-//!     [--shape 27b,flash] [--hist 32768,131072,262144] [--device N] [--iters N]
+//!     [--shape 27b,flash,35b,nano,1x8x1] [--hist 32768,131072,262144] [--device N] [--iters N] \
+//!     [--format f16|q8|q4] [--rows 32]
 //! ```
 //!
 //! Run it under the GPU lock when other work shares the card.
@@ -94,22 +98,22 @@ fn build(
     Ok((pool, table))
 }
 
-/// The cells a Flash-Next row at cell `len - 1` reads: 512 blocks of 4 cells at random and
-/// the tail, as ranges.
-fn picked(len: usize, rng: &mut Rng) -> Vec<std::ops::Range<u32>> {
-    let blocks = len / 4;
+/// The cells a row at cell `len - 1` of a model with an indexer reads: 2048 cells at random in
+/// blocks of `block`, and the tail, as ranges.
+fn picked(len: usize, block: u32, rng: &mut Rng) -> Vec<std::ops::Range<u32>> {
+    let blocks = len / block as usize;
     let mut chosen = std::collections::BTreeSet::new();
-    while chosen.len() < 512.min(blocks) {
+    while chosen.len() < (2048 / block as usize).min(blocks) {
         chosen.insert((rng.next() % blocks as u64) as u32);
     }
     let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
     for b in chosen {
         match ranges.last_mut() {
-            Some(r) if r.end == 4 * b => r.end += 4,
-            _ => ranges.push(4 * b..4 * b + 4),
+            Some(r) if r.end == block * b => r.end += block,
+            _ => ranges.push(block * b..block * b + block),
         }
     }
-    let tail = (blocks * 4) as u32..len as u32;
+    let tail = blocks as u32 * block..len as u32;
     if !tail.is_empty() {
         ranges.push(tail);
     }
@@ -128,6 +132,13 @@ fn main() -> Result<()> {
         list("--hist", "32768,131072,262144").iter().map(|x| x.parse().unwrap()).collect();
     let only = arg("--device").map(|d| d.parse::<u32>().unwrap());
     let iters: usize = arg("--iters").map_or(20, |x| x.parse().unwrap());
+    let format: CacheFormat = match arg("--format").as_deref() {
+        None | Some("q8") => CacheFormat::Q8,
+        Some("f16") => CacheFormat::F16,
+        Some("q4") => CacheFormat::Q4,
+        Some(other) => panic!("--format takes f16, q8 or q4, not {other}"),
+    };
+    let rows: u32 = arg("--rows").map_or(1, |x| x.parse().unwrap());
 
     for info in devices()? {
         if only.is_some_and(|d| d != info.ordinal) {
@@ -139,18 +150,25 @@ fn main() -> Result<()> {
         println!("\n## {}\n", info.name);
         println!(
             "| shape | cells | K/V of the layer | cells read | VRAM, us | RAM, us | RAM / VRAM | \
-             copy to VRAM, ms | GB/s of the copy |"
+             a far cell more, ns | copy to VRAM, ms | GB/s of the copy |"
         );
-        println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
         for shape in &shapes {
-            let (kv, g, layers) = match shape.as_str() {
-                "27b" => (4u32, 6u32, 16),
-                "flash" => (2, 12, 12),
-                other => panic!("unknown shape {other}"),
+            // KV heads, query heads per KV head, cells of a block the indexer picks (0: dense).
+            let (kv, g, block) = match shape.as_str() {
+                "27b" => (4u32, 6u32, 0u32),
+                "flash" => (2, 12, 4),
+                "35b" => (2, 8, 4),
+                "nano" => (1, 16, 1),
+                other => {
+                    let n: Vec<u32> = other.split('x').filter_map(|x| x.parse().ok()).collect();
+                    let [kv, g, block] = n[..] else { panic!("unknown shape {other}") };
+                    (kv, g, block)
+                }
             };
             let geo = CacheGeometry {
-                k: CacheFormat::Q8,
-                v: CacheFormat::Q8,
+                k: format,
+                v: format,
                 head_dim: D as u32,
                 kv_heads: kv,
                 kv_total: kv,
@@ -171,21 +189,21 @@ fn main() -> Result<()> {
                 let mut planner = Planner::new(
                     geo,
                     PlanConfig::for_multiprocessors(device.info().multiprocessors),
-                    1,
+                    rows,
                 );
                 let mut rng = Rng(7);
-                let read = if shape == "flash" && len > 2051 {
-                    let ranges = picked(len, &mut rng);
+                let read = if block > 0 && len > 2051 {
+                    let ranges = picked(len, block, &mut rng);
                     let cells = ranges.iter().map(|r| r.end - r.start).sum::<u32>();
                     planner.sparse(0, &table, 0, (len - 1) as u32, &ranges);
                     cells
                 } else {
-                    planner.dense(0, &table, 0, 1, (len - 1) as u32);
+                    planner.dense(0, &table, 0, rows, len as u32 - rows);
                     len as u32
                 };
                 let plan = planner.finish();
                 let buffers = plan.upload(&device)?;
-                let q_len = (kv * g) as usize * D;
+                let q_len = (rows * kv * g) as usize * D;
                 let q: Vec<f32> = (0..q_len).map(|_| rng.normal()).collect();
                 let q = upload(&device, &bytes_of(&q, f32::to_le_bytes))?;
                 let out = DeviceBuffer::new(&device, (q_len * 4) as u64)?;
@@ -196,6 +214,7 @@ fn main() -> Result<()> {
                         exact_pool: DevicePtr::NULL,
                         converted_pool: pool.ptr(),
                         far_pool: DevicePtr::NULL.offset(host.as_ptr() as u64),
+                        far_in_host: true,
                         far_map: DevicePtr::NULL,
                         far_blocks: DevicePtr::NULL,
                         q: q.ptr(),
@@ -233,15 +252,11 @@ fn main() -> Result<()> {
                 let copy_ms = f64::from(stop.elapsed_ms_since(&start)?);
                 println!(
                     "| {shape} | {len} | {:.0} MiB | {read} | {near_us:.1} | {far_us:.1} | {:.1} | \
-                     {copy_ms:.1} | {:.1} |",
+                     {:.0} | {copy_ms:.1} | {:.1} |",
                     bytes as f64 / (1 << 20) as f64,
                     far_us / near_us,
+                    (far_us - near_us) * 1e3 / f64::from(read),
                     bytes as f64 / copy_ms / 1e6,
-                );
-                eprintln!(
-                    "{shape} {len}: a step of {layers} layers {:.2} ms in VRAM, {:.2} ms from RAM",
-                    near_us * f64::from(layers) / 1e3,
-                    far_us * f64::from(layers) / 1e3
                 );
             }
         }

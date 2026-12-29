@@ -47,12 +47,22 @@
 //! through [`PinnedRam::on_cache`] and [`PinnedRam::sweep_checkpoints`]).
 //! With a fixed limit ([`PinnedRam::new`]) nothing else bounds them.
 //!
+//! # What the devices reach
+//!
+//! On Vulkan the memory the devices reach has a limit of its own, the cap of their host heap
+//! ([`PinnedRam::cap_visible`], #568). Everything here is booked under both, and the tier of
+//! experts alone may go beyond the cap: what does not fit there takes ordinary memory, which
+//! counts against the limit and not against the cap. The allowance of the prompt cache is what the cap leaves, as
+//! if the tier had no ordinary memory; the tier's is what the limit leaves, with a part of it
+//! that may be the devices' ([`PinnedRam::experts_visible_most`]).
+//!
 //! The books are shared by the executor and the device threads, so they sit
 //! behind a lock; a booking is recorded in the same call that grants it, and
 //! a chunk gives its bytes back when it is dropped.
 
 mod cgroup;
 mod machine;
+mod ordinary;
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -65,6 +75,8 @@ use ares_store::Aligned;
 
 pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
+use ordinary::Ordinary;
+pub use ordinary::unlocked_bytes;
 
 use crate::error::RuntimeError;
 use crate::expert_store::{Claim, Locked, Locker, Place, PoolSeat, StoreError, Worth, worth_past};
@@ -108,6 +120,9 @@ struct Books {
     /// share a limit ([`Machine::set_cap`]).
     limit: u64,
     limit_asked: u64,
+    /// The most of it that may be memory the devices reach ([`PinnedRam::cap_visible`]): all of it
+    /// without such a cap (`u64::MAX`).
+    visible: u64,
     /// The step record and the read-back buffers.
     required: u64,
     /// The K/V of the context beyond VRAM, and what it will hold once the
@@ -129,8 +144,9 @@ struct Books {
     cache: u64,
     /// The bytes of `cache` that are pages; the rest are checkpoints.
     pages: u64,
-    /// The tier of experts.
+    /// The tier of experts, and the bytes of it in ordinary memory, which no device reaches.
     experts: u64,
+    ordinary: u64,
     /// The most the tier of experts can use, and the part of it the tier
     /// never gives up (its staging slots; the slots it holds when it finds
     /// nothing more to give are `experts_stuck`).
@@ -165,6 +181,8 @@ enum User {
     Context,
     Cache,
     Experts,
+    /// The tier of experts, in ordinary memory.
+    Ordinary,
 }
 
 impl Books {
@@ -177,18 +195,31 @@ impl Books {
             User::Required => &mut self.required,
             User::Context => &mut self.context,
             User::Cache => &mut self.cache,
-            User::Experts => &mut self.experts,
+            User::Experts | User::Ordinary => &mut self.experts,
         }
     }
 
-    /// Books `bytes` for `user` when the limit has room for them, or says
-    /// how many bytes it lacks.
+    /// What is held of the memory the devices reach.
+    fn used_visible(&self) -> u64 {
+        self.used() - self.ordinary
+    }
+
+    /// Books `bytes` for `user` when the limit has room for them, and the memory the devices
+    /// reach where it is that, or says how many bytes it lacks.
     fn grow(&mut self, user: User, bytes: u64) -> Result<(), u64> {
-        let missing = self.used().saturating_add(bytes).saturating_sub(self.limit);
+        let ordinary = matches!(user, User::Ordinary);
+        let mut missing = self.used().saturating_add(bytes).saturating_sub(self.limit);
+        if !ordinary {
+            let visible = self.used_visible().saturating_add(bytes);
+            missing = missing.max(visible.saturating_sub(self.visible));
+        }
         if missing > 0 {
             return Err(missing);
         }
         *self.held(user) += bytes;
+        if ordinary {
+            self.ordinary += bytes;
+        }
         Ok(())
     }
 
@@ -196,25 +227,35 @@ impl Books {
     fn shrink(&mut self, user: User, bytes: u64) {
         let held = self.held(user);
         *held = held.saturating_sub(bytes);
+        if matches!(user, User::Ordinary) {
+            self.ordinary = self.ordinary.saturating_sub(bytes);
+        }
     }
 
     /// Why `bytes` more for `what` do not fit: who holds the limit.
     fn refusal(&self, bytes: u64, what: &str) -> String {
-        format!(
-            "the RAM limit of {} has no room for {} more of {what}: {}",
-            Bytes(self.limit),
-            Bytes(bytes),
-            self.holders()
-        )
+        let short = self.used().saturating_add(bytes) > self.limit;
+        let limit = match short || self.visible >= self.limit {
+            true => format!("the RAM limit of {}", Bytes(self.limit)),
+            false => format!(
+                "the {} of RAM the devices can reach (the cap of their host heap)",
+                Bytes(self.visible)
+            ),
+        };
+        format!("{limit} has no room for {} more of {what}: {}", Bytes(bytes), self.holders())
     }
 
     /// Who holds the limit.
     fn holders(&self) -> String {
+        let ordinary = match self.ordinary {
+            0 => String::new(),
+            bytes => format!(", {} of it in ordinary RAM the devices do not reach", Bytes(bytes)),
+        };
         format!(
             "the buffers the engine needs to run (the step record, the read-back, the model's own) \
              hold {}, the K/V beyond VRAM {} (of which the prompt \
              cache's {}, and of that the conversations kept above the tier {}), the tier of experts {} (it \
-             cannot give up {}), the prompt cache {}",
+             cannot give up {}{ordinary}), the prompt cache {}",
             Bytes(self.required),
             Bytes(self.context),
             Bytes(self.context_cached),
@@ -225,13 +266,18 @@ impl Books {
         )
     }
 
-    /// What the limit leaves for the elastic users: the K/V of running
+    /// What `limit` leaves for the elastic users: the K/V of running
     /// sequences beyond VRAM is not theirs; that of pages only the prompt
     /// cache holds is the prompt cache's.
-    fn elastic_room(&self) -> u64 {
+    fn room_in(&self, limit: u64) -> u64 {
         let context = self.context.max(self.context_target);
         let running = context.saturating_sub(self.context_cached);
-        self.limit.saturating_sub(self.required + running)
+        limit.saturating_sub(self.required + running)
+    }
+
+    /// What the elastic users may hold of the memory the devices reach.
+    fn elastic_room(&self) -> u64 {
+        self.room_in(self.limit.min(self.visible))
     }
 
     /// What the prompt cache holds: its own bookings and the K/V beyond
@@ -244,6 +290,12 @@ impl Books {
     /// without, or what it held when it last found nothing more to give.
     fn experts_floor(&self) -> u64 {
         self.experts_floor.max(self.experts_stuck)
+    }
+
+    /// The part of it that lies in memory the devices reach.
+    fn experts_floor_visible(&self) -> u64 {
+        // The part it cannot work without is its staging, which is never ordinary memory.
+        self.experts_floor.max(self.experts_stuck.saturating_sub(self.ordinary))
     }
 
     /// The prompt cache's floor, never more than it can use: its checkpoint
@@ -261,7 +313,7 @@ impl Books {
     /// The bytes of the tier that come before the conversations kept above the rest of it: the
     /// slots that spare more than they do, and what it cannot give up.
     fn experts_before(&self) -> u64 {
-        self.kept.before.min(self.experts_want).max(self.experts_floor())
+        self.kept.before.min(self.experts_want).max(self.experts_floor_visible())
     }
 
     /// The K and V beyond VRAM of the conversations kept above the tier.
@@ -302,26 +354,35 @@ impl Books {
     fn allowances(&self) -> (u64, u64) {
         let cache_floor = self.cache_floor();
         let room = self.elastic_room().saturating_sub(cache_floor);
-        let most = room.saturating_sub(self.cache_kept());
-        let experts = self.experts_floor().saturating_add(self.experts_allow).min(most);
-        let tier = self.experts_want.min(most).max(self.experts);
+        let most = self.experts_visible_most();
+        let whole = self.room_in(self.limit).saturating_sub(cache_floor + self.cache_kept());
+        let experts = self.experts_floor().saturating_add(self.experts_allow).min(whole);
+        let tier = self.experts_want.min(most).max(self.experts - self.ordinary);
         (experts, cache_floor + self.cache_allow().min(room.saturating_sub(tier)))
+    }
+
+    /// What the tier of experts may hold of the memory the devices reach: all of it but the
+    /// prompt cache's floor and the conversations kept above the tier.
+    fn experts_visible_most(&self) -> u64 {
+        self.elastic_room().saturating_sub(self.cache_floor() + self.cache_kept())
     }
 
     /// What the tier of experts and the prompt cache can use above their
     /// floors within the room the limit leaves them, by the same rank, and what of
     /// each comes first: what the machine shares out.
     fn wants(&self) -> (Want, Want) {
-        let floors = self.experts_floor() + self.cache_floor();
-        let room = self.elastic_room().saturating_sub(floors);
+        let cache_floor = self.cache_floor();
+        let room = self.elastic_room().saturating_sub(self.experts_floor_visible() + cache_floor);
+        let whole = self.room_in(self.limit).saturating_sub(self.experts_floor() + cache_floor);
         let kept = self.cache_kept();
-        let experts = self.experts_want.saturating_sub(self.experts_floor()).min(room - kept);
-        let can = self.cache_want.saturating_sub(self.cache_floor());
-        let cache = can.max(kept).min(room - experts);
+        let use_most = self.experts_want.saturating_sub(self.experts_floor());
+        let experts = use_most.min(whole.saturating_sub(kept));
+        let can = self.cache_want.saturating_sub(cache_floor);
+        let cache = can.max(kept).min(room - use_most.min(room - kept));
         // Without a conversation above the tier all of it comes first.
         let before = match kept {
             0 => experts,
-            _ => (self.experts_before() - self.experts_floor()).min(experts),
+            _ => self.experts_before().saturating_sub(self.experts_floor()).min(experts),
         };
         (Want { most: experts, first: before }, Want { most: cache, first: kept.min(cache) })
     }
@@ -397,7 +458,16 @@ impl Shared {
     /// The limit and who holds it now, for a message ([`PinnedRam::who_holds`]).
     fn who_holds(&self) -> String {
         let books = self.books();
-        format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+        if books.visible < books.limit {
+            format!(
+                "the limit is {}, of which the devices reach {}; {}",
+                Bytes(books.limit),
+                Bytes(books.visible),
+                books.holders()
+            )
+        } else {
+            format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+        }
     }
 
     pub(crate) fn shares(&self) -> bool {
@@ -496,6 +566,13 @@ impl Shared {
     }
 }
 
+/// What has no room for the `short` bytes a request lacks, and what the operator can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lacking {
+    pub what: &'static str,
+    pub advice: &'static str,
+}
+
 /// The page-locked RAM of an engine and what it holds. Clones share the books.
 #[derive(Clone)]
 pub struct PinnedRam {
@@ -535,6 +612,7 @@ impl PinnedRam {
         let books = Books {
             limit,
             limit_asked: limit,
+            visible: u64::MAX,
             required: 0,
             context: 0,
             context_target: 0,
@@ -544,6 +622,7 @@ impl PinnedRam {
             cache: 0,
             pages: 0,
             experts: 0,
+            ordinary: 0,
             experts_want: 0,
             experts_floor: 0,
             experts_worth: None,
@@ -595,6 +674,25 @@ impl PinnedRam {
             self.shared.cap_limit(machine.cap());
             machine.claim();
         }
+    }
+
+    /// Of the limit, at most `bytes` may be memory the devices reach (the cap of their host heap on
+    /// Vulkan): everything but the tier of experts keeps under it, and what of the tier does not
+    /// fit there takes ordinary memory. Said once, before anything is booked.
+    pub fn cap_visible(&self, bytes: u64) {
+        self.books().visible = bytes;
+    }
+
+    /// The most the tier of experts may hold of the memory the devices reach; `None` where all
+    /// the limit covers is that.
+    pub fn experts_visible_most(&self) -> Option<u64> {
+        let books = self.books();
+        (books.visible < books.limit).then(|| books.experts_visible_most())
+    }
+
+    /// Bytes of the tier of experts in ordinary memory, which no device reaches.
+    pub fn experts_ordinary(&self) -> u64 {
+        self.books().ordinary
     }
 
     /// Bytes locked now, by everyone.
@@ -730,7 +828,7 @@ impl PinnedRam {
         device: impl Into<HostDevice>,
         len: usize,
     ) -> Result<ContextRegion, ModelError> {
-        let map = Arc::new(Mapping::new(len).map_err(ModelError::Invalid)?);
+        let map = Arc::new(Mapping::new(len, "K/V beyond VRAM").map_err(ModelError::Invalid)?);
         Ok(ContextRegion { ram: self.clone(), device: device.into(), map })
     }
 
@@ -865,9 +963,27 @@ impl PinnedRam {
         Ok(())
     }
 
-    pub(crate) fn release_experts(&self, bytes: u64) {
+    /// Books a piece of the tier in ordinary memory, where the devices' memory has a cap below
+    /// the limit.
+    fn book_ordinary(&self, bytes: u64) -> Result<(), String> {
         let mut books = self.books();
-        books.shrink(User::Experts, bytes);
+        if books.visible >= books.limit {
+            return Err(books.refusal(bytes, "the tier of experts"));
+        }
+        books
+            .grow(User::Ordinary, bytes)
+            .map_err(|_| books.refusal(bytes, "the tier of experts"))?;
+        books.experts_stuck = 0;
+        Ok(())
+    }
+
+    pub(crate) fn release_experts(&self, bytes: u64) {
+        self.unbook_experts(User::Experts, bytes);
+    }
+
+    fn unbook_experts(&self, user: User, bytes: u64) {
+        let mut books = self.books();
+        books.shrink(user, bytes);
         books.experts_stuck = 0;
     }
 
@@ -1088,10 +1204,38 @@ impl PinnedRam {
         self.shared.who_holds()
     }
 
-    /// The bytes the limit leaves unbooked now.
-    pub(crate) fn unbooked(&self) -> u64 {
+    /// The bytes of memory the devices reach that the limit leaves unbooked now.
+    pub fn unbooked(&self) -> u64 {
         let books = self.books();
-        books.limit.saturating_sub(books.used())
+        let visible = books.visible.saturating_sub(books.used_visible());
+        books.limit.saturating_sub(books.used()).min(visible)
+    }
+
+    /// Of the `short` bytes that a booking of memory the devices reach lacks, those that the limit
+    /// of all memory lacks too. The others are the cap's alone ([`PinnedRam::cap_visible`]):
+    /// ordinary memory the tier gives back is no help with them.
+    pub fn short_of_limit(&self, short: u64) -> u64 {
+        let books = self.books();
+        let room = books.limit.saturating_sub(books.used());
+        let visible = books.visible.saturating_sub(books.used_visible());
+        short.saturating_sub(room.saturating_sub(visible))
+    }
+
+    /// What lacks the `short` bytes of memory the devices reach: the limit, or the cap of the
+    /// devices' host heap alone ([`PinnedRam::short_of_limit`]), where more `--ram` is no help.
+    pub fn lacking(&self, short: u64) -> Lacking {
+        if self.short_of_limit(short) == 0 {
+            Lacking {
+                what: "the RAM the devices can reach (the cap of their host heap)",
+                advice: "start the server with a smaller --context or a smaller --parallel; more \
+                         --ram is no help here",
+            }
+        } else {
+            Lacking {
+                what: "the engine's RAM limit (--ram)",
+                advice: "start the server with more --ram",
+            }
+        }
     }
 
     /// Locks the chunks that checkpoint places `places` lie in on every device
@@ -1195,7 +1339,8 @@ impl PinnedRam {
 }
 
 /// Address space of the process, unmapped when the last user of it is gone:
-/// the range of a [`ContextRegion`]. It takes memory only where it is locked.
+/// the range of a [`ContextRegion`], which takes memory only where it is locked, or a piece of
+/// ordinary memory of the tier of experts ([`Ordinary`]).
 struct Mapping {
     base: *mut libc::c_void,
     len: usize,
@@ -1208,7 +1353,8 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
-    fn new(len: usize) -> Result<Self, String> {
+    /// `len` bytes of address space for `what`.
+    fn new(len: usize, what: &str) -> Result<Self, String> {
         let len = len.max(1).next_multiple_of(4096);
         // SAFETY: an anonymous mapping of fresh address space.
         let base = unsafe {
@@ -1223,7 +1369,7 @@ impl Mapping {
         };
         if base == libc::MAP_FAILED {
             return Err(format!(
-                "no address space for {len} bytes of K/V beyond VRAM: {}",
+                "no address space for {len} bytes of {what}: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -1497,6 +1643,7 @@ enum Booked {
     Required,
     Context,
     Experts,
+    Ordinary,
     Checkpoints,
     Pages,
 }
@@ -1515,6 +1662,7 @@ impl Drop for Booking {
             Booked::Required => self.ram.books().shrink(User::Required, self.bytes),
             Booked::Context => self.ram.release_context(self.bytes),
             Booked::Experts => self.ram.release_experts(self.bytes),
+            Booked::Ordinary => self.ram.unbook_experts(User::Ordinary, self.bytes),
             Booked::Checkpoints => self.ram.release_checkpoints(self.bytes),
             Booked::Pages => self.ram.release_cache_pages(self.bytes),
         }
@@ -1569,6 +1717,8 @@ pub(crate) enum PieceHold {
     /// Memory the driver allocated for the host (a device that takes no host pages, #438),
     /// freed when this is dropped.
     Owned { _memory: HostPinned },
+    /// Ordinary memory of the process, which no device reaches.
+    Ordinary { _memory: ordinary::Ordinary },
 }
 
 /// Makes `len` bytes at `ptr` reachable by `device`: locked in place where the device takes host
@@ -1589,8 +1739,11 @@ pub(crate) unsafe fn lock_piece(
 ) -> Result<(PieceHold, Option<NonNull<u8>>), StoreError> {
     if device.imports_host_pages() {
         // SAFETY: the caller's.
-        let lock = unsafe { lock_for_device(device, ptr, len, what)? };
-        return Ok((PieceHold::Locked { _lock: lock }, None));
+        return match unsafe { lock_for_device(device, ptr, len, what) } {
+            Ok(lock) => Ok((PieceHold::Locked { _lock: lock }, None)),
+            Err(e) if refused_for_room(&e) => Err(no_room(len, what, &e)),
+            Err(e) => Err(e),
+        };
     }
     // Not zeroed: the tier's slots are written (read from the file or copied down from VRAM)
     // before anything reads them.
@@ -1600,12 +1753,22 @@ pub(crate) unsafe fn lock_piece(
                 .ok_or_else(|| StoreError::Plan(format!("the driver mapped the {what} at null")))?;
             Ok((PieceHold::Owned { _memory: memory }, Some(at)))
         }
-        Err(e) if e.is_no_room() => Err(StoreError::NoRoom(format!(
-            "the driver has no room for {} of the {what}: {e}",
-            Bytes(len as u64)
-        ))),
+        Err(e) if e.is_no_room() => Err(no_room(len, what, &e)),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether a Vulkan driver refused an import because its heap is full: a piece is then not taken,
+/// as where the driver allocates it. (On CUDA a lock that fails is an error, as ever.)
+fn refused_for_room(error: &StoreError) -> bool {
+    matches!(error, StoreError::Vulkan(e) if e.is_out_of_memory())
+}
+
+fn no_room(len: usize, what: &str, error: &dyn std::fmt::Display) -> StoreError {
+    StoreError::NoRoom(format!(
+        "the driver has no room for {} of the {what}: {error}",
+        Bytes(len as u64)
+    ))
 }
 
 struct ExpertPieces {
@@ -1615,6 +1778,13 @@ struct ExpertPieces {
 
 impl Locker for ExpertPieces {
     unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
+        // Under a cap the tier leaves the prompt cache's part of the devices' memory free.
+        if let Some(most) = self.ram.experts_visible_most()
+            && self.ram.experts() - self.ram.experts_ordinary() + len as u64 > most
+        {
+            let books = self.ram.books();
+            return Err(StoreError::NoRoom(books.refusal(len as u64, "the tier of experts")));
+        }
         self.ram.book_experts(len as u64).map_err(StoreError::NoRoom)?;
         // Given back as it is dropped when the lock fails.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Experts, bytes: len as u64 };
@@ -1627,6 +1797,21 @@ impl Locker for ExpertPieces {
         Ok(match at {
             Some(at) => Locked::elsewhere(piece, at),
             None => Locked::here(piece),
+        })
+    }
+
+    unsafe fn lock_ordinary(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
+        self.ram.book_ordinary(len as u64).map_err(StoreError::NoRoom)?;
+        let booking = Booking { ram: self.ram.clone(), user: Booked::Ordinary, bytes: len as u64 };
+        let place = self.in_place().then(|| NonNull::new(ptr)).flatten();
+        // SAFETY: the caller's contract: whole pages of the region, which nothing uses yet.
+        let memory = unsafe { Ordinary::take(place, len) }.map_err(StoreError::NoRoom)?;
+        let at = memory.at();
+        let piece = PieceHold::Ordinary { _memory: memory };
+        let piece = Box::new(ExpertPiece(Some((piece, booking))));
+        Ok(match place {
+            Some(_) => Locked::here(piece),
+            None => Locked::elsewhere(piece, at),
         })
     }
 
@@ -1984,6 +2169,194 @@ mod tests {
         ram.release_checkpoints(40 * MIB);
         ram.book_experts(90 * MIB).unwrap();
         assert!(ram.book_checkpoints(20 * MIB).is_err());
+    }
+
+    /// #568: past the cap of the devices' memory the tier alone goes on, in ordinary memory; the
+    /// others have what they have where the cap is the limit.
+    #[test]
+    fn past_the_devices_memory_the_tier_alone_goes_on() {
+        let books = |limit: u64, cap: Option<u64>| {
+            let ram = PinnedRam::new(limit);
+            cap.into_iter().for_each(|cap| ram.cap_visible(cap));
+            ram.require(10 * MIB).unwrap();
+            ram.want_cache(50 * MIB, 5 * MIB, 0);
+            ram.want_experts(200 * MIB, MIB);
+            ram
+        };
+        let (ram, cut) = (books(100 * MIB, Some(60 * MIB)), books(60 * MIB, None));
+        assert_eq!(ram.experts_allowance(), 85 * MIB);
+        assert_eq!(ram.experts_visible_most(), Some(45 * MIB));
+        assert_eq!((cut.experts_allowance(), cut.experts_visible_most()), (45 * MIB, None));
+        assert_eq!(ram.cache_allowance(), cut.cache_allowance());
+        // A cap the limit stays under is none.
+        assert_eq!(books(60 * MIB, Some(60 * MIB)).experts_visible_most(), None);
+
+        // The devices' memory up to the cap, and ordinary memory up to the limit.
+        ram.book_experts(45 * MIB).unwrap();
+        ram.book_ordinary(40 * MIB).unwrap();
+        assert_eq!((ram.experts(), ram.experts_ordinary()), (85 * MIB, 40 * MIB));
+        assert_eq!((ram.used(), ram.unbooked()), (95 * MIB, 5 * MIB), "the cache's floor");
+        let refused = ram.book_ordinary(6 * MIB).unwrap_err();
+        assert!(refused.starts_with("the RAM limit of 100.0 MiB has no room"), "{refused}");
+        assert!(refused.contains("40.0 MiB of it in ordinary RAM"), "{refused}");
+
+        // K and V: they need the devices' memory, which the tier gives, and it goes on beside.
+        ram.release_experts(5 * MIB);
+        ram.unbook_experts(User::Ordinary, 10 * MIB);
+        assert_eq!(ram.book_context(12 * MIB), Err(2 * MIB), "the limit has 20 MiB");
+        let refused = ram.book_cache(12 * MIB, "checkpoints").unwrap_err();
+        assert!(refused.starts_with("the 60.0 MiB of RAM the devices can reach"), "{refused}");
+        ram.set_context_target(12 * MIB);
+        assert_eq!(ram.experts_visible_most(), Some(33 * MIB));
+        assert_eq!(ram.experts_allowance(), 73 * MIB);
+        assert_eq!(ram.cache_allowance(), 5 * MIB);
+        ram.release_experts(7 * MIB);
+        ram.book_context(12 * MIB).unwrap();
+
+        // What fits under the cap leaves the prompt cache the rest of the cap, not of the limit.
+        ram.want_experts(20 * MIB, MIB);
+        ram.release_experts(33 * MIB);
+        ram.unbook_experts(User::Ordinary, 30 * MIB);
+        assert_eq!(ram.experts(), 0);
+        assert_eq!(ram.cache_allowance(), (60 - 10 - 12 - 20) * MIB);
+    }
+
+    /// What the tier cannot give of the devices' memory is its staging and what it found stuck
+    /// there, however much ordinary memory lies beside: the conversations kept above the tier do
+    /// not take that room.
+    #[test]
+    fn ordinary_memory_does_not_hide_the_tiers_floor_in_the_devices_memory() {
+        for ordinary in [0, 600] {
+            let ram = PinnedRam::new(900 * MIB);
+            ram.cap_visible(200 * MIB);
+            ram.want_cache(500 * MIB, 5 * MIB, 0);
+            ram.want_experts(800 * MIB, 20 * MIB);
+            ram.book_experts(50 * MIB).unwrap();
+            if ordinary > 0 {
+                ram.book_ordinary(ordinary * MIB).unwrap();
+            }
+            ram.set_kept(Kept { conversations: 1, own: 400 * MIB, ..Kept::default() });
+            assert_eq!(ram.experts_visible_most(), Some(20 * MIB), "{ordinary}");
+            ram.experts_floor(ram.experts());
+            assert_eq!(ram.experts_visible_most(), Some(50 * MIB), "{ordinary}");
+        }
+    }
+
+    /// A lack only the cap of the devices' memory leaves names the cap; where the limit lacks room
+    /// too it names the limit, with a cap or without; `who_holds` names the cap below the limit.
+    #[test]
+    fn what_the_cap_alone_refuses_is_not_put_on_the_limit() {
+        let ram = PinnedRam::new(8 * GIB);
+        ram.cap_visible(2 * GIB);
+        ram.book_context(3 * GIB / 2).unwrap();
+        let lacks = ram.lacking(GIB);
+        assert!(lacks.what.contains("cap of their host heap"), "{lacks:?}");
+        assert!(lacks.advice.contains("more --ram is no help"), "{lacks:?}");
+        let who = ram.who_holds();
+        assert!(who.contains("8.00 GiB") && who.contains("2.00 GiB"), "{who}");
+
+        let ram = PinnedRam::new(8 * GIB);
+        ram.book_context(15 * GIB / 2).unwrap();
+        let lacks = ram.lacking(GIB);
+        assert_eq!(lacks.what, "the engine's RAM limit (--ram)", "{lacks:?}");
+        assert!(ram.who_holds().starts_with("the limit is 8.00 GiB; "), "{}", ram.who_holds());
+
+        // A cap below the limit, while the limit is what lacks the room too: the limit is named.
+        let ram = PinnedRam::new(8 * GIB);
+        ram.cap_visible(7 * GIB);
+        ram.want_experts(8 * GIB, 0);
+        ram.book_experts(7 * GIB).unwrap();
+        ram.book_ordinary(GIB / 2).unwrap();
+        let lacks = ram.lacking(GIB);
+        assert_eq!(lacks.what, "the engine's RAM limit (--ram)", "{lacks:?}");
+    }
+
+    /// K and V that lack only the devices' memory ask the tier for no ordinary memory.
+    #[test]
+    fn what_the_cap_alone_lacks_is_not_asked_of_ordinary_memory() {
+        let ram = PinnedRam::new(100 * MIB);
+        assert_eq!(ram.short_of_limit(7 * MIB), 7 * MIB, "no cap");
+        ram.cap_visible(60 * MIB);
+        ram.want_experts(90 * MIB, MIB);
+        ram.book_experts(60 * MIB).unwrap();
+        ram.book_ordinary(30 * MIB).unwrap();
+        // 10 MiB are free of the limit, none under the cap.
+        for (bytes, lacks) in [(8, 0), (10, 0), (12, 2)] {
+            let short = ram.book_context(bytes * MIB).unwrap_err();
+            assert_eq!((short, ram.short_of_limit(short)), (bytes * MIB, lacks * MIB));
+        }
+        // 20 free under the cap, 10 of the limit.
+        ram.release_experts(20 * MIB);
+        ram.book_ordinary(20 * MIB).unwrap();
+        let short = ram.book_context(12 * MIB).unwrap_err();
+        assert_eq!((short, ram.short_of_limit(short)), (2 * MIB, 2 * MIB));
+    }
+
+    /// K and V hold the devices' memory down to the tier's staging while another program grows:
+    /// the tier gives its ordinary memory back all the same. The hook does what the store and
+    /// `Flow::follow_ram` do (`tests/expert_ordinary.rs` has the store's part).
+    #[test]
+    fn a_tier_starved_of_the_devices_memory_still_gives_the_machine_its_ordinary_memory() {
+        const STAGING: u64 = 256 * MIB;
+        let (sim, machine) = Sim::new(32 * GIB, 2 * GIB);
+        let ram = sim.engine(&machine, 32 * GIB, GIB);
+        ram.cap_visible(12 * GIB);
+        ram.want_cache(2 * GIB, 128 * MIB, 0);
+        ram.on_experts(|ram, allowance| {
+            let reached = || ram.experts() - ram.experts_ordinary();
+            let most = ram.experts_visible_most().unwrap();
+            while ram.experts() > allowance || reached() > most {
+                let over = ram.experts() > allowance;
+                if reached() > STAGING && (reached() > most || ram.experts_ordinary() == 0) {
+                    ram.release_experts(PIECE);
+                } else if over && ram.experts_ordinary() > 0 {
+                    ram.unbook_experts(User::Ordinary, PIECE);
+                } else {
+                    // `ExpertStore::ram_floor`.
+                    if over {
+                        ram.experts_floor(ram.experts());
+                    }
+                    break;
+                }
+            }
+            while ram.experts() + PIECE <= allowance.min(20 * GIB) {
+                let there = reached() + PIECE <= most && ram.book_experts(PIECE).is_ok();
+                if !there && ram.book_ordinary(PIECE).is_err() {
+                    break;
+                }
+            }
+        });
+        ram.want_experts(20 * GIB, STAGING);
+        ram.set_context_target(11 * GIB);
+        sim.run(&machine, 20_000);
+        assert!(ram.experts_visible_most().unwrap() < STAGING, "both bounds, later");
+        let before = ram.experts();
+        assert!(ram.experts_ordinary() > 15 * GIB, "{}", ram.experts_ordinary());
+        for _ in 0..60 {
+            sim.others.fetch_add(18 * GIB / 60, Ordering::SeqCst);
+            sim.run(&machine, 50);
+        }
+        sim.run(&machine, 20_000);
+        assert!(ram.experts() + 6 * GIB < before, "{} of {before}", ram.experts());
+        assert!(sim.available() >= machine.headroom(), "{}", sim.available());
+    }
+
+    /// An engine that follows the machine asks for the tier's part past the cap too, and for no
+    /// more of the prompt cache than the cap leaves it.
+    #[test]
+    fn the_machine_is_asked_for_the_tier_past_the_cap() {
+        let sim = |cap: Option<u64>, limit: u64| {
+            let ram = PinnedRam::new(limit);
+            cap.into_iter().for_each(|cap| ram.cap_visible(cap));
+            ram.want_cache(500 * MIB, 5 * MIB, 0);
+            ram.want_experts(80 * MIB, MIB);
+            ram.shared.wants()
+        };
+        let (past, cut) = (sim(Some(60 * MIB), 100 * MIB), sim(None, 60 * MIB));
+        assert_eq!((past.experts_want.most, cut.experts_want.most), (79 * MIB, 54 * MIB));
+        assert_eq!((past.cache_want.most, cut.cache_want.most), (0, 0));
+        let room = sim(Some(90 * MIB), 100 * MIB);
+        assert_eq!((room.experts_want.most, room.cache_want.most), (79 * MIB, 5 * MIB));
     }
 
     #[test]

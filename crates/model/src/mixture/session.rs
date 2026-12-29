@@ -413,9 +413,9 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let room: Vec<u64> =
             ledgers.iter().map(|l| open::slot_room(l.free(), &layout, c, model)).collect();
         let largest = devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
-        let config = open::store_config(
-            c, model, &layout, &placement, &reader, vram, ram_bytes, &room, largest,
-        );
+        let tier = (ram_bytes, u64::MAX);
+        let config =
+            open::store_config(c, model, &layout, &placement, &reader, vram, tier, &room, largest);
         let reserve = config.vram_reserve;
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None)?;
         if let Some((times, mixer)) = speeds
@@ -513,6 +513,12 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let used = c.experts().used as u32;
         let own = model.part.own_rows();
         let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram);
+        let per_step = 8 * (c.n_layer() as u32 + 1);
+        for (index, part) in parts.iter().enumerate() {
+            // SAFETY: the session closes the exit before its parts go (`Session::wind_down`);
+            // where this function fails, `flow` is dropped before `parts`, and nothing ran yet.
+            unsafe { flow.open_exit(index, part, &devices[index], per_step)? };
+        }
 
         let wide = c.wide() as u32;
         let (mesh, lanes) = if devices.len() > 1 && placement.tensor.is_none() {
@@ -1218,18 +1224,168 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
     }
 }
 
+impl<B: MixtureGpu> Session<'_, B> {
+    /// Lets everything that still runs end, so that the parts can go: nothing of the session may
+    /// be freed under a running kernel. A second call finds nothing to do.
+    fn wind_down(&mut self) {
+        // Nothing may synchronise with a device while a kernel there waits for the host or for
+        // the other part: the store goes on serving what a broken step left waiting, and the
+        // exits let the parts' kernels go, until every stream is idle or its device has failed.
+        // A kernel that neither of them reaches ends by the limit of its own polls.
+        let idle = || self.streams.iter().all(|s| s.is_idle().unwrap_or(true));
+        while !idle() {
+            self.flow.drain(idle);
+        }
+        for stream in &self.streams {
+            let _ = stream.synchronize();
+        }
+        // The flags go with the parts: nothing writes them from here on.
+        for index in 0..self.parts.len() {
+            self.flow.close_exit(index);
+        }
+    }
+}
+
 impl<B: MixtureGpu> Drop for Session<'_, B> {
     fn drop(&mut self) {
-        // Nothing of the session may be freed under a kernel that still
-        // runs, and nothing may synchronise with a device while a kernel
-        // there waits for the host: let the store serve what a broken step
-        // left waiting, for a while, before the buffers go.
-        let idle = |streams: &[B::Stream]| streams.iter().all(|s| s.is_idle().unwrap_or(true));
-        self.flow.drain(|| idle(&self.streams));
-        if idle(&self.streams) {
-            for stream in &self.streams {
-                let _ = stream.synchronize();
-            }
+        self.wind_down();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_cuda::{CacheFormat, Device, Wait, device_count};
+    use ares_gguf::Gguf;
+    use ares_gpu::{Segment, StepRecord};
+
+    use super::*;
+    use crate::mixture::{ModelOptions, Options, Spread, StepEnv};
+    use crate::qwen4exp::synthetic::Synthetic;
+
+    /// A worker that fails before it writes the flag the mixer waits for leaves a kernel of the
+    /// mixer waiting on the peer's exchange flag; the session's end must let it go before the
+    /// parts are freed.
+    #[test]
+    fn a_hand_driven_session_lets_a_waiting_kernel_go_before_its_parts_drop() {
+        if std::env::var_os("ARES_TEST_CUDA").is_none() {
+            eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+            return;
         }
+        if device_count().expect("the CUDA driver") < 2 {
+            eprintln!("skipped: two devices that share layers");
+            return;
+        }
+        let synthetic = Synthetic::small_kernels(11);
+        let dir = ares_testing::temp::TempDir::new("session-drop");
+        let path = dir.file("model.gguf", &synthetic.bytes());
+        let gguf = Gguf::open(&path).expect("the writer makes a valid file");
+        let (architecture, shape) = crate::mixture::describe(&gguf).expect("the mixture's shape");
+        let tensors = (architecture.tensors)(&gguf).expect("the mixture's tensors");
+        let devices =
+            vec![Device::open(0, Wait::Block).unwrap(), Device::open(1, Wait::Block).unwrap()];
+        let options = SessionOptions {
+            model: ModelOptions {
+                part: Options {
+                    kv: (CacheFormat::Q8, CacheFormat::Q8),
+                    logit_rows: 8,
+                    window_rows: 8,
+                    cells: 512,
+                    ..Options::default()
+                },
+                headroom: 512 << 20,
+                spread: Spread::Tensor {
+                    mixer: Some(0),
+                    core_share: Some(0.5),
+                    shared_on_mixer: Some(false),
+                    worker_shares: None,
+                },
+                reserve: Some(0),
+                cpu_workers: Some(2),
+                ..ModelOptions::default()
+            },
+            ram_tier: Some(64 << 20),
+            ..SessionOptions::default()
+        };
+        let mut session = Session::open(&gguf, &shape, &tensors, devices, options)
+            .expect("the model opens on two cards that share layers");
+        let count = shape.experts().count as u32;
+        session.fill(&mut |_| (0..count).collect()).expect("the tiers fill");
+
+        // Both parts wait for the other's flags, so both have an exit open, as the runtime's
+        // devices have. Device 0 is the mixer, as asked.
+        assert_eq!(session.placement().tensor.as_ref().map(|t| t.mixer), Some(0));
+        let open = |session: &Session<'_>| {
+            session.flow.exits.iter().filter(|exit| exit.lock().unwrap().is_some()).count()
+        };
+        assert_eq!(open(&session), 2, "an exit of a part is not open");
+
+        // A step in which the worker fails before it writes the flag the mixer waits for: the
+        // mixer's first layer is enqueued and the worker's is not.
+        let tokens: Vec<u32> = (0..4).map(|i| (i * 7 + 1) % shape.n_vocab as u32).collect();
+        let segments =
+            vec![Segment { row0: 0, n_rows: tokens.len() as u32, slot: 0, pos0: 0, direct: true }];
+        let out_rows = [tokens.len() as u32 - 1];
+        let record = StepRecord::new(&segments, &tokens, None, &out_rows).unwrap();
+        let asked: Vec<(u32, &[u32])> = vec![(0, tokens.as_slice())];
+        session.flow.lock_ngram().ask(&asked).unwrap();
+        session.flow.lock_feed().store.grow_ram(1).unwrap();
+        session.step += 1;
+        let dims = record.dims();
+        let windows: Vec<(u32, u32)> = Vec::new();
+        for (index, stream) in session.streams.iter().enumerate() {
+            let windows = Some((windows.as_slice(), None));
+            session
+                .flow
+                .begin(u64::from(session.step), dims.n_rows, &tokens, windows, index, stream, None)
+                .unwrap();
+            session.flow.look_ahead(&mut session.parts[index], index, dims.n_rows, stream).unwrap();
+        }
+        let per_step = 8 * (shape.n_layer() as u32 + 1);
+        let xbase = session.step.wrapping_mul(per_step).wrapping_add(1);
+        for device in 0..session.parts.len() {
+            let env = StepEnv {
+                trees: &[],
+                tree_parents: &[],
+                stream: &session.streams[device],
+                record: &record,
+                segments: &segments,
+                token: session.step,
+                tokens: &tokens,
+                ngram: None,
+                inbound: None,
+                xbase,
+                pools: session.pools[device].ptr(),
+                replay: &[],
+            };
+            session.parts[device].begin(&env).unwrap();
+        }
+        let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
+            stream: &session.streams[0],
+            record: &record,
+            segments: &segments,
+            token: session.step,
+            tokens: &tokens,
+            ngram: None,
+            inbound: None,
+            xbase,
+            pools: session.pools[0].ptr(),
+            replay: &[],
+        };
+        session.flow.enqueue_layer(&mut session.parts[0], 0, &env, 0).unwrap();
+        // Long after a layer of this small model would have ended.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !session.streams[0].is_idle().unwrap(),
+            "the mixer's kernel waits for the worker's flag"
+        );
+        let started = Instant::now();
+        session.wind_down();
+        let took = started.elapsed();
+        assert!(session.streams.iter().all(|s| s.is_idle().unwrap()), "a kernel still runs");
+        assert_eq!(open(&session), 0, "an exit is open while the parts go");
+        // The exits let it go, not the limit of its polls.
+        assert!(took < Duration::from_secs(2), "the session's end took {took:?}");
     }
 }

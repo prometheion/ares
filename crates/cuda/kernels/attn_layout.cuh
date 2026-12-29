@@ -50,9 +50,11 @@ struct AttnRow {
 // The geometry of the pools for one launch, decoded from the 64-bit config word:
 //   bits 0-3 K format, 4-7 V format, 8-15 H (kv heads in the pools), 16-23
 //   kv_total (kv heads of the model), 24-31 head0 (first kv head of this device),
-//   32-39 G (query heads per kv head), 40-51 D (head size).
+//   32-39 G (query heads per kv head), 40-51 D (head size), 52 the far pool lies in host
+//   memory (else it is a copy in VRAM).
 struct AttnGeo {
     int kf, vf, H, kv_total, head0, G, D;
+    bool far_host;
     int rbk, rbv, kmean, vmean;
     int k_rows_off, v_mean_off, v_rows_off;
     int head_c;
@@ -70,6 +72,7 @@ static __device__ __forceinline__ AttnGeo attn_geo(uint64_t cfg) {
     g.head0 = (int)((cfg >> 24) & 255);
     g.G = (int)((cfg >> 32) & 255);
     g.D = (int)((cfg >> 40) & 4095);
+    g.far_host = ((cfg >> 52) & 1) != 0;
     const int groups = g.D / 32;
     g.rbk = groups * fmt_group_bytes(g.kf);
     g.rbv = groups * fmt_group_bytes(g.vf);
@@ -89,8 +92,9 @@ static __device__ __forceinline__ AttnGeo attn_geo(uint64_t cfg) {
 
 // Where the K and V rows of cell `r` (of 128) of converted entry `ent` (bit 31
 // cleared) lie for KV head `h` of the pools: in the copy of its far block in VRAM
-// when the entry is far and `far_map` names one, else in its pool.
-static __device__ __forceinline__ void conv_rows(
+// when the entry is far and `far_map` names one, else in its pool. True where they are
+// in host memory, read over the link.
+static __device__ __forceinline__ bool conv_rows(
     const AttnGeo& g, const uint8_t* conv_pool, const uint8_t* far_pool, const int* far_map,
     const uint8_t* far_blocks, uint32_t ent, uint32_t r, int h, const uint8_t*& kp, const uint8_t*& vp) {
     if ((ent & ATTN_FAR_BIT) && far_map != nullptr) {
@@ -99,10 +103,11 @@ static __device__ __forceinline__ void conv_rows(
             const uint8_t* b = far_blocks + (size_t)at * g.far_block_c + (size_t)h * g.far_head_c;
             kp = b + (size_t)(r % ATTN_FAR_BLOCK_CELLS) * g.rbk;
             vp = b + (size_t)ATTN_FAR_BLOCK_CELLS * g.rbk + (size_t)(r % ATTN_FAR_BLOCK_CELLS) * g.rbv;
-            return;
+            return false;
         }
     }
     const uint8_t* head = conv_entry(conv_pool, far_pool, ent, g.entry_c) + (size_t)h * g.head_c;
     kp = head + g.k_rows_off + (size_t)r * g.rbk;
     vp = head + g.v_rows_off + (size_t)r * g.rbv;
+    return (ent & ATTN_FAR_BIT) != 0 && g.far_host;
 }

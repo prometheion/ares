@@ -25,6 +25,9 @@ use ares_model::pipeline::FeedForwardTensors;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_model::synthetic::made_up;
+use ares_model::synthetic::nemochonk::{
+    Holds as NanoHolds, Second, Shape as NanoShape, Synthetic as Nano, Types as NanoTypes,
+};
 use common::gpu::TestDevice;
 use common::helpers::{is_near_best, rel_max};
 use common::model::byte_tokenizer;
@@ -555,6 +558,138 @@ fn mixture_lora_on_narrow_experts_wide_steps_matches_its_merged_weights() {
          rel RMS of merged weights, without the adapter at least {without:.2e}"
     );
     assert!(without > 0.05, "the adapter changes too little to be seen: {without:.2e}");
+}
+
+/// The matrices of Mistral 5 Nano's made-up model that `lora.rs` accepts, by kind.
+fn nemochonk_targets(shape: &NanoShape) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for (layer, kind) in shape.layers.iter().enumerate() {
+        for name in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+            targets.push(format!("blk.{layer}.{name}.weight"));
+        }
+        if kind.attention {
+            for name in ["attn_q_b", "attn_k", "proj"] {
+                targets.push(format!("blk.{layer}.indexer.{name}.weight"));
+            }
+        } else {
+            for name in ["attn_gate", "ssm_alpha", "ssm_beta"] {
+                targets.push(format!("blk.{layer}.{name}.weight"));
+            }
+        }
+        match kind.second {
+            Second::None => {}
+            Second::Dense => {
+                for name in ["ffn_up", "ffn_down"] {
+                    targets.push(format!("blk.{layer}.{name}.weight"));
+                }
+            }
+            Second::Experts => {
+                for name in ["ffn_latent_down", "ffn_latent_up", "ffn_up_shexp", "ffn_down_shexp"] {
+                    targets.push(format!("blk.{layer}.{name}.weight"));
+                }
+            }
+        }
+    }
+    targets.extend(["output.weight".to_owned(), "token_embd.weight".to_owned()]);
+    targets
+}
+
+fn nemochonk_lora_run(
+    gguf: &Gguf,
+    lora: Option<Arc<LoraSet>>,
+    prompt: &[u32],
+    steps: &[usize],
+) -> Vec<Vec<f32>> {
+    let (shape, tensors) = common::described(gguf);
+    let opts = ModelOptions {
+        part: MixOptions {
+            precision: Precision::Exact,
+            max_rows: 64,
+            logit_rows: 8,
+            window_rows: 0,
+            max_slots: 1,
+            cells: 256,
+            pool_pages: 0,
+            lora,
+            ..MixOptions::default()
+        },
+        spread: MixSpread::Layers,
+        in_ram: InRam::Never,
+        reserve: Some(0),
+        cpu_workers: Some(2),
+        ..ModelOptions::default()
+    };
+    let session_opts =
+        SessionOptions { model: opts, ram_tier: Some(64 << 20), ..SessionOptions::default() };
+    let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
+    let mut session = MixSession::open(gguf, &shape, &tensors, vec![device], session_opts).unwrap();
+    let n_expert = shape.experts().count as u32;
+    session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+    let mut logits = Vec::new();
+    let mut at = 0;
+    for &rows in steps {
+        let tokens = &prompt[at..at + rows];
+        at += rows;
+        let (wanted, given) = if rows > 8 { (MixWanted::Last, 1) } else { (MixWanted::All, rows) };
+        let _ = session.step(&[MixRows { slot: 0, tokens, direct: true, wanted }]).unwrap();
+        logits.extend((0..given).map(|r| session.logits(r).unwrap().to_vec()));
+    }
+    logits
+}
+
+/// Mistral 5 Nano with an adapter on every kind of matrix its architecture has and `lora.rs`
+/// accepts: attention q, k, v and output, the recurrent layer's projections and gate, the shared
+/// experts and the dense parts, `ffn_latent_*`, the indexer, the output head and the token
+/// embedding. Over several steps, one of them wide, at scale 1.0 the logits match the same model
+/// with the deltas merged into its weights and differ from the plain model's; at scale 0 they
+/// are the plain model's.
+#[test]
+fn nemochonk_lora_matches_its_merged_weights() {
+    if !common::gpu::enabled() {
+        eprintln!("skipped on CUDA: set ARES_TEST_CUDA=1");
+        return;
+    }
+    let dir = temp_dir("nemochonk");
+    // Every token takes every expert and reads every cell (the sequence is shorter than the
+    // indexer's budget): no pick flips at a near tie, so what is left to differ is rounding.
+    let shape = NanoShape { n_expert_used: 16, ..NanoShape::tiny() };
+    let synthetic = Nano { shape, seed: 13, types: NanoTypes::F32 };
+    let base_path = dir.join("base.gguf");
+    std::fs::write(&base_path, synthetic.bytes(NanoHolds::Model)).unwrap();
+    let base = Gguf::open(&base_path).unwrap();
+    let targets = nemochonk_targets(&synthetic.shape);
+    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+    assert!(targets.iter().all(|name| base.tensor(name).is_some()), "{targets:?}");
+    let adapter_path = dir.join("adapter.gguf");
+    write_adapter(&base, "nemochonk", &targets, &adapter_path);
+
+    let steps = [16usize, 8, 4, 2];
+    let vocab = synthetic.shape.n_vocab as u32;
+    let prompt: Vec<u32> =
+        (0..steps.iter().sum::<usize>() as u32).map(|i| (i * 5 + 1) % vocab).collect();
+    let plain = nemochonk_lora_run(&base, None, &prompt, &steps);
+    let mut changed = f64::INFINITY;
+    for scale in [1.0f32, 0.0] {
+        let set = Arc::new(LoraSet::load(&base, &[(adapter_path.clone(), scale)]).unwrap());
+        let merged_path = dir.join(format!("merged-{scale}.gguf"));
+        merged_gguf(&base, &set, &[scale], &merged_path);
+        let merged = Gguf::open(&merged_path).unwrap();
+        let want = nemochonk_lora_run(&merged, None, &prompt, &steps);
+        let got = nemochonk_lora_run(&base, Some(set), &prompt, &steps);
+        assert_eq!(got.len(), want.len());
+        let mut worst = 0.0f64;
+        for (r, (g, w)) in got.iter().zip(&want).enumerate() {
+            check_logits(&format!("nemochonk LoRA scale {scale}, logits {r}"), g, w, &mut worst);
+            if scale != 0.0 {
+                changed = changed.min(rel_rms(&plain[r], w));
+            }
+        }
+        eprintln!(
+            "RES nemochonk LoRA scale {scale}: logits within {worst:.2e} rel RMS of merged \
+             weights, the adapter changes them by at least {changed:.2e}"
+        );
+    }
+    assert!(changed > 0.05, "the adapter changes too little to be seen: {changed:.2e}");
 }
 
 /// A strong adapter on every stream mixer alone, over prompts read in wide steps, whose mixers run

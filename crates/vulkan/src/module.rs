@@ -725,6 +725,12 @@ impl Lazy {
         &self.device
     }
 
+    /// Whether the pipeline was made, or the driver was asked for it and refused.
+    #[cfg(test)]
+    pub(crate) fn is_made(&self) -> bool {
+        self.cell.get().is_some()
+    }
+
     pub(crate) fn new(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
         Self::with(device, Forms { wide: image, narrow: None }, Lanes::Device)
     }

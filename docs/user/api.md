@@ -335,9 +335,14 @@ tools, the arguments follow the tool's JSON schema, string values with their
 `pattern`, `minLength`, `maxLength` and `format`. The model's template may write
 a call as tags around the name and each argument (Qwen3.8), as one JSON object
 between tags, as a marker, the name and one JSON object that ends the call
-(Mistral 5 Nano), as DeepSeek-V4.1's DSML block whose arguments say in their
-tag whether the value is text or JSON, or in a channel named after the tool
-(Muse Glimmer); the server reads the form off the template.
+(Mistral 5 Nano), as DeepSeek-V4.1's DSML block whose arguments say in their tag
+whether the value is text or JSON, or in a channel named after the tool (Muse
+Glimmer); the server reads the form off the template. No grammar can bind the
+replies of Muse Glimmer: its calls are read as the model writes them, and a
+namespace it makes up is taken off: `bash.bash`, `bash.exec` and
+`functions.bash` are calls of the tool `bash`. In a namespace the request does
+have (a tool `bash.run`), an unknown name such as `bash.exec` stays as the model
+wrote it; only `bash.bash` is still `bash`.
 
 | `tool_choice` | The reply |
 | --- | --- |
@@ -548,7 +553,7 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 | `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters); at most 1,000,000 tokens and 16 MiB of pieces |
 | `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing; at most 1,000,000 tokens and 16 MiB of text |
 | `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); `ares_drafters_active` (the drafters the model drafts with) and `ares_drafters_left_out` (those `--drafters` names that the load left out, with why in `/props`); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, a mixture's experts, and the pieces of steps that ran as CUDA graphs (`ares_graph_pieces_total`, `ares_graph_instances_total`, `ares_graph_failures_total`); the copies in VRAM of the blocks of K and V beyond VRAM, where the load keeps them (CUDA): `ares_far_block_reads_total` (the blocks the rows of steps read, a block counted for every row that reads it) of which `ares_far_block_hits_total` were read from a copy, `ares_far_block_copies_total` copied over the link and `ares_far_block_in_place_total` read over the link for want of a slot, and `ares_far_block_short_total` (the steps of a layer that had more misses than slots); `ares_requests_waiting` (the requests in line for a sequence now); `ares_thinking_tokens_total` (generated tokens that were thinking, over the replies that ended); `ares_unread_tool_calls_total` (the tool calls the model wrote that could not be read as calls and stayed text); `ares_vram_bytes{device="N"}` (what the model took of each device when its load ended), `ares_ram_bytes` (page-locked RAM its engine holds now: the prompt cache's pages, the checkpoints of recurrent state and the tier of experts) and `ares_ram_limit_bytes` (its share of `--ram`), `ares_process_resident_bytes{kind="anonymous"|"file"|"shared"}` and `ares_process_swapped_bytes` (what the whole process holds in RAM by kind, Linux: its own memory, the pages of the model's files it maps, which the kernel drops when it needs the memory and `--ram` does not count, and shared memory; and its own memory in swap), `ares_expert_total_experts` (the experts the model has, beside `ares_expert_vram_experts` and `ares_expert_ram_experts`, and `ares_expert_outside_experts`: those neither holds, whose picks read the drive) and `ares_last_load_seconds`. It is answered while a long step runs, from the statistics the engine kept when the step began and at every second of it (at most a second old, and never behind a figure it gave before), not after the step |
-| `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
+| `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. A model that is being unloaded when its load is asked for is loaded after that. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
 
 ## While the model loads
 

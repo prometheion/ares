@@ -35,6 +35,7 @@ use minijinja::machinery::{CodeGenerator, Instructions, Token, Vm, make_string_o
 use minijinja::{AutoEscape, Environment, Error, UndefinedBehavior, Value};
 use self_cell::self_cell;
 
+pub(crate) use functions::is_space;
 pub(crate) use list::{given_list, given_mapping};
 
 /// The filters a template may use.

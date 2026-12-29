@@ -53,12 +53,13 @@ expert kernel written on the file's bytes; the stream mixer's fused read with it
 | IQ2_XXS | | 16 | | | gate/up | gate/up whole rows | gate/up | |
 | IQ1_S | | 12 | | | gate/up | | | |
 | IQ1_M | | 12 | | | gate/up | gate/up whole rows | gate/up | |
-| Q8_0 | yes | 8 | | yes | | down in rows | down | yes |
-| Q4_0 | | 16 | | yes | | | down | yes |
-| Q4_1 | | - | | yes | | | down | yes |
-| Q5_0 | | - | | yes | | | down | yes |
-| Q5_1 | | - | | yes | | down in rows | down | yes |
-| TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0 | | - | | | | | | |
+| Q8_0 | yes | 8 | | yes | | down in rows | gate/up, down | yes |
+| Q4_0 | | 16 | | yes | | | gate/up, down | yes |
+| Q4_1 | | - | | yes | | | gate/up, down | yes |
+| Q5_0 | | - | | yes | | | gate/up, down | yes |
+| Q5_1 | | - | | yes | | down in rows | gate/up, down | yes |
+| TQ1_0, TQ2_0, NVFP4, Q1_0 | | - | | | | | | |
+| MXFP4 | | - | | | | | gate/up, down | |
 | Q2_0 | | 16 | | | down | down in fields | gate/up, down | |
 | F32, F16, BF16 | | - | | | | | | |
 
@@ -665,9 +666,10 @@ per 32 values, as the device does:
 | Gate and up | IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS | codebook by a gather or by eight loads (each worker measures which is faster on its core) |
 | Gate and up | IQ4_XS | 16 levels by a shuffle |
 | Gate and up | Q4_K, Q5_K | unsigned codes into `maddubs`; the minimum from the activations' sum, which they carry per 32 values |
-| Gate and up | Q2_0 (the MTP block) | the Q2_0 down kernel on activations laid out in its bit planes once per job (`Planes`) |
+| Gate and up | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4 (`Block32`) | the down kernel of the kind on the rows' activations in value order (`Activations`, `RowIn::act`), the row of gate and the row of up side by side |
+| Gate and up | Q2_0 (the MTP block) | the Q2_0 down kernel on activations laid out in its bit planes once per job (`Activations`, `Order::Planes`) |
 | Down | Q2_0 | hidden codes stored in the order of its planes (`Order`) |
-| Down | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL (`Block32`) | hidden codes in value order, `maddubs` or AVX-VNNI's `dpbusd`; signed codes (Q4_0, Q5_0 less their offset) or the minimum from the hidden codes' sums (Q4_1, Q5_1) |
+| Down | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4 (`Block32`) | hidden codes in value order, `maddubs` or AVX-VNNI's `dpbusd`; signed codes (Q4_0, Q5_0 less their offset, IQ4_NL's and MXFP4's levels) or the minimum from the hidden codes' sums (Q4_1, Q5_1) |
 | Any other type and role | all | each row decoded by `ares_quant::dequantize` and multiplied in f32 with the same rounded activations, once for all rows of the step that use the expert |
 
 - The written kernels need x86-64-v3 (AVX2, FMA, F16C, BMI2). Without it every type takes the
@@ -935,6 +937,21 @@ of 128 steps, so this matters for windows
 
 **Open.** Over long contexts the quantized formats are bound by decoding work, not memory, so
 `q4` is not yet faster than `f16` although it reads a quarter of the bytes.
+
+### Rows in host memory
+
+A row of a far entry that has no copy in VRAM is read over the link where it lies. How a kernel asks
+for it decides what that costs. With `cp.async.cg`, which passes L1, a cell of 544 bytes took 1250 ns on the RTX
+5060 Ti, 16 times what the link needs for it; through L1 `cp.async.ca` takes 85 to 109 ns and ordinary
+loads 88 to 111. The times fit 16 bytes asked for alone against a warp's pieces asked for together; no
+counter was read. The RTX 3060 gains less (288 to 172 ns). A prefetch into L2 before `cp.async.cg` does not help.
+From VRAM `.ca` is 3 to 5 % slower than `.cg`, so the tensor-core kernel takes it only for the rows that
+`conv_rows` finds in host memory (`cp_async16_link`), and the prompt kernel for f16 cells of far
+entries; a step whose far pool is a copy in VRAM says so (`AttendBuffers::far_in_host`). Turing copies
+by ordinary loads past L1 (`ares_turing_copy16`) and was not measured. The direct kernel (up to 8
+query heads a KV head) loads through L1 anyway. `far_blocks.rs`
+(`cells_in_host_memory_cost_about_their_bytes_over_the_link`) holds both kernels to six times the
+link's time.
 
 ### Copies of far blocks
 

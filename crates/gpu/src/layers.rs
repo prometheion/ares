@@ -1,9 +1,9 @@
 //! The layer kernels of `ares_cuda::LayerKernels`: what a model computes between its products.
 
 use crate::{
-    Activation, AttentionShape, CommitSet, DevicePtr, EmbedRows, GatedNorm, Gpu, MergeNorm,
-    NormKind, PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims, StreamRead,
-    Wire,
+    Activation, AttentionShape, CommitSet, DevicePtr, EmbedRows, GatedNorm, Gpu, LayerForms,
+    MergeNorm, NormKind, PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims,
+    StreamRead, Wire,
 };
 
 /// The layer kernels of a device (`ares_cuda::LayerKernels`, `ares_vulkan::LayerKernels`), with
@@ -22,6 +22,9 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// The layer kernels on the device of `kernels` (whose codebooks the gather reads).
     fn load(kernels: &B::Kernels) -> Result<Self>;
     fn device(&self) -> &B::Device;
+    /// Makes ready what the steps of a model whose layers have `forms` launch, so that its first step
+    /// does not: the pipelines on Vulkan, on all cores; nothing where the kernels come compiled.
+    fn prepare(&self, forms: &LayerForms) -> Result<()>;
 
     unsafe fn embed_gather(
         &self,

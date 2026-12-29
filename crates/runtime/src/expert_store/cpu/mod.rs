@@ -8,8 +8,9 @@
 //! - the kernels (`kernels.rs`): gate and up of an expert on the same
 //!   input, `silu(gate) * up` (or the expert's other activation), down, for the
 //!   rows of a step that picked the expert, straight on the file's quantized bytes (kernels written for
-//!   IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K and Q2_0 gate and up and for Q2_0,
-//!   Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL down, and every other weight
+//!   IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q2_0 and Q4_0, Q4_1, Q5_0,
+//!   Q5_1, Q8_0, IQ4_NL, MXFP4 gate and up and for Q2_0, Q4_0, Q4_1, Q5_0, Q5_1,
+//!   Q8_0, IQ4_NL and MXFP4 down, and every other weight
 //!   type through the reference decoder). The arithmetic is the device's: the
 //!   same int8 activations, exact integer sums per 32 values, the hidden
 //!   values quantized the same way. A row therefore loses nothing when the
@@ -40,7 +41,7 @@ use ares_core::{Activation, GgmlType};
 use ares_cuda::ExpertShape;
 use ares_quant::act;
 
-use kernels::{DownExpert, DownKind, GateKind, Hidden, Order, Planes, RowIn, Values};
+use kernels::{Activations, DownExpert, DownKind, GateKind, Hidden, Order, RowIn, Values};
 pub use pool::{CpuPool, Placement, Topology};
 use tables::Lanes16;
 
@@ -140,7 +141,8 @@ pub struct CpuExpert {
 pub type ExpertFactors = Option<std::sync::Arc<[[f32; 4]]>>;
 
 /// The gate types a thread measures itself in: those with a kernel written
-/// for them (IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q2_0).
+/// for them (IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q2_0 and the
+/// types of 32 values a block, in the class of MXFP4).
 pub const MEASURED: usize = GateKind::WRITTEN.len();
 
 /// What a thread measured of itself, once: which way of fetching codebook
@@ -204,17 +206,21 @@ pub(crate) fn thread_speed(vector: bool) -> ThreadSpeed {
     let q: Vec<i8> = act[..n_in].iter().map(|b| *b as i8).collect();
     kernels::sum_groups(&q, &mut sum8);
     let ds_at = n_in.next_multiple_of(16);
-    let planes = Planes::new(&q, &act[ds_at..], n_in);
-    let row = RowIn {
-        q: q.as_ptr(),
-        ds: act[ds_at..].as_ptr(),
-        sum8: sum8.as_ptr(),
-        planes: planes.row(0),
-    };
+    let planes = Activations::new(&q, &act[ds_at..], n_in, Order::Planes);
+    let values = Activations::new(&q, &act[ds_at..], n_in, Order::Values);
     let (mut hq, mut hsum, mut hscale) = ([0i8; 128], [0i32; 8], [0.0f32; 8]);
     let hidden = Hidden { q: hq.as_mut_ptr(), sum: hsum.as_mut_ptr(), scale: hscale.as_mut_ptr() };
     let mut speed = ThreadSpeed { gather: [true; MEASURED], tile_ns: [u32::MAX; MEASURED] };
     for (k, kind) in GateKind::WRITTEN.into_iter().enumerate() {
+        let row = RowIn {
+            q: q.as_ptr(),
+            ds: act[ds_at..].as_ptr(),
+            sum8: sum8.as_ptr(),
+            act: match kind {
+                GateKind::Block32(_) => values.row(0),
+                _ => planes.row(0),
+            },
+        };
         let bytes = 32 * (n_in / kind.ty().block_values() as usize) * kind.block_bytes();
         // Every byte below 0x40: the scales stay small and finite.
         let fill = |seed: usize| -> Vec<u8> {
@@ -348,8 +354,9 @@ pub struct LayerJob {
     q: Vec<i8>,
     ds: Vec<u8>,
     sum8: Vec<Lanes16>,
-    /// For a gate type of Q2_0: the activations in plane order.
-    planes: Planes,
+    /// For the gate types that read them (Q2_0 and the types of 32 values a
+    /// block): the activations in the order their gate and up kernels multiply.
+    act: Activations,
     /// The memory of the hidden values that `hiddens` point into: the codes,
     /// their sums and scales of every 16 values, `n_ff` rounded up to 128 per
     /// pair. It is only held here.
@@ -417,7 +424,8 @@ impl LayerJob {
         act: &[u8],
         experts: &[CpuExpert],
     ) -> Result<Self, CpuError> {
-        let (kind, down, q, ds, sum8, planes) = Self::inputs(features, shape, n_rows, act, true)?;
+        let (kind, down, q, ds, sum8, activations) =
+            Self::inputs(features, shape, n_rows, act, true)?;
         let mut list = Vec::with_capacity(experts.len());
         for expert in experts {
             let rows: Vec<u32> = (0..n_rows as u32).filter(|b| expert.rows >> b & 1 != 0).collect();
@@ -440,7 +448,7 @@ impl LayerJob {
             });
         }
         // SAFETY: the caller's guarantee.
-        unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, planes, list) }
+        unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, activations, list) }
     }
 
     /// A job for `experts` of a layer of `shape` and the `n_rows` rows whose activations are
@@ -459,7 +467,8 @@ impl LayerJob {
         act: &[u8],
         experts: &[RowsExpert],
     ) -> Result<Self, CpuError> {
-        let (kind, down, q, ds, sum8, planes) = Self::inputs(features, shape, n_rows, act, false)?;
+        let (kind, down, q, ds, sum8, activations) =
+            Self::inputs(features, shape, n_rows, act, false)?;
         let mut list = Vec::with_capacity(experts.len());
         for expert in experts {
             let bad = expert.rows.is_empty()
@@ -484,7 +493,7 @@ impl LayerJob {
             });
         }
         // SAFETY: the caller's guarantee.
-        unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, planes, list) }
+        unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, activations, list) }
     }
 
     /// The factors of gate and up, and down's. The kernels written for a type know none of gate and
@@ -497,8 +506,9 @@ impl LayerJob {
     }
 
     /// What a job reads of `act`, the activations of `n_rows` rows: the kinds of its
-    /// matrices, the int8 codes, their scales, the sums of IQ1_M's groups and the planes of
-    /// Q2_0's. `decode` holds the rows to a decode step's.
+    /// matrices, the int8 codes, their scales, the sums of IQ1_M's groups and the
+    /// activations of Q2_0's and the types of 32 values a block's gate kernels. `decode`
+    /// holds the rows to a decode step's.
     #[allow(clippy::type_complexity)]
     fn inputs(
         features: Features,
@@ -506,7 +516,7 @@ impl LayerJob {
         n_rows: usize,
         act: &[u8],
         decode: bool,
-    ) -> Result<(GateKind, DownKind, Vec<i8>, Vec<u8>, Vec<Lanes16>, Planes), CpuError> {
+    ) -> Result<(GateKind, DownKind, Vec<i8>, Vec<u8>, Vec<Lanes16>, Activations), CpuError> {
         let mut kind = GateKind::of(shape.gate_ty)
             .ok_or(CpuError::Type { what: "gate and up", ty: shape.gate_ty })?;
         let mut down = DownKind::of(shape.down_ty)
@@ -537,10 +547,13 @@ impl LayerJob {
             sum8 = vec![Lanes16([0; 16]); codes / 32];
             kernels::sum_groups(&q, &mut sum8);
         }
-        let planes =
-            if kind == GateKind::Q2_0 { Planes::new(&q, &ds, n_in) } else { Planes::default() };
+        let activations = match kind {
+            GateKind::Q2_0 => Activations::new(&q, &ds, n_in, Order::Planes),
+            GateKind::Block32(_) => Activations::new(&q, &ds, n_in, Order::Values),
+            _ => Activations::default(),
+        };
 
-        Ok((kind, down, q, ds, sum8, planes))
+        Ok((kind, down, q, ds, sum8, activations))
     }
 
     /// The job of the experts `list` (their pairs not counted yet) over the inputs that
@@ -559,7 +572,7 @@ impl LayerJob {
         q: Vec<i8>,
         ds: Vec<u8>,
         sum8: Vec<Lanes16>,
-        planes: Planes,
+        act: Activations,
         mut list: Vec<JobExpert>,
     ) -> Result<Self, CpuError> {
         let (n_in, n_ff) = (shape.n_embd as usize, shape.n_ff as usize);
@@ -619,7 +632,7 @@ impl LayerJob {
             q,
             ds,
             sum8,
-            planes,
+            act,
             tiles_left: (0..n_experts).map(|_| AtomicUsize::new(tiles)).collect(),
             chunk_parts: (0..chunks).map(|_| AtomicUsize::new(0)).collect(),
             _hidden_memory: (hidden_q, hidden_sum, hidden_scale),
@@ -695,7 +708,7 @@ impl LayerJob {
                 q: self.q.as_ptr(),
                 ds: self.ds.as_ptr(),
                 sum8: self.sum8.as_ptr(),
-                planes: self.planes.row(0),
+                act: self.act.row(0),
             }; MAX_ROWS];
             let mut hidden = [self.hidden(0); MAX_ROWS];
             for (n, b) in expert.row.iter().enumerate() {
@@ -706,7 +719,7 @@ impl LayerJob {
                         q: self.q.as_ptr().add(b * self.n_in),
                         ds: self.ds.as_ptr().add(b * self.n_in / 32 * 8),
                         sum8: self.sum8.as_ptr().wrapping_add(b * self.n_in / 32),
-                        planes: self.planes.row(b),
+                        act: self.act.row(b),
                     }
                 };
                 hidden[n] = self.hidden(expert.first_pair + n);

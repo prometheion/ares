@@ -69,6 +69,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`vulkan-step.md`](experiments/vulkan-step.md) | where a 27B decode step on Vulkan goes on the RTX 4070, and the step levers against main (#134) |
 | [`vulkan-cards.md`](experiments/vulkan-cards.md) | the 27B and Muse Glimmer split by layers over two Vulkan cards against one card and CUDA, and what `--vram` held by `nvidia-smi` (#42) |
 | [`vulkan-pauses.md`](experiments/vulkan-pauses.md) | why long prompts pause on NVIDIA's Vulkan driver, and why two loads chose other weight layouts and step prices (#533) |
+| [`vulkan-host-heap.md`](experiments/vulkan-host-heap.md) | the heap of host memory filled to its size on NVIDIA's Vulkan driver, and the 35B on a 4 GB card and 16 GiB of RAM with a larger tier (#568) |
 | [`vulkan-host-after-long.md`](experiments/vulkan-host-after-long.md) | the host's time of a Vulkan step after a long sequence, with and without the fix (#182) |
 | [`vulkan-mixture-kernels.md`](experiments/vulkan-mixture-kernels.md) | the first Vulkan kernels of the mixture models against CUDA's on the RTX 4070 and RTX 3060 (#42) |
 | [`qwen4-35b-vulkan.md`](experiments/qwen4-35b-vulkan.md) | Qwen4-35B-A3B through Vulkan on one card and two split by layers, against CUDA on the same cards |
@@ -87,6 +88,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
 | [`expert-kinds.md`](experiments/expert-kinds.md) | what other kinds of router and expert cost the kernels' registers, Mistral 5 Nano's router and hidden values |
 | [`recurrent-kinds.md`](experiments/recurrent-kinds.md) | the delta product and the streams of Mistral 5 Nano: accuracy, registers, VRAM, time per kernel, and that Qwen's models did not move |
+| [`mistral-5-nano.md`](experiments/mistral-5-nano.md) | Mistral 5 Nano in the server: its tokens against llama.cpp's, what a load books, the first speeds on an RTX 5060 Ti and on an RTX 4070 with an RTX 3060, where a decode step's time goes |
 | [`hip-decode.md`](experiments/hip-decode.md) | why the 35B decoded slower through HIP than through Vulkan on the first AMD card, from its logs, and what was built for it |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 | [`release-0-1-0.md`](experiments/release-0-1-0.md) | The runs behind the results of 0.1.0: Ares against Strata and llama.cpp, one request and four agents |
@@ -104,6 +106,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`general-pipelines.md`](studies/general-pipelines.md) | 2026-12-24 | The two pipelines made general: where a name or an assumption decides today, what six models that may come need, the description, the table of architectures, the tests and the steps |
 | [`mistral-5-nano.md`](studies/mistral-5-nano.md) | 2026-12-24 | Mistral 5 Nano (NemoChonk-Nano-95B-A7B) before it is built (#411): its exact mathematics, the files, memory and speed on 12 GB of VRAM, what the mixture pipeline assumes that it breaks, a build order around a tiny made-up model |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
+| [`kv-across-layers.md`](studies/kv-across-layers.md) | 2026-12-29 | Do the attention layers share enough of K and V for one code per token: q4/q8, per-layer PCA, one shared PCA and a linear predictor on the 27B and Muse Glimmer |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
 | [`engines-survey.md`](studies/engines-survey.md) | 2026-11-09 | Techniques of other engines worth taking, by feature |
 | [`serving-engines-code-survey.md`](studies/serving-engines-code-survey.md) | 2026-11-10 | How vLLM, SGLang, FlashInfer and others build their fast parts, read in their code |
@@ -221,7 +224,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
 | `ARES_TEST_DEEPSEEK41` | DeepSeek-V4.1-Flash's first part (`DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf`, all metadata and no tensor), for the configuration (`deepseek41_real`) |
-| `ARES_TEST_MISTRAL5_NANO` | Mistral 5 Nano, the first part of its split file (`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`), for the CPU reference (`nemochonk_real`) and the tokenizer's tests |
+| `ARES_TEST_MISTRAL5_NANO` | Mistral 5 Nano, the first part of its split file (`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`), for the CPU reference (`nemochonk_real`), the server (`real_nemochonk`) and the tokenizer's tests |
 | `ARES_TEST_MISTRAL5_NANO_MTP` | Mistral 5 Nano's MTP block alone (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`), for the same test |
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
 | `ARES_TEST_MUSE_IQ2` | Muse Glimmer 1.5 30B in IQ2_XXS (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, one card), which `real_images` serves with its projector on CUDA and on Vulkan, and `real_cache` past its attention window |

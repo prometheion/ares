@@ -274,6 +274,30 @@ does not compile ends the load with the file's name and the reason. The thinking
 format are read off it. It travels in `ChatOptions::template` of `ares-tokenizer`, so the models'
 code does not change for it.
 
+## Control tokens from outside the template
+
+In a conversation only the template writes control tokens. Before rendering, every spelling of a
+control token in text from outside (content of system, user, tool and developer messages, names,
+tool names, descriptions and schemas, tool result ids and string values of
+`chat_template_kwargs`) gets a break character: a private-use character that occurs nowhere in the
+request or in the chat template. A request that holds every candidate is refused. A break goes
+before the last character of a spelling and at the edges through which a trimmed core could join
+a token; trimming uses the template's own white space. After rendering the breaks are removed, and
+each place where one stood keeps any control token spanning it plain, including tokens joined
+through trimming, neighbouring strings or template text. The prompt's text is the sent text letter
+for letter; user-defined tokens in it stay tokens as before.
+
+The assistant's own history is broken too, except, in its text and reasoning, the tags of the format
+that a reply keeps (`preserved_tags`; none in a format of channels). A reply writes no other control
+token, so a spelling in history was generated as plain tokens, and reading it so also matches the
+prompt cache; the preserved tags were tokens when the model wrote them. A raw `/v1/completions`
+prompt keeps the old reading, because the client wrote its markers. Images, boundaries,
+`continue_final` and the token counts of `/tokenize` conversations and `input_tokens` use the same
+path.
+
+The rule covers templates that write outside text whole or trimmed. The `tojson` filter writes a
+private-use character as itself, not as a `\uXXXX` escape, also with `ensure_ascii`.
+
 ## A conversation that continues from the cache
 
 The prefix cache continues a conversation at the end of the last reply only if the next prompt,
@@ -491,8 +515,13 @@ engine's Lark syntax, after llama-server's grammar for this format
 - The name is one of the request's tools.
 - The arguments are the schema's properties, each once: the required ones first in any order (in
   schema order above six, llama.cpp's limit), then the others in any order.
-- A value whose schema allows no string is JSON the schema accepts (the engine's JSON compiler,
-  with the tool schema's definitions for references).
+- A value whose schema allows no string is JSON the schema accepts (the engine's JSON compiler). A
+  `$ref` is read in the tool's whole schema as the engine reads one in a whole schema: a pointer
+  (`#/properties/from`, `#`) or an `$anchor` from the nearest schema around it with an `$id` (`id`
+  in draft 4), or the `$id` of another schema. What the argument's references reach goes with it
+  (`crates/grammar/src/references.rs`), without what is said to readers alone (`description`,
+  `examples`). Each argument has its own copy, so all of a request's tools may take 16 MiB with
+  their copies; past that the request is refused with a 400.
 - A value that can only be a string is text up to the closing tag, or one of its `enum` or
   `const` strings. Its schema's rules still apply (`crates/grammar/src/strings.rs`): `pattern` as
   JSON Schema reads one (unanchored unless `^` or `$`, also inside a group or alternation at the
@@ -507,6 +536,19 @@ engine's Lark syntax, after llama-server's grammar for this format
   the schema together from others). A tool name that needs an escape in a JSON string is refused.
 - A call may be followed by white space and, when several are allowed, another call; then the
   reply ends. `strict` changes nothing.
+- The engine calls itself for every schema inside another, also over a reference, and refuses a
+  schema after 50 000 of them ("schema too large", a 400). So a grammar is compiled on a thread of
+  its own with a stack for that many (600 MiB, taken only as far as it is used: about 250 MB at
+  the very most). The same holds for the schema of a `response_format`.
+- The engine numbers the symbols of a grammar with 16 bits and panics when they are too many, which
+  ends a server built for release. So Ares builds the grammar first, counts them as the engine
+  will, and refuses a grammar of 65 525 or more with a 400. This holds for a grammar of any kind.
+- For a GBNF grammar the engine calls itself for the rule that a rule names and for a group inside
+  another, and has no limit of its own. Ares refuses more than 100 000 of them together (each rule
+  counts one, and the groups inside each other in it).
+- The schema of a tool or an argument may set the engine's own options (`x-guidance`). The engine
+  tells 256 kinds of white space apart and panics at one more, so the tools of one request may have
+  200 different `x-guidance` options; more are refused with a 400.
 - A rule that makes no sense (`minLength` above `maxLength`; a pattern that is no regular
   expression, has an anchor away from its edges or a word boundary) refuses the request with a
   400. An unknown `format` is left out, as llama-server does.
@@ -588,6 +630,29 @@ layout and belongs to neither.
   name if whole, arguments that are not whole JSON (`{"city":"Köl`). A call whose name was cut is
   not returned. llama-server and OpenAI do the same. A stop string that cuts a call gives the same
   call with `tool_calls` as the reason, as llama-server does.
+
+**A namespace the model made up.** Where no rule binds the name (a channeled template), it is what the
+model wrote. Muse Glimmer's template shows it calls of
+`example_tool_name_1.example_function_name_1`, and it makes a namespace up for tools that have
+none: in about one of six first calls of a conversation (`bash.bash`, sometimes `bash.exec`),
+and in most calls after a client has refused one and sent the name back in the history.
+`CallSplitter::offered` settles the name, for every API, before the call goes out:
+
+1. a name of a tool of the request stays, with or without a dot, also where the part behind its
+   dot is another tool;
+2. else, when what stands before the first dot is the name of a tool, the call is that tool's, if
+   the name is `NAME.NAME` or no tool of the request begins with `NAME.` (as in vLLM's
+   `vllm/tool_parsers/muse_tool_parser.py`);
+3. else, when the name is `functions.` and the name of a tool, the call is that tool's, if no tool
+   of the request begins with `functions.`. This step is Ares's own. No other namespace gives way to
+   what stands behind it: `github.delete` need not be the tool `delete`, nor `todo.write` the tool
+   `write`;
+4. any other name goes on as it is.
+
+The tool found gives the schema the arguments are typed by. The rule is no option and asks for no
+template: where the grammar binds the name, it is always a tool's. The next turn is rendered with
+the name found, so the prompt cache matches only up to the name the model wrote, and the rest of
+that call is read again, once.
 
 **A call that drifted from the format** (row T05 of the
 [feature checklist](../studies/feature-checklist.md); `tools/recover.rs`). Where no rule binds (with

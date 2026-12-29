@@ -115,6 +115,11 @@ pub struct Shape {
     pub n_stream: usize,
     /// Tokens.
     pub n_vocab: usize,
+    /// Whether a tokenizer reads the vocabulary, as a served model needs it: the 256 bytes of the
+    /// byte-level alphabet as its first tokens, through the published file's pre-tokenizer, and the
+    /// rest control tokens, which no text makes. Otherwise the tokens are made-up names (`t0`,
+    /// `t1`, ...).
+    pub byte_vocab: bool,
     /// The trained context.
     pub n_ctx: usize,
     /// Heads of the recurrent layers.
@@ -176,6 +181,7 @@ impl Shape {
             n_embd: 256,
             n_stream: 3,
             n_vocab: 512,
+            byte_vocab: false,
             n_ctx: 4096,
             delta_heads: 2,
             state_size: 128,
@@ -400,7 +406,13 @@ impl Synthetic {
         if block {
             file = file.u32("nemochonk.nextn_predict_layers", 1);
         }
-        let tokens: Vec<String> = (0..s.n_vocab).map(|i| format!("t{i}")).collect();
+        let (tokens, types) = match s.byte_vocab {
+            true => crate::synthetic::vocab::byte_vocabulary(s.n_vocab),
+            false => ((0..s.n_vocab).map(|i| format!("t{i}")).collect(), vec![1; s.n_vocab]),
+        };
+        if s.byte_vocab {
+            file = file.str("tokenizer.ggml.pre", "tekken-num3");
+        }
         file.u32_array("nemochonk.attention.head_count_kv", &kv_heads)
             .u32_array("nemochonk.feed_forward_length", &dense)
             .u32_array("nemochonk.expert_feed_forward_length", &experts)
@@ -412,7 +424,7 @@ impl Synthetic {
             .str("nemochonk.router_bias_space", "score")
             .str("tokenizer.ggml.model", "gpt2")
             .str_array("tokenizer.ggml.tokens", &tokens)
-            .i32_array("tokenizer.ggml.token_type", &vec![1; s.n_vocab])
+            .i32_array("tokenizer.ggml.token_type", &types)
             .str_array::<&str>("tokenizer.ggml.merges", &[])
     }
 

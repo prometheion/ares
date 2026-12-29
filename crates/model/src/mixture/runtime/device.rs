@@ -12,7 +12,7 @@ use ares_runtime::{
     TowerJob, TransferContext,
 };
 
-use super::super::flow::{Exit, Flow, Routing, Served, Turn, profile_line, wide_layer};
+use super::super::flow::{Flow, Routing, Served, Turn, profile_line, wide_layer};
 use super::super::invalid;
 use super::super::misses::SpanPicks;
 use super::super::mtp::MtpBlock;
@@ -183,13 +183,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
     pub(super) fn open_exit(&self, device: &B::Device) -> Result<(), ModelError> {
-        if let Some((flags, n)) = self.part.exchange_flags()? {
-            // SAFETY: the flags (and the mailbox's) are the part's, which lives until `drop`
-            // has closed the exit.
-            let exit = unsafe { Exit::new(device, flags, n, self.per_step)? };
-            self.flow.open_exit(self.index, exit);
-        }
-        Ok(())
+        // SAFETY: the part is this device's own, and `drop` closes the exit before it goes.
+        unsafe { self.flow.open_exit(self.index, &self.part, device, self.per_step) }
     }
 
     fn enqueue_step(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
@@ -492,7 +487,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
     }
 
     /// A record without rows (the saves that wait for a record when the engine
-    /// ends, #81): the start of a step (`pipeline::step`: the commit of the step
+    /// ends, #81, and the rows the MTP block has yet to follow when it idles,
+    /// #570): the start of a step (`pipeline::step`: the commit of the step
     /// before, the pages freed, the tables, the MTP block's following and the
     /// copies of the prefix cache) and nothing of the model. It is no step of
     /// the store.

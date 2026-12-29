@@ -39,6 +39,9 @@ pub(super) struct Tables {
     /// IQ4_NL and IQ4_XS: the 16 non-linear levels as `i8`, twice, so that
     /// one shuffle looks up 32 nibbles.
     pub iq4nl_levels: Bytes32,
+    /// MXFP4: the 16 doubled E2M1 levels as `i8`, twice, so that one shuffle
+    /// looks up 32 nibbles.
+    pub mxfp4_levels: Bytes32,
     /// IQ2_S: for a scale byte, `2 s + 1` of its low nibble in lanes 0..8
     /// and of its high nibble in lanes 8..16.
     pub iq2s_scales: Box<[Lanes16; 256]>,
@@ -179,6 +182,19 @@ fn build() -> Tables {
         *level = values[j % 16] as i8;
     }
 
+    // MXFP4: { u8 e; u8 qs[16] }; with e = 128 the scale is 1 and the low
+    // nibble of byte j is value j, the high nibble value j + 16.
+    let mut block = [0u8; 17];
+    block[0] = 128;
+    for (j, byte) in block[1..].iter_mut().enumerate() {
+        *byte = j as u8 | ((j as u8 + 16) << 4);
+    }
+    let values = decode(GgmlType::MXFP4, &block);
+    let mut mxfp4_levels = Bytes32([0; 32]);
+    for (j, level) in mxfp4_levels.0.iter_mut().enumerate() {
+        *level = values[j] as i8;
+    }
+
     let mut iq2s_scales = Box::new([Lanes16([0; 16]); 256]);
     for (byte, lanes) in iq2s_scales.iter_mut().enumerate() {
         lanes.0[..8].fill(2 * (byte & 15) as i16 + 1);
@@ -203,6 +219,7 @@ fn build() -> Tables {
         iq1_grid,
         iq3xxs_grid,
         iq4nl_levels,
+        mxfp4_levels,
         iq2s_scales,
         iq1_scales,
         iq1_deltas,
@@ -244,6 +261,11 @@ mod tests {
         assert_eq!(
             t.iq4nl_levels.0[..16],
             [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+        );
+        assert_eq!(t.mxfp4_levels.0[..16], t.mxfp4_levels.0[16..]);
+        assert_eq!(
+            t.mxfp4_levels.0[..16],
+            [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
         );
     }
 }

@@ -3,14 +3,12 @@
 //! "What an architecture provides"). A row has no code in a step: its functions are called at
 //! load. Whoever asks what a file is asks here: the server's load and its check, `--help-json`,
 //! the drafters ([`crate::drafters`]), the adapters ([`crate::lora`]) and the self-check.
-//!
-//! An architecture without a pipeline ([`crate::nemochonk`]) has no row.
 
 use ares_gguf::{Gguf, GgufBuilder};
 
 use crate::pipeline::{DraftBlock, Shape, Tensors};
 use crate::qwen4exp::MtpWeights;
-use crate::{muse_glimmer, qwen4exp, qwen35};
+use crate::{muse_glimmer, nemochonk, qwen4exp, qwen35};
 
 /// Why an architecture refused a file: its own error, in its own words.
 #[derive(Debug, thiserror::Error)]
@@ -29,8 +27,12 @@ impl Error {
 pub struct Architecture {
     /// `general.architecture` of its files.
     pub name: &'static str,
-    /// Its MTP block in a file of the block alone, where it has one.
+    /// Its MTP block in a file of the block alone, where it has one that a pipeline runs.
     pub block: Option<Block>,
+    /// Whether its models have an MTP block that no pipeline runs yet: a load leaves the block of
+    /// a model file where it lies, and one that asks for it is refused
+    /// ([`Architecture::described_block`]).
+    pub unbuilt_block: bool,
     /// The shape of a model of it. The keys are read strictly: one that is unknown or missing is
     /// refused by its name.
     pub shape: fn(&Gguf) -> Result<Shape, Error>,
@@ -90,6 +92,7 @@ pub static ARCHITECTURES: &[Architecture] = &[
                 Ok(DraftBlock::Layer(Box::new(block.into())))
             },
         }),
+        unbuilt_block: false,
         shape: |gguf| Ok(qwen35::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = qwen35::Config::from_gguf(gguf).map_err(Error::of)?;
@@ -110,6 +113,7 @@ pub static ARCHITECTURES: &[Architecture] = &[
                 streams_block(file, &config)
             },
         }),
+        unbuilt_block: false,
         shape: |gguf| Ok(qwen4exp::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = qwen4exp::Config::from_gguf(gguf).map_err(Error::of)?;
@@ -126,10 +130,22 @@ pub static ARCHITECTURES: &[Architecture] = &[
     Architecture {
         name: muse_glimmer::config::ARCHITECTURE,
         block: None,
+        unbuilt_block: false,
         shape: |gguf| Ok(muse_glimmer::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = muse_glimmer::Config::from_gguf(gguf).map_err(Error::of)?;
             Ok(muse_glimmer::Weights::load(gguf, &config).map_err(Error::of)?.into())
+        },
+    },
+    // Mistral 5 Nano. A file of it may hold its MTP block behind the layers.
+    Architecture {
+        name: nemochonk::config::ARCHITECTURE,
+        block: None,
+        unbuilt_block: true,
+        shape: |gguf| Ok(nemochonk::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
+        tensors: |gguf| {
+            let config = nemochonk::Config::from_gguf(gguf).map_err(Error::of)?;
+            Ok(nemochonk::Weights::load(gguf, &config).map_err(Error::of)?.into())
         },
     },
 ];
@@ -192,6 +208,9 @@ impl Architecture {
     pub fn described_block(&self) -> String {
         match &self.block {
             Some(block) => block.described.to_owned(),
+            None if self.unbuilt_block => {
+                format!("Ares does not run the MTP block of a {} model yet", self.name)
+            }
             None => format!("a {} model has no MTP block", self.name),
         }
     }
@@ -212,7 +231,7 @@ mod tests {
     #[test]
     fn every_architecture_is_named_once_and_no_block_is_a_model() {
         let mut names: Vec<&str> = ARCHITECTURES.iter().map(|a| a.name).collect();
-        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer"]);
+        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer", "nemochonk"]);
         let blocks = ARCHITECTURES.iter().filter_map(|a| a.block.as_ref()).map(|b| b.name);
         names.extend(blocks);
         let count = names.len();
@@ -226,13 +245,12 @@ mod tests {
     /// description. Comments may, and the tests, which need a model.
     #[test]
     fn no_shared_code_names_an_architecture() {
-        let mut names: Vec<String> = ARCHITECTURES
+        let names: Vec<String> = ARCHITECTURES
             .iter()
             .flat_map(|a| [Some(a.name), a.block.as_ref().map(|block| block.name)])
             .flatten()
             .flat_map(|name| [name.to_owned(), name.replace('-', "_")])
             .collect();
-        names.push("nemochonk".to_owned());
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut folders =
             ["blocks", "dense", "mixture", "pipeline"].map(|f| source.join(f)).to_vec();
@@ -271,5 +289,10 @@ mod tests {
         let muse = named("muse-glimmer").unwrap();
         assert_eq!(muse.described_block(), "a muse-glimmer model has no MTP block");
         assert!(named("qwen35").unwrap().described_block().contains("'qwen35-mtp'"));
+        let nano = named("nemochonk").unwrap();
+        assert_eq!(
+            nano.described_block(),
+            "Ares does not run the MTP block of a nemochonk model yet"
+        );
     }
 }

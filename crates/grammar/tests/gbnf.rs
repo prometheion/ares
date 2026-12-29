@@ -198,6 +198,27 @@ fn deeply_nested_grammars_are_refused_without_overflowing_the_stack() {
         let message = compile_error(&toy, &repeated);
         assert!(message.contains("nested"), "{message}");
     }
+    // The engine calls itself for the rule that a rule names, and for a group inside another.
+    let chain = |count: usize, open: &str, close: &str| {
+        let mut text = String::from("root ::= a0\n");
+        for at in 1..count {
+            text.push_str(&format!("a{} ::= {open}a{at}{close}\n", at - 1));
+        }
+        text + &format!("a{} ::= \"z\"\n", count - 1)
+    };
+    let (open, close) = ("(\"x\" | ".repeat(14), " \"y\")".repeat(14));
+    for text in [
+        chain(300_000, "\"a\" ", ""),
+        chain(50_000, &open, &close),
+        chain(50_000, &"(".repeat(14), &" \"y\")".repeat(14)),
+        chain(50_000, "", &"+".repeat(14)),
+    ] {
+        let message = compile_error(&toy, &text);
+        assert!(message.contains("rules and groups"), "{message}");
+    }
+    // Brackets that hold one item, and the alternatives of a rule, are no groups.
+    let mut most = toy.grammar(Source::Gbnf(&chain(99_000, "((", "))")));
+    assert!(accepts(&toy, &mut most, "z") && !accepts(&toy, &mut most, "y"));
 }
 
 #[test]

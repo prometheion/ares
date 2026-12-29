@@ -12,10 +12,10 @@ use std::sync::Arc;
 use crate::blocks::arena::{ALIGN, Ranges, Source, row_bytes};
 use crate::files::Matrix;
 use crate::lora::{LoraSet, PairKind};
-use crate::pipeline::shape::QueryNorm;
+use crate::pipeline::shape::{FeedForward, QueryNorm, Shape, StreamMix};
 use ares_core::GgmlType;
 use ares_cuda::{Kernels, WeightRange};
-use ares_gpu::{RecurrentShape, WeightLayout};
+use ares_gpu::{LayerForms, RecurrentForm, RecurrentShape, StateFormat, WeightLayout};
 
 /// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at offset `at` of the
 /// arena, in `layout`.
@@ -178,6 +178,39 @@ pub(crate) enum MixerW {
     Attention(AttentionW),
     /// The device holds no head of this block: its partial result is zero.
     Empty,
+}
+
+/// The forms of the layer kernels that a device's layers run, whose first halves are `mixers`, of a
+/// model of shape `c` whose recurrent states are stored in `state`: what its load makes ready
+/// (`LayerKernels::prepare`).
+pub(crate) fn layer_forms<'a>(
+    c: &Shape,
+    mut mixers: impl Iterator<Item = &'a MixerW>,
+    state: StateFormat,
+) -> LayerForms {
+    // All recurrent layers of a model have one form.
+    let recurrent = mixers.find_map(|mixer| match mixer {
+        MixerW::Recurrent(r) => Some(RecurrentForm {
+            shape: r.shape,
+            state_f16: state == StateFormat::F16,
+            norm: c.recurrent.norm,
+            norm_heads: r.norm_heads,
+        }),
+        MixerW::Attention(_) | MixerW::Empty => None,
+    });
+    let mut activations = Vec::new();
+    for ff in &c.ff {
+        let activation = match ff {
+            FeedForward::Dense { activation, .. } => *activation,
+            FeedForward::Experts(experts) => experts.shared_activation,
+            FeedForward::None => continue,
+        };
+        if !activations.contains(&activation) {
+            activations.push(activation);
+        }
+    }
+    let rotates = (0..c.n_layer()).any(|layer| c.is_attention(layer) && c.rotates(layer));
+    LayerForms { recurrent, activations, fixed_streams: c.stream_mix == StreamMix::Fixed, rotates }
 }
 
 /// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
@@ -566,6 +599,37 @@ mod tests {
         // B is stored transposed: two output rows of rank 3 become three rows of two.
         let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         assert_eq!(transpose_lora_b(&b, 2, 3), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    /// The forms say whether the model rotates positions: the made-up Mistral 5 Nano rotates
+    /// none and the made-up Qwen4 all its attention layers.
+    #[test]
+    fn the_layer_forms_say_whether_the_model_rotates_positions() {
+        use ares_gguf::Gguf;
+
+        use crate::architectures;
+
+        let shape_of = |name: &str, bytes: Vec<u8>| {
+            let path = std::env::temp_dir().join(format!("{name}-{}.gguf", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            let shape = (architectures::read(&gguf).unwrap().shape)(&gguf).unwrap();
+            let _ = std::fs::remove_file(&path);
+            shape
+        };
+        let nano = shape_of(
+            "rotates-nano",
+            crate::nemochonk::synthetic::Synthetic::tiny(1)
+                .bytes(crate::nemochonk::synthetic::Holds::Model),
+        );
+        let forms = layer_forms(&nano, std::iter::empty::<&MixerW>(), StateFormat::F32);
+        assert!(!forms.rotates, "Mistral 5 Nano rotates no positions");
+        let qwen = shape_of(
+            "rotates-qwen",
+            crate::qwen4exp::synthetic::Synthetic::small_kernels(1).bytes(),
+        );
+        let forms = layer_forms(&qwen, std::iter::empty::<&MixerW>(), StateFormat::F32);
+        assert!(forms.rotates, "a Qwen4 rotates its positions");
     }
 
     /// A set of one adapter with one rank-1 pair on a tensor `w` of 5 rows and 4 columns: the

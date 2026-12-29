@@ -25,15 +25,21 @@
 //!   Q4_K and Q5_K (`k_gate_up_row!`) have codes of 4 and 5 bits with a scale
 //!   and a minimum per 32 values: the codes go into `maddubs` as they are,
 //!   and the minimum takes the sum of the activations, which they carry.
+//! - **Gate and up in blocks of 32** (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL,
+//!   MXFP4, [`Block32`]): the down kernel of the kind with the rows'
+//!   activations in value order as its hidden values, the row of gate and
+//!   the row of up side by side.
+//! - **Gate and up of Q2_0** (the MTP block): the Q2_0 down kernel with the
+//!   rows' activations in plane order.
 //! - **Down** (Q2_0): a block is 64 two-bit codes in 16 bytes, value `i` in
 //!   bits `2 (i % 4)` of byte `i / 4`. Plane `k` (the bits `2 k` of every
 //!   byte) holds the values `4 i + k`, so the hidden codes are stored in that
 //!   order once ([`store_hidden`]) and a plane multiplies them without the
 //!   codes being unpacked. The code means `c - 1`; the `-1` is the sum of the
 //!   hidden codes, taken off in integers.
-//! - **Down in blocks of 32** (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL,
+//! - **Down in blocks of 32** (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4,
 //!   [`Block32`]): a block decodes to 32 bytes in the order of its values
-//!   (nibbles, a fifth bit from `qh`, IQ4_NL's levels by a shuffle), which
+//!   (nibbles, a fifth bit from `qh`, IQ4_NL's and MXFP4's levels by a shuffle), which
 //!   multiply the hidden codes stored in that order with `maddubs` (or
 //!   AVX-VNNI's `dpbusd`) into an exact integer sum per block; a minimum is
 //!   added times the hidden codes' sum.
@@ -46,8 +52,7 @@
 //!   compute, `W x^`, summed in another order and without their exact integer
 //!   sums per 32 values, so the two agree to `f32` rounding as the written
 //!   kernels do. A row is decoded once for all the rows of the step that use
-//!   the expert; the decoding is what such an expert costs (the types with
-//!   kernels above are those of the Flash-Next files a miss was measured on).
+//!   the expert; the decoding is what such an expert costs.
 
 use std::arch::x86_64::*;
 
@@ -65,32 +70,32 @@ pub(super) struct RowIn {
     /// For IQ1_M: per 32 values, the sums of the four groups of 8 codes in
     /// lanes 0, 4, 8 and 12 ([`sum_groups`]).
     pub sum8: *const Lanes16,
-    /// For Q2_0: the codes in the order of Q2_0's bit planes with their
-    /// sums and scales per 16 values ([`Planes`]), which the kernel of Q2_0
-    /// multiplies as it does hidden values.
-    pub planes: Hidden,
+    /// For Q2_0 (in plane order) and [`Block32`] (in value order): the codes
+    /// with their sums and scales per 16 values ([`Activations`]), which
+    /// their gate and up kernels multiply as hidden values.
+    pub act: Hidden,
 }
 
-/// The activation codes of the rows of a step in the form the Q2_0 kernel
-/// multiplies ([`Order::Planes`], as hidden values are stored for a down
-/// matrix of Q2_0): a row's codes in plane order, the sum of every 16 codes
-/// and the scale of every 16 (that of their 32). A row takes `n_in` rounded
-/// up to 128 values; the rest is zero.
+/// The activation codes of the rows of a step in the form the Q2_0 and
+/// [`Block32`] gate and up kernels multiply ([`Order`], as hidden values are
+/// stored for a down matrix): a row's codes in `order`, the sum of every 16
+/// codes and the scale of every 16 (that of their 32). A row takes `n_in`
+/// rounded up to 128 values; the rest is zero.
 #[derive(Debug, Default)]
-pub(super) struct Planes {
+pub(super) struct Activations {
     q: Vec<i8>,
     sum: Vec<i32>,
     scale: Vec<f32>,
     stride: usize,
 }
 
-impl Planes {
-    /// The planes of `q`, rows of `n_in` codes with their `(d, s)` pairs per
-    /// 32 values in `ds` (as a job holds them).
-    pub(super) fn new(q: &[i8], ds: &[u8], n_in: usize) -> Self {
+impl Activations {
+    /// The activations of `q`, rows of `n_in` codes with their `(d, s)` pairs
+    /// per 32 values in `ds` (as a job holds them), with the codes in `order`.
+    pub(super) fn new(q: &[i8], ds: &[u8], n_in: usize, order: Order) -> Self {
         let stride = n_in.next_multiple_of(128);
         let n_rows = q.len() / n_in;
-        let mut planes = Self {
+        let mut act = Self {
             q: vec![0; n_rows * stride],
             sum: vec![0; n_rows * stride / 16],
             scale: vec![0.0; n_rows * stride / 16],
@@ -98,24 +103,30 @@ impl Planes {
         };
         for b in 0..n_rows {
             for n in 0..n_in {
-                let (pair, rest) = (n / 128, n % 128);
-                let (half, i, k) = (rest / 64, rest % 64 / 4, rest % 4);
                 let code = q[b * n_in + n];
-                planes.q[b * stride + 128 * pair + 32 * k + 16 * half + i] = code;
-                planes.sum[(b * stride + n) / 16] += i32::from(code);
+                let at = match order {
+                    Order::Planes => {
+                        let (pair, rest) = (n / 128, n % 128);
+                        let (half, i, k) = (rest / 64, rest % 64 / 4, rest % 4);
+                        128 * pair + 32 * k + 16 * half + i
+                    }
+                    Order::Values => n,
+                };
+                act.q[b * stride + at] = code;
+                act.sum[(b * stride + n) / 16] += i32::from(code);
             }
             for group in 0..n_in / 32 {
                 let at = 8 * (b * n_in / 32 + group);
                 let d = f32::from_le_bytes([ds[at], ds[at + 1], ds[at + 2], ds[at + 3]]);
                 let first = (b * stride + 32 * group) / 16;
-                planes.scale[first..first + 2].fill(d);
+                act.scale[first..first + 2].fill(d);
             }
         }
-        planes
+        act
     }
 
-    /// Row `b`'s planes as the kernel reads them; null pointers where there
-    /// are none (a job of another kind).
+    /// Row `b`'s activations as the kernel reads them; null pointers where
+    /// there are none (a job of another kind).
     pub(super) fn row(&self, b: usize) -> Hidden {
         if self.q.is_empty() {
             let null = std::ptr::null_mut();
@@ -803,14 +814,17 @@ pub(super) enum GateKind {
     Q4K,
     Q5K,
     /// Q2_0, the type of the MTP block's experts: the down kernel of Q2_0
-    /// on the activations in plane order ([`Planes`]).
+    /// on the activations in plane order ([`Activations`]).
     Q2_0,
+    /// One of the types of 32 values a block ([`Block32`]): the down kernel
+    /// of the type on the activations in value order ([`Activations`]).
+    Block32(Block32),
     Other(GgmlType),
 }
 
 impl GateKind {
     /// The kinds with a kernel of their own, in the order of [`GateKind::index`].
-    pub(super) const WRITTEN: [GateKind; 8] = [
+    pub(super) const WRITTEN: [GateKind; 9] = [
         Self::Iq2S,
         Self::Iq2Xxs,
         Self::Iq1M,
@@ -819,6 +833,7 @@ impl GateKind {
         Self::Q4K,
         Self::Q5K,
         Self::Q2_0,
+        Self::Block32(Block32::Mxfp4),
     ];
 
     /// The kind of gate and up matrices of `ty`; `None` for a type that holds
@@ -833,14 +848,18 @@ impl GateKind {
             GgmlType::Q4_K => Some(Self::Q4K),
             GgmlType::Q5_K => Some(Self::Q5K),
             GgmlType::Q2_0 => Some(Self::Q2_0),
-            ty => holds_weights(ty).then_some(Self::Other(ty)),
+            ty => match Block32::of(ty) {
+                Some(kind) => Some(Self::Block32(kind)),
+                None => holds_weights(ty).then_some(Self::Other(ty)),
+            },
         }
     }
 
     /// The class of the kind among those a thread measures itself in
     /// (`ThreadSpeed`): its place in [`GateKind::WRITTEN`]. The decoded path
-    /// has none of its own and takes the first: what a team compares is how
-    /// its threads differ, which is their cores and not the type.
+    /// has none of its own and takes the first, and all kinds of [`Block32`]
+    /// share one: what a team compares is how its threads differ, which is
+    /// their cores and not the type.
     pub(super) fn index(self) -> usize {
         match self {
             Self::Iq2S | Self::Other(_) => 0,
@@ -851,6 +870,7 @@ impl GateKind {
             Self::Q4K => 5,
             Self::Q5K => 6,
             Self::Q2_0 => 7,
+            Self::Block32(_) => 8,
         }
     }
 
@@ -869,6 +889,7 @@ impl GateKind {
             Self::Q4K => GgmlType::Q4_K,
             Self::Q5K => GgmlType::Q5_K,
             Self::Q2_0 => GgmlType::Q2_0,
+            Self::Block32(kind) => kind.ty(),
             Self::Other(ty) => ty,
         }
     }
@@ -908,12 +929,14 @@ pub(super) enum Block32 {
     Q8_0,
     /// `{ f16 d; u8 qs[16] }`: `d * level[q]`.
     Iq4Nl,
+    /// `{ u8 e; u8 qs[16] }`: `e8m0(e) * level[q]`.
+    Mxfp4,
 }
 
 impl Block32 {
     /// The kinds, by a number that a kernel can take as a constant.
-    const ALL: [Block32; 6] =
-        [Self::Q4_0, Self::Q4_1, Self::Q5_0, Self::Q5_1, Self::Q8_0, Self::Iq4Nl];
+    const ALL: [Block32; 7] =
+        [Self::Q4_0, Self::Q4_1, Self::Q5_0, Self::Q5_1, Self::Q8_0, Self::Iq4Nl, Self::Mxfp4];
 
     fn of(ty: GgmlType) -> Option<Self> {
         Some(match ty {
@@ -923,6 +946,7 @@ impl Block32 {
             GgmlType::Q5_1 => Self::Q5_1,
             GgmlType::Q8_0 => Self::Q8_0,
             GgmlType::IQ4_NL => Self::Iq4Nl,
+            GgmlType::MXFP4 => Self::Mxfp4,
             _ => return None,
         })
     }
@@ -935,6 +959,7 @@ impl Block32 {
             Self::Q5_1 => GgmlType::Q5_1,
             Self::Q8_0 => GgmlType::Q8_0,
             Self::Iq4Nl => GgmlType::IQ4_NL,
+            Self::Mxfp4 => GgmlType::MXFP4,
         }
     }
 
@@ -1262,6 +1287,14 @@ pub(super) unsafe fn gate_up_tile(
             gate_up_tile_q2_0(vnni, gate, up, n_in, tile, rows, values, hidden, order)
         };
     }
+    if let GateKind::Block32(block32) = kind {
+        // SAFETY: the caller's guarantees are the function's.
+        return unsafe {
+            gate_up_tile_block32(
+                t, vnni, block32, gate, up, n_in, tile, rows, values, hidden, order,
+            )
+        };
+    }
     let blocks = n_in / 256;
     let row_bytes = blocks * kind.block_bytes();
     let mut sums = Sums::ZERO;
@@ -1317,6 +1350,8 @@ pub(super) unsafe fn gate_up_tile(
                             // Taken above.
                             (GateKind::Q2_0, _) => {}
                             // Taken above.
+                            (GateKind::Block32(_), _) => {}
+                            // Taken above.
                             (GateKind::Other(_), _) => {}
                         }
                     }
@@ -1341,11 +1376,12 @@ pub(super) unsafe fn gate_up_tile(
 
 /// [`gate_up_tile`] for Q2_0: each row of gate and up through the down
 /// kernel of Q2_0, with the rows' activations in plane order as its hidden
-/// values ([`RowIn::planes`]).
+/// values ([`RowIn::act`]).
 ///
 /// # Safety
 ///
-/// As [`gate_up_tile`], with every row's planes complete for `n_in` values.
+/// As [`gate_up_tile`], with every row's activations complete for `n_in`
+/// values in the order [`Order::Planes`].
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn gate_up_tile_q2_0(
@@ -1371,11 +1407,11 @@ unsafe fn gate_up_tile_q2_0(
             // Runs the kernel for `N` rows starting at `at`.
             macro_rules! batch {
                 ($n:literal) => {{
-                    let batch: [Hidden; $n] = std::array::from_fn(|r| rows[at + r].planes);
+                    let batch: [Hidden; $n] = std::array::from_fn(|r| rows[at + r].act);
                     let (mut dg, mut du) = ([0.0f32; $n], [0.0f32; $n]);
-                    // SAFETY: the rows of the matrices and the planes are the
-                    // caller's guarantee; the VNNI form runs only where the
-                    // caller says the CPU has it.
+                    // SAFETY: the rows of the matrices and the activations are
+                    // the caller's guarantee; the VNNI form runs only where
+                    // the caller says the CPU has it.
                     unsafe {
                         if vnni {
                             down_row_q2_0_vnni::<$n>(g, blocks, &batch, &mut dg);
@@ -1388,6 +1424,99 @@ unsafe fn gate_up_tile_q2_0(
                     for r in 0..$n {
                         sums.gate[at + r][v] = dg[r];
                         sums.up[at + r][v] = du[r];
+                    }
+                }};
+            }
+            match n {
+                1 => batch!(1),
+                2 => batch!(2),
+                3 => batch!(3),
+                _ => batch!(4),
+            }
+            at += n;
+        }
+    }
+    // SAFETY: the caller's guarantee for `hidden`.
+    unsafe { sums.store(values, tile, hidden, order) };
+}
+
+/// [`gate_up_tile`] for a kind of [`Block32`]: each row of gate and up
+/// through the down kernel of the kind, with the rows' activations in value
+/// order as its hidden values ([`RowIn::act`]). A call takes the row of gate
+/// and the row of up side by side.
+///
+/// # Safety
+///
+/// As [`gate_up_tile`], with every row's activations complete for `n_in`
+/// values in the order [`Order::Values`].
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gate_up_tile_block32(
+    t: &Tables,
+    vnni: bool,
+    kind: Block32,
+    gate: *const u8,
+    up: *const u8,
+    n_in: usize,
+    tile: usize,
+    rows: &[RowIn],
+    values: Values,
+    hidden: &[Hidden],
+    order: Order,
+) {
+    let blocks = n_in / 32;
+    let row_bytes = blocks * kind.ty().block_bytes() as usize;
+    let mut sums = Sums::ZERO;
+    for (v, j) in (32 * tile..32 * tile + 32).enumerate() {
+        // SAFETY: row j of both matrices is inside them.
+        let (g, u) = unsafe { (gate.add(j * row_bytes), up.add(j * row_bytes)) };
+        let mut at = 0;
+        while at < rows.len() {
+            let n = (rows.len() - at).min(4);
+            // Runs the kernel for `N` rows starting at `at`.
+            macro_rules! batch {
+                ($n:literal) => {{
+                    let batch: [Hidden; $n] = std::array::from_fn(|r| rows[at + r].act);
+                    let mut dots = [[0.0f32; $n]; 2];
+                    macro_rules! block32 {
+                        ($k:expr) => {
+                            // SAFETY: the rows of the matrices and the
+                            // activations are the caller's guarantee; the VNNI
+                            // form runs only where the caller says the CPU
+                            // has it.
+                            unsafe {
+                                if vnni {
+                                    down_row_block32_vnni::<{ $k.number() }, $n, 2>(
+                                        t,
+                                        [g, u],
+                                        blocks,
+                                        &batch,
+                                        &mut dots,
+                                    );
+                                } else {
+                                    down_row_block32_avx2::<{ $k.number() }, $n, 2>(
+                                        t,
+                                        [g, u],
+                                        blocks,
+                                        &batch,
+                                        &mut dots,
+                                    );
+                                }
+                            }
+                        };
+                    }
+                    match kind {
+                        Block32::Q4_0 => block32!(Block32::Q4_0),
+                        Block32::Q4_1 => block32!(Block32::Q4_1),
+                        Block32::Q5_0 => block32!(Block32::Q5_0),
+                        Block32::Q5_1 => block32!(Block32::Q5_1),
+                        Block32::Q8_0 => block32!(Block32::Q8_0),
+                        Block32::Iq4Nl => block32!(Block32::Iq4Nl),
+                        Block32::Mxfp4 => block32!(Block32::Mxfp4),
+                    }
+                    for r in 0..$n {
+                        sums.gate[at + r][v] = dots[0][r];
+                        sums.up[at + r][v] = dots[1][r];
                     }
                 }};
             }
@@ -1583,8 +1712,8 @@ fn bytes_of_bits(bits: u32) -> __m256i {
 /// What a block of [`Block32`] decodes to, in the order of its values: the
 /// 32 codes (unsigned for the kinds with a minimum, signed for the others:
 /// Q4_0's and Q5_0's codes less their offset of 8 and 16, Q8_0's bytes,
-/// IQ4_NL's levels), the scale `d`, and the minimum `m` (0 where the kind
-/// has none). A weight is `d * code + m`.
+/// IQ4_NL's and MXFP4's levels), the scale `d`, and the minimum `m` (0 where
+/// the kind has none). A weight is `d * code + m`.
 ///
 /// # Safety
 ///
@@ -1596,11 +1725,14 @@ unsafe fn decode_block32<const K: u8>(t: &Tables, blk: *const u8) -> (__m256i, f
     // SAFETY: the reads are inside the block of the kind; a nibble indexes
     // the 16 levels.
     unsafe {
-        let d = f16_at(blk);
         match kind {
-            Block32::Q4_0 => (_mm256_sub_epi8(nibbles(blk.add(2)), _mm256_set1_epi8(8)), d, 0.0),
-            Block32::Q4_1 => (nibbles(blk.add(4)), d, f16_at(blk.add(2))),
+            Block32::Q4_0 => {
+                let d = f16_at(blk);
+                (_mm256_sub_epi8(nibbles(blk.add(2)), _mm256_set1_epi8(8)), d, 0.0)
+            }
+            Block32::Q4_1 => (nibbles(blk.add(4)), f16_at(blk), f16_at(blk.add(2))),
             Block32::Q5_0 => {
+                let d = f16_at(blk);
                 let high = bytes_of_bits(blk.add(2).cast::<u32>().read_unaligned());
                 let codes = _mm256_or_si256(
                     nibbles(blk.add(6)),
@@ -1609,6 +1741,7 @@ unsafe fn decode_block32<const K: u8>(t: &Tables, blk: *const u8) -> (__m256i, f
                 (_mm256_sub_epi8(codes, _mm256_set1_epi8(16)), d, 0.0)
             }
             Block32::Q5_1 => {
+                let d = f16_at(blk);
                 let high = bytes_of_bits(blk.add(4).cast::<u32>().read_unaligned());
                 let codes = _mm256_or_si256(
                     nibbles(blk.add(8)),
@@ -1616,10 +1749,19 @@ unsafe fn decode_block32<const K: u8>(t: &Tables, blk: *const u8) -> (__m256i, f
                 );
                 (codes, d, f16_at(blk.add(2)))
             }
-            Block32::Q8_0 => (_mm256_loadu_si256(blk.add(2).cast()), d, 0.0),
+            Block32::Q8_0 => {
+                let d = f16_at(blk);
+                (_mm256_loadu_si256(blk.add(2).cast()), d, 0.0)
+            }
             Block32::Iq4Nl => {
+                let d = f16_at(blk);
                 let levels = _mm256_load_si256(t.iq4nl_levels.0.as_ptr().cast());
                 (_mm256_shuffle_epi8(levels, nibbles(blk.add(2))), d, 0.0)
+            }
+            Block32::Mxfp4 => {
+                let levels = _mm256_load_si256(t.mxfp4_levels.0.as_ptr().cast());
+                let codes = _mm256_shuffle_epi8(levels, nibbles(blk.add(1)));
+                (codes, ares_quant::e8m0_to_f32_half(*blk), 0.0)
             }
         }
     }
@@ -1853,6 +1995,9 @@ macro_rules! down_rows_in {
                                         DownKind::Block32(Block32::Iq4Nl) => {
                                             block32!(Block32::Iq4Nl)
                                         }
+                                        DownKind::Block32(Block32::Mxfp4) => {
+                                            block32!(Block32::Mxfp4)
+                                        }
                                         DownKind::Other(_) => {}
                                     }
                                 }
@@ -1908,6 +2053,7 @@ mod tests {
     use ares_cuda::{ExpertForm, ExpertShape};
 
     use super::super::{CpuExpert, Features, LayerJob, MAX_ROWS, quantize_activations};
+    use super::Order;
 
     use super::super::test_rig::*;
 
@@ -2099,6 +2245,13 @@ mod tests {
             GgmlType::Q2_0,
             GgmlType::IQ2_S,
             GgmlType::IQ2_XXS,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q8_0,
+            GgmlType::IQ4_NL,
+            GgmlType::MXFP4,
         ];
         let downs = [
             GgmlType::Q5_0,
@@ -2108,6 +2261,7 @@ mod tests {
             GgmlType::Q5_1,
             GgmlType::Q8_0,
             GgmlType::Q2_0,
+            GgmlType::MXFP4,
         ];
         for features in forms {
             for gate_ty in gates {
@@ -2169,6 +2323,13 @@ mod tests {
             (GgmlType::Q5_K, GgmlType::Q4_0),
             (GgmlType::Q2_0, GgmlType::Q2_0),
             (GgmlType::IQ2_S, GgmlType::Q8_0),
+            (GgmlType::Q4_0, GgmlType::Q5_0),
+            (GgmlType::Q4_1, GgmlType::IQ4_NL),
+            (GgmlType::Q5_0, GgmlType::Q4_0),
+            (GgmlType::Q5_1, GgmlType::Q8_0),
+            (GgmlType::Q8_0, GgmlType::Q5_1),
+            (GgmlType::IQ4_NL, GgmlType::Q4_1),
+            (GgmlType::MXFP4, GgmlType::MXFP4),
         ] {
             let written = sums_of(gate_ty, down_ty, features, false);
             let decoded = sums_of(gate_ty, down_ty, features, true);
@@ -2259,6 +2420,161 @@ mod tests {
         }
         job.work();
         job.sums().expect("the job has run").to_vec()
+    }
+
+    /// Mistral 5 Nano's experts: 768 values in, 4096 inside, SquaredRelu with
+    /// bound 16 and both matrices MXFP4, for 1, 4 and 8 rows with and without
+    /// VNNI.
+    #[test]
+    fn mistral_experts_agree_with_the_reference() {
+        let detected = Features::detect();
+        for features in [detected.without_vnni(), detected] {
+            for n_rows in [1, 4, 8] {
+                let error = check_with(
+                    GgmlType::MXFP4,
+                    GgmlType::MXFP4,
+                    Activation::SquaredRelu { bound: 16.0 },
+                    768,
+                    4096,
+                    n_rows,
+                    features,
+                );
+                assert!(
+                    error.is_finite() && error < 2e-3,
+                    "Mistral's shape, {n_rows} rows, {features:?}: {error:e}"
+                );
+            }
+        }
+    }
+
+    /// Gate and up of 32 values a block at widths that are no multiple of 128, the stride of
+    /// the activations.
+    #[test]
+    fn gates_of_any_whole_width_agree_with_the_reference() {
+        let detected = Features::detect();
+        for ty in [GgmlType::MXFP4, GgmlType::Q4_1, GgmlType::Q8_0] {
+            for features in [detected.without_vnni(), detected] {
+                for n_in in [96, 160, 224] {
+                    let error = check_at(ty, GgmlType::Q8_0, n_in, 128, 5, features);
+                    assert!(
+                        error.is_finite() && error < 2e-3,
+                        "{ty}, {n_in} values, {features:?}: {error:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The largest products a pair of bytes can make stay inside the 16 bits of the AVX2 form:
+    /// -128, a code of Q8_0, times 127 twice.
+    #[test]
+    fn the_largest_products_of_bytes_do_not_saturate() {
+        if !Features::detect().vector {
+            return;
+        }
+        // SAFETY: the CPU has AVX2 and FMA, and `sums` is 32 bytes long.
+        let sums = unsafe {
+            use std::arch::x86_64::*;
+            let codes = _mm256_set1_epi8(-128);
+            let q = _mm256_sign_epi8(_mm256_set1_epi8(127), codes);
+            let mut sums = [0i32; 8];
+            let dot = super::bytes_dot_avx2(_mm256_abs_epi8(codes), q);
+            _mm256_storeu_si256(sums.as_mut_ptr().cast(), dot);
+            sums
+        };
+        assert_eq!(sums, [4 * -128 * 127; 8]);
+    }
+
+    /// [`super::Activations`] stores the codes, the sums of 16 and the scales
+    /// of 16 where the kernels read them: at `n` in value order and at
+    /// `128 p + 32 k + 16 h + i` in plane order.
+    #[test]
+    fn the_activations_match_a_loop() {
+        let (n_in, n_rows) = (256usize, 2usize);
+        let mut rng = Rng(0x51);
+        let q: Vec<i8> =
+            (0..n_rows * n_in).map(|_| ((rng.next() % 255) as i32 - 127) as i8).collect();
+        let mut ds = vec![0u8; n_rows * n_in / 32 * 8];
+        for pair in ds.as_chunks_mut::<8>().0 {
+            let d = (rng.unit() - 0.5) * 0.25;
+            pair[..4].copy_from_slice(&d.to_le_bytes());
+            pair[4..].copy_from_slice(&rng.unit().to_le_bytes());
+        }
+        let stride = n_in.next_multiple_of(128);
+        let check = |order: Order, at: &dyn Fn(usize, usize) -> usize| {
+            let act = super::Activations::new(&q, &ds, n_in, order);
+            assert_eq!(act.stride, stride);
+            let mut want_q = vec![0i8; n_rows * stride];
+            let mut want_sum = vec![0i32; n_rows * stride / 16];
+            let mut want_scale = vec![0.0f32; n_rows * stride / 16];
+            for b in 0..n_rows {
+                for n in 0..n_in {
+                    let code = q[b * n_in + n];
+                    want_q[at(b, n)] = code;
+                    want_sum[(b * stride + n) / 16] += i32::from(code);
+                    let group = 8 * (b * n_in / 32 + n / 32);
+                    want_scale[(b * stride + n) / 16] = f32::from_le_bytes([
+                        ds[group],
+                        ds[group + 1],
+                        ds[group + 2],
+                        ds[group + 3],
+                    ]);
+                }
+            }
+            assert_eq!(act.q, want_q, "{order:?}");
+            assert_eq!(act.sum, want_sum, "{order:?}");
+            assert_eq!(act.scale, want_scale, "{order:?}");
+        };
+        check(Order::Values, &|b, n| b * stride + n);
+        check(Order::Planes, &|b, n| {
+            let (pair, rest) = (n / 128, n % 128);
+            let (half, i, k) = (rest / 64, rest % 64 / 4, rest % 4);
+            b * stride + 128 * pair + 32 * k + 16 * half + i
+        });
+    }
+
+    /// Every nibble and the exponent bytes of an MXFP4 block decode as the
+    /// reference does, bit for bit, for a block that ends its allocation.
+    #[test]
+    fn a_block_of_mxfp4_decodes_as_the_reference() {
+        let features = Features::detect();
+        if !features.vector {
+            return;
+        }
+        let t = super::super::tables::tables();
+        for e in [0u8, 1, 2, 100, 127, 200, 254, 255] {
+            let mut block = [0u8; 17];
+            block[0] = e;
+            for j in 0..16 {
+                block[1 + j] = j as u8 | ((15 - j) as u8) << 4;
+            }
+            // The block is the last of its buffer and ends its allocation.
+            let mut matrix = [0u8; 2 * 17];
+            matrix[17..].copy_from_slice(&block);
+            let mut want = [0.0f32; 32];
+            ares_quant::dequantize(GgmlType::MXFP4, &matrix[17..], &mut want)
+                .expect("a whole block");
+            // SAFETY: the CPU has x86-64-v3, and the pointer addresses the last
+            // whole block of the buffer.
+            let (codes, d, m) = unsafe {
+                super::decode_block32::<{ super::Block32::Mxfp4.number() }>(
+                    t,
+                    matrix.as_ptr().add(17),
+                )
+            };
+            assert_eq!(m, 0.0, "e = {e}: an MXFP4 block has no minimum");
+            let mut got = [0i8; 32];
+            // SAFETY: `got` is 32 bytes long.
+            unsafe { std::arch::x86_64::_mm256_storeu_si256(got.as_mut_ptr().cast(), codes) };
+            for (j, want) in want.iter().enumerate() {
+                let value = f32::from(got[j]) * d;
+                assert_eq!(
+                    value.to_bits(),
+                    want.to_bits(),
+                    "e = {e}, value {j}: {value} against {want}"
+                );
+            }
+        }
     }
 
     #[test]

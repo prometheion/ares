@@ -1,6 +1,6 @@
 # Models
 
-Ares runs three model architectures from GGUF files. A model's id is one of:
+Ares runs four model architectures from GGUF files. A model's id is one of:
 - its file name without `.gguf`;
 - the name of a [model by name](#models-by-name);
 - the section name in a preset file.
@@ -12,8 +12,10 @@ Ares runs three model architectures from GGUF files. A model's id is one of:
 | `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
 | `muse-glimmer` | Muse Glimmer 1.5 30B (text, and images with `--mmproj`) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring, whatever `--kv` is, and global layers in the shared pages; on one card, or split by tensor (CUDA) or by layers |
+| `nemochonk` | Mistral 5 Nano (NemoChonk-Nano-95B-A7B), text only | mixture of experts, in the same tiers as `qwen4exp`'s; on one card or split by layers |
 
-Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer"), and so is a
+Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer,
+nemochonk"), and so is a
 file that names none. A split model loads from any of its parts.
 
 Muse Glimmer's chat template is rendered without its `Current date` line: for a template that asks
@@ -25,9 +27,14 @@ a llama.cpp that reads the file's `tokenizer.ggml.bos_token_id` back adds the sa
 a build that leaves it null, a prompt's first token differs by that BOS. A raw `/completion`
 prompt that starts with the BOS text still gets the added BOS and the text's BOS, two in all.
 
+Mistral 5 Nano always thinks; `reasoning_effort` takes `low`, `high` and `max`, the levels of its
+template. Its MTP block is a file of its own, which Ares does not run yet: the model answers without
+drafts, and `--drafters mtp` or a file of the block is refused with that sentence. Its image projector
+is refused too.
+
 ## Models by name
 
-Four models can be named instead of a file. Ares fetches them; [options.md](options.md#a-model-by-name)
+Five models can be named instead of a file. Ares fetches them; [options.md](options.md#a-model-by-name)
 says from where and how. `--quant` picks any quant unsloth publishes.
 
 | Name | Files of | Quants | Licence of the model | Default context |
@@ -36,6 +43,7 @@ says from where and how. `--quant` picks any quant unsloth publishes.
 | `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | the model's own (262 144) |
 | `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 | 262 144 |
 | `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 16, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 | 262 144 |
+| `mistral-5-nano` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` | 6, `UD-IQ2_XXS` (24.9 GiB) to `UD-Q8_K_XL` (54.0 GiB) | [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md): MIT with a clause for large companies and for selling the model as a service | the model's own (1 048 576) |
 
 `UD-IQ1_S` of Flash-Next does not load: the gates and ups of its experts are of two types. It is
 refused by name before anything is fetched.
@@ -55,7 +63,7 @@ other programs keep, or with `--vram`.
 | Model | Rule |
 | --- | --- |
 | Dense models (27B, Muse Glimmer 1.5 30B) | The largest quant at the first of these rungs that any quant meets: (1) at least 4 bits a weight and room for 131072 tokens of context; (2) at least 4 bits and 65536; (3) any bits and 65536. With `--context`, the quant has to hold that context, at 4 bits if any does. |
-| Flash-Next, Qwen4 35B-A3B | The largest quant of whose experts VRAM and RAM hold at least 90 %, beside the K and V of the context the load would plan. The hot experts are in that 90 %; the rest are seldom picked. On a spinning drive, all of them. |
+| Flash-Next, Qwen4 35B-A3B, Mistral 5 Nano | The largest quant of whose experts VRAM and RAM hold at least 90 %, beside the K and V of the context the load would plan. The hot experts are in that 90 %; the rest are seldom picked. On a spinning drive, all of them. |
 | Every model | Up to the 8-bit quants (`UD-Q8_K_XL` included), never above them (`BF16`, `F16`). No cap by bits below 8. |
 
 <details><summary>The details of the rules</summary>
@@ -86,6 +94,7 @@ other programs keep, or with `--vram`.
 | Flash-Next | in no quant; it is fetched beside them |
 | Qwen4 35B-A3B | in every quant |
 | Muse Glimmer 1.5 30B | no MTP block; it drafts with its official DFlash2 drafter by default |
+| Mistral 5 Nano | in no quant; Ares does not run it yet and fetches none |
 
 [What is fetched](#what-is-fetched) names the files, and [what drafts by default](#what-drafts-by-default)
 says whether the block drafts.
@@ -155,7 +164,8 @@ on the CPU.
 
 A model is trained to a context of its own: 262 144 tokens for Qwen3.8 27B and Flash-Next. Qwen4
 35B-A3B's files say 1 048 576, so Ares serves it unscaled up to that. Past it the model has never
-seen the positions, so Ares scales them with YaRN, as llama.cpp and vLLM do:
+seen the positions, so Ares scales them with YaRN, as llama.cpp and vLLM do (Mistral 5 Nano rotates
+no positions, so YaRN does not apply to it and a request holds at most its own context):
 
 - A file that carries llama.cpp's `rope.scaling` keys is run with the scaling they name; one of
   another kind than `yarn` is refused.
@@ -262,6 +272,7 @@ skips the comparison.
 | --- | --- |
 | Qwen3.8 27B, Qwen3.8 Flash-Next, by name or by a file of theirs | the MTP block; DFlash2; both together; none |
 | Muse Glimmer 1.5 30B, by name or by file | DFlash2; none (it has no MTP block) |
+| Mistral 5 Nano | nothing: it answers without drafts |
 | Qwen4 35B-A3B, by name or by file | the MTP block; none (its DFlash2 drafter has no stated licence and is not fetched). A file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) drafts with none |
 | A mixture file Ares does not know that carries a block | the block; none |
 | A dense file Ares does not know that carries a block | nothing: the block drafts |
@@ -465,6 +476,7 @@ date given, not general claims.
 | Qwen3.8 Flash-Next UD-Q4_K_XL, 104 GiB | the same RTX 4060 Ti 16 GB, 62 GiB of RAM | `--ram 40G` | 2026-11-22 | the file is larger than RAM: the experts that VRAM and RAM do not hold are read from the SSD while it runs |
 | Qwen4 35B-A3B UD-Q4_K_XL, 33.8 GiB | RTX 4070 + RTX 3060, 12 GiB each, with peer access, 31 GiB of RAM | `--ram 8G`, the model's context of 1048576 tokens, no drafter | 2026-12-06 | ready in 19 to 21 s (weights 3.1 s); 88 % of the experts in VRAM, 3.3 GiB of RAM tier; a prompt of 9637 tokens at 1471 to 1578 tokens/s, decode 75 to 78 tokens/s (tensor split; by layers 1515 and 62) |
 | Qwen4 35B-A3B UD-Q4_K_XL | the RTX 4070 alone, 31 GiB of RAM | `--ram 8G`, no drafter | 2026-12-06 | ready in 16 s; 32 % of the experts in VRAM, 7.9 GiB of RAM tier; prompt 1359 tokens/s, decode 39 tokens/s (with its MTP block 28.5: the block's experts take slots) |
+| Mistral 5 Nano UD-Q4_K_XL, 49.7 GiB | one RTX 5060 Ti 16 GB, 62 GiB of RAM | `--ram 44G`, `--context 262144` | 2026-12-29 | ready in 52 to 54 s, of which 38 s fill the tiers; 18 % of the experts in VRAM, the rest in RAM; prompt 829 to 892 tokens/s, decode 34 to 39 tokens/s, without drafts |
 
 ## Recommended settings
 

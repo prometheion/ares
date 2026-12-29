@@ -12,10 +12,23 @@ use ares_core::units::Bytes;
 use ares_state::PageId;
 
 use super::*;
+use crate::ram::{Lacking, PinnedRam};
 
 /// How often the room for the step's places is looked for when somebody takes it before they are
 /// locked. After that the hand-over says what the memory lacks.
 const LOOKS: u32 = 8;
+
+/// What lacked room for `short` bytes of memory the devices reach, and what the operator can do
+/// about it ([`PinnedRam::lacking`]); the limit's texts where the engine keeps no books.
+fn lacking(ram: Option<PinnedRam>, short: u64) -> Lacking {
+    ram.map_or(
+        Lacking {
+            what: "the engine's RAM limit (--ram)",
+            advice: "start the server with more --ram",
+        },
+        |ram| ram.lacking(short),
+    )
+}
 
 impl Conductor {
     /// Makes room for the K and V beyond VRAM of the pages in use once the
@@ -77,11 +90,11 @@ impl Conductor {
             // Nothing a restore reads lacks room: what is left is no request's to give.
             let Some(slot) = slot else { return Ok(()) };
             past = false;
+            let Lacking { what, advice } = lacking(self.exec.ram(), short);
             let message = format!(
-                "the engine's RAM limit (--ram) had no room for {} more of the checkpoint this \
-                 request resumes from, with the prompt cache given up and the tier of experts as \
-                 small as it goes ({}); the request ended and the model serves on: send it again \
-                 later, or start the server with more --ram",
+                "{what} had no room for {} more of the checkpoint this request resumes from, with \
+                 the prompt cache given up and the tier of experts as small as it goes ({}); the \
+                 request ended and the model serves on: send it again later, or {advice}",
                 Bytes(short),
                 self.exec.ram().map_or_else(String::new, |ram| ram.who_holds())
             );
@@ -144,11 +157,11 @@ impl Conductor {
                     self.exec.ram().map_or_else(String::new, |ram| ram.who_holds())
                 ));
             };
+            let Lacking { what, advice } = lacking(self.exec.ram(), short);
             let message = format!(
-                "the engine's RAM limit (--ram) had no room for {} more of this request's K and V \
-                 beyond VRAM, with the prompt cache given up and the tier of experts as small as \
-                 it goes ({}); the request ended and the model serves on: send it again later, \
-                 shorter, or start the server with more --ram",
+                "{what} had no room for {} more of this request's K and V beyond VRAM, with the \
+                 prompt cache given up and the tier of experts as small as it goes ({}); the \
+                 request ended and the model serves on: send it again later, shorter, or {advice}",
                 Bytes(short),
                 self.exec.ram().map_or_else(String::new, |ram| ram.who_holds())
             );

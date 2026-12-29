@@ -14,9 +14,9 @@ use std::thread;
 use std::time::Duration;
 
 use ares_api::{
-    ChatFormat, DecisionOutcome, DecisionRequest, DecisionSink, Engine, EngineError, EngineStats,
-    Event, EventSink, FinishReason, GenerateRequest, LoraAdapter, ModelCard, Prompt, RequestId,
-    ThinkingFormat, ToolFormat, Usage,
+    ChannelFormat, ChatFormat, DecisionOutcome, DecisionRequest, DecisionSink, Engine, EngineError,
+    EngineStats, Event, EventSink, FinishReason, GenerateRequest, LoraAdapter, ModelCard, Prompt,
+    RequestId, ThinkingFormat, ToolFormat, Usage,
 };
 use ares_server::models::Models;
 use ares_server::options::ModelOptions;
@@ -566,6 +566,42 @@ pub fn qwen_tools() -> ToolFormat {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
+    }
+}
+
+/// Muse Glimmer's channel framing, as its template declares it.
+pub fn channel_thinking() -> ThinkingFormat {
+    ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    }
+}
+
+/// The form Muse Glimmer's template writes a call in, in a channel named after the tool.
+pub fn channel_tools() -> ToolFormat {
+    ToolFormat {
+        call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+        name_close: "\">\n".into(),
+        param_open: "<atem:parameter name=\"".into(),
+        key_close: "\">".into(),
+        param_close: "</atem:parameter>\n".into(),
+        call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+        before_calls: "".into(),
+        between_calls: "".into(),
         dsml: None,
     }
 }

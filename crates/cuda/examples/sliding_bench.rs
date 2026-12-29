@@ -114,6 +114,7 @@ fn main() -> Result<()> {
                     exact_pool: exact.ptr(),
                     converted_pool: layer.ptr(),
                     far_pool: DevicePtr::NULL,
+                    far_in_host: false,
                     far_map: DevicePtr::NULL,
                     far_blocks: DevicePtr::NULL,
                     q: q_dev.ptr(),

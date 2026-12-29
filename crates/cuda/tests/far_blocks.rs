@@ -16,7 +16,8 @@ use std::ops::Range;
 
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    DevicePtr, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters, PinnedBuffer, Planner, Stream,
+    DevicePtr, Event, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters, PinnedBuffer, Planner,
+    Stream,
 };
 use common::{Rng, download, f32_bytes, gpus, u32_bytes, upload};
 
@@ -415,6 +416,7 @@ impl Step {
                 exact_pool: DevicePtr::NULL,
                 converted_pool: DevicePtr::NULL,
                 far_pool: seq.far_pool(),
+                far_in_host: true,
                 far_map: copies.map_or(DevicePtr::NULL, |c| c.far.map),
                 far_blocks: copies.map_or(DevicePtr::NULL, |c| c.far.blocks),
                 q: self.q.ptr(),
@@ -427,6 +429,53 @@ impl Step {
         stream.synchronize().unwrap();
         download(&out, out_len as usize)
     }
+
+    /// Seconds the attention takes that reads the far pool in place, the fastest of some launches.
+    fn seconds_in_place(
+        &self,
+        kernels: &AttentionKernels,
+        stream: &Stream,
+        seq: &FarSequence,
+    ) -> f64 {
+        let (device, geo) = (kernels.device(), &seq.geo);
+        let out_len = u64::from(self.rows * geo.kv_heads * geo.q_per_kv * D) * 4;
+        let out = DeviceBuffer::new(device, out_len).unwrap();
+        let scratch = DeviceBuffer::new(device, self.state_bytes.max(16)).unwrap();
+        let buffers = AttendBuffers {
+            tables: seq.table.ptr(),
+            exact_pool: DevicePtr::NULL,
+            converted_pool: DevicePtr::NULL,
+            far_pool: seq.far_pool(),
+            far_in_host: true,
+            far_map: DevicePtr::NULL,
+            far_blocks: DevicePtr::NULL,
+            q: self.q.ptr(),
+            gate: None,
+            out: out.ptr(),
+            scratch: scratch.ptr(),
+        };
+        fastest(device, stream, || {
+            // SAFETY: the plan and the tables name the sequence's cells, and the buffers live
+            // until `fastest` has waited for the stream.
+            unsafe {
+                kernels.attend(stream, geo, &self.plan, &buffers, 1.0 / (D as f32).sqrt()).unwrap()
+            }
+        })
+    }
+}
+
+/// Seconds the device takes for what `work` puts on `stream`, the fastest of 12 times.
+fn fastest(device: &Device, stream: &Stream, mut work: impl FnMut()) -> f64 {
+    let mut best = f32::MAX;
+    for _ in 0..12 {
+        let (start, stop) = (Event::timed(device).unwrap(), Event::timed(device).unwrap());
+        start.record(stream).unwrap();
+        work();
+        stop.record(stream).unwrap();
+        stop.synchronize().unwrap();
+        best = best.min(stop.elapsed_ms_since(&start).unwrap());
+    }
+    f64::from(best) / 1e3
 }
 
 fn geometries() -> Vec<CacheGeometry> {
@@ -551,6 +600,49 @@ fn picks_of_single_cells_read_the_copies_of_their_blocks() {
                 assert_eq!(read, in_place, "{what}: {round}");
                 assert_eq!(copies.counters().copied, step.distinct(), "{what}: {round}");
             }
+        }
+    }
+}
+
+/// Cells read in place cost about what their bytes take over the link, on the direct kernel and on
+/// the tensor-core kernel. With `cp.async.cg` the latter asked the link for 16 bytes at a time on
+/// the RTX 5060 Ti: 16 times the link's time for single cells, where 1.3 to 1.8 are measured now.
+#[test]
+fn cells_in_host_memory_cost_about_their_bytes_over_the_link() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        for q_per_kv in [8, 16] {
+            let geo = CacheGeometry {
+                k: CacheFormat::Q8,
+                v: CacheFormat::Q8,
+                head_dim: D,
+                kv_heads: 1,
+                kv_total: 1,
+                first_kv_head: 0,
+                q_per_kv,
+            };
+            let seq = FarSequence::new(device, &kernels, &stream, geo);
+            // Every fourth cell: 2048 of them, none beside another.
+            let every: Vec<Range<u32>> = (0..TILES * TILE / 4).map(|i| 4 * i..4 * i + 1).collect();
+            let bytes = every.len() as u64 * geo.converted_entry_bytes() / u64::from(TILE);
+            let step = Step::of(&kernels, &geo, vec![every], Rng(23));
+            let target = DeviceBuffer::new(device, bytes).unwrap();
+            let link = fastest(device, &stream, || {
+                // SAFETY: the pool and the target hold `bytes`, and both outlive the copy.
+                unsafe {
+                    stream.copy_from_host(target.ptr(), seq.host.as_ptr(), bytes as usize).unwrap()
+                }
+            });
+            let read = step.seconds_in_place(&kernels, &stream, &seq);
+            let what = format!("{}, {q_per_kv} query heads", device.info().name);
+            eprintln!(
+                "{what}: 2048 far cells read in {:.0} us, their bytes copied in {:.0} us",
+                read * 1e6,
+                link * 1e6
+            );
+            assert!(read < 6.0 * link, "{what}: {read} s against {link} s over the link");
         }
     }
 }

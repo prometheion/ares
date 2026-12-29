@@ -683,6 +683,8 @@ nowhere) fails the load.
   one that has begun is finished and leaves the model loaded and idle.
 - One task does every load and unload, one at a time, so what the devices report free is what the
   next load plans against.
+- Of a load and an unload asked for by name the later one counts, whatever the model is doing.
+  Each looks again whether there is a reason for it when it begins, under the lock that begins it.
 - A model by name may need a download first, a step of its own beside the manager
   ([Models by name](models-by-name.md)).
 
@@ -702,8 +704,9 @@ its load, less beside other models: presets that share a device should name `con
 
 A model serving requests is never unloaded under them. When only such models are loaded, the one
 used least recently gives way: it takes no new requests (they wait behind the load and load it
-again after), and it is unloaded when its running requests end. No request gets 503 because
-another model is busy (decision 16 of the feature checklist). `/v1/models` shows it as `loading`
+again after), and it is unloaded when its running requests end. A load asked for by name
+meanwhile brings it back after the other load, too. No request gets 503 because another model is
+busy (decision 16 of the feature checklist). `/v1/models` shows it as `loading`
 with `waiting for room: ...`. The cost: with requests for two models that cannot be loaded
 together, the server alternates at the pace of its loads.
 
@@ -747,7 +750,7 @@ with the same formats and split resumes from there ([Prompt cache](prompt-cache.
 | Endpoint | What it does |
 | --- | --- |
 | `GET /v1/models` | every preset in file order: `id`, `aliases`, `status` (`{"value": "unloaded" \| "loading" \| "loaded" \| "unloading" \| "failed", "reason"}`), `defaults` and `max_tokens_limit` ([API](api.md#the-defaults-of-a-models-requests)), and `created` and `context_length` once loaded |
-| `POST /models/load` `{"model": id}` | queues the load, answers `{"success": true}` at once |
+| `POST /models/load` `{"model": id}` | queues the load, answers `{"success": true}` at once; a model that is being unloaded is loaded after that |
 | `POST /models/unload` `{"model": id}` | no new requests; unloaded when running ones end; answers `{"success": true}` at once |
 | `GET /models/sse` | Server-Sent Events: every model's state, then every change, as `{"model", "event": "model_status", "data": {"status", "reason"}}` |
 | `GET /metrics?model=id` | one loaded model's statistics; `model` may be left out with one model |

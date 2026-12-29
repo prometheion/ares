@@ -30,6 +30,7 @@ use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
+use ares_model::architectures::{self, Architecture};
 use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
@@ -338,7 +339,7 @@ impl Pipeline for MixtureLoad<'_> {
             parallel,
             context.default_line.as_deref(),
         );
-        log_drafting(&asked, draft_held.as_ref());
+        log_drafting(&asked, architectures::of(&gguf), draft_held.as_ref());
         for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
             let kv_per_1000 = per_page * 1000 / u64::from(CELLS_PER_PAGE);
             log_estimate(h.device.ordinal(), plan, kv_per_1000, h.room);
@@ -429,7 +430,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let budget =
             Budget::of(&**model, options, self.site, parallel, (0, tower_ram), rest, heap)?;
         let beside = budget.required + budget.floor;
-        if context.near.is_some() && beside + context.far_most > budget.lockable() {
+        if context.near.is_some() && beside + context.far_most > budget.page_locked() {
             tracing::warn!(
                 "--ram {}: the K and V of the whole context beyond VRAM take up to {}, more than \
                  the limit leaves beside what the engine needs to run; a sequence that grows \
@@ -518,7 +519,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
             None => log_all_in_vram(context.tokens),
         }
         let gone = model.gone();
-        let booking = Booking::of(&self.held, budget.lockable());
+        let booking = Booking::of(&self.held, budget.page_locked());
         let loaded = Loaded::new(runtime, self.name, self.held, budget.takes(self.site));
         Ok(loaded
             .waiting_for(gone)
@@ -576,6 +577,10 @@ impl Asked {
                  their keys and values are on the device that mixes the streams",
             ));
         }
+        if options.split == Some(SplitKind::Tensor) {
+            ares_model::mixture::refuse_unshared(config)
+                .map_err(|error| refuse(error.to_string()))?;
+        }
         // The model's MTP block: in the model file (`--drafters mtp`, a file
         // that carries the `mtp.*` tensors) or a file of its own, which
         // --drafters names by its path or `super::drafters` found. A DFlash
@@ -583,7 +588,7 @@ impl Asked {
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
         // nothing.
-        let architecture = ares_model::architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
+        let architecture = architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
         let files = drafter_files(options, architecture)?;
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
@@ -591,7 +596,7 @@ impl Asked {
             Some(found) => Some(found),
             None if in_model => {
                 let path = gguf.path(0).to_owned();
-                if !ares_model::architectures::carries_block(gguf) {
+                if !architectures::carries_block(gguf) {
                     return Err(refuse(
                         "--drafters mtp: this model file carries no MTP block; the server \
                          fetches the official one, and a file of one is named by its path",
@@ -1997,8 +2002,15 @@ fn kv_ram(
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
     let room_for_slots = room.first().copied().unwrap_or(0);
     let planned = heap.map(|h| h.planned(pool_takes(h, placement, room_for_slots, later)));
+    // K and V stay in memory the devices reach; the tier of experts goes on past the cap, but on a
+    // pool, whose RAM is the device's too.
+    let (lockable, from) = super::ram::lockable(options.ram, planned.as_ref());
+    let ordinary = match planned.is_some_and(|heap| heap.pool.is_some()) {
+        true => 0,
+        false => super::ram::lockable(options.ram, None).0.saturating_sub(lockable),
+    };
     Ok(plan::KvRam::new(
-        super::ram::lockable(options.ram, planned.as_ref()),
+        (lockable, from),
         super::ram::checkpoints_kept(
             checkpoint,
             parallel,
@@ -2008,7 +2020,8 @@ fn kv_ram(
         (tier.want, tier.floor),
         per_page,
     )
-    .with_near(near_pages))
+    .with_near(near_pages)
+    .with_ordinary(ordinary))
 }
 
 /// What a load of a model would come to on devices that are not open.
@@ -2202,7 +2215,7 @@ pub(super) fn outlook(
 /// and its buffers (its experts are in the tiers, the rows of the embedding table it reads in
 /// page-locked RAM).
 pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
-    drafter_bytes(Some(gguf), None) - ares_model::architectures::block_bytes_but_experts(gguf)
+    drafter_bytes(Some(gguf), None) - architectures::block_bytes_but_experts(gguf)
 }
 
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
@@ -2397,7 +2410,7 @@ fn log_estimate(device: u32, plan: &DevicePlan, kv_per_1000: u64, room: u64) {
 }
 
 /// The plan's line of the formats of K and V and of the drafters.
-fn log_drafting(asked: &Asked, draft: Option<&Held>) {
+fn log_drafting(asked: &Asked, architecture: Option<&Architecture>, draft: Option<&Held>) {
     super::log_formats(asked.kv);
     let window = asked.window;
     let on = match draft {
@@ -2414,10 +2427,7 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
         plan::format_name(asked.kv.1),
         plan::key_format_name(plan::SERVED_KEYS),
         match (&asked.mtp, &asked.dflash) {
-            (None, None) =>
-                "no speculation: the model drafts with its MTP block (--drafters mtp), \
-                             and earlier text alone is not a drafter"
-                    .to_owned(),
+            (None, None) => no_speculation(architecture),
             (block, dflash) => format!(
                 "{}{}{} draft{}, {on}: windows of up to {window} rows a sequence, {MAX_ROWS} \
                  rows a step, as long as they pay; the n-gram drafter joins",
@@ -2434,6 +2444,16 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
             ),
         },
     );
+}
+
+/// Why a model of `architecture` drafts with nothing: it could with its MTP block, or Ares has none
+/// of its architecture.
+fn no_speculation(architecture: Option<&Architecture>) -> String {
+    let why = match architecture.filter(|architecture| architecture.block.is_none()) {
+        Some(architecture) => architecture.described_block(),
+        None => "the model drafts with its MTP block (--drafters mtp)".to_owned(),
+    };
+    format!("no speculation: {why}, and earlier text alone is not a drafter")
 }
 
 /// Says what a prompt read alone takes once the parts are open: the rows the
@@ -2580,18 +2600,25 @@ fn log_taken<B: MixtureGpu>(
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
         let all = config.n_moe() * config.experts().count;
+        let ordinary = model.ordinary_slots().filter(|(slots, _)| *slots > 0);
+        let beyond = ordinary.map_or(String::new(), |(slots, bytes)| {
+            format!(", {slots} of them in {} the devices do not reach", Bytes(bytes))
+        });
         tracing::info!(
             "experts: {all} in the file; {vram} slots in VRAM ({:.1} %), {ram_slots} in the RAM \
-             tier of {} now ({:.1} %); the slots fill from what the routers pick",
+             tier of {} now ({:.1} %){beyond}; the slots fill from what the routers pick",
             100.0 * vram as f64 / all as f64,
             Bytes(ram_bytes),
             100.0 * ram_slots as f64 / all as f64,
         );
+        if let Some((_, bytes)) = ordinary {
+            log_unlocked(bytes);
+        }
         let outside = all.saturating_sub(vram + ram_slots);
         crate::progress::fact(
             "Experts",
             format_args!(
-                "{all} in the file: {vram} fit in VRAM, {ram_slots} in RAM ({}){}",
+                "{all} in the file: {vram} fit in VRAM, {ram_slots} in RAM ({}{beyond}){}",
                 Bytes(ram_bytes),
                 match outside {
                     0 if vram + ram_slots > all => ", some of them in both".to_owned(),
@@ -2619,6 +2646,29 @@ fn log_taken<B: MixtureGpu>(
         );
     }
     Ok(())
+}
+
+/// Says whether the kernel may write to swap what of the tier lies in ordinary RAM (`bytes`): the
+/// server may not lock it, and the machine has swap.
+fn log_unlocked(bytes: u64) {
+    match ares_runtime::unlocked_bytes() {
+        0 => tracing::info!(
+            "experts: the {} of the tier that the devices do not reach are locked in RAM (mlock)",
+            Bytes(bytes)
+        ),
+        open if ares_runtime::Meminfo::has_swap() => tracing::warn!(
+            "experts: the system may write {} of the tier to swap, where a step would wait for \
+             them: the server may not lock that much RAM. Raise its limit (LimitMEMLOCK=infinity \
+             in the systemd unit, ulimit -l unlimited, --ulimit memlock=-1 for a container) or \
+             turn swap off",
+            Bytes(open)
+        ),
+        open => tracing::info!(
+            "experts: {} of the tier are ordinary RAM the server may not lock; the machine has no \
+             swap to write them to",
+            Bytes(open)
+        ),
+    }
 }
 
 /// Says what of the experts no tier holds, so that a step reads it from the
@@ -2952,6 +3002,18 @@ mod tests {
         assert!(message.contains("recurrent state 63.0 MiB per sequence"), "{message}");
     }
 
+    /// A model whose MTP block Ares does not run is not told to draft with it.
+    #[test]
+    fn a_model_without_a_drafter_is_not_offered_one() {
+        let of = |name| no_speculation(architectures::named(name));
+        assert!(of("qwen4exp").contains("(--drafters mtp)"));
+        let nano = of("nemochonk");
+        assert!(
+            nano.contains("does not run the MTP block") && !nano.contains("--drafters"),
+            "{nano}"
+        );
+    }
+
     /// What the drafter's load measured is told under the device it was measured on: the one with
     /// the head, or the drafter's own.
     #[test]
@@ -3015,7 +3077,9 @@ mod tests {
             prune: None,
             projector: None,
         };
-        let lines = crate::load::json_lines(|| log_drafting(&asked, None));
+        let lines = crate::load::json_lines(|| {
+            log_drafting(&asked, architectures::named("qwen4exp"), None)
+        });
         let [line] = lines.as_slice() else { panic!("{lines:?}") };
         let fields = &line["fields"];
         assert_eq!(fields["event"], "load_formats");
@@ -3265,6 +3329,7 @@ mod tests {
                 device_local: true,
             },
             others: 0,
+            kept: 0,
             cap: pool.left(gguf.file_size().min(pool.device())),
             pool: Some((0, pool)),
             beside: u64::MAX,
@@ -3297,12 +3362,18 @@ mod tests {
         let pages = parts.iter().map(|(kv, keys)| kv + keys);
         let rooms = rooms_of(&placement, pages, u64::from(trial_pages));
         let rows = DEFAULT_PARALLEL.min(MAX_ROWS);
-        let free = |later| {
-            let on = (&options, Some(&heap), later);
+        let ram = |heap: &HeapCap, later| {
+            let on = (&options, Some(heap), later);
             let (rooms, tokens) = ((&rooms[..], &parts[..]), (TRIAL_CONTEXT, 1));
-            kv_ram(on, &gguf, None, &placement, rooms, tokens, 1 << 20, rows).unwrap().free
+            kv_ram(on, &gguf, None, &placement, rooms, tokens, 1 << 20, rows).unwrap()
         };
+        let free = |later| ram(&heap, later).free;
         assert!(free(0) <= planned.cap);
+        // The tier of experts has no RAM past a pool; past a heap of the card's own it has what
+        // `--ram` still allows (#568).
+        assert_eq!(ram(&heap, 0).ordinary, 0);
+        let own = HeapCap { pool: None, ..heap };
+        assert_eq!(ram(&own, 0).ordinary, (1 << 40) - own.cap);
         assert_eq!(free(0) - free(GIB), GIB);
         let part = Options { max_slots: rows, cells: TRIAL_CONTEXT, ..Options::default() };
         let growth = |asked| step_growth(&config, &part, MAX_ROWS, asked).unwrap();
@@ -3504,5 +3575,23 @@ mod tests {
         let wish =
             plan::default_wish(config.n_ctx as u32, config.default_context, named_options.parallel);
         assert_eq!(named_plan.near_longest(wish), 131_072);
+    }
+
+    /// A model whose experts are narrower than its width cannot put every device on every layer:
+    /// `--split tensor` is refused by name before a device is opened or a file is fetched.
+    #[test]
+    fn a_tensor_split_is_refused_for_a_model_no_tensor_split_runs() {
+        use ares_model::nemochonk::synthetic::{Holds, Synthetic};
+        let dir = TempDir::new("nano-tensor-split");
+        let path = dir.file("nano.gguf", &Synthetic::tiny(1).bytes(Holds::Model));
+        let gguf = Gguf::open(&path).unwrap();
+        let options = LoadOptions {
+            split: Some(SplitKind::Tensor),
+            ..LoadOptions::new(path.to_str().unwrap())
+        };
+        let why = "every device on every layer is not built for experts narrower than the model: \
+                   split the model by layers";
+        let refused = check(&gguf, &options, false).unwrap_err().to_string();
+        assert_eq!(refused, why);
     }
 }
