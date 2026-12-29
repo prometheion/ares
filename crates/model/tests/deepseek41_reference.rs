@@ -362,19 +362,19 @@ fn the_hyper_connections_match_a_plain_calculation() {
     }
 
     // The write reads the matrix by columns: its transpose gives other streams.
-    let comb: Vec<f32> = (1..=9).map(|v| v as f32 / 10.0).collect();
-    let post = [0.25f32, 0.5, 0.75];
+    let comb: Vec<f32> = (0..hc * hc).map(|v| (v + 1) as f32 / (hc * hc + 1) as f32).collect();
+    let post: Vec<f32> = (0..hc).map(|i| 0.2 + i as f32 * 0.07).collect();
     let y: Vec<f32> = (0..n).map(|i| (i as f32) * 0.3 - 2.0).collect();
-    let h_small: Vec<f32> = (0..3 * n).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let h_small: Vec<f32> = (0..hc * n).map(|i| (i as f32) * 0.01 - 1.0).collect();
     let out = hc_write(&config, &h_small, &y, &post, &comb);
-    let transposed: Vec<f32> = (0..9).map(|r| comb[(r % 3) * 3 + r / 3]).collect();
+    let transposed: Vec<f32> = (0..hc * hc).map(|r| comb[(r % hc) * hc + r / hc]).collect();
     let other = hc_write(&config, &h_small, &y, &post, &transposed);
     assert_ne!(out, other);
-    for t in 0..3 {
+    for t in 0..hc {
         for d in 0..n {
             let mut want = f64::from(post[t]) * f64::from(y[d]);
-            for s in 0..3 {
-                want += f64::from(comb[s * 3 + t]) * f64::from(h_small[s * n + d]);
+            for s in 0..hc {
+                want += f64::from(comb[s * hc + t]) * f64::from(h_small[s * n + d]);
             }
             assert_eq!(out[t * n + d], want as f32);
         }
@@ -650,10 +650,7 @@ fn the_norms_final_mix_and_output_head_match_a_plain_calculation() {
     let n = config.n_embd;
     let hc = config.hyper_connection.count;
     let h: Vec<f32> = (0..hc * n).map(|i| ((i * 31 % 59) as f32 - 29.0) * 0.02).collect();
-    let pre: Vec<f32> = match hc {
-        3 => vec![0.55, 0.3, 0.15],
-        _ => panic!("the made-up model has three streams"),
-    };
+    let pre: Vec<f32> = (0..hc).map(|s| 1.0 / (s as f32 + 2.0)).collect();
 
     let mixed = final_mix(&config, &h, &pre);
     let plain_mixed: Vec<f32> = (0..n)
@@ -733,10 +730,7 @@ fn the_feed_forward_half_matches_a_plain_calculation() {
     let n = config.n_embd;
     let hc = config.hyper_connection.count;
     let h: Vec<f32> = (0..hc * n).map(|i| ((i * 37 % 61) as f32 - 30.0) * 0.025).collect();
-    let pre: Vec<f32> = match hc {
-        3 => vec![0.6, 0.25, 0.15],
-        _ => panic!("the made-up model has three streams"),
-    };
+    let pre: Vec<f32> = (0..hc).map(|s| 1.0 / (s as f32 + 1.5)).collect();
     for layer in [0usize, 1, 5] {
         let lw = &weights.layers[layer];
         let stages = feed_forward_half(&config, &weights, layer, &h, &pre, false);
