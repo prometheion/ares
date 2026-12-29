@@ -37,10 +37,30 @@ off. What that number is made of (four texts, 324 rows, the middle row of the lo
 | CUDA, K and V in f16 | 0.003 to 0.012 | 0.047 to 0.064 |
 | CUDA, K and V in q8 | 0.021 to 0.045 | 0.073 to 0.091 |
 
-K and V in q8 are the whole difference in the first rows. **Past row 200 a factor of about two is left
-with f16, and it is not explained.** No layer shows it by itself. A pick that changes at a near tie
-stays in the recurrent state for the rest of the text, which fits, but was not shown. The real file
-decides.
+K and V in q8 are the whole difference in the first rows. What is left with f16 was looked at on the
+4070 (CUDA, `kernels()` seed 8, FloatsAndExperts, all experts in VRAM, f32 state, K and V f16, 324
+rows, texts 9, 41, 77 and 101). The copy's reference takes given experts and cells: the engine's
+recorded experts, and cells recomputed from its own index queries and keys. Median error of the
+logits, rows 200 to 324, a value per text:
+
+| Run | Against the free reference | Given the engine's experts and cells | llama.cpp-rounded reference |
+| --- | --- | --- | --- |
+| as the notes measured | .047 .052 .064 .048 | .0031 .0033 .0033 .0033 | .031 .019 .032 .013 |
+| index keys in f32 | .034 .018 .032 .019 | .0032 .0033 .0033 .0032 | same |
+| indexer limit out of reach (512) | .009 .004 .005 .011 | .0034 .0032 .0032 .0032 | .008 .004 .006 .012 |
+
+- **With the engine's picks the error is flat**: 3.1e-3 to 3.4e-3 from row 0 to 324, and steps of
+  one row give the same numbers. Nothing in state, commits, taps or norms grows.
+- **The factor of two is the index keys in f16** (`Options::keys`, `part.rs:265`; the server's
+  `SERVED_KEYS` too). The rounded reference has them in f32; with f32 the engine is level with it on
+  three of four texts.
+- **It starts in layer 2.** Its input is within 5e-7, yet 2, 2, 4 and 4 of 324 rows read other
+  cells; with f32 keys none. They stay in the recurrent state and cause more: 61 to 121 (layer, row)
+  pairs with other cells, against 29 to 79 in the rounded reference.
+- **A layer by itself does show it.** The median of a layer hides 2 to 4 rows whose cells the f16
+  keys change: 2 to 4 rows of layer 2 are more than 2e-2 off.
+- f32 keys would cost 256 MiB at 131 072 cells of the real file (calculated). The keys stay f16.
+  Not run: Vulkan; the state in f16.
 
 **The prompt cache.** Of a prompt of 300 tokens that comes again, 299 come from the cache. The logarithms
 of the first token's probabilities, against those of the first answer, over twelve prompts:

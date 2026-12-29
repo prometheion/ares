@@ -154,13 +154,20 @@ the reference itself, with llama.cpp's rounding, has another token in every thir
 
 ## What is left
 
-- **The row in the table of architectures**, the tokenizer and the template with it, and the real
-  file ([the study](../studies/mistral-5-nano.md), section 9, step 8).
-- **The draft block**, a layer with a plain residual.
+**The real file** ran (UD-Q4_K_XL, 40 layers, 16 random tokens, against the CPU reference, K/V q8):
+the description passes every check. Each layer from the reference's residual has medians 2e-4 to
+1.4e-2. The whole pass in steps of 8: logits 0.02 to 0.12 off; the best token agreed in all 16 rows
+on one card and in 15 on two (split at 22). A step of 16 rows, last row's logits: 0.05 to 0.06, one
+card and two. Not run: past 2048 cells, passes, the prompt cache, the server.
+
+- **The row in the table of architectures**, the tokenizer and the template with it, and the hub's
+  row ([the study](../studies/mistral-5-nano.md), section 9, step 8).
+- **The draft block**, a layer with a plain residual; and what a load does with a file that holds the
+  draft block (`n_nextn` 1, `mtp: None`).
 - **Pipelines at the load.** On Vulkan those of the product, of its gated norm and of the streams' step
   are made when a step first needs them. The first step of a model pays for that; `prepare` is to learn
   the shape.
-- **A factor of two past row 200** in the logits of the made-up model, which no layer shows by itself
-  ([experiments](../experiments/recurrent-kinds.md#accuracy)): to be looked at with the real file.
+- **On the real file**: a text past 2048 picks; whether copies of far cells pay with single cells;
+  whether the next routers foretell anything from the early rows.
 - **Speed**, each with its own measurement: the product in chunks for prompts; a step of the streams
   that is cut over several blocks for few rows; the router's record in front of the mixer.
