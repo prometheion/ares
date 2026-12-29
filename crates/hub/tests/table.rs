@@ -54,13 +54,19 @@ fn every_entry_is_a_pinned_file() {
         }
         assert_eq!(table::named(&model.name.to_uppercase()), Some(model));
     }
-    assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer");
+    assert_eq!(
+        table::names(),
+        "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer, mistral-5-nano"
+    );
     assert!(table::named("qwen3.8").is_none());
     // Models with an MTP block draft by default where the table says so; Qwen4 35B-A3B's quants
     // of an older revision do not (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
     for model in table::models() {
         assert!(!model.mtp_by_default || model.mtp.is_some(), "{}", model.name);
-        assert!(model.drafts_by_default(), "{}", model.name);
+        // Mistral 5 Nano's block is a file that Ares does not run yet, so the table has none.
+        let drafts = model.name != "mistral-5-nano";
+        assert_eq!(model.drafts_by_default(), drafts, "{}", model.name);
+        assert!(drafts || model.mtp.is_none(), "{}", model.name);
     }
     // RadixArk states no licence for its drafter of the 35B.
     assert!(table::named("qwen4-35b-a3b").unwrap().dflash.is_none());
@@ -173,16 +179,18 @@ fn every_quant_is_whole() {
             }
         }
         assert!(model.quant("UD-Q9").is_none());
-        if model.name == "muse-glimmer" {
-            assert!(model.quant_names().starts_with("UD-IQ2_XXS, UD-IQ2_XS"));
-        } else {
-            assert!(model.quant_names().contains("UD-IQ1_S, UD-IQ1_M"), "{}", model.quant_names());
-        }
+        let first = match model.name {
+            "muse-glimmer" => "UD-IQ2_XXS, UD-IQ2_XS",
+            "mistral-5-nano" => "UD-IQ2_XXS, UD-Q2_K_XL",
+            _ => "UD-IQ1_S, UD-IQ1_M",
+        };
+        assert!(model.quant_names().contains(first), "{}", model.quant_names());
     }
     assert_eq!(table::models()[0].quants.len(), 26);
     assert_eq!(table::models()[1].quants.len(), 13);
     assert_eq!(table::models()[2].quants.len(), 23);
     assert_eq!(table::models()[3].quants.len(), 16);
+    assert_eq!(table::models()[4].quants.len(), 6);
 }
 
 #[test]
@@ -229,6 +237,14 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                     assert_eq!(shape, (40, 1, 256), "{at}");
                     assert_eq!((config.n_embd, config.n_ctx), (2048, 1 << 20), "{at}");
                     assert_eq!(gguf.tensors().len(), 912, "{at}");
+                }
+                "mistral-5-nano" => {
+                    let config = ares_model::nemochonk::Config::from_gguf(&gguf).expect(&at);
+                    ares_model::nemochonk::Weights::load(&gguf, &config).expect(&at);
+                    assert!(config.block.is_none(), "{at}: no quant holds the MTP block");
+                    let shape = (config.n_layer(), config.n_embd, config.n_vocab, config.n_ctx);
+                    assert_eq!(shape, (40, 3072, 262_144, 1 << 20), "{at}");
+                    assert_eq!(gguf.tensors().len(), 1048, "{at}");
                 }
                 _ => {
                     let config = ares_model::muse_glimmer::Config::from_gguf(&gguf).expect(&at);

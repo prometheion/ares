@@ -279,6 +279,15 @@ fn runs(view: &View) -> Result<(), String> {
     }
 }
 
+/// Why the table has no MTP block of `named`: Ares runs none of its architecture yet, or the model
+/// has none.
+fn no_block(named: &Named) -> String {
+    match ares_model::architectures::named(named.architecture) {
+        Some(architecture) => architecture.described_block(),
+        None => "this model has no MTP block".to_owned(),
+    }
+}
+
 /// What will be fetched, from where and to where, and the drafters.
 fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
     let named = offer.named;
@@ -318,7 +327,7 @@ fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
             "  the drafter: {}. The first load measures whether it pays\n",
             dflash_file(dflash)
         ),
-        (false, None, None) => "  no drafter: this model has no MTP block\n".to_owned(),
+        (false, None, None) => format!("  no drafter: {}\n", no_block(named)),
     };
     if let (true, Some(dflash)) = (carried || named.mtp.is_some(), &named.dflash) {
         text += &format!(
@@ -470,7 +479,9 @@ mod tests {
         for named in ares_hub::table::models() {
             let text = plan_of(named.name);
             assert!(text.contains("Nothing else is sent or fetched"), "{text}");
-            assert!(!text.contains("no drafter"), "{text}");
+            // Mistral 5 Nano has an MTP block, which Ares does not run yet.
+            assert_eq!(text.contains("no drafter"), named.name == "mistral-5-nano", "{text}");
+            assert!(!text.contains("has no MTP block"), "{text}");
             if let Some(dflash) = &named.dflash {
                 let size = Bytes(dflash.file.bytes);
                 let file = format!("{} of {} ({size})", dflash.file.path, dflash.source.repository);

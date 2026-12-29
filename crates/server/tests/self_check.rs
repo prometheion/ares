@@ -68,7 +68,7 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert!(report["models"][1]["download"].is_null(), "{}", report["models"][1]);
     // Without a GPU no quant runs here, and it says so; nothing is fetched to find out.
     let recommended = report["recommendations"].as_array().unwrap();
-    assert_eq!(recommended.len(), 4);
+    assert_eq!(recommended.len(), 5);
     assert_eq!(recommended[0]["model"], "qwen3.8-27b");
     assert!(recommended.iter().any(|found| found["model"] == "muse-glimmer"), "{recommended:?}");
     assert!(recommended.iter().all(|found| found["quant"].is_null()), "{recommended:?}");

@@ -26,6 +26,8 @@ use super::{LayerShare, Layout, Role};
 use crate::architectures::Architecture;
 use crate::blocks::arena::hash_source;
 use crate::mixture::describe;
+use crate::nemochonk::synthetic::{Holds, Shape as NanoShape, Synthetic as Nano, Types};
+use crate::pipeline::shape::StreamMix;
 use crate::pipeline::weights::Arena;
 use crate::pipeline::{DraftBlock, Shape, StreamsBlockTensors, Tensors};
 use crate::qwen4exp::synthetic::Synthetic;
@@ -35,6 +37,9 @@ const GIB: u64 = 1 << 30;
 
 /// The lines as they were taken.
 const BEFORE: &str = include_str!("../../../tests/golden/mixture-plans.txt");
+
+/// The made-up Mistral 5 Nano without its MTP block and with it.
+const NANO: [&str; 2] = ["Mistral 5 Nano, made up", "Mistral 5 Nano, made up, with its block"];
 
 /// A model file, the file of its MTP block (the model's own, or another), and the memory of two
 /// devices it is placed on.
@@ -99,15 +104,24 @@ fn files() -> Vec<File> {
             true,
         ),
     ];
+    // Mistral 5 Nano, whose MTP block no pipeline runs: with the block in the file and without it.
+    let nano =
+        |holds| Nano { shape: NanoShape::kernels(), seed: 8, types: Types::Shipped }.bytes(holds);
+    let alone = open("nano.gguf", nano(Holds::Model));
+    files.push(made(NANO[0], alone, None, false));
+    let whole = open("nano-block.gguf", nano(Holds::ModelAndBlock));
+    files.push(made(NANO[1], whole, None, false));
     for (name, quant, in_model) in [
         ("qwen4-35b-a3b", "UD-IQ3_XXS", true),
         ("qwen4-35b-a3b", "Q8_0", true),
         ("qwen3.8-flash-next", "UD-IQ2_XS", false),
+        ("mistral-5-nano", "UD-Q4_K_XL", false),
     ] {
         let named = ares_hub::table::named(name).unwrap();
         let (header, bytes) = named.header(named.quant(quant).unwrap(), false);
         files.push(File {
             name: match quant {
+                "UD-Q4_K_XL" => "Mistral 5 Nano in Q4_K_XL",
                 "Q8_0" => "the 35B in Q8_0",
                 "UD-IQ3_XXS" => "the 35B in IQ3_XXS",
                 _ => "Flash-Next in IQ2_XS",
@@ -290,13 +304,15 @@ fn placements<C: PlanConfig>(
         Placement::tensor(c, w, opts, memory, &choice, Route::Peer, &[]).unwrap()
     };
     let half = c.n_layer() / 2;
-    let placements = [
+    let mut placements = vec![
         ("one device", Placement::plan(c, w, opts, &memory[..1]).unwrap()),
         ("two by layers", Placement::plan(c, w, opts, memory).unwrap()),
         ("two at the half", Placement::at(c, w, opts, memory, &[0, half, c.n_layer()]).unwrap()),
-        ("two on every layer", tensor(choice(1, 0.625, false))),
-        ("two, one of them experts alone", tensor(choice(0, 1.0, true))),
     ];
+    if c.stream_mix != StreamMix::Fixed {
+        placements.push(("two on every layer", tensor(choice(1, 0.625, false))));
+        placements.push(("two, one of them experts alone", tensor(choice(0, 1.0, true))));
+    }
     for (name, placement) in placements {
         let at = format!("{planner}, {name}");
         for (d, plan) in placement.devices.iter().enumerate() {
@@ -360,4 +376,14 @@ fn a_mixtures_plan_takes_the_bytes_it_took() {
         assert_eq!(line, before, "line {} of tests/golden/mixture-plans.txt", at + 1);
     }
     assert_eq!(lines.len(), before.len());
+    // A block that no load runs takes nothing: the two plans are one, but for where the experts lie
+    // in a file that has more behind them.
+    let of = |name: &str| {
+        let lines = lines.iter().skip_while(|line| **line != format!("== {name}")).skip(1);
+        let lines = lines.take_while(|line| !line.starts_with("== "));
+        lines.map(|line| line.split(", map ").next().unwrap()).collect::<Vec<_>>()
+    };
+    let alone = of(NANO[0]);
+    assert!(alone.len() > 10, "{alone:?}");
+    assert_eq!(alone, of(NANO[1]));
 }
