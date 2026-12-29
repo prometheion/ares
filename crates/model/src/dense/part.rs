@@ -21,7 +21,7 @@ use ares_gpu::{
 };
 use ares_gpu::{
     CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, GANG_MIN_ROWS,
-    GANG_STATUS_STUCK, Gangs, Gpu, KeyFormat, ListHandOver, OutputGate, Precision, PushSlot,
+    GANG_STATUS_STUCK, Gangs, GatedNorm, Gpu, KeyFormat, ListHandOver, Precision, PushSlot,
     RopeParams, SelectionRule, StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
@@ -456,7 +456,7 @@ pub struct Part<B: Gpu = Cuda> {
     logit_scale: f32,
     logit_softcap: Option<f32>,
     /// How the gated norm of a recurrent block gates its output ([`super::Recurrent::gate`]).
-    gate: OutputGate,
+    recurrent_norm: GatedNorm,
     rope: RopeParams,
     attn_head_dim: u32,
     scratch: B::DeviceBuffer,
@@ -1144,7 +1144,7 @@ impl<B: Gpu> Part<B> {
             post_norm_eps: c.post_norm_eps,
             logit_scale: c.logit_scale.unwrap_or(1.0),
             logit_softcap: c.logit_softcap,
-            gate: c.recurrent.gate,
+            recurrent_norm: c.recurrent.norm,
             rope: RopeParams {
                 dim: rope.dim as u32,
                 freq_base: rope.freq_base,
@@ -2004,6 +2004,7 @@ impl<B: Gpu> Part<B> {
                     step,
                     dims,
                     at,
+                    r.qkv.is_apart(),
                     self.w.at(r.dt_bias),
                     self.w.at(r.ssm_a),
                     self.state.ptr(),
@@ -2429,7 +2430,7 @@ fn streams_of<B: Gpu>(
     let mixer = crate::blocks::mixer::Mixer {
         hc: c.n_stream as u32,
         n: c.n_embd as u32,
-        rank: c.mixer_rank as u32,
+        rank: c.stream_mix.rank() as u32,
         eps: c.rms_eps,
     };
     let kernels = B::MixerKernels::load(device)?;

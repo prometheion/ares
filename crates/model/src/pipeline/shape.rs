@@ -10,9 +10,11 @@ use std::ops::Range;
 
 use ares_core::{Activation, GgmlType, RouterForm};
 use ares_gpu::{
-    CacheFormat, ENTRY_CELLS, ExpertForm, ExpertShape, IndexNorm, IndexerShape, OutputGate,
+    CacheFormat, ENTRY_CELLS, ExpertForm, ExpertShape, GatedNorm, IndexNorm, IndexerShape,
+    RecurrentShape,
 };
 
+use crate::blocks::arena::value_ranges;
 use crate::blocks::rings::{self, RingShape};
 
 /// Rotary position embedding of the attention layers.
@@ -67,27 +69,100 @@ pub struct Recurrent {
     /// The width of a value head (qwen35: `ssm.inner_size /
     /// ssm.time_step_rank`, which must equal `ssm.state_size`).
     pub head_v_dim: usize,
-    /// How the gated norm gates the delta rule's output with `z`: SiLU (qwen35), or the
-    /// sigmoid (qwen4exp, as llama.cpp computes it; its GGUF has no key for it).
-    pub gate: OutputGate,
+    /// How often a row updates the matrices, each time with keys, values and betas of its own: 1
+    /// for the gated delta rule, 3 for the delta product of Mistral 5 Nano.
+    pub updates: usize,
+    /// The epsilon in the norm of queries and keys (qwen35: the RMS norms').
+    pub key_eps: f32,
+    /// How the output is normed and gated with `z`: behind the norm by SiLU (qwen35), or by the
+    /// sigmoid (qwen4exp, as llama.cpp computes it; its GGUF has no key for it), or by SiLU in
+    /// front of the norm (Mistral 5 Nano).
+    pub norm: GatedNorm,
 }
 
 impl Recurrent {
-    /// The width of the query part, and of the key part, of the projection:
+    /// The width of the query part of the projection, and of the keys of one update:
     /// `n_k_heads * head_k_dim`.
     pub fn key_dim(&self) -> usize {
         self.n_k_heads * self.head_k_dim
     }
 
-    /// The width of the value part (qwen35: `ssm.inner_size`):
+    /// The width of the values of one update, and of the output (qwen35: `ssm.inner_size`):
     /// `n_v_heads * head_v_dim`.
     pub fn value_dim(&self) -> usize {
         self.n_v_heads * self.head_v_dim
     }
 
-    /// The channels of the convolution, query, key and value together.
+    /// The channels of the convolution: the queries, then the keys of every update, then the
+    /// values of every update.
     pub fn conv_dim(&self) -> usize {
-        2 * self.key_dim() + self.value_dim()
+        self.key_dim() + self.kv_dim()
+    }
+
+    /// The keys and values of a row, of all its updates.
+    pub fn kv_dim(&self) -> usize {
+        self.updates * (self.key_dim() + self.value_dim())
+    }
+
+    /// The betas of a row: one an update and value head.
+    pub fn beta_dim(&self) -> usize {
+        self.updates * self.n_v_heads
+    }
+
+    /// The rows of the queries', of the keys' and of the values' projection that the key heads
+    /// `heads` and their value heads need, each from the first row of its own part on, in the order
+    /// of a narrower block of the same kind.
+    pub fn projected(&self, heads: &Range<usize>) -> [Vec<Range<usize>>; 3] {
+        let queries = heads.start * self.head_k_dim..heads.end * self.head_k_dim;
+        let each = |part: &[Range<usize>], width: usize| -> Vec<Range<usize>> {
+            let of = |u: usize| part.iter().map(move |r| u * width + r.start..u * width + r.end);
+            (0..self.updates).flat_map(of).collect()
+        };
+        let values = value_ranges(self.n_k_heads, self.n_v_heads, heads, self.head_v_dim);
+        let keys = each(std::slice::from_ref(&queries), self.key_dim());
+        [vec![queries], keys, each(&values, self.value_dim())]
+    }
+
+    /// The channels of the convolution that those heads need ([`Recurrent::projected`]).
+    pub fn channels(&self, heads: &Range<usize>) -> Vec<Range<usize>> {
+        let (keys, values) = (self.key_dim(), (1 + self.updates) * self.key_dim());
+        let parts = self.projected(heads).into_iter().zip([0, keys, values]);
+        parts
+            .flat_map(|(part, at)| part.into_iter().map(move |r| at + r.start..at + r.end))
+            .collect()
+    }
+
+    /// The betas of the value heads of those heads.
+    pub fn betas(&self, heads: &Range<usize>) -> Vec<Range<usize>> {
+        let each = value_ranges(self.n_k_heads, self.n_v_heads, heads, 1);
+        (0..self.updates * each.len())
+            .map(|i| (i / each.len() * self.n_v_heads, &each[i % each.len()]))
+            .map(|(at, r)| at + r.start..at + r.end)
+            .collect()
+    }
+
+    /// The block as the kernels take it, with `n_k_heads` of its key heads and their value heads:
+    /// a narrower one of the same kind.
+    pub fn kernel_shape(&self, n_k_heads: usize) -> RecurrentShape {
+        RecurrentShape {
+            n_k_heads: n_k_heads as u32,
+            n_v_heads: (n_k_heads * (self.n_v_heads / self.n_k_heads)) as u32,
+            head_dim: self.head_k_dim as u32,
+            head_v_dim: self.head_v_dim as u32,
+            updates: self.updates as u32,
+            conv_kernel: self.conv_kernel as u32,
+        }
+    }
+
+    /// Whether the kernels of both kinds take these shapes: the gated delta rule has one update
+    /// with keys and values of one width, and the delta product three updates with 128-wide keys
+    /// and 64-wide values.
+    fn kernels_take(&self) -> bool {
+        match (self.updates, self.head_k_dim, self.head_v_dim) {
+            (1, keys, values) => keys == values,
+            (3, 128, 64) => true,
+            _ => false,
+        }
     }
 }
 
@@ -112,6 +187,33 @@ pub enum QueryNorm {
     Input,
     /// Nothing (DeepSeek-V4.1).
     None,
+}
+
+/// How the halves of a layer and the head read the streams of the residual, and how a half's
+/// output goes back into them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamMix {
+    /// By weights that the text makes, through a product of low rank (qwen4exp).
+    LowRank {
+        /// The rank of the read (qwen4exp: `hyper_connection.low_rank`); 0 with one stream.
+        rank: usize,
+    },
+    /// By constants of each half, a number a stream (Mistral 5 Nano): a read is a weighted sum
+    /// behind one norm, a write scales every stream and adds to it.
+    Fixed,
+}
+
+impl StreamMix {
+    /// One stream: nothing is mixed.
+    pub const NONE: Self = Self::LowRank { rank: 0 };
+
+    /// The rank of the low-rank read; 0 without one.
+    pub fn rank(&self) -> usize {
+        match self {
+            Self::LowRank { rank } => *rank,
+            Self::Fixed => 0,
+        }
+    }
 }
 
 /// The indexer of a sparse attention layer: it keeps a key for every block of `block` cells, the
@@ -201,6 +303,10 @@ pub struct Experts {
     pub count: usize,
     /// Experts a token uses (qwen4exp: `expert_used_count`).
     pub used: usize,
+    /// Whether the router and the routed experts read the streams of the residual as they are in
+    /// front of the layer's mixer, by a read of their own
+    /// ([`LayerStreams::routed`](super::LayerStreams)); otherwise the input of the half.
+    pub early: bool,
     /// What a routed expert reads and writes: the model's width, or a narrower one between two
     /// projections ([`LatentTensors`](super::LatentTensors)).
     pub width: usize,
@@ -390,9 +496,8 @@ pub struct Shape {
     /// model whose architecture mixes them in front of each half of a layer and of the head
     /// (qwen4exp: `hyper_connection.count`).
     pub n_stream: usize,
-    /// The rank of the stream mixer's read (qwen4exp: `hyper_connection.low_rank`); 0 with one
-    /// stream.
-    pub mixer_rank: usize,
+    /// How they are read and written ([`StreamMix::NONE`] with one).
+    pub stream_mix: StreamMix,
     /// The feed-forward part of each layer, in order (one entry per layer of
     /// [`Shape::layers`]).
     pub ff: Vec<FeedForward>,
@@ -477,6 +582,10 @@ impl Shape {
             "experts"
         } else if self.lookup.is_some() {
             "the n-gram block (ple.*)"
+        } else if self.stream_mix == StreamMix::Fixed {
+            "streams mixed by constants"
+        } else if self.n_attention_layers() < self.n_layer() && self.recurrent.updates != 1 {
+            "a delta product, whose rows update the state more than once"
         } else if !self.ff.iter().all(swiglu) {
             "a layer without a feed-forward part, or with one that is no plain SwiGLU"
         } else if let Some(what) = self.refused_indexer() {
@@ -498,6 +607,11 @@ impl Shape {
             "a layer with other experts than the layers before"
         } else if self.n_stream < 2 {
             "a residual of one stream"
+        } else if self.experts().early
+            && (self.stream_mix != StreamMix::Fixed || self.experts().width == self.n_embd)
+        {
+            "a router in front of the layer's mixer but beside narrow experts and streams mixed by \
+             constants"
         } else if attention().next().is_none() {
             "a model without attention layers"
         } else if indexer.is_none() || attention().any(|layer| self.indexer(layer) != indexer) {
@@ -506,12 +620,8 @@ impl Shape {
             what
         } else if attention().any(|layer| self.window(layer).is_some()) {
             "a sliding window"
-        } else if attention().any(|layer| !self.rotates(layer)) {
-            "an attention layer that does not rotate its queries and keys"
-        } else if self.n_attention_layers() < self.n_layer()
-            && self.recurrent.head_k_dim != self.recurrent.head_v_dim
-        {
-            "a delta rule whose key and value heads have two widths"
+        } else if self.n_attention_layers() < self.n_layer() && !self.recurrent.kernels_take() {
+            "a recurrent block whose keys, values and updates no kernel has"
         } else if self.post_norm_eps != 0.0 {
             "a norm behind the halves of a layer"
         } else if self.embedding_norm {
@@ -643,15 +753,19 @@ impl Shape {
     }
 
     /// The bytes a row of a step takes beyond a residual of one stream: the residual's other
-    /// streams, and the stream mixer's read in front of a half (the normed streams, the
-    /// projection down to the rank, the gate from the projection up, the weights of the
-    /// write). Nothing with one stream.
+    /// streams, and the stream mixer's read in front of a half where it is of low rank (the normed
+    /// streams, the projection down to the rank, the gate from the projection up, the weights of
+    /// the write). Nothing with one stream.
     pub fn streams_row_bytes(&self) -> u64 {
         if self.n_stream <= 1 {
             return 0;
         }
         let (d, wide) = (self.n_embd as u64, self.wide() as u64);
-        4 * ((wide - d) + 2 * wide + self.mixer_rank as u64 + self.n_stream as u64)
+        let mixer = match self.stream_mix {
+            StreamMix::LowRank { rank } => 2 * wide + rank as u64 + self.n_stream as u64,
+            StreamMix::Fixed => 0,
+        };
+        4 * ((wide - d) + mixer)
     }
 
     /// The sliding window of layer `layer` in cells, or `None` when it attends to
@@ -724,7 +838,7 @@ mod tests {
             layers: vec![LayerKind::Attention { indexer: None }; 4],
             n_embd: 128,
             n_stream: 1,
-            mixer_rank: 0,
+            stream_mix: StreamMix::NONE,
             ff: vec![FeedForward::swiglu(128); 4],
             lookup: None,
             n_vocab: 32,
@@ -750,7 +864,9 @@ mod tests {
                 n_v_heads: 0,
                 head_k_dim: 0,
                 head_v_dim: 0,
-                gate: OutputGate::Silu,
+                updates: 1,
+                key_eps: 1e-5,
+                norm: GatedNorm::behind(ares_gpu::OutputGate::Silu),
             },
             windows: vec![Some(2048), Some(2048), Some(2048), None],
             rotary: vec![true, true, true, false],
@@ -764,6 +880,7 @@ mod tests {
     const EXPERTS: Experts = Experts {
         count: 64,
         used: 8,
+        early: false,
         width: 128,
         ff: 128,
         shared_ff: 128,
@@ -804,10 +921,20 @@ mod tests {
             query_norm: QueryNorm::Heads,
         };
         let mut taken = sliding_shape(1 << 20);
+        taken.recurrent = Recurrent {
+            conv_kernel: 4,
+            n_k_heads: 2,
+            n_v_heads: 2,
+            head_k_dim: 128,
+            head_v_dim: 128,
+            updates: 1,
+            key_eps: 1e-6,
+            norm: GatedNorm::behind(ares_gpu::OutputGate::Silu),
+        };
         taken.layers = vec![LayerKind::Attention { indexer: Some(indexer) }; 4];
         taken.layers[0] = LayerKind::Recurrent;
         taken.ff = vec![FeedForward::Experts(EXPERTS); 4];
-        (taken.n_stream, taken.mixer_rank) = (3, 32);
+        (taken.n_stream, taken.stream_mix) = (3, StreamMix::LowRank { rank: 32 });
         (taken.windows, taken.rotary) = (Vec::new(), Vec::new());
         (taken.post_norm_eps, taken.embedding_norm) = (0.0, false);
         (taken.logit_scale, taken.logit_softcap) = (None, None);
@@ -833,6 +960,41 @@ mod tests {
             "other experts than the layers before",
         );
         refused(|s| s.n_stream = 1, "one stream");
+        // A router in front of the mixer needs streams it can read there, and experts whose rows are
+        // not those of the half.
+        let early = |s: &mut Shape, width| {
+            s.ff = vec![FeedForward::Experts(Experts { early: true, width, ..EXPERTS }); 4];
+        };
+        refused(
+            |s| s.ff = vec![FeedForward::Experts(Experts { early: true, ..EXPERTS }); 4],
+            "router",
+        );
+        let mut fixed = taken.clone();
+        early(&mut fixed, 64);
+        assert!(fixed.check_mixture().is_err(), "streams mixed by weights");
+        fixed.stream_mix = StreamMix::Fixed;
+        assert_eq!(fixed.check_mixture(), Ok(()));
+        early(&mut fixed, 128);
+        assert!(fixed.check_mixture().is_err(), "experts as wide as the model");
+        // Layers that do not rotate, and a delta product, are the mixture's too.
+        let mut others = taken.clone();
+        others.rotary = vec![true, true, true, false];
+        (others.recurrent.head_v_dim, others.recurrent.updates) = (64, 3);
+        assert_eq!(others.check_mixture(), Ok(()));
+        // Sizes of a recurrent layer that no kernel takes are refused at the load.
+        for (head_k_dim, head_v_dim, updates) in
+            [(64usize, 64usize, 3usize), (128, 32, 3), (128, 64, 2), (128, 128, 3)]
+        {
+            let mut shape = taken.clone();
+            (shape.recurrent.head_k_dim, shape.recurrent.head_v_dim, shape.recurrent.updates) =
+                (head_k_dim, head_v_dim, updates);
+            let error =
+                shape.check_mixture().expect_err("a recurrent block no kernel takes").to_string();
+            assert!(
+                error.contains("recurrent block"),
+                "{head_k_dim}/{head_v_dim}/{updates}: {error}"
+            );
+        }
         refused(|s| s.layers = vec![LayerKind::Recurrent; 4], "without attention layers");
         refused(|s| s.layers[2] = LayerKind::Attention { indexer: None }, "without an indexer");
         let with = |s: &mut Shape, query_norm| {
@@ -849,8 +1011,6 @@ mod tests {
         assert!(input.check_mixture().unwrap_err().to_string().contains("rotates queries"));
         assert_eq!((taken.indexer_input(), input.indexer_input()), (0, 128));
         refused(|s| s.windows = vec![None, None, None, Some(128)], "a sliding window");
-        refused(|s| s.rotary = vec![true, true, true, false], "does not rotate");
-        refused(|s| s.recurrent.head_v_dim = 64, "two widths");
         refused(|s| s.post_norm_eps = 1e-5, "behind the halves");
         refused(|s| s.embedding_norm = true, "norm of the embeddings");
         refused(|s| s.logit_scale = Some(0.5), "the logits");
@@ -858,6 +1018,40 @@ mod tests {
         let block = taken.draft_block(taken.ff[0]);
         assert_eq!((block.n_layer(), block.check_mixture()), (1, Ok(())));
         assert_eq!((block.indexer(0), block.lookup.is_none()), (Some(indexer), true));
+    }
+
+    /// What a slice of the key heads takes of a recurrent block: of every update its keys and the
+    /// values and betas of its value heads, in the order of a narrower block of the same kind.
+    #[test]
+    fn a_slice_of_the_heads_is_a_narrower_block() {
+        let recurrent = |updates, n_v_heads, head_v_dim| Recurrent {
+            conv_kernel: 4,
+            n_k_heads: 4,
+            n_v_heads,
+            head_k_dim: 128,
+            head_v_dim,
+            updates,
+            key_eps: 1e-6,
+            norm: GatedNorm::behind(ares_gpu::OutputGate::Silu),
+        };
+        let rule = recurrent(1, 8, 128);
+        assert_eq!(rule.channels(&(1..3)), [128..384, 640..896, 1152..1408, 1664..1920]);
+        assert_eq!(rule.betas(&(1..3)), [1..3, 5..7]);
+        let product = recurrent(3, 4, 64);
+        let [q, k, v] = product.projected(&(1..3));
+        assert_eq!(q, vec![128..384]);
+        assert_eq!(k, [128..384, 640..896, 1152..1408]);
+        assert_eq!(v, [64..192, 320..448, 576..704]);
+        assert_eq!(product.betas(&(1..3)), [1..3, 5..7, 9..11]);
+        for r in [&rule, &product] {
+            // All heads are the whole block, and a slice has the channels its shape says.
+            let len = |ranges: Vec<Range<usize>>| ranges.iter().map(Range::len).sum::<usize>();
+            assert_eq!(len(r.channels(&(0..4))), r.conv_dim());
+            let slice = r.kernel_shape(2);
+            assert_eq!(len(r.channels(&(1..3))), slice.conv_dim() as usize);
+            assert_eq!(len(r.betas(&(1..3))), slice.beta_dim() as usize);
+            assert_eq!(r.kernel_shape(4).conv_dim() as usize, r.conv_dim());
+        }
     }
 
     /// The sliding layers have a ring with every format of K and V, and none in a context no
@@ -888,8 +1082,16 @@ mod tests {
         shape.n_stream = 3;
         assert!(shape.draft_trees() && !shape.splits_by_tensor());
         assert_eq!(shape.check_dense(), Ok(()));
-        shape.lookup = Some(lookup());
         let refused = |shape: &Shape| shape.check_dense().unwrap_err().to_string();
+        let mut other = shape.clone();
+        other.stream_mix = StreamMix::Fixed;
+        assert!(refused(&other).contains("mixed by constants"));
+        other = shape.clone();
+        other.recurrent.updates = 3;
+        assert_eq!(other.check_dense(), Ok(()), "a model without recurrent layers");
+        other.layers[1] = LayerKind::Recurrent;
+        assert!(refused(&other).contains("a delta product"));
+        shape.lookup = Some(lookup());
         assert!(refused(&shape).contains("the n-gram block (ple.*)"));
         shape.ff[2] = FeedForward::Experts(EXPERTS);
         assert!(shape.has_experts() && refused(&shape).ends_with("without experts"));

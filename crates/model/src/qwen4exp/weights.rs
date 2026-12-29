@@ -27,8 +27,9 @@ use crate::files::{FileError, Table};
 use crate::pipeline::shape::{Experts, FeedForward, Lookup};
 use crate::pipeline::{
     AttentionTensors, Columns, ExpertTensors, FeedForwardTensors, FfnTensors, GateTensors,
-    InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors, MixerTensors,
-    NormTensors, RecurrentTensors, SharedTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
+    InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors, LowRankMixer,
+    MixerTensors, NormTensors, RecurrentTensors, SharedTensors, StreamMixerTensors,
+    StreamsBlockTensors, Tensors,
 };
 use crate::qwen4exp::config::Config;
 use crate::qwen4exp::error::{Error, Result};
@@ -871,7 +872,7 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             Mixer::Recurrent(r) => {
                 let RecurrentWeights { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out } = r;
                 MixerTensors::Recurrent(RecurrentTensors {
-                    qkv,
+                    qkv: crate::pipeline::Projection::One(qkv),
                     gate,
                     conv,
                     dt_bias,
@@ -934,6 +935,7 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             streams: Some(LayerStreams {
                 mixer: l.attn_mixer.into(),
                 ffn: Some(l.ffn_mixer.into()),
+                routed: None,
             }),
             lookup,
         }
@@ -960,6 +962,6 @@ impl<'g> From<MtpWeights<'g>> for StreamsBlockTensors<'g> {
 
 impl<'g> From<StreamMixer<'g>> for StreamMixerTensors<'g> {
     fn from(m: StreamMixer<'g>) -> Self {
-        Self { norm: m.norm, down: m.down, up: m.up, inject: m.inject }
+        Self::LowRank(LowRankMixer { norm: m.norm, down: m.down, up: m.up, inject: m.inject })
     }
 }

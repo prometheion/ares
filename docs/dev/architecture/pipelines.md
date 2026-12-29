@@ -108,7 +108,7 @@ The dense pipeline reads the description and nothing else: `Dense`, `Estimate`, 
 
 | Item | What it is |
 | --- | --- |
-| `pipeline::Shape` (`pipeline/shape.rs`) | Width, vocabulary, context, norm epsilon, rotary parameters; per layer its kind (recurrent with the delta rule's shape and its output gate, `Recurrent::gate`; attention with heads, K/V heads, head size and an optional indexer, whose kinds are in [indexer.md](indexer.md)), its sliding window, whether it rotates, and its feed-forward part (`FeedForward`: dense with its width, or `Experts` with their number, picks and widths); the hashed n-gram table (`Lookup`); the residual's streams and their mixer's rank; a norm of the embeddings, the epsilon of post-norms, the scale and soft cap of the logits; the MTP layers. Placement, the estimate, page and checkpoint bytes and the scratch read only this. |
+| `pipeline::Shape` (`pipeline/shape.rs`) | Width, vocabulary, context, norm epsilon, rotary parameters; per layer its kind (recurrent with the delta rule's shape and its output's norm and gate, `Recurrent::norm`, whose kinds are in [recurrent-kinds.md](recurrent-kinds.md) with those of the streams; attention with heads, K/V heads, head size and an optional indexer, whose kinds are in [indexer.md](indexer.md)), its sliding window, whether it rotates, and its feed-forward part (`FeedForward`: dense with its width, or `Experts` with their number, picks and widths); the hashed n-gram table (`Lookup`); the residual's streams and their mixer's rank; a norm of the embeddings, the epsilon of post-norms, the scale and soft cap of the logits; the MTP layers. Placement, the estimate, page and checkpoint bytes and the scratch read only this. |
 | `pipeline::Tensors` (`pipeline/tensors.rs`) | The tensors by role: embedding, head, per layer `LayerTensors` (norms, post-norms, mixer, feed-forward, `streams`, the n-gram block's `lookup`), `head_mixer`, the indexer's, the MTP layer. A feed-forward part is dense or a mixture of experts (`ExpertTensors`: router, routed experts, shared expert). A role a model may lack is an `Option`, so there is no flag beside it that could disagree: post-norms, the norms of the query and key heads. The output gate of an attention is in the queries' matrix, in one of its own, or not there (`GateTensors`). How a role is cut under a tensor split is the pipeline's. |
 
 What follows from the description is asked of it, not declared:
@@ -116,7 +116,7 @@ What follows from the description is asked of it, not declared:
 | Question | Answer |
 | --- | --- |
 | The pipeline (`Shape::has_experts`) | A layer of experts makes a mixture. |
-| What the dense pipeline does not run (`Shape::check_dense`) | Experts, the n-gram block; refused by name. |
+| What the dense pipeline does not run (`Shape::check_dense`) | Experts, the n-gram block, a delta product, streams mixed by constants; refused by name. |
 | Draft trees (`Shape::draft_trees`) | None with a sliding window: the rows of a tree would read their window over the cells of other rows, and a ring has no commit for an accepted path. |
 | The longest draft tree (`Shape::attention_tree_rows`) | The indexer's dense limit. |
 | The split of a load that is not told how (`Shape::splits_by_tensor`) | By tensors for a residual of one stream, by layers for several (Q10 below). |

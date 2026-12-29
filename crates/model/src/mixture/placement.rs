@@ -52,6 +52,7 @@ use super::roles::{self, RoleTrial};
 use crate::blocks::invalid;
 use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
+use crate::pipeline::shape::StreamMix;
 use crate::pipeline::{ExpertTensors, MixerTensors, Shape, Tensors};
 
 /// What a device offers, with `C` its backend's planner configuration (CUDA's by default).
@@ -805,8 +806,9 @@ pub fn read_time<B: MixtureGpu>(
     c: &Shape,
     w: &Tensors<'_>,
 ) -> Result<Duration, Error> {
-    let (hc, n, rank) = (c.n_stream as u32, c.n_embd as u32, c.mixer_rank as u32);
-    let mixer = &streams_of(&w.layers[0]).mixer;
+    let (hc, n, rank) = (c.n_stream as u32, c.n_embd as u32, c.stream_mix.rank() as u32);
+    let mixer = streams_of(&w.layers[0]).mixer.low_rank();
+    let mixer = mixer.ok_or_else(|| Error::invalid("streams mixed by constants have no mixer"))?;
     let wide = u64::from(hc) * u64::from(n);
     // The bytes of a matrix of `values` values of the type it has in the file (whole blocks).
     let bytes = |ty: GgmlType, values: u64| ty.bytes_for(values).unwrap_or(4 * values);
@@ -878,12 +880,12 @@ pub(super) fn reads_fused(c: &Shape, w: &Tensors<'_>, lora: Option<&Arc<LoraSet>
     if lora.is_some_and(|set| targets_mixer(w, set)) {
         return false;
     }
-    let mixer = &streams_of(&w.layers[0]).mixer;
+    let Some(mixer) = streams_of(&w.layers[0]).mixer.low_rank() else { return false };
     // The rule of CUDA's kernels, which alone have the exchange between devices.
     ares_cuda::Q4Kernels::reads_fused(
         c.n_stream as u32,
         c.n_embd as u32,
-        c.mixer_rank as u32,
+        c.stream_mix.rank() as u32,
         &[mixer.down.ty(), mixer.up.ty()],
     )
 }
@@ -894,6 +896,8 @@ pub(super) fn reads_fused(c: &Shape, w: &Tensors<'_>, lora: Option<&Arc<LoraSet>
 pub(super) fn unshared(c: &Shape) -> Option<&'static str> {
     if c.experts().width != c.n_embd {
         Some("experts narrower than the model")
+    } else if c.stream_mix == StreamMix::Fixed {
+        Some("streams mixed by constants")
     } else {
         (c.n_moe() < c.n_layer()).then_some("layers without experts")
     }
@@ -905,6 +909,7 @@ fn targets_mixer(w: &Tensors<'_>, set: &LoraSet) -> bool {
         w.layers.iter().map(streams_of).flat_map(|s| [Some(&s.mixer), s.ffn.as_ref()]).flatten();
     let names: HashSet<&str> = streams
         .chain([head_mixer_of(w)])
+        .filter_map(|mixer| mixer.low_rank())
         .flat_map(|mixer| [Some(&mixer.down), Some(&mixer.up), mixer.inject.as_ref()])
         .flatten()
         .filter_map(|matrix| matrix.name())

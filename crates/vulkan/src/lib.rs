@@ -133,6 +133,7 @@ mod transfer;
 mod weights;
 
 pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
+pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
@@ -166,8 +167,8 @@ pub use kernels::{
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
-    NormKind, OutputGate, RecurrentShape, RopeParams, RopeYarn, Segment, StateFormat, StepDims,
-    StepRecord, Wire, partial_wire_bytes,
+    NormKind, RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord, StreamRead, Wire,
+    partial_wire_bytes,
 };
 pub use memory::{
     DeviceBuffer, DevicePtr, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory,

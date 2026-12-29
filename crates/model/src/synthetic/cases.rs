@@ -14,7 +14,7 @@ use crate::pipeline::{
     FeedForwardTensors, GateTensors, IndexerTensors, LatentTensors, LayerKind, MixerTensors,
     NormTensors, Shape, Tensors,
 };
-use crate::{architectures, muse_glimmer, qwen4exp, qwen35};
+use crate::{architectures, muse_glimmer, nemochonk, qwen4exp, qwen35};
 
 /// A made-up model of an architecture.
 #[derive(Clone, Debug)]
@@ -28,9 +28,16 @@ pub struct Case {
     /// How far the pipelines' logits may be from the reference's, relative: what the kernels
     /// round for this model, with room.
     pub logits_within: f64,
+    /// How far the residual behind a layer that runs by itself may be from the reference's, relative,
+    /// for the row in the middle.
+    pub layers_within: f64,
     /// How far behind the best token of the reference, in parts of its logits' RMS, a pick may be
     /// where a prompt's step is handed over in groups of eight rows, which the decode kernels take.
     pub grouped_picks_within: f64,
+    /// Whether the logits say nothing of a pipeline that rounds activations to eight bits: a model
+    /// of random weights can spread such a rounding so far that the reference itself, with it, has
+    /// other tokens in every third row. Its layers are held to the reference one by one.
+    pub by_layers_alone: bool,
     held_to: HeldTo,
 }
 
@@ -62,6 +69,18 @@ macro_rules! changed {
 
 static CLAMPED: Architecture = changed!(clamped_experts);
 static NARROW: Architecture = changed!(narrow_experts);
+/// Mistral 5 Nano, which has no row in the table yet: what its load still lacks is not the
+/// pipeline's (`docs/dev/architecture/recurrent-kinds.md`).
+static NEMOCHONK: Architecture = Architecture {
+    name: nemochonk::config::ARCHITECTURE,
+    block: None,
+    shape: |gguf| Ok(nemochonk::Config::from_gguf(gguf).map_err(architectures::Error::of)?.shape()),
+    tensors: |gguf| {
+        let config = nemochonk::Config::from_gguf(gguf).map_err(architectures::Error::of)?;
+        let weights = nemochonk::Weights::load(gguf, &config);
+        Ok(weights.map_err(architectures::Error::of)?.into())
+    },
+};
 
 /// The description of the model whose file is open as `gguf`, with `change`.
 fn described<'g>(gguf: &'g Gguf, change: fn(&mut Shape, &mut Tensors<'_>)) -> (Shape, Tensors<'g>) {
@@ -92,6 +111,9 @@ impl Case {
     pub fn describe<'g>(&self, gguf: &'g Gguf) -> (Shape, Tensors<'g>) {
         match self.held_to {
             HeldTo::Architecture(_) => described(gguf, |_, _| {}),
+            HeldTo::Description { row: Some(row), .. } => {
+                ((row.shape)(gguf).unwrap(), (row.tensors)(gguf).unwrap())
+            }
             HeldTo::Description { change, .. } => described(gguf, change),
         }
     }
@@ -117,17 +139,22 @@ impl Case {
     }
 }
 
+/// [`Case::layers_within`] for most models: the rounding of a layer's activations to eight bits.
+const LAYERS_WITHIN: f64 = 1e-2;
+
 /// How far behind the best token of the reference a pick may be ([`Case::grouped_picks_within`]) in
 /// whole steps, and for most models in groups.
 pub const PICKS_WITHIN: f64 = 0.13;
 
 /// The made-up models of `architecture`, by its name in the table
-/// ([`crate::architectures::ARCHITECTURES`]). An architecture without any fails the suites.
+/// ([`crate::architectures::ARCHITECTURES`]), and those of `nemochonk`, which has no row there yet
+/// and is run by the description of its file. An architecture without any fails the suites.
 pub fn made_up(architecture: &str) -> Vec<Case> {
     match architecture {
         qwen35::config::ARCHITECTURE => qwen35_cases(),
         qwen4exp::config::ARCHITECTURE => qwen4exp_cases(),
         muse_glimmer::config::ARCHITECTURE => muse_glimmer_cases(),
+        nemochonk::config::ARCHITECTURE => nemochonk_cases(),
         _ => Vec::new(),
     }
 }
@@ -219,7 +246,16 @@ fn muse_glimmer_cases() -> Vec<Case> {
     let case = |name, held_to| {
         let file = muse::Shape::kernels().bytes();
         let grouped_picks_within = PICKS_WITHIN;
-        Case { name, file, cells: 560, logits_within: 5e-2, grouped_picks_within, held_to }
+        Case {
+            name,
+            file,
+            cells: 560,
+            logits_within: 5e-2,
+            layers_within: LAYERS_WITHIN,
+            grouped_picks_within,
+            by_layers_alone: false,
+            held_to,
+        }
     };
     let reference = |gguf: &Gguf, tokens: &[u32]| {
         use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
@@ -278,7 +314,16 @@ fn qwen35_cases() -> Vec<Case> {
         // (docs/dev/experiments/nvfp4.md).
         let more = if matrix_type == GgmlType::NVFP4 { 2.0 } else { 1.0 };
         let grouped_picks_within = more * PICKS_WITHIN;
-        Case { name, file, cells: 560, logits_within: 1e-1, grouped_picks_within, held_to }
+        Case {
+            name,
+            file,
+            cells: 560,
+            logits_within: 1e-1,
+            layers_within: LAYERS_WITHIN,
+            grouped_picks_within,
+            by_layers_alone: false,
+            held_to,
+        }
     };
     let case = |name, interval, ty| made(name, interval, ty, None);
     vec![
@@ -337,7 +382,16 @@ fn qwen4exp_cases() -> Vec<Case> {
         };
         let held_to = HeldTo::Architecture(reference);
         let grouped_picks_within = PICKS_WITHIN;
-        Case { name, file, cells, logits_within, grouped_picks_within, held_to }
+        Case {
+            name,
+            file,
+            cells,
+            logits_within,
+            layers_within: LAYERS_WITHIN,
+            grouped_picks_within,
+            by_layers_alone: false,
+            held_to,
+        }
     };
     let shape = qwen4::Shape::small_dense_kernels();
     let single = qwen4::Shape { block: 1, ..shape.clone() };
@@ -367,7 +421,9 @@ fn qwen4exp_cases() -> Vec<Case> {
             file: mixture.bytes_with_experts(GgmlType::BF16, GgmlType::Q4_0),
             cells: 64,
             logits_within: 0.3,
+            layers_within: LAYERS_WITHIN,
             grouped_picks_within: PICKS_WITHIN,
+            by_layers_alone: false,
             held_to: HeldTo::Description {
                 change: clamped_experts,
                 run: by_parts,
@@ -379,7 +435,9 @@ fn qwen4exp_cases() -> Vec<Case> {
             file: narrow.bytes_with_experts(GgmlType::Q8_0, GgmlType::Q8_0),
             cells: 64,
             logits_within: 0.3,
+            layers_within: LAYERS_WITHIN,
             grouped_picks_within: PICKS_WITHIN,
+            by_layers_alone: false,
             held_to: HeldTo::Description {
                 change: narrow_experts,
                 run: by_parts,
@@ -398,6 +456,45 @@ fn qwen4exp_cases() -> Vec<Case> {
             64,
             0.2,
         ),
+    ]
+}
+
+/// Mistral 5 Nano with every kind of layer it has, all sizes different: delta products, sparse
+/// attention without a rotation, streams that constants mix, a router and experts that read them in
+/// front of the mixer. Once with every matrix but the experts' in F32, whose products round nothing,
+/// and once in the types of the published files, with queries, keys and values of three types.
+fn nemochonk_cases() -> Vec<Case> {
+    use nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
+    let run = |gguf: &Gguf, _: &crate::pipeline::Shape, _: &Tensors<'_>, tokens: &[u32]| {
+        use nemochonk::{Config, LogitRows, Reference, SequenceState, Weights};
+        let config = Config::from_gguf(gguf).unwrap();
+        let weights = Weights::load(gguf, &config).unwrap();
+        let mut state = SequenceState::new(&config);
+        let window =
+            Reference::new(&config, &weights).forward(&mut state, tokens, LogitRows::All).unwrap();
+        Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
+    };
+    let case = |name, types, layers_within, by_layers_alone| Case {
+        name,
+        file: Synthetic { shape: Shape::kernels(), seed: 8, types }.bytes(Holds::Model),
+        cells: 64,
+        logits_within: 0.2,
+        layers_within,
+        grouped_picks_within: PICKS_WITHIN,
+        by_layers_alone,
+        held_to: HeldTo::Description { change: |_, _| {}, run, row: Some(&NEMOCHONK) },
+    };
+    vec![
+        case(
+            "delta products, streams mixed by constants, experts that read before the mixer",
+            Types::FloatsAndExperts,
+            LAYERS_WITHIN,
+            false,
+        ),
+        // Squared activations double what the rounding of their input is; over eight seeds the
+        // reference with llama.cpp's rounding is 0.23 to 0.41 off in the middle row, with the same
+        // token in 25 to 42 of 64 (measured 2026-12-29).
+        case("the same with matrices of several quantized types", Types::Mixed, 2.5e-2, true),
     ]
 }
 

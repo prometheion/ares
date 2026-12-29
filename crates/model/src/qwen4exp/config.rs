@@ -504,6 +504,7 @@ impl Config {
                 ));
             }
             let experts = FeedForward::Experts(Experts {
+                early: false,
                 count: keys.uint("expert_count")?,
                 used: keys.uint("expert_used_count")?,
                 ff: keys.uint("expert_feed_forward_length")?,
@@ -719,7 +720,7 @@ impl Config {
                 .collect(),
             n_embd: self.n_embd,
             n_stream: self.n_stream,
-            mixer_rank: self.mixer_rank,
+            stream_mix: shape::StreamMix::LowRank { rank: self.mixer_rank },
             ff: self.feed_forward.clone(),
             lookup: self.ngram.clone(),
             n_vocab: self.n_vocab,
@@ -745,7 +746,9 @@ impl Config {
                 n_v_heads: r.n_v_heads,
                 head_k_dim: r.head_dim,
                 head_v_dim: r.head_dim,
-                gate: ares_gpu::OutputGate::Sigmoid,
+                updates: 1,
+                key_eps: self.rms_eps,
+                norm: ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Sigmoid),
             },
             windows: Vec::new(),
             rotary: Vec::new(),

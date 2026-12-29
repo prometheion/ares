@@ -51,7 +51,7 @@
 //!
 //! All launches are `unsafe`: the device trusts the addresses it is given.
 
-use ares_core::{Activation, GgmlType};
+use ares_core::{Activation, GatedNorm, GgmlType, RecurrentShape};
 
 use crate::device::Device;
 use crate::error::{Error, Result, check_align, invalid};
@@ -467,62 +467,6 @@ impl StepRecord {
     }
 }
 
-/// The geometry of a recurrent block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecurrentShape {
-    /// Query/key heads.
-    pub n_k_heads: u32,
-    /// Value heads (a multiple of `n_k_heads`; value head `h` uses key head `h % n_k_heads`).
-    pub n_v_heads: u32,
-    /// The width of a key head and of a value head (128).
-    pub head_dim: u32,
-    /// The width of the causal convolution (4).
-    pub conv_kernel: u32,
-}
-
-impl RecurrentShape {
-    pub fn key_dim(&self) -> u32 {
-        self.n_k_heads * self.head_dim
-    }
-    pub fn value_dim(&self) -> u32 {
-        self.n_v_heads * self.head_dim
-    }
-    pub fn conv_dim(&self) -> u32 {
-        2 * self.key_dim() + self.value_dim()
-    }
-    /// Values of the convolution window of one sequence and block.
-    pub fn conv_state_len(&self) -> u64 {
-        u64::from(self.conv_dim()) * u64::from(self.conv_kernel - 1)
-    }
-    /// Values of the delta-rule matrices of one sequence and block.
-    pub fn delta_state_len(&self) -> u64 {
-        u64::from(self.n_v_heads) * u64::from(self.head_dim) * u64::from(self.head_dim)
-    }
-
-    fn check(&self) -> Result<()> {
-        let bad = |detail: String| Error::Invalid { what: "recurrent shape", detail };
-        if self.head_dim != 128 {
-            return Err(bad(format!(
-                "head width {} (the kernels are built for 128)",
-                self.head_dim
-            )));
-        }
-        if self.n_k_heads == 0
-            || self.n_v_heads == 0
-            || !self.n_v_heads.is_multiple_of(self.n_k_heads)
-        {
-            return Err(bad(format!(
-                "{} value heads over {} key heads",
-                self.n_v_heads, self.n_k_heads
-            )));
-        }
-        if self.conv_kernel < 2 || self.conv_kernel > 8 {
-            return Err(bad(format!("convolution width {} (2 to 8)", self.conv_kernel)));
-        }
-        Ok(())
-    }
-}
-
 /// How the delta-rule matrices are stored. The arithmetic is f32 either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateFormat {
@@ -546,15 +490,6 @@ pub enum NormKind {
     Rms,
     /// `x / sqrt(sum(x^2) + eps) * weight`: the q/k norm of the delta rule.
     L2,
-}
-
-/// The gate of the gated output norm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputGate {
-    /// `silu(z)`: Qwen3.5 and Qwen3.8.
-    Silu,
-    /// `sigmoid(z)`: qwen4exp.
-    Sigmoid,
 }
 
 /// The rotary embedding.
@@ -606,21 +541,57 @@ pub struct AttentionShape {
     pub normal_rope: bool,
 }
 
-/// The delta-rule kernels (`ARES_DELTA_KERNELS(d128, ...)` in `kernels/layers.cu`): two lanes
-/// per row of the matrix and 64 rows per block, the grid `head_dim / DELTA_ROWS_PER_BLOCK`
-/// blocks per head; and the chunked kernels of prompts (`ARES_DELTA_CHUNK_KERNELS`,
-/// `kernels/layer_delta_chunk.cuh`) with what the device holds of each stripe width.
+/// The kernels that walk the rows of a step over the matrices of one kind of delta rule
+/// (`ARES_DELTA_KERNELS` in `kernels/layers.cu`). Each by the format of the state, f32 and f16.
 #[derive(Clone, Debug)]
-struct DeltaKernels {
-    window_f32: Function,
-    window_f16: Function,
+struct DeltaWalk {
+    window: [Function; 2],
     /// The window kernels that also walk the segments of draft trees: launched only for a step
     /// that has one, because the tree walk costs registers that the chain kernels above do not
     /// pay.
-    tree_f32: Function,
-    tree_f16: Function,
-    commit_f32: Function,
-    commit_f16: Function,
+    tree: [Function; 2],
+    commit: [Function; 2],
+    /// Rows of the matrix a block takes, and its threads: `RB` and `RB * LPR` there.
+    rows: u32,
+    threads: u32,
+}
+
+impl DeltaWalk {
+    /// The kernels named `suffix`, whose blocks take `rows` rows with `lanes` lanes each.
+    fn load(module: &Module, suffix: &str, [lanes, rows]: [u32; 2]) -> Result<Self> {
+        let both = |what: &str| -> Result<[Function; 2]> {
+            Ok([
+                module.function(&format!("ares_delta_{what}_f32_{suffix}"))?,
+                module.function(&format!("ares_delta_{what}_f16_{suffix}"))?,
+            ])
+        };
+        Ok(Self {
+            window: both("window")?,
+            tree: both("tree")?,
+            commit: both("commit")?,
+            rows,
+            threads: lanes * rows,
+        })
+    }
+}
+
+/// The place of the kernels of `format` in a [`DeltaWalk`].
+const fn by_format(format: StateFormat) -> usize {
+    match format {
+        StateFormat::F32 => 0,
+        StateFormat::F16 => 1,
+    }
+}
+
+/// The delta-rule kernels: the row walks of the two kinds, and the chunked kernels of prompts
+/// (`ARES_DELTA_CHUNK_KERNELS`, `kernels/layer_delta_chunk.cuh`) with what the device holds of
+/// each stripe width.
+#[derive(Clone, Debug)]
+struct DeltaKernels {
+    /// The gated delta rule: one update, values as wide as keys.
+    rule: DeltaWalk,
+    /// The delta product: three updates of values half as wide as the keys.
+    product: DeltaWalk,
     prepare: Function,
     /// By stripe width ([`DELTA_CHUNK_STRIPES`]).
     chunk_f32: [Function; 3],
@@ -633,10 +604,42 @@ struct DeltaKernels {
     chunks_by_default: bool,
 }
 
-/// Rows of the matrix a block of the delta-rule kernels takes, and its threads (two lanes a
-/// row).
-const DELTA_ROWS_PER_BLOCK: u32 = 64;
-const DELTA_THREADS: u32 = 2 * DELTA_ROWS_PER_BLOCK;
+impl DeltaKernels {
+    /// The row walk of `shape`, refused by its sizes where no kernel is built for them.
+    fn walk(&self, shape: &RecurrentShape) -> Result<&DeltaWalk> {
+        checked(shape)?;
+        match (shape.updates, shape.head_v_dim) {
+            (1, 128) => Ok(&self.rule),
+            (3, 64) => Ok(&self.product),
+            (updates, width) => Err(invalid(
+                "delta rule",
+                format!(
+                    "{updates} updates of values {width} wide (the kernels are built for one of \
+                     128 and for three of 64)"
+                ),
+            )),
+        }
+    }
+}
+
+/// Refuses sizes of a recurrent block that no kernel takes.
+fn checked(shape: &RecurrentShape) -> Result<()> {
+    shape.check().map_err(|detail| invalid("recurrent shape", detail))
+}
+
+/// Whether the chunked delta rule is built for `shape`.
+fn chunks_take(shape: &RecurrentShape) -> bool {
+    shape.head_dim == DELTA_CHUNK_WIDTH
+        && (shape.updates, shape.head_v_dim) == (1, DELTA_CHUNK_WIDTH)
+        && shape.n_k_heads > 0
+        && shape.n_v_heads.is_multiple_of(shape.n_k_heads)
+        && shape.n_v_heads / shape.n_k_heads <= DELTA_CHUNK_GROUP
+}
+
+/// The lanes a row and the rows a block of the row walks, of the gated delta rule and of the delta
+/// product (`ARES_DELTA_KERNELS` in `kernels/layers.cu`).
+const DELTA_RULE_SHAPE: [u32; 2] = [2, 64];
+const DELTA_PRODUCT_SHAPE: [u32; 2] = [4, 32];
 
 /// Rows of a chunk of the chunked delta rule (`ARES_DELTA_CHUNK_ROWS`).
 pub const DELTA_CHUNK_ROWS: u32 = 16;
@@ -731,6 +734,21 @@ pub enum DeltaPath {
     Chunks { min_rows: u32, stripe: u32 },
 }
 
+/// A read of a residual whose streams are mixed by constants ([`LayerKernels::stream_step`]).
+#[derive(Clone, Copy, Debug)]
+pub struct StreamRead {
+    /// What the sum takes of each stream (`hc` f32).
+    pub read: DevicePtr,
+    /// The weights of the RMS norm behind the sum (`n` f32).
+    pub norm: DevicePtr,
+    /// Where the rows go, as activations (`Kernels::quantize_activations`).
+    pub act: DevicePtr,
+}
+
+/// The most streams [`LayerKernels::stream_step`] takes (`ARES_STREAMS_MAX`), and the widest rows.
+const STREAMS_MAX: u32 = 4;
+const STREAMS_MAX_WIDTH: u32 = 8192;
+
 /// The layer kernels on one device.
 #[derive(Clone, Debug)]
 pub struct LayerKernels {
@@ -751,6 +769,7 @@ pub struct LayerKernels {
     merge_push2: Function,
     conv_window: Function,
     conv_commit: Function,
+    stream_step: Function,
     delta: DeltaKernels,
 }
 
@@ -759,12 +778,8 @@ impl LayerKernels {
     pub fn load(device: &Device) -> Result<Self> {
         let module = Module::built(device, &IMAGE)?;
         let delta = DeltaKernels {
-            window_f32: module.function("ares_delta_window_f32_d128")?,
-            window_f16: module.function("ares_delta_window_f16_d128")?,
-            tree_f32: module.function("ares_delta_tree_f32_d128")?,
-            tree_f16: module.function("ares_delta_tree_f16_d128")?,
-            commit_f32: module.function("ares_delta_commit_f32_d128")?,
-            commit_f16: module.function("ares_delta_commit_f16_d128")?,
+            rule: DeltaWalk::load(&module, "d128", DELTA_RULE_SHAPE)?,
+            product: DeltaWalk::load(&module, "d128_v64_u3", DELTA_PRODUCT_SHAPE)?,
             prepare: module.function("ares_delta_chunk_prepare_d128")?,
             chunk_f32: [
                 module.function("ares_delta_chunk_f32_d128_v16")?,
@@ -809,6 +824,7 @@ impl LayerKernels {
             merge_push2: module.function("ares_merge_push2")?,
             conv_window: module.function("ares_conv_window")?,
             conv_commit: module.function("ares_conv_commit")?,
+            stream_step: module.function("ares_stream_step")?,
             delta,
         })
     }
@@ -1109,8 +1125,12 @@ impl LayerKernels {
     /// The causal convolution with SiLU over the rows of the step, from the
     /// committed windows of the sequences' slots (never written here), with the
     /// split into `q_out` (`[rows][key_dim]`) and `kv_out`
-    /// (`[rows][key_dim + value_dim]`: keys, then values) and, when
+    /// (`[rows][kv_dim]`: the keys of every update, then the values) and, when
     /// `l2_eps` is `Some`, the L2 normalisation of every query and key head.
+    ///
+    /// `qkv` has the raw projections: the rows of one product, `conv_dim` values each
+    /// (`apart` is `None`), or those of three, the queries, the keys and the values, one behind
+    /// the other with room for `apart` rows each.
     ///
     /// `taps` is `ssm_conv1d.weight` (`[conv_dim][K]` f32), `conv_state` the
     /// windows (`[slot][channel][K-1]`, `conv_slot_stride` f32 values per slot).
@@ -1118,7 +1138,8 @@ impl LayerKernels {
     /// # Safety
     ///
     /// All buffers on the stream's device and big enough for the step; `qkv`
-    /// `n_rows * conv_dim` f32 values, 16-byte aligned.
+    /// `n_rows * conv_dim` f32 values, or `apart * conv_dim` with `apart` at least `n_rows`,
+    /// 16-byte aligned.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn conv_window(
         &self,
@@ -1127,14 +1148,22 @@ impl LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         l2_eps: Option<f32>,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         taps: DevicePtr,
         conv_state: DevicePtr,
         conv_slot_stride: u64,
         q_out: DevicePtr,
         kv_out: DevicePtr,
     ) -> Result<()> {
-        shape.check()?;
+        checked(&shape)?;
+        if let Some(apart) = apart
+            && apart < dims.n_rows
+        {
+            return Err(invalid(
+                "convolution",
+                format!("{apart} rows apart for {} rows of the step", dims.n_rows),
+            ));
+        }
         for p in [qkv, q_out, kv_out] {
             check_align("convolution", p, 16)?;
         }
@@ -1156,6 +1185,8 @@ impl LayerKernels {
             .ptr(kv_out)
             .u32(shape.conv_dim())
             .u32(shape.key_dim())
+            .u32(shape.norm_dim())
+            .u32(apart.unwrap_or(0))
             .u32(shape.conv_kernel)
             .u32(chunk_rows)
             .f32(l2_eps.unwrap_or(-1.0));
@@ -1171,15 +1202,16 @@ impl LayerKernels {
         }
     }
 
-    /// The gated delta rule over the rows of the step from the committed
-    /// matrices of the sequences' slots: `out` (`[rows][n_v_heads * head_dim]`)
+    /// The delta rule of `shape` over the rows of the step from the committed
+    /// matrices of the sequences' slots: `out` (`[rows][value_dim]`)
     /// gets the outputs. The matrices are written only for segments flagged
     /// direct (all rows certain to be accepted); for the others the state is
     /// untouched and [`LayerKernels::delta_commit`] advances it later from what
     /// the window kept.
     ///
-    /// Inputs: `q` (`[rows][key_dim]`) and `kv` (`[rows][key_dim + value_dim]`)
-    /// from [`LayerKernels::conv_window`]; `alpha` and `beta_in` (`[rows][n_v_heads]`)
+    /// Inputs: `q` (`[rows][key_dim]`) and `kv` (`[rows][kv_dim]`)
+    /// from [`LayerKernels::conv_window`]; `alpha` (`[rows][n_v_heads]`) and `beta_in`
+    /// (`[rows][beta_dim]`, update by update)
     /// the raw outputs of the `ssm_alpha` and `ssm_beta` products; `dt_bias` and
     /// `ssm_a` (`[n_v_heads]`). The decay `exp(softplus(alpha + dt_bias) * a)`
     /// and `sigmoid(beta_in)` are computed inside.
@@ -1246,34 +1278,32 @@ impl LayerKernels {
         }
     }
 
-    /// What the compiler made of the delta rule's two window kernels for `format`, each as
-    /// registers per thread and static shared bytes per block: first the kernel every step
+    /// What the compiler made of the two window kernels of the delta rule of `shape` for `format`,
+    /// each as registers per thread and static shared bytes per block: first the kernel every step
     /// without a tree segment runs, then the one that also walks draft trees. The first keeps
     /// the registers of the row walk (the blocks an SM holds); the tree walk costs the second
     /// more, which is why a step pays for it only when it has a tree.
-    pub fn delta_window_resources(&self, format: StateFormat) -> Result<[(u32, u32); 2]> {
-        let k = &self.delta;
-        let (chain, tree) = match format {
-            StateFormat::F32 => (&k.window_f32, &k.tree_f32),
-            StateFormat::F16 => (&k.window_f16, &k.tree_f16),
-        };
-        Ok([chain.resources()?, tree.resources()?])
+    pub fn delta_window_resources(
+        &self,
+        shape: RecurrentShape,
+        format: StateFormat,
+    ) -> Result<[(u32, u32); 2]> {
+        let (walk, at) = (self.delta.walk(&shape)?, by_format(format));
+        Ok([walk.window[at].resources()?, walk.tree[at].resources()?])
     }
 
     /// How [`LayerKernels::delta_window`] runs the rows of a step of `dims` with the heads of
     /// `shape` on this device: in chunks when the device's class is one the chunks were
     /// measured on ([`chunks_by_default`]), a segment may have [`DELTA_CHUNK_MIN_ROWS`] rows
-    /// and the chunked kernels take the shape (heads of 128, at most three value heads per key
-    /// head), row by row otherwise. The stripe width is the one whose blocks the device's
+    /// and the chunked kernels take the shape (one update, heads of 128, at most three value heads
+    /// per key head), row by row otherwise. The stripe width is the one whose blocks the device's
     /// multiprocessors finish first by [`chunk_stripe`]; row by row if it holds no block of
     /// any.
     pub fn delta_path(&self, shape: RecurrentShape, dims: StepDims) -> DeltaPath {
-        let takes = self.delta.chunks_by_default
-            && shape.head_dim == DELTA_CHUNK_WIDTH
-            && shape.n_k_heads > 0
-            && shape.n_v_heads.is_multiple_of(shape.n_k_heads)
-            && shape.n_v_heads / shape.n_k_heads <= DELTA_CHUNK_GROUP;
-        if !takes || dims.max_seg_rows < DELTA_CHUNK_MIN_ROWS {
+        if !self.delta.chunks_by_default
+            || !chunks_take(&shape)
+            || dims.max_seg_rows < DELTA_CHUNK_MIN_ROWS
+        {
             return DeltaPath::Rows;
         }
         let k = &self.delta;
@@ -1310,7 +1340,7 @@ impl LayerKernels {
         tree_scratch: DevicePtr,
         tree_branch_stride: u64,
     ) -> Result<()> {
-        shape.check()?;
+        let walk = self.delta.walk(&shape)?;
         for p in [q, kv, out, state] {
             check_align("delta rule", p, 16)?;
         }
@@ -1327,10 +1357,7 @@ impl LayerKernels {
                         format!("no chunked kernel for stripes of {stripe} columns"),
                     ));
                 };
-                if shape.head_dim != DELTA_CHUNK_WIDTH
-                    || !shape.n_v_heads.is_multiple_of(shape.n_k_heads)
-                    || shape.n_v_heads / shape.n_k_heads > DELTA_CHUNK_GROUP
-                {
+                if !chunks_take(&shape) {
                     return Err(invalid(
                         "delta rule",
                         format!("the chunked kernels do not take {shape:?}"),
@@ -1392,12 +1419,8 @@ impl LayerKernels {
         // A step with a tree segment runs the kernel that walks trees (and the chains beside
         // them); every other step runs the kernel without the tree walk.
         let trees = tree_scratch != DevicePtr::NULL;
-        let function = match (trees, format) {
-            (false, StateFormat::F32) => &k.window_f32,
-            (false, StateFormat::F16) => &k.window_f16,
-            (true, StateFormat::F32) => &k.tree_f32,
-            (true, StateFormat::F16) => &k.tree_f16,
-        };
+        let kernels = if trees { &walk.tree } else { &walk.window };
+        let function = &kernels[by_format(format)];
         let args = Args::new()
             .ptr(step)
             .ptr(q)
@@ -1413,9 +1436,9 @@ impl LayerKernels {
             .u32(shape.n_v_heads)
             .u32(chunk_min);
         let args = if trees { args.ptr(tree_scratch).u64(tree_branch_stride) } else { args };
-        let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
+        let blocks = shape.value_dim() / walk.rows;
         // SAFETY: the argument list matches ares_delta_window_* or ares_delta_tree_*.
-        unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [DELTA_THREADS, 1, 1], 0, args) }
+        unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [walk.threads, 1, 1], 0, args) }
     }
 
     /// Advances the delta-rule matrices of the segments that are not direct over
@@ -1442,16 +1465,12 @@ impl LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
     ) -> Result<()> {
-        shape.check()?;
+        let walk = self.delta.walk(&shape)?;
         check_align("delta commit", state, 16)?;
         if dims.n_segs == 0 || dims.max_seg_rows == 0 {
             return Ok(());
         }
-        let k = &self.delta;
-        let function = match format {
-            StateFormat::F32 => &k.commit_f32,
-            StateFormat::F16 => &k.commit_f16,
-        };
+        let function = &walk.commit[by_format(format)];
         let args = Args::new()
             .ptr(step)
             .ptr(kv)
@@ -1463,9 +1482,9 @@ impl LayerKernels {
             .u64(state_slot_stride)
             .u32(shape.n_k_heads)
             .u32(shape.n_v_heads);
-        let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
+        let blocks = shape.value_dim() / walk.rows;
         // SAFETY: the argument list matches ares_delta_commit_*.
-        unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [DELTA_THREADS, 1, 1], 0, args) }
+        unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [walk.threads, 1, 1], 0, args) }
     }
 
     /// Advances the convolution windows over the accepted rows. `which`
@@ -1476,7 +1495,7 @@ impl LayerKernels {
     ///
     /// # Safety
     ///
-    /// `qkv` must still hold the raw projections of the window.
+    /// `qkv` must still hold the raw projections of the window, laid out as it read them.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn conv_commit(
         &self,
@@ -1485,11 +1504,19 @@ impl LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         which: CommitSet,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         conv_state: DevicePtr,
         conv_slot_stride: u64,
     ) -> Result<()> {
-        shape.check()?;
+        checked(&shape)?;
+        if let Some(apart) = apart
+            && apart < dims.n_rows
+        {
+            return Err(invalid(
+                "convolution commit",
+                format!("{apart} rows apart for {} rows of the step", dims.n_rows),
+            ));
+        }
         if dims.n_segs == 0 {
             return Ok(());
         }
@@ -1499,6 +1526,9 @@ impl LayerKernels {
             .ptr(conv_state)
             .u64(conv_slot_stride)
             .u32(shape.conv_dim())
+            .u32(shape.key_dim())
+            .u32(shape.norm_dim())
+            .u32(apart.unwrap_or(0))
             .u32(shape.conv_kernel)
             .u32(which as u32);
         // SAFETY: the argument list matches ares_conv_commit.
@@ -1528,7 +1558,7 @@ impl LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         format: StateFormat,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         kv: DevicePtr,
         alpha: DevicePtr,
         beta_in: DevicePtr,
@@ -1568,27 +1598,96 @@ impl LayerKernels {
         }
     }
 
+    /// The step between two halves of a layer whose residual has streams mixed by constants: the
+    /// write of a half's output `update` into the `streams` (`h[s] = keep[s] * h[s] + write[s] * u`,
+    /// with `keep` and then `write` at the second address), then up to two reads of them,
+    /// `rms(sum_s read[s] * h[s]) * norm`, as activations. `streams` has `rows` rows of `hc`
+    /// streams of `n` f32 values and is written in place.
+    ///
+    /// # Safety
+    ///
+    /// `streams` must address `rows * hc * n` f32 values and the update `rows * n`, both 16-byte
+    /// aligned, its weights `2 * hc`; of every read the weights `hc`, the norm `n` values (16-byte
+    /// aligned) and the activations the bytes of `Kernels::quantize_activations` for `rows` rows of
+    /// `n` values, all on the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stream_step(
+        &self,
+        stream: &Stream,
+        streams: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        reads: &[StreamRead],
+        rows: u32,
+        (hc, n): (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        if hc == 0
+            || hc > STREAMS_MAX
+            || n == 0
+            || !n.is_multiple_of(32)
+            || n > STREAMS_MAX_WIDTH
+            || reads.len() > 2
+        {
+            return Err(invalid(
+                "stream step",
+                format!(
+                    "{} reads of {hc} streams of {n} values (two of {STREAMS_MAX} of \
+                     {STREAMS_MAX_WIDTH}, a multiple of 32)",
+                    reads.len()
+                ),
+            ));
+        }
+        check_align("streams", streams, 16)?;
+        if let Some((update, _)) = write {
+            check_align("the update of the streams", update, 16)?;
+        }
+        for read in reads {
+            check_align("the norm of a read of the streams", read.norm, 16)?;
+            check_align("the rows of a read of the streams", read.act, 16)?;
+        }
+        if rows == 0 || (write.is_none() && reads.is_empty()) {
+            return Ok(());
+        }
+        let (update, by) = write.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
+        let mut args = Args::new().ptr(streams).ptr(update).ptr(by);
+        for i in 0..2 {
+            let (read, norm, act) =
+                reads.get(i).map_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL), |r| {
+                    (r.read, r.norm, r.act)
+                });
+            args = args.ptr(read).ptr(norm).ptr(act);
+        }
+        let args = args.u32(rows).u32(hc).u32(n).f32(eps);
+        // A thread for every four values of a row, up to a block's.
+        let threads = (n / 4).next_multiple_of(32).min(1024);
+        // SAFETY: the argument list matches ares_stream_step.
+        unsafe { self.stream_step.launch(stream, [rows, 1, 1], [threads, 1, 1], 0, args) }
+    }
+
     /// The gated norm of the recurrent block followed by the quantization of
     /// its result for the output projection: for every of `items` (row, head)
-    /// pairs of `width` values, `rms_norm(o) * weight * gate(z)`, written as
+    /// pairs of `width` values, `rms_norm(o) * weight * gate(z)` or what else `norm` says,
+    /// written as
     /// quantized activations (the layout of `Kernels::quantize_activations`, over
     /// `items * width` values; [`ares_quant::act::Layout`]'s bytes, 16-byte
-    /// aligned) that every weight kernel takes. `width` is 64, 128 or 256.
+    /// aligned) that every weight kernel takes. `width` is 64, 128 or 256. The norm's weight has
+    /// `width` values for each of `weight_heads` heads, which the items take in turn: 1, or the
+    /// heads of a row.
     ///
     /// # Safety
     ///
     /// `o` and `z` must address `items * width` f32 values (16-byte aligned),
-    /// `weight` `width` values, `act` the bytes above; `f32_out`, when given,
+    /// `weight` `weight_heads * width` values, `act` the bytes above; `f32_out`, when given,
     /// must address `items * width` f32 values (16-byte aligned) and receives
     /// the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_quant(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        (weight, weight_heads): (DevicePtr, u32),
         act: DevicePtr,
         items: u32,
         width: u32,
@@ -1604,6 +1703,12 @@ impl LayerKernels {
         if let Some(out) = f32_out {
             check_align("gated norm f32 output", out, 16)?;
         }
+        if weight_heads == 0 || !items.is_multiple_of(weight_heads) {
+            return Err(invalid(
+                "gated norm",
+                format!("weights of {weight_heads} heads for {items} items"),
+            ));
+        }
         if items == 0 {
             return Ok(());
         }
@@ -1615,7 +1720,8 @@ impl LayerKernels {
             .u32(items)
             .u32(width)
             .f32(eps)
-            .u32(gate as u32)
+            .u32(norm.code())
+            .u32(weight_heads)
             .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches ares_gated_norm_quant.
         unsafe {
@@ -1692,13 +1798,14 @@ impl LayerKernels {
     /// The gated norm of the recurrent block as f16 activations for the
     /// output projection: for each of `n_rows` rows its `n_heads` heads (at
     /// most [`LayerKernels::GATED_NORM_F16_MAX_HEADS`]) of `width` values,
-    /// `rms_norm(o) * weight * gate(z)`, written as `n_rows` rows of
-    /// `n_heads * width` f16 values. `width` is 64, 128 or 256.
+    /// `rms_norm(o) * weight * gate(z)` or what else `norm` says, written as `n_rows` rows of
+    /// `n_heads * width` f16 values. `width` is 64, 128 or 256. The norm's weight is one for
+    /// all heads (`weight_heads` 1), or has `width` values for each of the `n_heads`.
     ///
     /// # Safety
     ///
     /// `o` and `z` must address `n_rows * n_heads * width` f32 values,
-    /// `weight` `width` values and `act` the f16 activations of `n_rows` rows
+    /// `weight` `weight_heads * width` values and `act` the f16 activations of `n_rows` rows
     /// of `n_heads * width` values, all 16-byte aligned, on the stream's
     /// device; `f32_out`, when given, must address `n_rows * n_heads * width`
     /// f32 values and receives the same values in f32.
@@ -1706,10 +1813,10 @@ impl LayerKernels {
     pub unsafe fn gated_norm_f16(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        (weight, weight_heads): (DevicePtr, u32),
         act: DevicePtr,
         n_rows: u32,
         n_heads: u32,
@@ -1732,6 +1839,12 @@ impl LayerKernels {
         if let Some(out) = f32_out {
             check_align("gated norm f32 output", out, 16)?;
         }
+        if weight_heads != 1 && weight_heads != n_heads {
+            return Err(invalid(
+                "gated norm",
+                format!("weights of {weight_heads} heads for {n_heads}"),
+            ));
+        }
         if n_rows == 0 || n_heads == 0 {
             return Ok(());
         }
@@ -1744,7 +1857,8 @@ impl LayerKernels {
             .u32(n_heads)
             .u32(width)
             .f32(eps)
-            .u32(gate as u32)
+            .u32(norm.code())
+            .u32(weight_heads)
             .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // A warp per head, up to the 32 warps of a block; with more heads the
         // warps keep several each.

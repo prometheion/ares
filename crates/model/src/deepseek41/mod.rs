@@ -9,7 +9,9 @@
 //! architecture yet, so the server refuses its files by name.
 
 pub mod config;
+pub mod dspark;
 mod error;
+pub mod reference;
 pub mod synthetic;
 pub mod weights;
 

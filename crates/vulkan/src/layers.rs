@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use ares_core::{Activation, GgmlType};
+use ares_core::{Activation, GatedNorm, GgmlType, RecurrentShape};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -481,63 +481,20 @@ impl StepRecord {
     }
 }
 
-/// The geometry of a recurrent block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecurrentShape {
-    /// Query/key heads.
-    pub n_k_heads: u32,
-    /// Value heads (a multiple of `n_k_heads`; value head `h` uses key head `h % n_k_heads`).
-    pub n_v_heads: u32,
-    /// The width of a key head and of a value head (128).
-    pub head_dim: u32,
-    /// The width of the causal convolution (4).
-    pub conv_kernel: u32,
+/// A read of a residual whose streams are mixed by constants ([`LayerKernels::stream_step`]).
+#[derive(Clone, Copy, Debug)]
+pub struct StreamRead {
+    /// What the sum takes of each stream (`hc` f32).
+    pub read: DevicePtr,
+    /// The weights of the RMS norm behind the sum (`n` f32).
+    pub norm: DevicePtr,
+    /// Where the rows go, as activations (`Kernels::quantize_activations`).
+    pub act: DevicePtr,
 }
 
-impl RecurrentShape {
-    /// Values of the queries (and of the keys) of a row.
-    pub fn key_dim(&self) -> u32 {
-        self.n_k_heads * self.head_dim
-    }
-    /// Values of the values of a row.
-    pub fn value_dim(&self) -> u32 {
-        self.n_v_heads * self.head_dim
-    }
-    /// Channels of the convolution: queries, keys and values.
-    pub fn conv_dim(&self) -> u32 {
-        2 * self.key_dim() + self.value_dim()
-    }
-    /// Values of the convolution window of one sequence and block.
-    pub fn conv_state_len(&self) -> u64 {
-        u64::from(self.conv_dim()) * u64::from(self.conv_kernel - 1)
-    }
-    /// Values of the delta-rule matrices of one sequence and block.
-    pub fn delta_state_len(&self) -> u64 {
-        u64::from(self.n_v_heads) * u64::from(self.head_dim) * u64::from(self.head_dim)
-    }
-
-    fn check(&self) -> Result<()> {
-        let bad = |detail: String| Error::Invalid { what: "recurrent shape", detail };
-        if self.head_dim != 128 {
-            return Err(bad(format!(
-                "head width {} (the kernels are built for 128)",
-                self.head_dim
-            )));
-        }
-        if self.n_k_heads == 0
-            || self.n_v_heads == 0
-            || !self.n_v_heads.is_multiple_of(self.n_k_heads)
-        {
-            return Err(bad(format!(
-                "{} value heads over {} key heads",
-                self.n_v_heads, self.n_k_heads
-            )));
-        }
-        if self.conv_kernel < 2 || self.conv_kernel > 8 {
-            return Err(bad(format!("convolution width {} (2 to 8)", self.conv_kernel)));
-        }
-        Ok(())
-    }
+/// Refuses sizes of a recurrent block that no kernel takes.
+fn checked(shape: &RecurrentShape) -> Result<()> {
+    shape.check().map_err(|detail| invalid("recurrent shape", detail))
 }
 
 /// How the delta-rule matrices are stored. The arithmetic is f32 either way.
@@ -566,15 +523,6 @@ pub enum NormKind {
     Rms,
     /// `x / sqrt(sum(x^2) + eps) * weight`: the q/k norm of the delta rule.
     L2,
-}
-
-/// The gate of the gated output norm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputGate {
-    /// `silu(z)`: Qwen3.5 and Qwen3.8.
-    Silu,
-    /// `sigmoid(z)`: qwen4exp.
-    Sigmoid,
 }
 
 /// The rotary embedding.
@@ -666,8 +614,13 @@ const DELTA_VARIANTS: [(&str, &str, u32); 6] = [
 ];
 
 /// Rows of the matrix per workgroup of the delta rule's tree window shaders
-/// (`layer_delta_tree_*.comp`), which are built in the default shape only.
-const DELTA_TREE_ROWS_PER_GROUP: u32 = 64;
+/// (`layer_delta_tree_*.comp`) and of all shaders of the delta product (`layer_delta_*_u3.comp`),
+/// which are built in the default shape only.
+const DELTA_ROWS_PER_GROUP: u32 = 64;
+
+/// The most streams [`LayerKernels::stream_step`] takes (`STREAMS_MAX` in the shader), and the widest rows.
+const STREAMS_MAX: u32 = 4;
+const STREAMS_MAX_WIDTH: u32 = 8192;
 
 /// The layer kernels on one device.
 #[derive(Clone, Debug)]
@@ -680,9 +633,10 @@ pub struct LayerKernels {
     gather_rows: Arc<Lazy>,
     rope_table: Arc<Lazy>,
     attn_prep: Arc<Lazy>,
-    gated_norm_quant: Arc<Lazy>,
+    /// Of the gated norm, the form of Qwen's layers and the others' ([`gated_form`]).
+    gated_norm_quant: [Arc<Lazy>; 2],
     hidden_quant: ByActivation,
-    gated_norm_f16: Arc<Lazy>,
+    gated_norm_f16: [Arc<Lazy>; 2],
     hidden_f16: ByActivation,
     place_rows: Arc<Lazy>,
     partial_to_wire: Arc<Lazy>,
@@ -697,6 +651,11 @@ pub struct LayerKernels {
     /// made when a step first has a tree.
     delta_tree_f32: Arc<Lazy>,
     delta_tree_f16: Arc<Lazy>,
+    /// The shaders of the delta product, three updates a row of values of 64, and those that walk
+    /// its trees (f32, f16). Their pipelines are made when a step first runs them.
+    product: DeltaKernels,
+    product_tree: [Arc<Lazy>; 2],
+    stream_step: Arc<Lazy>,
 }
 
 /// Refuses a kernel that computes in f16 (`layer_f16.glsl`) on a device opened without f16
@@ -730,6 +689,16 @@ pub(crate) fn gate_of(activation: Activation, gate: Option<DevicePtr>) -> Result
     }
 }
 
+/// The value of `GATED_PLAIN` in `shaders/layer_common.glsl` for the forms of the gated norm that are
+/// not Qwen's.
+const GATED_OTHER: &[(u32, u32)] = &[(102, 0)];
+
+/// Which pipeline of the gated norm computes `norm` with weights for `weight_heads` heads: the first
+/// has the gate behind the norm and one weight for all heads, the second computes every form.
+fn gated_form(norm: GatedNorm, weight_heads: u32) -> usize {
+    usize::from(norm.in_front || weight_heads != 1)
+}
+
 impl LayerKernels {
     /// Loads the layer kernels on the device of `kernels`, whose codebooks the embedding
     /// gather decodes the i-quants with. No pipeline is made yet: a kernel's is made when it is
@@ -752,6 +721,11 @@ impl LayerKernels {
             |name: &str| -> Result<Arc<Lazy>> { Ok(Lazy::new_clusters(device, image(name)?)) };
         let narrow = |name: &str| -> Result<Arc<Lazy>> {
             Ok(Lazy::new_warped(device, forms(name)?.next().expect("a shader has a variant")))
+        };
+        let gated = |name: &str| -> Result<[Arc<Lazy>; 2]> {
+            let plain = lazy(name)?;
+            let other = Lazy::specialized(std::slice::from_ref(&plain), GATED_OTHER).remove(0);
+            Ok([plain, other])
         };
         let delta = DELTA_VARIANTS
             .iter()
@@ -776,9 +750,9 @@ impl LayerKernels {
             gather_rows: lazy("layer_gather_rows")?,
             rope_table: lazy("layer_rope_table")?,
             attn_prep: narrow("layer_attn_prep")?,
-            gated_norm_quant: lazy("layer_gated_norm_quant")?,
+            gated_norm_quant: gated("layer_gated_norm_quant")?,
             hidden_quant: ByActivation::new(vec![lazy("layer_hidden_quant")?]),
-            gated_norm_f16: lazy("layer_gated_norm_f16")?,
+            gated_norm_f16: gated("layer_gated_norm_f16")?,
             hidden_f16: ByActivation::new(vec![lazy("layer_hidden_f16")?]),
             place_rows: lazy("layer_place_rows")?,
             partial_to_wire: lazy("layer_partial_to_wire")?,
@@ -789,6 +763,18 @@ impl LayerKernels {
             delta_selected: 0,
             delta_tree_f32: clusters("layer_delta_tree_f32")?,
             delta_tree_f16: clusters("layer_delta_tree_f16")?,
+            product: DeltaKernels {
+                rows_per_group: DELTA_ROWS_PER_GROUP,
+                window_f32: clusters("layer_delta_window_f32_u3")?,
+                window_f16: clusters("layer_delta_window_f16_u3")?,
+                commit_f32: clusters("layer_delta_commit_f32_u3")?,
+                commit_f16: clusters("layer_delta_commit_f16_u3")?,
+            },
+            product_tree: [
+                clusters("layer_delta_tree_f32_u3")?,
+                clusters("layer_delta_tree_f16_u3")?,
+            ],
+            stream_step: lazy("layer_stream_step")?,
         })
     }
 
@@ -809,9 +795,9 @@ impl LayerKernels {
             &self.gather_rows,
             &self.rope_table,
             &self.attn_prep,
-            &self.gated_norm_quant,
+            &self.gated_norm_quant[0],
             &self.hidden_quant.of(Activation::PLAIN)[0],
-            &self.gated_norm_f16,
+            &self.gated_norm_f16[0],
             &self.hidden_f16.of(Activation::PLAIN)[0],
             &self.place_rows,
             &self.partial_to_wire,
@@ -1190,14 +1176,22 @@ impl LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         l2_eps: Option<f32>,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         taps: DevicePtr,
         conv_state: DevicePtr,
         conv_slot_stride: u64,
         q_out: DevicePtr,
         kv_out: DevicePtr,
     ) -> Result<()> {
-        shape.check()?;
+        checked(&shape)?;
+        if let Some(apart) = apart
+            && apart < dims.n_rows
+        {
+            return Err(invalid(
+                "convolution",
+                format!("{apart} rows apart for {} rows of the step", dims.n_rows),
+            ));
+        }
         for p in [qkv, q_out, kv_out] {
             check_align("convolution", p, 16)?;
         }
@@ -1219,6 +1213,8 @@ impl LayerKernels {
             .ptr(kv_out)
             .u32(shape.conv_dim())
             .u32(shape.key_dim())
+            .u32(shape.norm_dim())
+            .u32(apart.unwrap_or(0))
             .u32(shape.conv_kernel)
             .u32(chunk_rows)
             .f32(l2_eps.unwrap_or(-1.0));
@@ -1227,9 +1223,33 @@ impl LayerKernels {
         unsafe { self.launch_3d("convolution", self.conv_window.get()?, stream, grid, args) }
     }
 
-    /// The pipeline of the selected shape of the delta rule and its rows per workgroup.
-    fn delta_kernel(&self, window: bool, format: StateFormat) -> Result<(&Function, u32)> {
-        let k = &self.delta[self.delta_selected].1;
+    /// Whether `shape` is a delta product, or the gated delta rule: refused by its sizes where no
+    /// shader is built for them.
+    fn is_product(shape: &RecurrentShape) -> Result<bool> {
+        checked(shape)?;
+        match (shape.updates, shape.head_v_dim) {
+            (1, 128) => Ok(false),
+            (3, 64) => Ok(true),
+            (updates, width) => Err(invalid(
+                "delta rule",
+                format!(
+                    "{updates} updates of values {width} wide (the shaders are built for one of \
+                     128 and for three of 64)"
+                ),
+            )),
+        }
+    }
+
+    /// The pipeline of the delta rule of `shape` (the gated rule in the selected variant) and its
+    /// rows per workgroup.
+    fn delta_kernel(
+        &self,
+        shape: &RecurrentShape,
+        window: bool,
+        format: StateFormat,
+    ) -> Result<(&Function, u32)> {
+        let product = Self::is_product(shape)?;
+        let k = if product { &self.product } else { &self.delta[self.delta_selected].1 };
         let lazy = match (window, format) {
             (true, StateFormat::F32) => &k.window_f32,
             (true, StateFormat::F16) => &k.window_f16,
@@ -1241,12 +1261,21 @@ impl LayerKernels {
 
     /// The pipeline of the delta rule's window that also walks draft trees, and its rows per
     /// workgroup.
-    fn delta_tree_kernel(&self, format: StateFormat) -> Result<(&Function, u32)> {
-        let lazy = match format {
-            StateFormat::F32 => &self.delta_tree_f32,
-            StateFormat::F16 => &self.delta_tree_f16,
+    fn delta_tree_kernel(
+        &self,
+        shape: &RecurrentShape,
+        format: StateFormat,
+    ) -> Result<(&Function, u32)> {
+        let [f32_, f16_] = if Self::is_product(shape)? {
+            [&self.product_tree[0], &self.product_tree[1]]
+        } else {
+            [&self.delta_tree_f32, &self.delta_tree_f16]
         };
-        Ok((lazy.get()?, DELTA_TREE_ROWS_PER_GROUP))
+        let lazy = match format {
+            StateFormat::F32 => f32_,
+            StateFormat::F16 => f16_,
+        };
+        Ok((lazy.get()?, DELTA_ROWS_PER_GROUP))
     }
 
     /// The state must be 16-byte aligned and a slot a whole number of 16-byte units from
@@ -1263,15 +1292,16 @@ impl LayerKernels {
         Ok(())
     }
 
-    /// The gated delta rule over the rows of the step from the committed
-    /// matrices of the sequences' slots: `out` (`[rows][n_v_heads * head_dim]`)
+    /// The delta rule of `shape` over the rows of the step from the committed
+    /// matrices of the sequences' slots: `out` (`[rows][value_dim]`)
     /// gets the outputs. The matrices are written only for segments flagged
     /// direct (all rows certain to be accepted); for the others the state is
     /// untouched and [`LayerKernels::delta_commit`] advances it later from what
     /// the window kept.
     ///
-    /// Inputs: `q` (`[rows][key_dim]`) and `kv` (`[rows][key_dim + value_dim]`)
-    /// from [`LayerKernels::conv_window`]; `alpha` and `beta_in` (`[rows][n_v_heads]`)
+    /// Inputs: `q` (`[rows][key_dim]`) and `kv` (`[rows][kv_dim]`)
+    /// from [`LayerKernels::conv_window`]; `alpha` (`[rows][n_v_heads]`) and `beta_in`
+    /// (`[rows][beta_dim]`, update by update)
     /// the raw outputs of the `ssm_alpha` and `ssm_beta` products; `dt_bias` and
     /// `ssm_a` (`[n_v_heads]`). The decay `exp(softplus(alpha + dt_bias) * a)`
     /// and `sigmoid(beta_in)` are computed inside.
@@ -1307,7 +1337,7 @@ impl LayerKernels {
         tree_scratch: DevicePtr,
         tree_branch_stride: u64,
     ) -> Result<()> {
-        shape.check()?;
+        checked(&shape)?;
         for p in [q, kv, out] {
             check_align("delta rule", p, 16)?;
         }
@@ -1318,8 +1348,11 @@ impl LayerKernels {
         // A step with a tree segment runs the shader that walks trees (and the chains beside
         // them); every other step runs the shader without the tree walk.
         let trees = tree_scratch != DevicePtr::NULL;
-        let (function, rows_per_group) =
-            if trees { self.delta_tree_kernel(format)? } else { self.delta_kernel(true, format)? };
+        let (function, rows_per_group) = if trees {
+            self.delta_tree_kernel(&shape, format)?
+        } else {
+            self.delta_kernel(&shape, true, format)?
+        };
         let args = Args::new()
             .ptr(step)
             .ptr(q)
@@ -1334,7 +1367,7 @@ impl LayerKernels {
             .u32(shape.n_k_heads)
             .u32(shape.n_v_heads);
         let args = if trees { args.ptr(tree_scratch).u64(tree_branch_stride) } else { args };
-        let grid = [shape.n_v_heads * (shape.head_dim / rows_per_group), dims.n_segs, 1];
+        let grid = [shape.value_dim() / rows_per_group, dims.n_segs, 1];
         // SAFETY: the argument list matches layer_delta.glsl.
         unsafe { self.launch_3d("delta rule", function, stream, grid, args) }
     }
@@ -1363,13 +1396,13 @@ impl LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
     ) -> Result<()> {
-        shape.check()?;
+        checked(&shape)?;
         check_align("delta commit", kv, 16)?;
         Self::check_state(format, state, state_slot_stride)?;
         if dims.n_segs == 0 || dims.max_seg_rows == 0 {
             return Ok(());
         }
-        let (function, rows_per_group) = self.delta_kernel(false, format)?;
+        let (function, rows_per_group) = self.delta_kernel(&shape, false, format)?;
         let args = Args::new()
             .ptr(step)
             .ptr(DevicePtr::NULL)
@@ -1383,7 +1416,7 @@ impl LayerKernels {
             .ptr(DevicePtr::NULL)
             .u32(shape.n_k_heads)
             .u32(shape.n_v_heads);
-        let grid = [shape.n_v_heads * (shape.head_dim / rows_per_group), dims.n_segs, 1];
+        let grid = [shape.value_dim() / rows_per_group, dims.n_segs, 1];
         // SAFETY: the argument list matches layer_delta.glsl.
         unsafe { self.launch_3d("delta commit", function, stream, grid, args) }
     }
@@ -1405,11 +1438,19 @@ impl LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         which: CommitSet,
-        qkv: DevicePtr,
+        (qkv, apart): (DevicePtr, Option<u32>),
         conv_state: DevicePtr,
         conv_slot_stride: u64,
     ) -> Result<()> {
-        shape.check()?;
+        checked(&shape)?;
+        if let Some(apart) = apart
+            && apart < dims.n_rows
+        {
+            return Err(invalid(
+                "convolution commit",
+                format!("{apart} rows apart for {} rows of the step", dims.n_rows),
+            ));
+        }
         if dims.n_segs == 0 {
             return Ok(());
         }
@@ -1419,6 +1460,9 @@ impl LayerKernels {
             .ptr(conv_state)
             .u64(conv_slot_stride)
             .u32(shape.conv_dim())
+            .u32(shape.key_dim())
+            .u32(shape.norm_dim())
+            .u32(apart.unwrap_or(0))
             .u32(shape.conv_kernel)
             .u32(which as u32);
         let grid = [shape.conv_dim().div_ceil(128), dims.n_segs, 1];
@@ -1441,7 +1485,7 @@ impl LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         format: StateFormat,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         kv: DevicePtr,
         alpha: DevicePtr,
         beta_in: DevicePtr,
@@ -1481,6 +1525,70 @@ impl LayerKernels {
         }
     }
 
+    /// The step between two halves of a layer whose residual has streams mixed by constants: the
+    /// write of a half's output `update` into the `streams` (`h[s] = keep[s] * h[s] + write[s] * u`,
+    /// with `keep` and then `write` at the second address), then up to two reads of them,
+    /// `rms(sum_s read[s] * h[s]) * norm`, as activations. `streams` has `rows` rows of `hc`
+    /// streams of `n` f32 values and is written in place.
+    ///
+    /// # Safety
+    ///
+    /// `streams` must address `rows * hc * n` f32 values and the update `rows * n`, both 16-byte
+    /// aligned, its weights `2 * hc`; of every read the weights `hc`, the norm `n` values (16-byte
+    /// aligned) and the activations the bytes of `Kernels::quantize_activations` for `rows` rows of
+    /// `n` values, all on the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stream_step(
+        &self,
+        stream: &Stream,
+        streams: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        reads: &[StreamRead],
+        rows: u32,
+        (hc, n): (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        if hc == 0
+            || hc > STREAMS_MAX
+            || n == 0
+            || !n.is_multiple_of(32)
+            || n > STREAMS_MAX_WIDTH
+            || reads.len() > 2
+        {
+            return Err(invalid(
+                "stream step",
+                format!(
+                    "{} reads of {hc} streams of {n} values (two of {STREAMS_MAX} of \
+                     {STREAMS_MAX_WIDTH}, a multiple of 32)",
+                    reads.len()
+                ),
+            ));
+        }
+        check_align("streams", streams, 16)?;
+        if let Some((update, _)) = write {
+            check_align("the update of the streams", update, 16)?;
+        }
+        for read in reads {
+            check_align("the norm of a read of the streams", read.norm, 16)?;
+            check_align("the rows of a read of the streams", read.act, 16)?;
+        }
+        if rows == 0 || (write.is_none() && reads.is_empty()) {
+            return Ok(());
+        }
+        let (update, by) = write.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
+        let mut args = Args::new().ptr(streams).ptr(update).ptr(by);
+        for i in 0..2 {
+            let (read, norm, act) =
+                reads.get(i).map_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL), |r| {
+                    (r.read, r.norm, r.act)
+                });
+            args = args.ptr(read).ptr(norm).ptr(act);
+        }
+        let args = args.u32(rows).u32(hc).u32(n).f32(eps);
+        // SAFETY: the argument list matches layer_stream_step.comp.
+        unsafe { self.stream_step.get()?.launch(stream, self.grid(rows), args) }
+    }
+
     /// The gated norm of the recurrent block followed by the quantization of
     /// its result for the output projection: for every of `items` (row, head)
     /// pairs of `width` values, `rms_norm(o) * weight * gate(z)`, written as
@@ -1498,10 +1606,10 @@ impl LayerKernels {
     pub unsafe fn gated_norm_quant(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        (weight, weight_heads): (DevicePtr, u32),
         act: DevicePtr,
         items: u32,
         width: u32,
@@ -1520,6 +1628,12 @@ impl LayerKernels {
         if items.checked_mul(width).is_none() {
             return Err(invalid("gated norm", format!("{items} items of {width} values")));
         }
+        if weight_heads == 0 || !items.is_multiple_of(weight_heads) {
+            return Err(invalid(
+                "gated norm",
+                format!("weights of {weight_heads} heads for {items} items"),
+            ));
+        }
         if items == 0 {
             return Ok(());
         }
@@ -1531,13 +1645,14 @@ impl LayerKernels {
             .u32(items)
             .u32(width)
             .f32(eps)
-            .u32(match gate {
-                OutputGate::Silu => 0,
-                OutputGate::Sigmoid => 1,
-            })
+            .u32(norm.code())
+            .u32(weight_heads)
             .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches layer_gated_norm_quant.comp.
-        unsafe { self.gated_norm_quant.get()?.launch(stream, self.grid(items.div_ceil(8)), args) }
+        unsafe {
+            let form = &self.gated_norm_quant[gated_form(norm, weight_heads)];
+            form.get()?.launch(stream, self.grid(items.div_ceil(8)), args)
+        }
     }
 
     /// The hidden values of a feed-forward part (what `activation` makes of the products `gate` and
@@ -1592,10 +1707,10 @@ impl LayerKernels {
     pub unsafe fn gated_norm_f16(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        (weight, weight_heads): (DevicePtr, u32),
         act: DevicePtr,
         n_rows: u32,
         n_heads: u32,
@@ -1613,6 +1728,12 @@ impl LayerKernels {
         if let Some(out) = f32_out {
             check_align("gated norm f32 output", out, 16)?;
         }
+        if weight_heads != 1 && weight_heads != n_heads {
+            return Err(invalid(
+                "gated norm",
+                format!("weights of {weight_heads} heads for {n_heads}"),
+            ));
+        }
         if n_heads.checked_mul(width).is_none() {
             return Err(invalid("gated norm", format!("{n_heads} heads of {width} values")));
         }
@@ -1628,13 +1749,14 @@ impl LayerKernels {
             .u32(n_heads)
             .u32(width)
             .f32(eps)
-            .u32(match gate {
-                OutputGate::Silu => 0,
-                OutputGate::Sigmoid => 1,
-            })
+            .u32(norm.code())
+            .u32(weight_heads)
             .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches layer_gated_norm_f16.comp.
-        unsafe { self.gated_norm_f16.get()?.launch(stream, self.grid(n_rows), args) }
+        unsafe {
+            let form = &self.gated_norm_f16[gated_form(norm, weight_heads)];
+            form.get()?.launch(stream, self.grid(n_rows), args)
+        }
     }
 
     /// The hidden values of a feed-forward part (what `activation` makes of the products `gate`

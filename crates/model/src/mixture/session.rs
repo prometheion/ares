@@ -38,7 +38,7 @@ use ares_runtime::expert_store::{
 };
 
 use super::Error;
-use super::architecture_of;
+use super::architecture_name;
 use super::feed::{
     Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, one_tier_reachable, places,
     price_in_ram, reader_block,
@@ -346,7 +346,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         if devices.is_empty() {
             return Err(Error::invalid("a session needs a device"));
         }
-        let name = architecture_of(gguf)?.name;
+        let name = architecture_name(gguf)?;
         let model = &opts.model;
         let Chosen { mut placement, speeds, memory } = choose::<B>(gguf, c, w, &devices, model)?;
         let mut ledgers: Vec<Ledger> = devices

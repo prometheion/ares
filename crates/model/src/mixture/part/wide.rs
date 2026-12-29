@@ -45,9 +45,9 @@ use ares_quant::act;
 
 use super::pass::ChunkSums;
 use super::{
-    ActivationForm, DevicePtr, DeviceWeights, FfnW, Frame, GgmlType, MAX_BATCH, Mat, MixerW,
-    ModelError, MoeW, Options, Part, Phase, Precision, Role, StepEnv, StreamMixerW, WeightLayout,
-    invalid,
+    ActivationForm, DevicePtr, DeviceWeights, FfnW, Frame, GgmlType, LayerW, MAX_BATCH, Mat,
+    MixerW, ModelError, MoeW, Options, Part, Phase, Precision, Role, StepEnv, StreamMixerW,
+    WeightLayout, invalid,
 };
 use crate::blocks::mixer::{MixerWeights, Product, Read, Wide};
 use crate::mixture::backend::prelude::*;
@@ -164,7 +164,8 @@ fn dense_types<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<GgmlType> {
     for layer in &w.layers {
         match &layer.core {
             MixerW::Recurrent(r) => {
-                types.extend([r.qkv.ty, r.z.ty, r.alpha.ty, r.beta.ty, r.out.ty])
+                types.extend(r.qkv.matrices().iter().map(|m| m.ty));
+                types.extend([r.z.ty, r.alpha.ty, r.beta.ty, r.out.ty]);
             }
             MixerW::Attention(a) => {
                 types.extend([a.q.ty, a.k.ty, a.v.ty, a.out.ty]);
@@ -254,7 +255,7 @@ impl<B: MixtureGpu> State<B> {
         let n = shape.map_or(0, |shape| shape.router_width());
         let width = shape.map_or(0, |shape| shape.n_embd) as usize;
         let streams =
-            w.layers.iter().filter_map(|l| l.mixers.map(|(attn, _)| attn.down.n_in)).max();
+            w.layers.iter().flat_map(LayerW::stream_mixers).map(|mixer| mixer.down.n_in).max();
         let float_width =
             float_width(streams.is_some(), u64::from(streams.unwrap_or(0)), u64::from(n));
         let cpu_rows = opts.wide_cpu_rows();
@@ -349,7 +350,9 @@ impl<B: MixtureGpu> Part<B> {
         let form = wide.forms.iter().find(|(ty, _)| *ty == m.ty).map_or(fallback, |(_, f)| *f);
         let input = match form {
             ActivationForm::Int8 => act,
-            ActivationForm::F16 if act == self.at(s.m) => self.at(s.mixed_f16),
+            ActivationForm::F16 if act == self.at(s.m) || act == self.at(s.early) => {
+                self.at(s.mixed_f16)
+            }
             ActivationForm::F16 if act == self.at(s.act) => self.at(s.out_f16),
             ActivationForm::F16 => return Err(invalid("a wide product of an unprepared input")),
         };
@@ -437,10 +440,10 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// Whether the parts of a product with `m` fit the scratch of the mixers' gate
-    /// (a value of every stream a row).
+    /// ([`frame::parts_width`] values a row).
     fn parts_fit(&self, m: &Mat) -> bool {
         let pieces = u64::from(B::Kernels::product_pieces(m.n_in, m.n_out));
-        pieces * u64::from(m.n_out) <= u64::from(self.wide)
+        pieces * u64::from(m.n_out) <= self.parts_width
     }
 
     /// The path of the tile kernels a wide step's product with `m` and unquantized rows takes:
@@ -655,16 +658,34 @@ impl<B: MixtureGpu> Part<B> {
         stream: &B::Stream,
         rows: u32,
     ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { self.prepare_rows(stream, self.at(self.f.s.m), rows) }
+    }
+
+    /// [`Part::prepare_mixed`] of the rows of activations at `act`: the mixed input, or what router
+    /// and experts read in front of the layer's mixer (`Scratch::early`). The f16 form of either
+    /// lies in the same place.
+    ///
+    /// # Safety
+    ///
+    /// `act` holds the activations of `rows` rows of the model's width.
+    unsafe fn prepare_rows(
+        &self,
+        stream: &B::Stream,
+        act: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
         if !self.wide_f16(rows) {
             return Ok(());
         }
         let s = self.f.s;
-        // SAFETY: the rows were written by the fused read before.
+        let values = act.offset(f32_section(self.n, rows));
+        // SAFETY: the rows were written by the read before.
         unsafe {
             self.kernels.prepare_activations(
                 stream,
                 ActivationForm::F16,
-                self.act_values(s.m, self.n, rows),
+                values,
                 self.at(s.mixed_f16),
                 self.n,
                 rows,
@@ -686,7 +707,8 @@ impl<B: MixtureGpu> Part<B> {
         let stream = env.stream;
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
-        let m = self.at(s.m);
+        // What the router and the experts read, and what the shared expert does.
+        let (m, half) = (self.router_rows(i, rows, w.early.is_some()), self.at(s.m));
         let tile = B::ExpertRowKernels::tile_for(&w.shape, rows);
         let wide =
             self.wide_state.as_mut().ok_or_else(|| invalid("a wide step without wide state"))?;
@@ -694,7 +716,7 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: scratch and weights of this part, sized for the most rows; the mixed
         // input is the fused read's.
         unsafe {
-            self.prepare_mixed(stream, rows)?;
+            self.prepare_rows(stream, m, rows)?;
             let input = match &w.latent {
                 Some(latent) => {
                     let act = self.at(s.z_act);
@@ -777,8 +799,12 @@ impl<B: MixtureGpu> Part<B> {
                 self.enqueue_wide_prediction(stream, i, m, rows)?;
             }
             self.mark(stream, Phase::Experts)?;
+            if w.early.is_some() {
+                // The f16 form of the half's input goes where that of the router's rows was.
+                self.prepare_rows(stream, half, rows)?;
+            }
             if let Some(shared) = &w.shared {
-                self.shared_gated(stream, shared, m, rows)?;
+                self.shared_gated(stream, shared, half, rows)?;
             } else {
                 stream.fill(
                     self.at(s.out),

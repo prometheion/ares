@@ -11,7 +11,7 @@ use ares_core::GgmlType;
 use ares_cuda::{Kernels, PlanConfig, Q4Kernels};
 use ares_gpu::{
     CacheFormat, CacheGeometry, Departures, DevicePtr, IndexerShape, ListHandOver, MAX_BATCH,
-    NgramShape, RecurrentShape,
+    NgramShape,
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -25,7 +25,17 @@ use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
 
 use crate::pipeline::Shape;
-use crate::pipeline::shape::CellScore;
+use crate::pipeline::shape::{CellScore, StreamMix};
+
+/// The values a row of the scratch of the mixers' gate holds, which the parts of the router's
+/// product take when the mixers are done: the gate's own, one a value of every stream, or a stream's
+/// where the streams are mixed by constants.
+pub(super) fn parts_width(c: &Shape) -> u64 {
+    match c.stream_mix {
+        StreamMix::LowRank { .. } => c.wide() as u64,
+        StreamMix::Fixed => c.n_embd as u64,
+    }
+}
 
 /// The lists of a mixer's departures per layer ([`Frame::departure_bytes`]): the input of
 /// the recurrent half, the experts' input, the route record.
@@ -109,6 +119,9 @@ pub(super) struct Scratch {
     /// in a wide step the rows as the CPU reads them.
     pub(super) z: u64,
     pub(super) z_act: u64,
+    /// The rows that router and experts of a wide step read of the streams in front of the
+    /// layer's mixer, as activations; 0 where they read the input of their half.
+    pub(super) early: u64,
     pub(super) ysh: u64,
     pub(super) s: u64,
     // n-gram block.
@@ -221,7 +234,7 @@ impl Layers {
         let id = indexer_of(c).key_dim as u64;
         let mut exact_at = 0u64;
         let (mut slot, mut pool_bytes, mut raw_bytes) = (SlotLayout::new(), 0u64, 0u64);
-        let mut rec_layout = recurrent::Layout::new(opts.state, opts.window_rows);
+        let mut rec_layout = recurrent::Layout::new(opts.state, opts.window_rows, r.key_eps);
         let mut recurrent = Vec::new();
         let mut attention = Vec::new();
         let mut ngram_history = None;
@@ -253,14 +266,7 @@ impl Layers {
                 any_recurrent = true;
                 // The part's key heads with their value heads: a narrower
                 // layer.
-                let n_k = heads as u32;
-                let shape = RecurrentShape {
-                    n_k_heads: n_k,
-                    n_v_heads: n_k * (r.n_v_heads / r.n_k_heads) as u32,
-                    head_dim: r.head_v_dim as u32,
-                    conv_kernel: r.conv_kernel as u32,
-                };
-                r_at = Some(rec_layout.layer(shape, &mut slot));
+                r_at = Some(rec_layout.layer(r.kernel_shape(heads as usize), &mut slot));
             }
             if streams && c.lookup.as_ref().is_some_and(|g| g.layer == layer) {
                 any_ngram = true;
@@ -629,7 +635,9 @@ impl Frame {
         // for it.
         let whole = u64::from(opts.whole_rows());
         let (n, hc) = (c.n_embd as u64, c.n_stream as u64);
-        let (wide, rank) = (c.wide() as u64, c.mixer_rank as u64);
+        // What the reads by weights of low rank take, and those by constants do not.
+        let low = u64::from(c.stream_mix != StreamMix::Fixed);
+        let (wide, rank) = (c.wide() as u64, c.stream_mix.rank() as u64);
         let geo = geometry(c, opts.kv);
         let ix = indexer_shape(c);
         let indexer = indexer_with(c, opts);
@@ -649,6 +657,7 @@ impl Frame {
         let r = &c.recurrent;
         let (cd, kd, vd, nv) =
             (r.conv_dim() as u64, r.key_dim() as u64, r.value_dim() as u64, r.n_v_heads as u64);
+        let (kvd, nb) = (r.kv_dim() as u64, r.beta_dim() as u64);
         let (hq, hkv) = c.attention_dims();
         let (hq, hkv) = (hq as u64, hkv as u64);
         let (iq, id) = (u64::from(ix.n_head * ix.key_dim), u64::from(ix.key_dim));
@@ -679,14 +688,14 @@ impl Frame {
             };
         }
         s.r = take!(rows * wide * 4);
-        s.r2 = take!(u64::from(streams) * rows * wide * 4);
+        s.r2 = take!(low * u64::from(streams) * rows * wide * 4);
         s.partials = take!(
-            Q4Kernels::read_partials(whole as u32, c.n_stream as u32, c.mixer_rank as u32) * 4,
+            low * Q4Kernels::read_partials(whole as u32, c.n_stream as u32, rank as u32) * 4,
         );
         s.zeros = take!(rows * hc * 4);
         s.zeros_len = rows * hc * 4;
-        s.inj_a = take!(rows * hc * 4);
-        s.inj_f = take!(whole * hc * 4);
+        s.inj_a = take!(low * rows * hc * 4);
+        s.inj_f = take!(low * whole * hc * 4);
         s.m = take!(act_bytes(n, rows));
         s.p = take!(whole * n * 4);
         s.out = take!(whole * n * 4);
@@ -710,10 +719,11 @@ impl Frame {
         // n-gram block's `nrm` until their commit. Elsewhere they lie one after the other.
         let shared_at = carve.len;
         let mut shared_end = carve.len;
-        s.xn = take!(act_bytes(wide, rows));
-        s.lo = take!(act_bytes(rank, rows));
+        s.xn = take!(low * act_bytes(wide, rows));
+        s.lo = take!(low * act_bytes(rank, rows));
         s.down = take!(rows * rank * 4);
-        s.gate = take!(rows * wide * 4);
+        // Beside a mixer's gate it holds the parts of the router's product (`Part::parts_width`).
+        s.gate = take!(rows * parts_width(c) * 4);
         if overlay {
             shared_end = shared_end.max(carve.len);
             carve.len = shared_at;
@@ -723,9 +733,9 @@ impl Frame {
         s.w1 = take!(whole * (rec * cd).max(att * 2 * hq) * 4);
         s.w2 = take!(rows * (rec * vd).max(att * hkv) * 4);
         s.alpha = take!(whole * rec * nv * 4);
-        s.beta = take!(whole * rec * nv * 4);
+        s.beta = take!(whole * rec * nb * 4);
         s.q = take!(whole * (rec * kd).max(att * hq) * 4);
-        s.kv = take!(whole * rec * (kd + vd) * 4);
+        s.kv = take!(whole * rec * kvd * 4);
         s.o = take!(whole * core * 4);
         s.k = take!(rows * att * hkv * 4);
         s.v = take!(rows * att * hkv * 4);
@@ -812,6 +822,9 @@ impl Frame {
         s.ysh = take!(whole * n * 4);
         s.s = take!(whole * 4);
         s.z = if latent > 0 { take!(whole * width * 4) } else { 0 };
+        // What a wide step's router and experts read of the streams in front of the mixer.
+        let early = c.experts().early && opts.max_rows > MAX_BATCH;
+        s.early = if early { take!(act_bytes(n, whole)) } else { 0 };
         let logit_rows = u64::from(opts.logit_rows);
         let heads = u64::from(head);
         s.picked = take!(heads * logit_rows * n * 4);
@@ -827,7 +840,7 @@ impl Frame {
             };
             s.mixed_f16 = take!(f16(n));
             s.m_raw = take!(rows * n * 4);
-            s.float_f16 = take!(wide::float_f16_bytes(streams, wide, n, opts.max_rows));
+            s.float_f16 = take!(wide::float_f16_bytes(streams && low > 0, wide, n, opts.max_rows));
         }
         // What only a wide step of whole layers uses: the attention's output in f16 and the
         // experts of many rows.

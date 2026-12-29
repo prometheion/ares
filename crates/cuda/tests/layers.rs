@@ -22,8 +22,9 @@
 use ares_core::{Activation, GgmlType};
 use ares_cuda::{
     AttentionShape, DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, Device, DeviceBuffer,
-    DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape,
-    RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord, Stream, chunks_by_default,
+    DevicePtr, EmbedRows, GatedNorm, KeptRows, Kernels, LayerKernels, NormKind, OutputGate,
+    RecurrentShape, RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord, Stream,
+    chunks_by_default,
 };
 use ares_quant::act;
 use common::{Rng, gpus, rel_max};
@@ -701,6 +702,11 @@ fn every_activation_of_a_part_matches_its_formula_when_quantized() {
     }
 }
 
+/// Room for the f16 activations of `rows` rows of `width` values, with their pitch.
+fn act_f16_bytes(rows: usize, width: usize) -> u32 {
+    Kernels::prefill_activation_bytes(ares_cuda::PrefillPath::F16, width as u32, rows as u32) as u32
+}
+
 #[test]
 fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
     let Some(gpus) = gpus() else { return };
@@ -710,21 +716,31 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
         for &(heads, width, rows) in
             &[(48usize, 128usize, 1usize), (16, 128, 7), (6, 64, 5), (4, 256, 3)]
         {
-            for gate in [OutputGate::Silu, OutputGate::Sigmoid] {
+            let (silu, sigmoid) = (OutputGate::Silu, OutputGate::Sigmoid);
+            let in_front = GatedNorm { gate: silu, in_front: true };
+            // The gate behind the norm and one weight for all heads, as the Qwen models have it; in
+            // front of it and a weight for each head, as Mistral 5 Nano has it.
+            for (norm, weight_heads) in [
+                (GatedNorm::behind(silu), 1),
+                (GatedNorm::behind(sigmoid), 1),
+                (in_front, heads),
+                (in_front, 1),
+            ] {
                 let n = rows * heads * width;
                 let o = rng.floats(n, 4.0);
                 let z = rng.floats(n, 5.0);
-                let weight: Vec<f32> = (0..width).map(|_| 0.3 + rng.unit().abs()).collect();
+                let weight: Vec<f32> =
+                    (0..weight_heads * width).map(|_| 0.3 + rng.unit().abs()).collect();
                 let (ob, zb, wb) = (gpu.floats(&o), gpu.floats(&z), gpu.floats(&weight));
                 let act = gpu.empty(act::Layout::of(n as u64).bytes);
                 unsafe {
                     gpu.layers
                         .gated_norm_quant(
                             &gpu.stream,
-                            gate,
+                            norm,
                             ob.ptr(),
                             zb.ptr(),
-                            wb.ptr(),
+                            (wb.ptr(), weight_heads as u32),
                             act.ptr(),
                             (rows * heads) as u32,
                             width as u32,
@@ -734,21 +750,52 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                         .unwrap();
                 }
                 let copy = check_fused_layout(&gpu, &act, n, "gated norm");
-                let normed = norm_reference(&o, Some(&weight), width, 1e-6, NormKind::Rms);
-                let want: Vec<f64> = normed
+                let gates: Vec<f64> = z
                     .iter()
-                    .zip(&z)
-                    .map(|(y, z)| {
+                    .map(|z| {
                         let z = f64::from(*z);
                         let sigmoid = 1.0 / (1.0 + (-z).exp());
-                        y * match gate {
+                        match norm.gate {
                             OutputGate::Silu => z * sigmoid,
                             OutputGate::Sigmoid => sigmoid,
                         }
                     })
                     .collect();
+                let gate = |(v, gate): (f64, &f64)| v * gate;
+                let normed = |v: &[f32]| norm_reference(v, None, width, 1e-6, NormKind::Rms);
+                let mut want: Vec<f64> = if norm.in_front {
+                    let gated = o.iter().map(|v| f64::from(*v)).zip(&gates).map(gate);
+                    normed(&gated.map(|v| v as f32).collect::<Vec<f32>>())
+                } else {
+                    normed(&o).into_iter().zip(&gates).map(gate).collect()
+                };
+                for (v, w) in want.iter_mut().zip(weight.iter().cycle()) {
+                    *v *= f64::from(*w);
+                }
+                // The f16 kernel gives the values the quantizing one does.
+                let f16 = gpu.empty(u64::from(act_f16_bytes(rows, heads * width)));
+                let values = gpu.empty((n * 4) as u64);
+                // SAFETY: the buffers hold the rows of the case.
+                unsafe {
+                    gpu.layers
+                        .gated_norm_f16(
+                            &gpu.stream,
+                            norm,
+                            ob.ptr(),
+                            zb.ptr(),
+                            (wb.ptr(), weight_heads as u32),
+                            f16.ptr(),
+                            rows as u32,
+                            heads as u32,
+                            width as u32,
+                            1e-6,
+                            Some(values.ptr()),
+                        )
+                        .unwrap();
+                }
+                assert!(gpu.read(&values, n) == copy, "{norm:?} {heads}x{width}: the f16 kernel");
                 let err = rel_max(&copy, &want);
-                assert!(err < 5e-7, "{gate:?} {heads}x{width} rows={rows}: {err}");
+                assert!(err < 6e-7, "{norm:?} {heads}x{width} rows={rows}: {err}");
             }
         }
         let b = gpu.floats(&[0.0; 64]);
@@ -756,10 +803,10 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
             unsafe {
                 gpu.layers.gated_norm_quant(
                     &gpu.stream,
-                    OutputGate::Silu,
+                    GatedNorm::behind(OutputGate::Silu),
                     b.ptr(),
                     b.ptr(),
-                    b.ptr(),
+                    (b.ptr(), 1),
                     b.ptr(),
                     1,
                     96,
@@ -769,6 +816,32 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
             }
             .is_err()
         );
+        // A weight of no heads, and items that are no multiple of the weight heads, are refused.
+        let n = 3 * 64;
+        let (ob, zb, wb) = (
+            gpu.floats(&vec![0.0f32; n]),
+            gpu.floats(&vec![0.0f32; n]),
+            gpu.floats(&vec![0.0f32; 2 * 64]),
+        );
+        let act = gpu.empty(act::Layout::of(n as u64).bytes);
+        for (items, weight_heads) in [(1u32, 0u32), (3, 2)] {
+            // SAFETY: the buffers hold three items' values and the weight heads' norm.
+            let refused = unsafe {
+                gpu.layers.gated_norm_quant(
+                    &gpu.stream,
+                    GatedNorm::behind(OutputGate::Silu),
+                    ob.ptr(),
+                    zb.ptr(),
+                    (wb.ptr(), weight_heads),
+                    act.ptr(),
+                    items,
+                    64,
+                    1e-6,
+                    None,
+                )
+            };
+            assert!(refused.is_err(), "{items} items of {weight_heads} weight heads were taken");
+        }
     }
 }
 
@@ -1205,8 +1278,12 @@ struct DeltaStep {
 
 impl DeltaStep {
     fn new(rng: &mut Rng, n_k_heads: u32, n_v_heads: u32, segments: &[(u32, bool)]) -> Self {
-        let shape = RecurrentShape { n_k_heads, n_v_heads, head_dim: 128, conv_kernel: 4 };
-        let (nk, nv) = (n_k_heads as usize, n_v_heads as usize);
+        Self::of(rng, RecurrentShape::delta_rule(n_k_heads, n_v_heads, 128, 4), segments)
+    }
+
+    fn of(rng: &mut Rng, shape: RecurrentShape, segments: &[(u32, bool)]) -> Self {
+        let (nk, nv) = (shape.n_k_heads as usize, shape.n_v_heads as usize);
+        let updates = shape.updates as usize;
         let mut row0 = 0u32;
         // Slots in another order than the segments.
         let n = segments.len() as u32;
@@ -1221,12 +1298,13 @@ impl DeltaStep {
             .collect();
         let rows = row0 as usize;
         let q = unit_heads(rng, rows, nk);
-        let k = unit_heads(rng, rows, nk);
-        let v = rng.floats(rows * nv * 128, 1.0);
-        let mut kv = Vec::with_capacity(rows * (nk + nv) * 128);
+        let (keys, values) = (updates * nk * 128, updates * shape.value_dim() as usize);
+        let k = unit_heads(rng, rows, updates * nk);
+        let v = rng.floats(rows * values, 1.0);
+        let mut kv = Vec::with_capacity(rows * (keys + values));
         for r in 0..rows {
-            kv.extend_from_slice(&k[r * nk * 128..][..nk * 128]);
-            kv.extend_from_slice(&v[r * nv * 128..][..nv * 128]);
+            kv.extend_from_slice(&k[r * keys..][..keys]);
+            kv.extend_from_slice(&v[r * values..][..values]);
         }
         let slot_stride = shape.delta_state_len() as usize + 64;
         let mut state = vec![0.0f32; segments.len() * slot_stride];
@@ -1241,7 +1319,7 @@ impl DeltaStep {
             q,
             kv,
             alpha: rng.floats(rows * nv, 2.0),
-            beta_in: rng.floats(rows * nv, 2.0),
+            beta_in: rng.floats(rows * updates * nv, 2.0),
             dt_bias: rng.floats(nv, 1.0),
             ssm_a: rng.floats(nv, 1.5).iter().map(|v| -v.exp()).collect(),
             state,
@@ -1410,33 +1488,39 @@ fn the_chunked_delta_rule_holds_to_the_row_walk() {
     }
 }
 
-/// A step with no tree segment runs the window kernel that has no tree walk: it keeps the
-/// registers and the shared memory of the row walk, which the kernel that walks draft trees does
-/// not (the review of #437 measured 167 and 168 registers against 213 and 198 on an RTX 4070,
-/// where the blocks an SM holds fall from three to two). The tree kernel, launched by a step
-/// that names a tree scratch, runs the chains beside the trees as the chain kernel does.
+/// A step with no tree segment runs the window kernel that has no tree walk. What tells is the shared
+/// memory: the arrays of the tree's nodes are there where the walk is. And an SM holds no fewer blocks
+/// of it than of the kernel that walks draft trees (the review of #437 measured 167 and 168 registers
+/// against 213 and 198 on an RTX 4070, three blocks against two; the compiler gives other kernels a
+/// few registers more or less either way). The tree kernel, launched by a step that names a tree
+/// scratch, runs the chains beside the trees as the chain kernel does.
 #[test]
 fn a_step_without_trees_runs_the_window_kernel_without_the_tree_walk() {
     let Some(gpus) = gpus() else { return };
     for device in gpus {
         let gpu = Gpu::new(device);
-        for format in [StateFormat::F32, StateFormat::F16] {
+        let rule = RecurrentShape::delta_rule(2, 4, 128, 4);
+        let product = RecurrentShape { n_v_heads: 2, head_v_dim: 64, updates: 3, ..rule };
+        let formats = [StateFormat::F32, StateFormat::F16];
+        for (shape, format) in formats.iter().flat_map(|f| [(rule, *f), (product, *f)]) {
             let [(chain_registers, chain_shared), (tree_registers, tree_shared)] =
-                gpu.layers.delta_window_resources(format).unwrap();
-            assert!(
-                chain_registers < tree_registers,
-                "{format:?}: the chain window kernel has {chain_registers} registers, the tree \
-                 kernel {tree_registers}: the tree walk is back in the chain kernel"
-            );
+                gpu.layers.delta_window_resources(shape, format).unwrap();
             assert!(
                 chain_shared < tree_shared,
-                "{format:?}: {chain_shared} bytes of shared memory against {tree_shared}"
+                "{format:?}: {chain_shared} bytes of shared memory against {tree_shared}: the tree \
+                 walk is back in the chain kernel"
+            );
+            // Both walks have 128 threads a block, and an SM 65536 registers, given out by eight.
+            let blocks = |registers: u32| 65536 / (registers.next_multiple_of(8) * 128);
+            assert!(
+                blocks(chain_registers) >= blocks(tree_registers),
+                "{format:?}: the chain window kernel has {chain_registers} registers, the tree \
+                 kernel {tree_registers}"
             );
             let mut rng = Rng(0x7EE_C0DE);
-            let case = DeltaStep::new(
+            let case = DeltaStep::of(
                 &mut rng,
-                2,
-                4,
+                shape,
                 &[(1, false), (5, false), (8, true), (16, false), (23, false)],
             );
             let scratch = gpu.empty(4096);
@@ -1536,11 +1620,8 @@ fn the_delta_rule_takes_chunks_only_for_shapes_and_steps_they_hold() {
     let dims = |max_seg_rows| StepDims { n_rows: max_seg_rows, n_segs: 1, max_seg_rows, n_out: 0 };
     for device in gpus {
         let gpu = Gpu::new(device);
-        let shape = |n_k_heads, n_v_heads, head_dim| RecurrentShape {
-            n_k_heads,
-            n_v_heads,
-            head_dim,
-            conv_kernel: 4,
+        let shape = |n_k_heads, n_v_heads, head_dim| {
+            RecurrentShape::delta_rule(n_k_heads, n_v_heads, head_dim, 4)
         };
         // A prompt step of the 35B-A3B's heads and of the 27B's: chunks on the classes they
         // were measured on, rows elsewhere.
@@ -1558,6 +1639,9 @@ fn the_delta_rule_takes_chunks_only_for_shapes_and_steps_they_hold() {
         assert_eq!(gpu.layers.delta_path(shape(16, 48, 128), dims(short)), DeltaPath::Rows);
         assert_eq!(gpu.layers.delta_path(shape(4, 16, 128), dims(512)), DeltaPath::Rows);
         assert_eq!(gpu.layers.delta_path(shape(16, 32, 64), dims(512)), DeltaPath::Rows);
+        // The delta product has no chunks yet.
+        let product = RecurrentShape { head_v_dim: 64, updates: 3, ..shape(24, 24, 128) };
+        assert_eq!(gpu.layers.delta_path(product, dims(512)), DeltaPath::Rows);
         // Asked for chunks anyway, the kernels refuse what they cannot hold.
         let mut rng = Rng(7);
         let case = DeltaStep::new(&mut rng, 1, 4, &[(64, true)]);

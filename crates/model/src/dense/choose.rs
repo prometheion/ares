@@ -109,8 +109,8 @@ use ares_core::timing::Least;
 use ares_core::{Activation, GgmlType};
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{
-    ActivationForm, Cuda, DevicePtr, GANG_MIN_ROWS, GangAsk, GangChoice, Gangs, Gpu, LayoutSummary,
-    OutputGate, Precision, PrefillChoice, PrefillPath, WeightLayout, WeightPtr,
+    ActivationForm, Cuda, DevicePtr, GANG_MIN_ROWS, GangAsk, GangChoice, Gangs, GatedNorm, Gpu,
+    LayoutSummary, OutputGate, Precision, PrefillChoice, PrefillPath, WeightLayout, WeightPtr,
 };
 use ares_gpu::{
     Device as _, DeviceBuffer as _, Event as _, Kernels as _, LayerKernels as _, Stream as _,
@@ -1045,7 +1045,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         // for the fused kernel that writes f16.
         let copy = act_q.offset(act::Layout::of(values).values_at);
         let (int8, f16) = (ActivationForm::Int8, ActivationForm::F16);
-        let gate = OutputGate::Silu;
+        let norm = GatedNorm::behind(OutputGate::Silu);
         let launch = |stream: &B::Stream, as_f16: bool| -> Result<(), ModelError> {
             // SAFETY: the probe's buffers hold `n` rows of `n_in` values and
             // either form of them; the inputs of the fused kernels are the
@@ -1063,12 +1063,31 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                         let fused = heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS;
                         if as_f16 && fused {
                             layers.gated_norm_f16(
-                                stream, gate, x, x, x, act_h, n, heads, width, 1e-6, None,
+                                stream,
+                                norm,
+                                x,
+                                x,
+                                (x, 1),
+                                act_h,
+                                n,
+                                heads,
+                                width,
+                                1e-6,
+                                None,
                             )?;
                         } else {
                             let items = n * heads;
                             layers.gated_norm_quant(
-                                stream, gate, x, x, x, act_q, items, width, 1e-6, None,
+                                stream,
+                                norm,
+                                x,
+                                x,
+                                (x, 1),
+                                act_q,
+                                items,
+                                width,
+                                1e-6,
+                                None,
                             )?;
                         }
                         if as_f16 && !fused {

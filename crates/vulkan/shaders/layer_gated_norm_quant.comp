@@ -3,8 +3,9 @@
 
 // The gated norm of the recurrent block with the quantization of what follows: for every
 // (row, head) item of `w` values (64, 128 or 256)
-//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (0) or sigmoid (1)
-// and y quantized for the output projection into `q` in the layout of quantize_act.comp
+//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z)
+// or what else `gate_kind` says (`gated_item`), with `w` weights for each of `weight_heads`
+// heads, which the items take in turn; and y quantized for the output projection into `q` in the layout of quantize_act.comp
 // over all items * w values, with the f32 values behind (layer_common.glsl), and
 // into `f32_out` when it is not zero. A cluster of 32 invocations takes an item.
 // Grid: ceil(items / 8) workgroups.
@@ -19,6 +20,7 @@ layout(push_constant, std430) uniform Push {
     uint w;
     float eps;
     uint gate_kind;
+    uint weight_heads;
     uint64_t f32_out;
 } pc;
 
@@ -32,8 +34,9 @@ void main() {
     const uint chunks = pc.w >> 2;
     const uint64_t n_values = uint64_t(pc.items) * pc.w;
     vec4 y[2];
-    gated_item(pc.o + 4 * item * pc.w, pc.z + 4 * item * pc.w, pc.weight, lane, pc.w, pc.eps,
-               pc.gate_kind, y);
+    const uint head = !GATED_PLAIN && pc.weight_heads > 1u ? uint(item) % pc.weight_heads : 0u;
+    gated_item(pc.o + 4 * item * pc.w, pc.z + 4 * item * pc.w,
+               pc.weight + 4 * uint64_t(head) * pc.w, lane, pc.w, pc.eps, pc.gate_kind, y);
     [[unroll]] for (uint k = 0; k < 2; k++) {
         const uint c = lane + 32 * k;
         quant_chunk(y[k], c < chunks, item * chunks + c, pc.q, n_values);

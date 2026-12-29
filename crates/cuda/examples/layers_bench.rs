@@ -12,8 +12,11 @@
 //! (RTX 4070) and 341 GB/s (RTX 3060) that a plain streaming read reaches, it
 //! tells whether the kernel is bound by memory.
 //!
+//! With `product` the recurrent kernels take the shapes of Mistral 5 Nano instead (24 heads, keys of
+//! 128, values of 64, three updates a row), and the streams of its residual are timed too.
+//!
 //! ```sh
-//! cargo run --release -p ares-cuda --example layers_bench [device] [decode|prompt|all]
+//! cargo run --release -p ares-cuda --example layers_bench [device] [decode|prompt|all] [rule|product]
 //! ```
 
 // Every launch below works on buffers that `run` allocates for the largest configuration and
@@ -23,16 +26,24 @@
 use ares_core::{Activation, GgmlType};
 use ares_cuda::{
     AttentionShape, CommitSet, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, Device,
-    DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows, LayerKernels, NormKind, OutputGate,
-    RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord, Stream, Wait,
-    devices,
+    DeviceBuffer, DevicePtr, EmbedRows, Event, GatedNorm, KeptRows, LayerKernels, NormKind,
+    OutputGate, RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord,
+    Stream, StreamRead, Wait, devices,
 };
 use ares_quant::act;
 
 const D: u32 = 5120;
 const FF: u32 = 17408;
-const SHAPE: RecurrentShape =
-    RecurrentShape { n_k_heads: 16, n_v_heads: 48, head_dim: 128, conv_kernel: 4 };
+/// The gated delta rule of Qwen3.8-27B, and the delta product of Mistral 5 Nano.
+const RULE: RecurrentShape = RecurrentShape::delta_rule(16, 48, 128, 4);
+const PRODUCT: RecurrentShape = RecurrentShape {
+    n_k_heads: 24,
+    n_v_heads: 24,
+    head_dim: 128,
+    head_v_dim: 64,
+    updates: 3,
+    conv_kernel: 4,
+};
 const ATTN: AttentionShape = AttentionShape {
     n_head: 24,
     n_kv_head: 4,
@@ -153,29 +164,37 @@ fn print_table(title: &str, configs: &[Config], lines: &[Line]) {
 }
 
 /// Times every kernel for each configuration.
-fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
+fn run(
+    rig: &Rig,
+    block: RecurrentShape,
+    configs: &[Config],
+    title: &str,
+    with_state_rotation: bool,
+) {
+    // The delta product reads the rows of three products.
+    let apart = (block.updates > 1).then(|| configs.iter().map(Config::rows).max().unwrap());
     let max_rows = configs.iter().map(Config::rows).max().unwrap();
     let max_seqs = configs.iter().map(|c| c.seqs).max().unwrap();
-    let vd = SHAPE.value_dim();
-    let kd = SHAPE.key_dim();
-    let cd = SHAPE.conv_dim();
-    let (conv_len, delta_len) = (SHAPE.conv_state_len(), SHAPE.delta_state_len());
+    let vd = block.value_dim();
+    let kd = block.key_dim();
+    let cd = block.conv_dim();
+    let (conv_len, delta_len) = (block.conv_state_len(), block.delta_state_len());
     let rows = u64::from(max_rows);
 
     // Activations. Values only need to be finite and of moderate size.
     let qkv = rig.half_floats(rows * u64::from(cd));
     let taps = rig.half_floats(u64::from(cd) * 4);
     let q_out = rig.buf(rows * u64::from(kd) * 4, 0);
-    let kv_out = rig.buf(rows * u64::from(kd + vd) * 4, 0);
+    let kv_out = rig.buf(rows * u64::from(block.kv_dim()) * 4, 0);
     let alpha = rig.half_floats(rows * 48);
-    let beta = rig.half_floats(rows * 48);
+    let beta = rig.half_floats(rows * u64::from(block.beta_dim()));
     let dt = rig.half_floats(48);
     let a: Vec<u8> = (0..48).flat_map(|i| (-0.5 - i as f32 * 0.05).to_le_bytes()).collect();
     let ssm_a = DeviceBuffer::new(&rig.device, 48 * 4).unwrap();
     ssm_a.write(0, &a).unwrap();
     let out = rig.buf(rows * u64::from(vd) * 4, 0);
     let z = rig.half_floats(rows * u64::from(vd));
-    let norm_w = rig.half_floats(256);
+    let norm_w = rig.half_floats(256.max(u64::from(vd)));
     let act_o = rig.buf(act::Layout::of(rows * u64::from(vd)).bytes, 0);
     let layers_n = if with_state_rotation { LAYERS } else { 1 };
     let conv_state = rig.buf(layers_n as u64 * u64::from(max_seqs) * (conv_len + 16) * 4, 0);
@@ -185,7 +204,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
     // No row of the bench is a tree: the scratch only makes a launch name one.
     let tree_scratch = rig.buf(1 << 20, 0);
     for format in [StateFormat::F32, StateFormat::F16] {
-        let [chain, tree] = rig.layers.delta_window_resources(format).unwrap();
+        let [chain, tree] = rig.layers.delta_window_resources(block, format).unwrap();
         println!(
             "delta window kernel {format:?}: {} registers and {} B shared; with the tree walk {} \
              and {}",
@@ -295,9 +314,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                     &rig.stream,
                     step.ptr(),
                     rec.dims(),
-                    SHAPE,
+                    block,
                     Some(1e-6),
-                    qkv.ptr(),
+                    (qkv.ptr(), apart),
                     taps.ptr(),
                     conv_state.ptr().offset(off),
                     conv_stride,
@@ -325,9 +344,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                     &rig.stream,
                     step.ptr(),
                     rec.dims(),
-                    SHAPE,
+                    block,
                     CommitSet::Deferred,
-                    qkv.ptr(),
+                    (qkv.ptr(), apart),
                     conv_state.ptr().offset(off),
                     conv_stride,
                 )
@@ -367,7 +386,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                         &rig.stream,
                         step.ptr(),
                         rec.dims(),
-                        SHAPE,
+                        block,
                         format,
                         q_out.ptr(),
                         kv_out.ptr(),
@@ -395,8 +414,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
     // The direct rows of a prompt row by row against the chunks, with the value heads of the
     // 27B (48) and of the 35B-A3B (32), 16 key heads; the chunks in every stripe width and as
     // `delta_window` picks them.
-    for n_v_heads in [48u32, 32] {
-        let shape = RecurrentShape { n_v_heads, ..SHAPE };
+    let rule = block.updates == 1;
+    for n_v_heads in [48u32, 32].into_iter().filter(|_| rule) {
+        let shape = RecurrentShape { n_v_heads, ..block };
         let chosen = rig
             .layers
             .delta_path(shape, StepDims { n_rows: 1024, n_segs: 1, max_seg_rows: 1024, n_out: 1 });
@@ -483,7 +503,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                         &rig.stream,
                         step.ptr(),
                         rec.dims(),
-                        SHAPE,
+                        block,
                         format,
                         kv_out.ptr(),
                         alpha.ptr(),
@@ -500,26 +520,58 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
         });
     }
     add("gated_norm_quant (silu)", &mut |c| {
-        let items = c.rows() * SHAPE.n_v_heads;
+        let items = c.rows() * block.n_v_heads;
+        let norm = GatedNorm { gate: OutputGate::Silu, in_front: !rule };
+        let weights = if rule { 1 } else { block.n_v_heads };
         let us = rig.time(iters(c), |_| unsafe {
             rig.layers
                 .gated_norm_quant(
                     &rig.stream,
-                    OutputGate::Silu,
+                    norm,
                     out.ptr(),
                     z.ptr(),
-                    norm_w.ptr(),
+                    (norm_w.ptr(), weights),
                     act_o.ptr(),
                     items,
-                    128,
+                    block.head_v_dim,
                     1e-6,
                     None,
                 )
                 .unwrap()
         });
-        let n = f64::from(items) * 128.0;
+        let n = f64::from(items * block.head_v_dim);
         (us, gbs(n * 8.0 + n * 5.25, us))
     });
+    // The residual of Mistral 5 Nano: three streams of 3072 values.
+    let (hc, n) = (3u32, 3072u32);
+    let streams = rig.half_floats(rows * u64::from(hc * n));
+    let update = rig.half_floats(rows * u64::from(n));
+    let read_act = [0; 2].map(|_| rig.buf(act::Layout::of(rows * u64::from(n)).bytes, 0));
+    for reads in (0..3usize).filter(|_| !rule) {
+        add(&format!("stream_step, {reads} reads"), &mut |c| {
+            let read = |act: &DeviceBuffer| StreamRead {
+                read: norm_w.ptr(),
+                norm: update.ptr(),
+                act: act.ptr(),
+            };
+            let of = [read(&read_act[0]), read(&read_act[1])];
+            let us = rig.time(iters(c), |_| unsafe {
+                rig.layers
+                    .stream_step(
+                        &rig.stream,
+                        streams.ptr(),
+                        Some((update.ptr(), taps.ptr())),
+                        &of[..reads],
+                        c.rows(),
+                        (hc, n),
+                        1e-5,
+                    )
+                    .unwrap()
+            });
+            let values = f64::from(c.rows()) * f64::from(n);
+            (us, gbs(values * (4.0 + 8.0 * f64::from(hc) + 5.25 * reads as f64), us))
+        });
+    }
     add("rope_table (once per step)", &mut |c| {
         let rec = record(c, false);
         let step = rig.buf(rec.as_bytes().len() as u64, 0);
@@ -623,6 +675,8 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let only_device: Option<u32> = args.first().and_then(|a| a.parse().ok());
     let which = args.get(1).map_or("all", String::as_str);
+    let product = args.get(2).is_some_and(|kind| kind == "product");
+    let block = if product { PRODUCT } else { RULE };
     for info in devices()? {
         if only_device.is_some_and(|d| d != info.ordinal) {
             continue;
@@ -637,10 +691,10 @@ fn main() -> Result<()> {
         };
         println!("\n=== CUDA{} {} ({} SMs)", info.ordinal, info.name, info.multiprocessors);
         if which == "all" || which == "decode" {
-            run(&rig, &decode_configs(), "Decode steps", true);
+            run(&rig, block, &decode_configs(), "Decode steps", true);
         }
         if which == "all" || which == "prompt" {
-            run(&rig, &prompt_configs(), "Prompt rows of one sequence", false);
+            run(&rig, block, &prompt_configs(), "Prompt rows of one sequence", false);
         }
     }
     Ok(())

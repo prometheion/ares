@@ -213,7 +213,7 @@ pub(super) fn layer_parts(l: &crate::pipeline::LayerTensors<'_>) -> (u64, u64) {
     let mixer = mixer_streams
         + match &l.mixer {
             MixerTensors::Recurrent(r) => {
-                matrix_bytes(&r.qkv)
+                r.qkv.matrices().map(matrix_bytes).sum::<u64>()
                     + matrix_bytes(&r.gate)
                     + matrix_bytes(&r.beta)
                     + matrix_bytes(&r.alpha)
@@ -267,7 +267,9 @@ pub(super) fn streams_block_bytes(b: &crate::pipeline::StreamsBlockTensors<'_>) 
 
 /// The stored bytes of a stream mixer's matrices.
 pub(super) fn stream_mixer_bytes(m: &crate::pipeline::tensors::StreamMixerTensors<'_>) -> u64 {
-    matrix_bytes(&m.down) + matrix_bytes(&m.up) + m.inject.as_ref().map_or(0, matrix_bytes)
+    m.low_rank().map_or(0, |m| {
+        matrix_bytes(&m.down) + matrix_bytes(&m.up) + m.inject.as_ref().map_or(0, matrix_bytes)
+    })
 }
 
 /// The stored bytes of block `layer`.
@@ -583,7 +585,9 @@ mod tests {
     /// The shape of Qwen3.8-27B: 64 blocks, every fourth with attention of 4
     /// KV heads, recurrent blocks of 16 key heads.
     fn config_27b() -> Shape {
-        use crate::pipeline::shape::{Attention, FeedForward, LayerKind, Recurrent, Rope};
+        use crate::pipeline::shape::{
+            Attention, FeedForward, LayerKind, Recurrent, Rope, StreamMix,
+        };
         let kind = |layer: usize| match (layer + 1).is_multiple_of(4) {
             true => LayerKind::Attention { indexer: None },
             false => LayerKind::Recurrent,
@@ -592,7 +596,7 @@ mod tests {
             layers: (0..64).map(kind).collect(),
             n_embd: 5120,
             n_stream: 1,
-            mixer_rank: 0,
+            stream_mix: StreamMix::NONE,
             ff: vec![FeedForward::swiglu(17408); 64],
             lookup: None,
             n_vocab: 248_320,
@@ -618,7 +622,9 @@ mod tests {
                 n_v_heads: 48,
                 head_k_dim: 128,
                 head_v_dim: 128,
-                gate: ares_gpu::OutputGate::Silu,
+                updates: 1,
+                key_eps: 1e-6,
+                norm: ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Silu),
             },
             windows: Vec::new(),
             rotary: Vec::new(),

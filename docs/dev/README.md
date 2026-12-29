@@ -35,6 +35,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`flash-next.md`](architecture/flash-next.md) | The mixture through the runtime: its MTP block, steps that wait for experts, the plan, K and V beyond VRAM, the prefix cache |
 | [`experts.md`](architecture/experts.md) | The experts' usage profile, members and loans, reading ahead, pruning |
 | [`expert-kinds.md`](architecture/expert-kinds.md) | Routers and experts as the description says: the design for Mistral 5 Nano and DeepSeek-V4.1, its costs, tests and steps |
+| [`recurrent-kinds.md`](architecture/recurrent-kinds.md) | Recurrent blocks and residual streams as the description says: the delta product and the streams of Mistral 5 Nano beside Qwen's |
 | [`flash-next-prompts.md`](architecture/flash-next-prompts.md) | Wide steps, large steps on lent VRAM, long prompts layer by layer |
 | [`vulkan.md`](architecture/vulkan.md) | The Vulkan backend |
 | [`hip.md`](architecture/hip.md) | AMD's cards through HIP: one crate and one kernel source for both vendors, what has been checked |
@@ -85,6 +86,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
 | [`expert-kinds.md`](experiments/expert-kinds.md) | what other kinds of router and expert cost the kernels' registers, Mistral 5 Nano's router and hidden values |
+| [`recurrent-kinds.md`](experiments/recurrent-kinds.md) | the delta product and the streams of Mistral 5 Nano: accuracy, registers, VRAM, time per kernel, and that Qwen's models did not move |
 | [`hip-decode.md`](experiments/hip-decode.md) | why the 35B decoded slower through HIP than through Vulkan on the first AMD card, from its logs, and what was built for it |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 | [`release-0-1-0.md`](experiments/release-0-1-0.md) | The runs behind the results of 0.1.0: Ares against Strata and llama.cpp, one request and four agents |

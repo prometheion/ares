@@ -293,6 +293,81 @@ impl Config {
         })
     }
 
+    /// The shape of the model, the half of its description that is no tensor
+    /// ([`crate::pipeline`]): delta products and sparse attention without a rotation, streams that
+    /// constants mix, and the feed-forward parts of [`Config::feed_forward`]. The MTP block is not in
+    /// it. All layers of a kind have the same sizes, which the file has one key for each.
+    pub fn shape(&self) -> crate::pipeline::Shape {
+        use pipeline::{CellScore, LayerKind, QueryNorm, StreamMix};
+        let mut delta = Delta { n_head: 0, key_dim: 0, value_dim: 0, updates: 1, conv_kernel: 0 };
+        let mut heads = (0, 0);
+        let mut layers = Vec::with_capacity(self.n_layer());
+        for layer in &self.layers {
+            layers.push(match &layer.mixer {
+                Mixer::Delta(d) => {
+                    delta = d.clone();
+                    LayerKind::Recurrent
+                }
+                Mixer::Attention(Attention { n_head, head_dim, indexer: ix }) => {
+                    heads = (*n_head, *head_dim);
+                    LayerKind::Attention {
+                        indexer: Some(pipeline::Indexer {
+                            n_head: ix.n_head,
+                            key_dim: ix.key_dim,
+                            block: 1,
+                            top_k: ix.top_k,
+                            score: CellScore::Weighted,
+                            norm: ares_gpu::IndexNorm::Layer(ix.eps),
+                            query_norm: QueryNorm::Input,
+                        }),
+                    }
+                }
+            });
+        }
+        crate::pipeline::Shape {
+            layers,
+            n_embd: self.n_embd,
+            n_stream: self.n_stream,
+            stream_mix: StreamMix::Fixed,
+            ff: (0..self.n_layer()).map(|layer| self.feed_forward(layer)).collect(),
+            lookup: None,
+            n_vocab: self.n_vocab,
+            n_ctx: self.n_ctx,
+            default_context: self.default_context,
+            rms_eps: self.rms_eps,
+            n_nextn: usize::from(self.block.is_some()),
+            attention: pipeline::Attention {
+                n_head: heads.0,
+                n_head_kv: 1,
+                head_dim: heads.1,
+                // Nothing is rotated.
+                rope: pipeline::Rope {
+                    dim: 0,
+                    normal: false,
+                    sections: [0; 4],
+                    freq_base: 1.0,
+                    yarn: None,
+                },
+            },
+            recurrent: pipeline::Recurrent {
+                conv_kernel: delta.conv_kernel,
+                n_k_heads: delta.n_head,
+                n_v_heads: delta.n_head,
+                head_k_dim: delta.key_dim,
+                head_v_dim: delta.value_dim,
+                updates: delta.updates,
+                key_eps: super::reference::L2_EPS,
+                norm: ares_gpu::GatedNorm { gate: ares_gpu::OutputGate::Silu, in_front: true },
+            },
+            windows: Vec::new(),
+            rotary: vec![false; self.n_layer()],
+            post_norm_eps: 0.0,
+            embedding_norm: false,
+            logit_scale: None,
+            logit_softcap: None,
+        }
+    }
+
     /// The model's layers, `L`.
     pub fn n_layer(&self) -> usize {
         self.layers.len()
@@ -311,6 +386,7 @@ impl Config {
             FeedForward::None => pipeline::FeedForward::None,
             FeedForward::Dense { ff } => pipeline::FeedForward::Dense { ff: *ff, activation },
             FeedForward::Experts(e) => pipeline::FeedForward::Experts(pipeline::Experts {
+                early: true,
                 count: e.count,
                 used: e.used,
                 width: e.latent,
@@ -482,5 +558,6 @@ mod tests {
         let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         assert_eq!(config.default_context, Some(1_048_576));
+        assert_eq!(config.shape().default_context, config.default_context);
     }
 }

@@ -1,8 +1,9 @@
 //! The layer kernels of `ares_cuda::LayerKernels`: what a model computes between its products.
 
 use crate::{
-    Activation, AttentionShape, CommitSet, DevicePtr, EmbedRows, Gpu, MergeNorm, NormKind,
-    OutputGate, PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims, Wire,
+    Activation, AttentionShape, CommitSet, DevicePtr, EmbedRows, GatedNorm, Gpu, MergeNorm,
+    NormKind, PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims, StreamRead,
+    Wire,
 };
 
 /// The layer kernels of a device (`ares_cuda::LayerKernels`, `ares_vulkan::LayerKernels`), with
@@ -84,7 +85,7 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         dims: StepDims,
         shape: RecurrentShape,
         l2_eps: Option<f32>,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         taps: DevicePtr,
         conv_state: DevicePtr,
         conv_slot_stride: u64,
@@ -134,7 +135,7 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         dims: StepDims,
         shape: RecurrentShape,
         which: CommitSet,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         conv_state: DevicePtr,
         conv_slot_stride: u64,
     ) -> Result<()>;
@@ -145,7 +146,7 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         dims: StepDims,
         shape: RecurrentShape,
         format: StateFormat,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         kv: DevicePtr,
         alpha: DevicePtr,
         beta_in: DevicePtr,
@@ -156,13 +157,23 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         state: DevicePtr,
         state_slot_stride: u64,
     ) -> Result<()>;
+    unsafe fn stream_step(
+        &self,
+        stream: &B::Stream,
+        streams: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        reads: &[StreamRead],
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()>;
     unsafe fn gated_norm_quant(
         &self,
         stream: &B::Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        weight: (DevicePtr, u32),
         act: DevicePtr,
         items: u32,
         width: u32,
@@ -181,10 +192,10 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     unsafe fn gated_norm_f16(
         &self,
         stream: &B::Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        weight: (DevicePtr, u32),
         act: DevicePtr,
         n_rows: u32,
         n_heads: u32,

@@ -21,9 +21,7 @@ use std::time::{Duration, Instant};
 
 use ares_core::{Activation, GgmlType, Ledger};
 use ares_gpu::{Arena as DeviceArena, Cuda};
-use ares_gpu::{
-    DevicePtr, ExpertShape, ExpertTable, RecurrentShape, WeightLayout, WeightPtr, WeightRange,
-};
+use ares_gpu::{DevicePtr, ExpertShape, ExpertTable, WeightLayout, WeightPtr, WeightRange};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
@@ -35,8 +33,8 @@ use crate::mixture::backend::prelude::*;
 use crate::pipeline::Shape;
 use crate::pipeline::shape::{Experts, FeedForward};
 use crate::pipeline::tensors::{
-    Columns, ExpertTensors, FeedForwardTensors, FfnTensors, GateTensors, InboundTensors,
-    LayerStreams, LayerTensors, MixerTensors, RecurrentTensors, StreamMixerTensors,
+    Columns, ExpertTensors, FeedForwardTensors, FfnTensors, FixedRead, GateTensors, InboundTensors,
+    LayerStreams, LayerTensors, MixerTensors, Projection, RecurrentTensors, StreamMixerTensors,
     StreamsBlockTensors, Tensors,
 };
 use crate::pipeline::weights::{Arena, LoraEmbed, LoraGroup, NO_LORA};
@@ -82,7 +80,8 @@ impl LayerShare {
 /// A matrix on a device, in the file's layout, and the weights of a layer's halves by role
 /// (`pipeline/weights.rs`).
 pub(crate) use crate::pipeline::weights::{
-    AttentionW, GateW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+    AttentionW, FixedReadW, GateW, IndexerW, Mat, MixerW, ProjectionW, RecurrentW, StreamMixerW,
+    StreamsW,
 };
 
 /// The device part of the n-gram block.
@@ -133,6 +132,9 @@ pub(crate) struct MoeW {
     /// What stands around experts narrower than the model (`part/latent.rs`).
     pub latent: Option<LatentW>,
     pub shared: Option<SharedW>,
+    /// What router and routed experts read in front of the layer's mixer, where they do; otherwise
+    /// they read the input of their half.
+    pub early: Option<FixedReadW>,
     /// The factors of the routed experts' matrices, a table of an entry an expert
     /// ([`ares_gpu::ExpertTable`]), where the file has them.
     pub factors: Option<u64>,
@@ -164,25 +166,26 @@ impl FfnW {
 pub(crate) struct LayerW {
     /// The layer's number in the model.
     pub layer: usize,
-    /// The mixers in front of the two halves: not on a worker, and none in front of a half that
+    /// What stands in front of the two halves: not on a worker, and nothing in front of a half that
     /// the layer has not.
-    pub mixers: Option<(StreamMixerW, Option<StreamMixerW>)>,
+    pub mixers: Option<(StreamsW, Option<StreamsW>)>,
     pub core: MixerW,
     pub ffn: FfnW,
     pub ngram: Option<NgramW>,
 }
 
 impl LayerW {
-    /// The mixers in front of the layer's halves.
+    /// The mixers of low rank in front of the layer's halves.
     pub fn stream_mixers(&self) -> impl Iterator<Item = StreamMixerW> {
-        self.mixers.into_iter().flat_map(|(mixer, ffn)| [Some(mixer), ffn]).flatten()
+        let halves = self.mixers.into_iter().flat_map(|(mixer, ffn)| [Some(mixer), ffn]).flatten();
+        halves.filter_map(|m| m.low_rank().copied())
     }
 }
 
 /// The mixer in front of the output head and the head.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeadW {
-    pub mixer: StreamMixerW,
+    pub mixer: StreamsW,
     pub output: Mat,
 }
 
@@ -277,37 +280,43 @@ impl<'g> Layout<'g> {
     ) -> Result<RecurrentW, ModelError> {
         let rc = &c.recurrent;
         let whole = heads == (0..rc.n_k_heads);
-        let (s, kd) = (rc.head_v_dim, rc.key_dim());
-        let values = value_ranges(c, &heads, s);
+        let values = value_ranges(c, &heads, rc.head_v_dim);
         let per_head = value_ranges(c, &heads, 1);
-        // q of the key heads, k of the key heads, v of their value heads.
-        let mut channels =
-            vec![heads.start * s..heads.end * s, kd + heads.start * s..kd + heads.end * s];
-        channels.extend(values.iter().map(|v| 2 * kd + v.start..2 * kd + v.end));
+        let channels = rc.channels(&heads);
         let k = rc.conv_kernel;
         let taps: Vec<f32> =
             channels.iter().flat_map(|r| r.start * k..r.end * k).map(|i| r.conv[i]).collect();
-        let n_k = heads.len() as u32;
+        let mut part = |m: &Matrix<'g>, rows: Vec<Range<usize>>| match whole {
+            true => self.matrix(m),
+            false => self.rows(m, rows),
+        };
+        let qkv = match &r.qkv {
+            Projection::One(qkv) => ProjectionW::One(part(qkv, channels)),
+            Projection::Apart([q, k, v]) => {
+                let [of_q, of_k, of_v] = rc.projected(&heads);
+                ProjectionW::Apart([part(q, of_q), part(k, of_k), part(v, of_v)])
+            }
+        };
+        let norm = match r.norm_heads(c) {
+            1 => r.norm.clone(),
+            _ => gather(&r.norm, &values),
+        };
         Ok(RecurrentW {
-            shape: RecurrentShape {
-                n_k_heads: n_k,
-                n_v_heads: n_k * (rc.n_v_heads / rc.n_k_heads) as u32,
-                head_dim: s as u32,
-                conv_kernel: k as u32,
-            },
-            qkv: if whole { self.matrix(&r.qkv) } else { self.rows(&r.qkv, channels) },
+            shape: rc.kernel_shape(heads.len()),
+            qkv,
             z: if whole { self.matrix(&r.gate) } else { self.rows(&r.gate, values.clone()) },
             alpha: if whole {
                 self.matrix(&r.alpha)
             } else {
                 self.rows(&r.alpha, per_head.clone())
             },
-            beta: if whole { self.matrix(&r.beta) } else { self.rows(&r.beta, per_head.clone()) },
+            beta: if whole { self.matrix(&r.beta) } else { self.rows(&r.beta, rc.betas(&heads)) },
             out: if whole { self.matrix(&r.out) } else { self.columns(&r.out, values)? },
             taps: self.floats(&taps),
             dt_bias: self.floats(&gather(&r.dt_bias, &per_head)),
             ssm_a: self.floats(&gather(&r.a, &per_head)),
-            ssm_norm: self.floats(&r.norm),
+            norm_heads: (norm.len() / rc.head_v_dim) as u32,
+            ssm_norm: self.floats(&norm),
         })
     }
 
@@ -318,13 +327,24 @@ impl<'g> Layout<'g> {
         self.matrix(m)
     }
 
-    fn mixer(&mut self, m: &StreamMixerTensors<'g>) -> StreamMixerW {
-        StreamMixerW {
-            norm: self.floats(&m.norm),
-            down: self.exact_matrix(&m.down),
-            up: self.exact_matrix(&m.up),
-            inject: m.inject.as_ref().map(|i| self.exact_matrix(i)),
+    fn mixer(&mut self, m: &StreamMixerTensors<'g>) -> StreamsW {
+        match m {
+            StreamMixerTensors::LowRank(m) => StreamsW::LowRank(StreamMixerW {
+                norm: self.floats(&m.norm),
+                down: self.exact_matrix(&m.down),
+                up: self.exact_matrix(&m.up),
+                inject: m.inject.as_ref().map(|i| self.exact_matrix(i)),
+            }),
+            StreamMixerTensors::Fixed(m) => {
+                let read = self.fixed_read(&m.read);
+                let write = [m.keep.as_slice(), &m.write].concat();
+                StreamsW::Fixed(read, (!write.is_empty()).then(|| self.floats(&write)))
+            }
         }
+    }
+
+    fn fixed_read(&mut self, r: &FixedRead) -> FixedReadW {
+        FixedReadW { read: self.floats(&r.read), norm: self.floats(&r.norm) }
     }
 
     fn layer(
@@ -338,7 +358,7 @@ impl<'g> Layout<'g> {
         let name = |what: &str| format!("blk.{layer}.{what}");
         let streams = role != Role::Worker;
         let mixers = if streams {
-            let LayerStreams { mixer, ffn } = streams_of(w);
+            let LayerStreams { mixer, ffn, .. } = streams_of(w);
             Some((self.mixer(mixer), ffn.as_ref().map(|ffn| self.mixer(ffn))))
         } else {
             None
@@ -421,7 +441,10 @@ impl<'g> Layout<'g> {
                 FfnW::Dense(self.part(ffn, activation, None))
             }
             FeedForwardTensors::Experts(moe) => {
-                FfnW::Experts(self.moe(c, &name("ffn_*_exps"), moe, streams, share.shared)?)
+                let mut moe = self.moe(c, &name("ffn_*_exps"), moe, streams, share.shared)?;
+                let early = w.streams.as_ref().filter(|_| streams).and_then(|s| s.routed.as_ref());
+                moe.early = early.map(|read| self.fixed_read(read));
+                FfnW::Experts(moe)
             }
         };
         let ngram = w.lookup.as_ref().filter(|_| streams).map(|g| NgramW {
@@ -517,7 +540,8 @@ impl<'g> Layout<'g> {
             up: self.matrix(&latent.up),
         });
         let factors = moe.factors().map(|table| self.floats(table.as_flattened()));
-        Ok(MoeW { shape, router, router_range, router_bias, latent, shared, factors })
+        let early = None;
+        Ok(MoeW { shape, router, router_range, router_bias, latent, shared, early, factors })
     }
 
     /// The final mixer and the head, its rows in the order of a head view
