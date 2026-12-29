@@ -1,11 +1,12 @@
 # Golden logits of the made-up deepseek41 model (Synthetic::tiny(1), with and
 # without Engram) from llama.cpp's CPU path.
-# llama.cpp tree copied from /var/tmp/ares-ds41desc/llama (source of study
-# commit 2ce91a90); the hard-coded hc == 4 in deepseek4.cpp, ggml.c and the
-# CPU hc-comb op was made general so the nine-stream made-up model runs.
-# build: cmake -S /var/tmp/ares-ds41ref/llama -B /var/tmp/ares-ds41ref/llama/build-local -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DBUILD_SHARED_LIBS=OFF && cmake --build /var/tmp/ares-ds41ref/llama/build-local --target llama -j 16
-# runner: g++ -O2 -std=c++17 -fopenmp -I /var/tmp/ares-ds41ref/llama/include -I /var/tmp/ares-ds41ref/llama/ggml/include -o /var/tmp/ares-ds41ref/llama-logits /var/tmp/ares-ds41ref/llama-logits.cpp /var/tmp/ares-ds41ref/llama/build-local/src/libllama.a /var/tmp/ares-ds41ref/llama/build-local/ggml/src/libggml.a /var/tmp/ares-ds41ref/llama/build-local/ggml/src/libggml-cpu.a /var/tmp/ares-ds41ref/llama/build-local/ggml/src/libggml-base.a -lpthread -ldl -lm
-# run: /var/tmp/ares-ds41ref/llama-logits <model.gguf> <tokens...>
+# llama.cpp at commit 2ce91a907516f72be176f3bd9eb39a578b033060, with
+# tools/deepseek41-reference/llama-hc-general.patch applied; the hard-coded
+# hc == 4 in deepseek4.cpp, ggml.c and the CPU hc-comb op is general, so the
+# nine-stream made-up model runs (tools/deepseek41-reference/README.md).
+# build: cmake -S $L -B $L/build-deepseek41 -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DBUILD_SHARED_LIBS=OFF && cmake --build $L/build-deepseek41 --target llama -j 16
+# runner: g++ -O2 -std=c++17 -fopenmp -I $L/include -I $L/ggml/include -o $W/llama-logits tools/deepseek41-reference/llama-logits.cpp $L/build-deepseek41/src/libllama.a $L/build-deepseek41/ggml/src/libggml.a $L/build-deepseek41/ggml/src/libggml-cpu.a $L/build-deepseek41/ggml/src/libggml-base.a -lpthread -ldl -lm
+# run: $W/llama-logits <model.gguf> <tokens...>
 # format: case <with|without> <name>; tokens <ids>; row <r> <v> ...
 case with short
 tokens 3 32 61 90 22

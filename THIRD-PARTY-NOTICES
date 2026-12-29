@@ -86,6 +86,13 @@ crates/model/src/nemochonk/vision and crates/model/src/vision/reference.rs
 the OpenCV bicubic resize, the window order of the patches and its inverse, the
 2D rotation of build_rope_2d, the merge of 2 x 2 patches and its column order,
 the markers around an image, and pixtral's row breaks and [IMG_END] marker).
+From its DeepSeek-V4.1-Flash model (src/models/deepseek41.cpp at commit
+2ce91a907516f72be176f3bd9eb39a578b033060, `engram_hash` lines 242-279): the
+Engram n-gram hash of the reference
+(crates/model/src/deepseek41/reference/blocks.rs), and the loop copied into
+tools/deepseek41-reference/engram_hash_golden.cpp. The patch in
+tools/deepseek41-reference/llama-hc-general.patch generalizes llama.cpp's
+hyper-connection count from four to any positive count.
 
 MIT License
 

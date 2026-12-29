@@ -45,6 +45,10 @@ pub fn engram_token(e: &Engram, token: u32, image: bool) -> Option<u32> {
 /// The Engram table rows of one position of `layer`:
 /// `(ngram_size - 1) * heads_per_ngram` absolute rows in the one table.
 ///
+/// Follows llama.cpp's `llama_model_deepseek41::engram_hash`
+/// (`src/models/deepseek41.cpp:242-279` at commit
+/// `2ce91a907516f72be176f3bd9eb39a578b033060`).
+///
 /// `tokens` holds the tokens ending at `position`, oldest first, at most the
 /// last `ngram_size` of them. Missing older tokens, image tokens and ids
 /// outside the token map cut the n-gram: they and all older tokens hash as the

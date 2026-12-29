@@ -1,7 +1,7 @@
 # Golden Engram hash rows of the made-up deepseek41 model (Shape::tiny).
-# Made with llama.cpp's engram_hash (commit 2ce91a90, src/models/deepseek41.cpp:242-279),
-# copied into /var/tmp/ares-ds41ref/engram_hash_golden.cpp.
-# command: g++ -O2 -std=c++17 -o /var/tmp/ares-ds41ref/engram_hash_golden /var/tmp/ares-ds41ref/engram_hash_golden.cpp && /var/tmp/ares-ds41ref/engram_hash_golden
+# Made with llama.cpp's engram_hash (commit 2ce91a907516f72be176f3bd9eb39a578b033060,
+# src/models/deepseek41.cpp:242-279), copied into tools/deepseek41-reference/engram_hash_golden.cpp.
+# command: g++ -O2 -std=c++17 -o engram_hash_golden tools/deepseek41-reference/engram_hash_golden.cpp && ./engram_hash_golden > crates/model/tests/golden/deepseek41-engram.txt
 # format: case <layer> <position>; tokens <id> <image> ... (oldest first); rows <table row> ...
 case 1 0
 tokens 11 0
