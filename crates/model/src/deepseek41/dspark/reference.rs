@@ -8,7 +8,7 @@ use crate::deepseek41::reference::{
     hc_mix_values, hc_read_values, hc_write_values, swiglu_clamped,
 };
 use crate::deepseek41::weights::MoeWeights;
-use crate::reference::{dot, matmul, rms_norm, softplus, widen};
+use crate::reference::{dot, matmul, rms_norm, sigmoid, softplus, widen};
 
 type RingSlot = Option<(u32, Vec<f32>)>;
 type Ring = Vec<RingSlot>;
@@ -73,6 +73,23 @@ impl State {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockOut {
     /// The collapsed streams before `output_norm`, one `n_embd` row per draft.
+    pub hidden: Vec<Vec<f32>>,
+    /// The picked experts of every layer and draft row.
+    pub routes: Vec<Vec<Vec<u32>>>,
+}
+
+/// One draft block: the drafted tokens, their logits, confidences and hidden
+/// rows, and the experts each layer picked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    /// The drafted tokens, one per block row, chosen greedily (lower id on a
+    /// tie). The anchor precedes them and is the Markov chain's first input.
+    pub tokens: Vec<u32>,
+    /// The base plus Markov logits of every draft row, `n_vocab` values each.
+    pub logits: Vec<Vec<f32>>,
+    /// The confidence head's chance for every draft row.
+    pub confidence: Vec<f32>,
+    /// The collapsed hidden rows before `output_norm`.
     pub hidden: Vec<Vec<f32>>,
     /// The picked experts of every layer and draft row.
     pub routes: Vec<Vec<Vec<u32>>>,
@@ -221,6 +238,68 @@ impl<'a, 'g> Reference<'a, 'g> {
         }
         let hidden = (0..rows).map(|r| hc_read_values(n, hc, &h[r], &pre[r])).collect();
         BlockOut { hidden, routes }
+    }
+
+    /// Runs one draft block of the newest token `anchor` and `block - 1`
+    /// noise tokens at positions `p0..p0 + block`, then the Markov and
+    /// confidence heads. `embed` and `head` give the target model's token
+    /// embedding and vocabulary logits. The heads follow llama.cpp's
+    /// `build_dspark_markov_head` (`src/models/dspark.cpp`): the Markov
+    /// embedding of the previous token biases the base logits, the token is
+    /// picked greedily, and the confidence is the sigmoid of `conf_proj` over
+    /// the un-normalised hidden row and the Markov embedding.
+    pub fn draft(
+        &self,
+        state: &State,
+        anchor: u32,
+        p0: u32,
+        embed: impl Fn(u32) -> Vec<f32>,
+        head: impl Fn(&[f32]) -> Vec<f32>,
+    ) -> Draft {
+        let c = self.config;
+        let n = c.n_embd;
+        let mut ids = Vec::with_capacity(c.block);
+        ids.push(anchor);
+        ids.extend(std::iter::repeat_n(c.noise_token, c.block - 1));
+        let block = self.block(state, &ids, p0, embed);
+        let mut tokens = Vec::with_capacity(c.block);
+        let mut logits = Vec::with_capacity(c.block);
+        let mut confidence = Vec::with_capacity(c.block);
+        let mut prev = anchor;
+        for hidden in &block.hidden {
+            let normed = self.rms(hidden, &self.weights.output_norm);
+            let base = head(&normed);
+            assert_eq!(base.len(), c.n_vocab, "the target head has {} logits", c.n_vocab);
+            let mut e = vec![0.0f32; c.markov_rank];
+            assert!((prev as usize) < c.n_vocab, "token {prev} is outside the vocabulary");
+            self.weights.markov_w1.decode_row(prev as usize, &mut e);
+            let bias = matmul(1, &self.weights.markov_w2, &e, 1);
+            assert_eq!(bias.len(), c.n_vocab, "the Markov head has {} logits", c.n_vocab);
+            let mut row = vec![0.0f32; c.n_vocab];
+            let mut best = 0usize;
+            let mut best_value = f32::NEG_INFINITY;
+            for (id, (out, (&base, &bias))) in
+                row.iter_mut().zip(base.iter().zip(&bias)).enumerate()
+            {
+                *out = base + bias;
+                if *out > best_value {
+                    best_value = *out;
+                    best = id;
+                }
+            }
+            let mut logit = 0.0f64;
+            for (d, &v) in hidden.iter().enumerate() {
+                logit += f64::from(v) * f64::from(self.weights.conf_proj[d]);
+            }
+            for (d, &v) in e.iter().enumerate() {
+                logit += f64::from(v) * f64::from(self.weights.conf_proj[n + d]);
+            }
+            tokens.push(best as u32);
+            logits.push(row);
+            confidence.push(sigmoid(logit) as f32);
+            prev = best as u32;
+        }
+        Draft { tokens, logits, confidence, hidden: block.hidden, routes: block.routes }
     }
 
     fn rms(&self, x: &[f32], weight: &[f32]) -> Vec<f32> {

@@ -553,6 +553,100 @@ fn the_seed_rounds_the_ring_of_its_taps() {
     }
 }
 
+type PlainDraft = (Vec<u32>, Vec<Vec<f32>>, Vec<f32>, Vec<Vec<f32>>, Vec<Vec<Vec<u32>>>);
+
+fn plain_draft(
+    config: &Config,
+    weights: &Weights<'_>,
+    state: &State,
+    main_weights: &MainWeights<'_>,
+    anchor: u32,
+    p0: u32,
+) -> PlainDraft {
+    let embed = |id: u32| {
+        let mut row = vec![0.0f32; config.n_embd];
+        main_weights.token_embd.decode_row(id as usize, &mut row);
+        row
+    };
+    let mut ids = vec![anchor];
+    ids.extend(std::iter::repeat_n(config.noise_token, config.block - 1));
+    let (hidden, routes) = plain_block(config, weights, state, &ids, p0, embed);
+    let mut tokens = Vec::new();
+    let mut logits = Vec::new();
+    let mut confidence = Vec::new();
+    let mut prev = anchor;
+    for row_hidden in &hidden {
+        let normed = plain_norm(row_hidden, &weights.output_norm, config.eps);
+        let mut row = plain_matvec(&main_weights.output, &normed);
+        let mut e = vec![0.0f32; config.markov_rank];
+        weights.markov_w1.decode_row(prev as usize, &mut e);
+        let bias = plain_matvec(&weights.markov_w2, &e);
+        for (out, &b) in row.iter_mut().zip(&bias) {
+            *out += b;
+        }
+        let mut best = 0usize;
+        let mut best_value = f32::NEG_INFINITY;
+        for (id, &v) in row.iter().enumerate() {
+            if v > best_value {
+                best_value = v;
+                best = id;
+            }
+        }
+        tokens.push(best as u32);
+        logits.push(row);
+        let mut logit = 0.0f64;
+        for (d, &v) in row_hidden.iter().enumerate() {
+            logit += f64::from(v) * f64::from(weights.conf_proj[d]);
+        }
+        for (d, &v) in e.iter().enumerate() {
+            logit += f64::from(v) * f64::from(weights.conf_proj[config.n_embd + d]);
+        }
+        confidence.push((1.0 / (1.0 + (-logit).exp())) as f32);
+        prev = best as u32;
+    }
+    (tokens, logits, confidence, hidden, routes)
+}
+
+#[test]
+fn the_heads_match_a_plain_calculation() {
+    let main_gguf = open("heads-main", MainSynthetic::tiny(1).bytes());
+    let main = MainConfig::from_gguf(&main_gguf).expect("the main description");
+    let main_weights = MainWeights::load(&main_gguf, &main).expect("the main weights");
+    let drafter = Synthetic::tiny(1);
+    let gguf = open("heads-drafter", drafter.bytes());
+    let config = Config::from_gguf(&gguf).expect("the description");
+    let weights = Weights::load(&gguf, &config).expect("the tensors");
+    let reference = Reference::new(&config, &weights);
+    let mut state = State::new(&config);
+    let width = config.target_layers.len() * config.n_embd;
+    let taps: Vec<Vec<f32>> = (0..15)
+        .map(|p| (0..width).map(|i| (((p * 7 + i * 11) % 41) as f32 - 20.0) * 0.02).collect())
+        .collect();
+    reference.seed(&mut state, 0, &taps);
+    let anchor = 5u32;
+    let p0 = 15u32;
+    let embed = |id: u32| {
+        let mut row = vec![0.0f32; config.n_embd];
+        main_weights.token_embd.decode_row(id as usize, &mut row);
+        row
+    };
+    let head = |x: &[f32]| plain_matvec(&main_weights.output, x);
+    let got = reference.draft(&state, anchor, p0, embed, head);
+    let (want_tokens, want_logits, want_confidence, want_hidden, want_routes) =
+        plain_draft(&config, &weights, &state, &main_weights, anchor, p0);
+    assert_eq!(got.tokens, want_tokens);
+    assert_eq!(got.routes, want_routes);
+    assert_eq!(got.logits.len(), config.block);
+    assert_eq!(got.confidence.len(), config.block);
+    for r in 0..config.block {
+        close(&got.hidden[r], &want_hidden[r], &format!("hidden {r}"));
+        close(&got.logits[r], &want_logits[r], &format!("logits {r}"));
+        assert!((got.confidence[r] - want_confidence[r]).abs() < 1e-5, "confidence {r}");
+        assert!(got.confidence[r] > 0.0 && got.confidence[r] < 1.0, "confidence {r}");
+        assert!((got.tokens[r] as usize) < config.n_vocab);
+    }
+}
+
 #[test]
 fn the_block_matches_a_plain_calculation() {
     let main_gguf = open("block-main", MainSynthetic::tiny(1).bytes());
