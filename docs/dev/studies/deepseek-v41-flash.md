@@ -976,25 +976,36 @@ tensors. The header corrected or completed these points of the study:
 | 11 | Images | R `vision.py` on the CPU |
 | 12 | Two cards; Vulkan complete; `ares setup`, recommended sampling, features and models pages | the tests above on each placement |
 
-**Step 3, first half stands built.** `crates/model/src/deepseek41/reference/` holds the CPU reference of
-everything in section 3 that does not need the attention: the Engram hash and block, the hyper-connections
-with every Sinkhorn round from the description, the `sqrt(softplus)` router and clamped routed and shared
-experts, the norms, the final mix and the output head, and entries that run one Engram layer and one layer's
-feed-forward half on given streams. Each part is a function over the description and the weights by role,
-with every stage's values returned; `crates/model/tests/deepseek41_reference.rs` checks each against a plain
-calculation on the made-up model, and the hash against vectors made with llama.cpp's own `engram_hash` loop
-(`crates/model/tests/golden/deepseek41-engram.txt`). The attention block, the compressed cache and the indexer
-are still to come; so is a comparison of the other llama.cpp CPU operations, which need its graph around them.
-The sources disagreed in four places. R and llama.cpp cut the Engram n-gram at an image token, an id outside
+**Step 3 stands built** in `crates/model/src/deepseek41/reference/`: the CPU reference of sections 3.1 to
+3.4 and 3.6, the norms, the final mix and the output head, the attention block with its window ring, shared
+compressed cache and two-level indexer, the Engram hash and block, the hyper-connections with every Sinkhorn
+round from the description, the `sqrt(softplus)` router and clamped routed and shared experts, entries for
+an Engram layer, a feed-forward half and an attention block, the sequence state with windows and a commit of
+a prefix, an optional packed trained cache (round8 window latents, round4 compressed cells, round4p index
+keys), and the half-layer shortcut of section 4. Each part takes the description and the weights by role and
+returns the values after every stage, with sums in `f64`. `crates/model/tests/deepseek41_reference.rs` and
+`deepseek41_attention.rs` hold each part to a plainly written calculation and the hash to llama.cpp's own
+`engram_hash` loop (`golden/deepseek41-engram.txt`); `deepseek41_windows.rs` holds the whole model to the
+same bits under cuts of 1, 3, 7 and uneven rows, a rejected window part, two sequences beside each other,
+texts ending inside a compression group, the packed option and the shortcut. `deepseek41_llama.rs` holds the
+whole made-up model to llama.cpp's CPU path on texts of 5, 14, 50 and 108 tokens, with and without Engram
+(`golden/deepseek41-tiny-logits.txt`, 354 rows): the worst relative RMS difference is 6.9e-6 against a bound
+of 2e-5. The DSpark drafter's block (section 5) is not built. llama.cpp's copied tree needed its hard-coded
+four streams in `deepseek4.cpp`, `ggml.c` and the CPU `dsv4_hc_comb` op made general to run the nine-stream
+made-up model; that is a limitation of that tree, not a numerical difference.
+The sources disagreed in five places. R and llama.cpp cut the Engram n-gram at an image token, an id outside
 the token map and the start of the text, replacing that token and all older ones with the pad token; the
 contributor's hash had no cut for an image or an out-of-range id, and this reference follows R and llama.cpp.
 R's `Gate.forward` and llama.cpp normalise the picked weights only when more than one expert is picked; the
 contributor divided even for one pick, which the real model (six picks) never reaches; this reference follows
-R and llama.cpp. The contributor's oracle also imitates R's bfloat16 and FP8/FP4 activation rounding, which
-llama.cpp and the other Ares references do not; this reference keeps `f32` storage with `f64` sums and leaves
-quantised rounding to the kernels. Finally R and the contributor multiply an unnormalised vector by the
-hyper-connection `hc_fn` and scale the result by its RMS, while llama.cpp normalises the vector before the
-matrix; the two are equal in exact arithmetic and differ only in `f32` rounding, and this reference follows R.
+R and llama.cpp. The contributor's oracle imitates R's bfloat16 and FP8/FP4 activation rounding, which
+llama.cpp and the other Ares references do not; the plain reference keeps `f32` storage with `f64` sums and
+matches llama.cpp, while the packed-cache option follows the study's stored-cache formats. R and the
+contributor multiply an unnormalised vector by the hyper-connection `hc_fn` and scale the result by its RMS,
+while llama.cpp normalises the vector before the matrix; the two are equal in exact arithmetic and differ
+only in `f32` rounding, and this reference follows R. Finally llama.cpp and R leave the order of equal ties
+in the indexer's cell and candidate-block choices open; this reference takes the lower index for both, as
+Caldera does for cells.
 
 Before step 0 comes question 1 of section 11: it needs no code in Ares, and it decides how much of step 9 is
 worth building. Steps 1 to 3 and 7 need no card. A first useful state is step 6; a fast one on small machines
