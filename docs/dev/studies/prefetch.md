@@ -605,6 +605,8 @@ used, wasted, `ahead_miss_ms`, an expert's reads, and the waits by what came las
 | 5 | The drafts' tokens: a token table for layers 0 to 2, reads started as the chain drafts | none (AI-DER's table has no licence file: the idea, not code) | about -1 ms a verify step | -2 to -5 ms a verify step | AB with MTP drafts, with and without; misses of layers 0 to 2 | yes |
 | 6 | Stand-in experts, `--expert-prune standin:<b>`, cost-aware (separate, changes the output) | HotRod `route_resident_warp` (`native_router.cu:417-741`) and `route_budget_window` (`verify.cpp:5816-5944`), MIT, as the rule's reference | not known: 0 at one sequence when 1 to 4 hide the reads | not known; the most where several sequences wait for the drive | the quality and speed matrix above | no, but measure after 1 and 2 |
 
+The trained guess of 2b is measured in [`trained-guess.md`](trained-guess.md).
+
 **Not ranked.**
 
 - *A ProMoE-style MLP.* It is only worth building if 2 and 4 leave the precision short; it needs
