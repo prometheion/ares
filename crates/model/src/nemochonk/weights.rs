@@ -22,7 +22,9 @@ use crate::nemochonk::config::{
 };
 use crate::nemochonk::error::{Error, Result};
 use crate::pipeline::{
-    ExpertTensors, FeedForwardTensors, FfnTensors, LatentTensors, SharedTensors,
+    AttentionTensors, ExpertTensors, FeedForwardTensors, FfnTensors, FixedMixer, FixedRead,
+    GateTensors, IndexerTensors, LatentTensors, LayerStreams, LayerTensors, MixerTensors,
+    NormTensors, Projection, RecurrentTensors, SharedTensors, StreamMixerTensors, Tensors,
 };
 
 /// What a tensor of the file that the table does not take is not part of.
@@ -224,6 +226,86 @@ impl<'g> Layer<'g> {
                     shared: SharedTensors { scale: None, ffn: of(&moe.shared) },
                 }))
             }
+        }
+    }
+}
+
+/// The tensors of the model by role, the other half of its description
+/// ([`Config::shape`](super::Config::shape)).
+impl<'g> From<Weights<'g>> for Tensors<'g> {
+    fn from(w: Weights<'g>) -> Self {
+        let read = FixedRead { read: w.head_read, norm: w.output_norm };
+        let head = FixedMixer { read, keep: Vec::new(), write: Vec::new() };
+        Self {
+            embedding: w.token_embd,
+            output_norm: Vec::new(),
+            output: Some(w.output),
+            layers: w.layers.into_iter().map(LayerTensors::from).collect(),
+            mtp: None,
+            head_mixer: Some(StreamMixerTensors::Fixed(head)),
+            inbound: None,
+        }
+    }
+}
+
+impl<'g> From<Layer<'g>> for LayerTensors<'g> {
+    fn from(l: Layer<'g>) -> Self {
+        let ffn = l.feed_forward();
+        let mixed = |s: Streams, norm: Vec<f32>| {
+            let read = FixedRead { read: s.read, norm };
+            StreamMixerTensors::Fixed(FixedMixer { read, keep: s.keep, write: s.write })
+        };
+        let routed = match l.second.as_ref().map(|second| &second.ffn) {
+            Some(FeedForwardWeights::Experts { read, moe }) => {
+                Some(FixedRead { read: read.clone(), norm: moe.norm.clone() })
+            }
+            Some(FeedForwardWeights::Dense(_)) | None => None,
+        };
+        Self {
+            mixer_norm: Vec::new(),
+            ffn_norm: Vec::new(),
+            post_mixer_norm: None,
+            post_ffn_norm: None,
+            mixer: match l.mixer {
+                Mixer::Delta(d) => MixerTensors::Recurrent(RecurrentTensors {
+                    qkv: Projection::Apart([d.q, d.k, d.v]),
+                    gate: d.gate,
+                    conv: d.conv,
+                    dt_bias: d.dt_bias,
+                    a: d.a,
+                    beta: d.beta,
+                    alpha: d.alpha,
+                    norm: d.norm,
+                    out: d.out,
+                }),
+                Mixer::Attention(a) => {
+                    let norm =
+                        |[weight, bias]: [Vec<f32>; 2]| NormTensors { weight, bias: Some(bias) };
+                    MixerTensors::Attention(AttentionTensors {
+                        q: a.q,
+                        gate: GateTensors::None,
+                        k: a.k,
+                        v: a.v,
+                        out: a.out,
+                        q_norm: None,
+                        k_norm: None,
+                        indexer: Some(Box::new(IndexerTensors {
+                            q: a.indexer_q,
+                            k: a.indexer_k,
+                            q_norm: norm(a.indexer_q_norm),
+                            k_norm: norm(a.indexer_k_norm),
+                            weights: Some(a.indexer_proj),
+                        })),
+                    })
+                }
+            },
+            ffn,
+            streams: Some(LayerStreams {
+                mixer: mixed(l.streams, l.norm),
+                ffn: l.second.map(|second| mixed(second.streams, second.norm)),
+                routed,
+            }),
+            lookup: None,
         }
     }
 }

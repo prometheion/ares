@@ -82,7 +82,11 @@ fn dense_limit(shape: &Shape) -> Option<usize> {
 fn streams_note(shape: &Shape) -> String {
     let mut note = String::new();
     if shape.n_stream > 1 {
-        note += &format!(" in {} streams (a mixer of rank {})", shape.n_stream, shape.mixer_rank);
+        note += &format!(
+            " in {} streams (a mixer of rank {})",
+            shape.n_stream,
+            shape.stream_mix.rank()
+        );
     }
     if let Some(limit) = dense_limit(shape) {
         note += &format!(

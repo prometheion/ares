@@ -122,9 +122,9 @@ What must agree is checked once, when the store's layout is made (`Tensors::chec
 model's exactly when `latent` is there. `Shape::experts()` stays: all layers with experts have the same ones. The dense pipeline
 refuses by name a dense part that is not a plain SwiGLU, until a dense model has one.
 
-**What is not a field.** Where the router reads (in front of the mixer or behind it) comes with the
-model that needs it. Here the router and the experts take their rows from an address and the shared
-expert takes its own, so that lane passes another address and changes nothing below.
+**Where the router reads** (in front of the mixer or behind it) is `Experts::early`
+([recurrent-kinds.md](recurrent-kinds.md#streams-that-constants-mix)). The router and the experts take
+their rows from an address and the shared expert takes its own.
 
 ## The router
 
@@ -363,9 +363,9 @@ and nothing here measures that.
 
 ## What is left to the lanes of the models
 
-**Mistral 5 Nano:** the read in front of the mixer with its own weights and norm, and the streams
-with fixed weights; the delta product; the indexer's kinds; its row in the table; its draft block,
-which has these experts too. Then speed: the record that leaves a mixer earlier; the routers of a
+**Mistral 5 Nano:** its row in the table; its draft block, which has these experts too. (The read in
+front of the mixer, the streams and the delta product are in
+[recurrent-kinds.md](recurrent-kinds.md).) Then speed: the record that leaves a mixer earlier; the routers of a
 pass as a sweep of their own; written CPU kernels for MXFP4, which decodes row by row today. **Nine
 of ten hidden codes are zero** (measured), so a down product that skips columns of zeros, as
 Basalt's CPU kernel does, is worth a trial there first.

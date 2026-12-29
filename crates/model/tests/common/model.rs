@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use ares_api::{
     ChatFormat, Engine as _, EngineError, Event, EventSink, ExpertStats, GenerateRequest,
-    ModelCard, Prompt, RequestId, Sampling, Usage,
+    ModelCard, Prompt, RequestId, Sampling, TokenProbs, Usage,
 };
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::Vulkan;
@@ -104,6 +104,8 @@ pub fn words(prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
 pub struct Answer {
     pub tokens: Vec<u32>,
     pub usage: Usage,
+    /// What each token's probability was and those of its alternatives, where the request asked.
+    pub probs: Vec<TokenProbs>,
 }
 
 /// Asks `runtime`, whose model reads made-up words, for the most likely `max_tokens` after
@@ -114,20 +116,35 @@ pub fn submit_words(
     prompt: &[u32],
     max_tokens: u32,
 ) -> mpsc::Receiver<Result<Answer, String>> {
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    submit_sampled(runtime, id, prompt, max_tokens, greedy)
+}
+
+/// [`submit_words`] with a sampling of its own.
+pub fn submit_sampled(
+    runtime: &Runtime,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+    sampling: Sampling,
+) -> mpsc::Receiver<Result<Answer, String>> {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));
+    let seen = Mutex::new(Vec::new());
     let sink = EventSink::new(move |event| {
         match event {
             Event::Text(piece) => text.lock().unwrap().push_str(&piece),
+            Event::Logprobs(probs) => seen.lock().unwrap().extend(probs),
             Event::Done { usage, .. } => {
                 let text = text.lock().unwrap();
                 let tokens = text.split_whitespace().map(|w| w[1..].parse().unwrap()).collect();
-                let _ = tx.send(Ok(Answer { tokens, usage }));
+                let probs = std::mem::take(&mut *seen.lock().unwrap());
+                let _ = tx.send(Ok(Answer { tokens, usage, probs }));
             }
             Event::Error(error) => {
                 let _ = tx.send(Err(error.to_string()));
             }
-            Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+            Event::Progress(_) | Event::Generated(_) => {}
         }
         true
     });
@@ -136,7 +153,7 @@ pub fn submit_words(
         lora: None,
         model: "made".into(),
         prompt: Prompt::Text(words.join(" ")),
-        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+        sampling,
         max_tokens: Some(max_tokens),
         stop: Vec::new(),
         draft: true,

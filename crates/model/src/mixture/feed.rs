@@ -163,7 +163,7 @@ impl Layout {
         let per_layer = if placement.tensor.is_some() { placement.devices.len() } else { 1 };
         let moes: Vec<usize> = c.moe_layers(0..c.n_layer()).collect();
         let store_layers = moes.len() * per_layer;
-        w.check_feed_forward(c).map_err(Error::invalid)?;
+        w.check_feed_forward(c).and_then(|()| w.check_mixers(c)).map_err(Error::invalid)?;
         let map = expert_map(gguf, w, per_layer, mtp);
         let base = usize::from(mtp.is_some());
         let mut specs = Vec::with_capacity(base + store_layers);

@@ -1,0 +1,88 @@
+--- a/src/models/deepseek4.cpp
++++ b/src/models/deepseek4.cpp
+@@ -409,7 +409,7 @@
+     const int64_t hc_mix_dim = (2 + hc)*hc;
+     const int64_t nt         = x->ne[2];
+ 
+-    GGML_ASSERT(hc == 4);
++    GGML_ASSERT(hc > 0);
+     GGML_ASSERT(hc_fn->ne[1] == hc_mix_dim);
+ 
+     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6742,7 +6742,6 @@
+     }
+ 
+     GGML_ASSERT(hc > 0);
+-    GGML_ASSERT(hc == 4);
+     GGML_ASSERT(mixes->ne[2] == 1);
+     GGML_ASSERT(mixes->ne[3] == 1);
+     GGML_ASSERT(scale->ne[0] >= 3);
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11588,9 +11588,7 @@
+ 
+ // ggml_compute_forward_dsv4_hc_comb
+ 
+-static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
+-    constexpr int64_t hc = 4;
+-
++static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps, int64_t hc) {
+     for (int64_t idst = 0; idst < hc; ++idst) {
+         float sum = eps;
+         for (int64_t isrc = 0; isrc < hc; ++isrc) {
+@@ -11604,9 +11602,7 @@
+     }
+ }
+ 
+-static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
+-    constexpr int64_t hc = 4;
+-
++static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps, int64_t hc) {
+     for (int64_t isrc = 0; isrc < hc; ++isrc) {
+         float sum = eps;
+         for (int64_t idst = 0; idst < hc; ++idst) {
+@@ -11632,12 +11628,13 @@
+     GGML_ASSERT(base->type == GGML_TYPE_F32);
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+ 
+-    constexpr int64_t hc = 4;
+-    constexpr int64_t comb_offset = 2*hc;
+-    constexpr int64_t hc_mix_dim = (2 + hc)*hc;
++    const int64_t hc = dst->ne[0];
++    const int64_t comb_offset = 2*hc;
++    const int64_t hc_mix_dim = (2 + hc)*hc;
+ 
+     const int64_t n_tokens = mixes->ne[1];
+ 
++    GGML_ASSERT(hc > 0);
+     GGML_ASSERT(mixes->ne[0] == hc_mix_dim);
+     GGML_ASSERT(dst->ne[0] == hc);
+     GGML_ASSERT(dst->ne[1] == hc);
+@@ -11663,9 +11660,9 @@
+ 
+     const float scale_comb = *(const float *) ((const char *) scale->data + 2*nbs0);
+ 
+-    for (int64_t it = it0; it < it1; ++it) {
+-        float comb[hc*hc];
++    std::vector<float> comb((size_t) (hc*hc));
+ 
++    for (int64_t it = it0; it < it1; ++it) {
+         for (int64_t isrc = 0; isrc < hc; ++isrc) {
+             float max = -INFINITY;
+             for (int64_t idst = 0; idst < hc; ++idst) {
+@@ -11692,10 +11689,10 @@
+             }
+         }
+ 
+-        ggml_dsv4_hc_comb_norm_cols(comb, eps);
++        ggml_dsv4_hc_comb_norm_cols(comb.data(), eps, hc);
+         for (int32_t i = 1; i < n_iter; ++i) {
+-            ggml_dsv4_hc_comb_norm_rows(comb, eps);
+-            ggml_dsv4_hc_comb_norm_cols(comb, eps);
++            ggml_dsv4_hc_comb_norm_rows(comb.data(), eps, hc);
++            ggml_dsv4_hc_comb_norm_cols(comb.data(), eps, hc);
+         }
+ 
+         for (int64_t isrc = 0; isrc < hc; ++isrc) {

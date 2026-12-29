@@ -1,4 +1,5 @@
-// The gated delta rule of the recurrent block over the rows of segments, and its commit.
+// The delta rule of the recurrent block over the rows of segments, and its commit: the gated
+// delta rule (one update of the matrix a row), and the delta product (DELTA_UPDATES of them).
 // The body of `layer_delta_{window,commit}_{f32,f16}*.comp`, which define
 //   DELTA_WINDOW  1 for the window kernel (outputs; the state is written only for direct
 //                 segments), 0 for the commit (no outputs, deferred segments only)
@@ -8,23 +9,26 @@
 // one, as the tree walk keeps more values alive than the row walk; default 0) and the
 // shape: DELTA_LPR (invocations per row of the matrix: 1, 2, 4 or 8),
 // DELTA_RB (rows of the matrix per workgroup), DELTA_TC (rows of the segment staged at a
-// time).
+// time); and the kind: DELTA_UPDATES (default 1) and DELTA_DV, the width of a value head
+// (default 128, that of a key head).
 //
-// For a value head h with key head j = h mod n_k_heads, the matrix S_h of d x d values
+// For a value head h with key head j = h mod n_k_heads, the matrix S_h of dv x d values
 // stored as [m][i] (row m = value index, i = key index, contiguous), and for each row t of
 // a segment:
 //   decay = exp(g),  g = softplus(alpha + dt_bias[h]) * a[h]     (g <= 0)
-//   beta  = sigmoid(beta_in)
-//   sk[m] = decay * sum_i S[m][i] k[i]
-//   d[m]  = beta * (v[m] - sk[m])
-//   S[m][i] = decay * S[m][i] + k[i] d[m]
+//   for every update u in order, with its own k, v and beta = sigmoid(beta_in):
+//     sk[m] = sum_i S[m][i] k[i]                (times decay in the first)
+//     d[m]  = beta * (v[m] - sk[m])
+//     S[m][i] = S[m][i] + k[i] d[m]             (S times decay in the first)
 //   o[m]  = sum_i S[m][i] q[i] / sqrt(d)
+// The keys of a row lie update by update, all heads of the first, then of the second, and
+// behind them the values; so do the betas (CUDA's `layer_delta.cuh`).
 // The rows m of S are independent of each other: a cluster of DELTA_LPR invocations owns
 // one row (each holding d / DELTA_LPR values of it in registers) and walks the rows of the
 // segment in order; nothing is exchanged between clusters except the inputs of the row
 // (k, q, v, g, beta), which a workgroup stages in shared memory DELTA_TC rows at a time.
 // A workgroup owns DELTA_RB rows of S of one head of one segment.
-// Grid: (n_v_heads * d / DELTA_RB, n_segs). Segments of different lengths share a launch.
+// Grid: (n_v_heads * dv / DELTA_RB, n_segs). Segments of different lengths share a launch.
 //
 // The state is f32 or f16 in memory; the arithmetic is f32 either way. With f16 in memory
 // the matrix is rounded to f16 after every row, in the registers too: a step of one row
@@ -49,7 +53,15 @@
 #define DELTA_TREE 0
 #endif
 
-const uint DK = 128;          // head width
+#ifndef DELTA_UPDATES
+#define DELTA_UPDATES 1
+#endif
+#ifndef DELTA_DV
+#define DELTA_DV 128
+#endif
+
+const uint DK = 128;          // width of a query and key head
+const uint DV = DELTA_DV;     // width of a value head
 const uint CHUNKS = DK / 4;   // chunks of 4 values per row of S
 const uint PER_LANE = CHUNKS / DELTA_LPR;
 const uint THREADS = DELTA_RB * DELTA_LPR;
@@ -75,10 +87,10 @@ layout(push_constant, std430) uniform Push {
 #endif
 } pc;
 
-shared vec4 ks[DELTA_TC][CHUNKS];
-shared float vs[DELTA_TC][DELTA_RB];
+shared vec4 ks[DELTA_TC][DELTA_UPDATES][CHUNKS];
+shared float vs[DELTA_TC][DELTA_UPDATES][DELTA_RB];
 shared float decays[DELTA_TC];
-shared float betas[DELTA_TC];
+shared float betas[DELTA_TC][DELTA_UPDATES];
 #if DELTA_TREE
 shared uint tree_nodes[DELTA_TC];
 shared uint tree_restore[DELTA_TC];
@@ -147,6 +159,77 @@ void store_state(uint64_t a, vec4 v) { LVec4(a).v[0] = v; }
 vec4 held(vec4 v) { return v; }
 #endif
 
+// The values an invocation holds of its row of S.
+vec4 s[PER_LANE];
+
+// Stages the inputs of row `row` of the step as row t of a round: value `idx` of the keys and
+// the query, then of the values.
+void stage_keys(uint t, uint c, uint64_t row, uint kh, uint key_dim, uint kv_stride) {
+    [[unroll]] for (uint u = 0; u < DELTA_UPDATES; u++) {
+        ks[t][u][c] = ldv4(pc.kv + 4 * (row * kv_stride + (u * pc.n_k_heads + kh) * DK + 4 * c));
+    }
+#if DELTA_WINDOW
+    qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
+#endif
+}
+void stage_values(uint t, uint m, uint64_t row, uint h, uint slice, uint key_dim, uint kv_stride) {
+    [[unroll]] for (uint u = 0; u < DELTA_UPDATES; u++) {
+        vs[t][u][m] = ldf(pc.kv + 4 * (row * kv_stride + DELTA_UPDATES * key_dim +
+                                       (u * pc.n_v_heads + h) * DV + slice * DELTA_RB + m));
+    }
+}
+void stage_gates(uint t, uint64_t row, uint h, float dt, float a) {
+    decays[t] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
+    [[unroll]] for (uint u = 0; u < DELTA_UPDATES; u++) {
+        betas[t][u] = l_sigmoid(
+            ldf(pc.beta_in + 4 * (row * (DELTA_UPDATES * pc.n_v_heads) + u * pc.n_v_heads + h)));
+    }
+}
+
+// Row t of the round on `s`: the decay, the updates one after the other and, in the window
+// kernel, the read with q, summed over the invocations of the row (0 in the commit). `r` is
+// the row of S inside the workgroup, `sub` the invocation inside the row.
+float delta_row(uint t, uint r, uint sub) {
+    const float decay = decays[t];
+    float o0 = 0.0;
+    float o1 = 0.0;
+    [[unroll]] for (uint u = 0; u < DELTA_UPDATES; u++) {
+        float sk0 = 0.0;
+        float sk1 = 0.0;
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            const vec4 k4 = ks[t][u][sub + DELTA_LPR * j];
+            sk0 = fma(s[j].x, k4.x, sk0);
+            sk1 = fma(s[j].y, k4.y, sk1);
+            sk0 = fma(s[j].z, k4.z, sk0);
+            sk1 = fma(s[j].w, k4.w, sk1);
+        }
+        float sk = sk0 + sk1;
+#if DELTA_LPR > 1
+        sk = subgroupClusteredAdd(sk, DELTA_LPR);
+#endif
+        const float d = u == 0 ? betas[t][u] * (vs[t][u][r] - decay * sk)
+                               : betas[t][u] * (vs[t][u][r] - sk);
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            const vec4 k4 = ks[t][u][sub + DELTA_LPR * j];
+            s[j] = u == 0 ? fma(vec4(decay), s[j], k4 * d) : fma(k4, vec4(d), s[j]);
+#if DELTA_WINDOW
+            if (u == DELTA_UPDATES - 1) {
+                const vec4 q4 = qs[t][sub + DELTA_LPR * j];
+                o0 = fma(s[j].x, q4.x, o0);
+                o1 = fma(s[j].y, q4.y, o1);
+                o0 = fma(s[j].z, q4.z, o0);
+                o1 = fma(s[j].w, q4.w, o1);
+            }
+#endif
+        }
+    }
+    float o = o0 + o1;
+#if DELTA_WINDOW && DELTA_LPR > 1
+    o = subgroupClusteredAdd(o, DELTA_LPR);
+#endif
+    return o;
+}
+
 void main() {
     const Seg seg = step_seg(pc.step, gl_WorkGroupID.y);
     const bool direct = (seg.flags & SEG_DIRECT) != 0u;
@@ -166,21 +249,20 @@ void main() {
         return;
     }
 
-    const uint slices = DK / DELTA_RB;
+    const uint slices = DV / DELTA_RB;
     const uint h = gl_WorkGroupID.x / slices;
     const uint slice = gl_WorkGroupID.x % slices;
     const uint kh = h % pc.n_k_heads;
     const uint key_dim = pc.n_k_heads * DK;
-    const uint value_dim = pc.n_v_heads * DK;
-    const uint kv_stride = key_dim + value_dim;
+    const uint value_dim = pc.n_v_heads * DV;
+    const uint kv_stride = DELTA_UPDATES * (key_dim + value_dim);
     const uint tid = gl_LocalInvocationID.x;
     const uint r = tid / DELTA_LPR;    // the row of S inside the slice
     const uint sub = tid % DELTA_LPR;  // the invocation inside the row
 
     const uint64_t row_state =
         pc.state + (CHUNK_BYTES / 4) * (uint64_t(seg.slot) * pc.slot_stride +
-                                        (uint64_t(h) * DK + slice * DELTA_RB + r) * DK);
-    vec4 s[PER_LANE];
+                                        (uint64_t(h) * DV + slice * DELTA_RB + r) * DK);
     [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
         s[j] = load_state(row_state + CHUNK_BYTES * (sub + DELTA_LPR * j));
     }
@@ -191,7 +273,7 @@ void main() {
 
 #if DELTA_WINDOW && DELTA_TREE
     if ((seg.flags & SEG_TREE) != 0u) {
-        const uint64_t within = (uint64_t(h) * DK + uint64_t(slice) * DELTA_RB + r) * DK;
+        const uint64_t within = (uint64_t(h) * DV + uint64_t(slice) * DELTA_RB + r) * DK;
         for (uint t0 = 0; t0 < n_rows; t0 += DELTA_TC) {
             const uint tc = min(uint(DELTA_TC), n_rows - t0);
             if (tid < tc) {
@@ -205,19 +287,15 @@ void main() {
                 const uint t = idx / CHUNKS;
                 const uint c = idx % CHUNKS;
                 const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
-                ks[t][c] = ldv4(pc.kv + 4 * (row * kv_stride + kh * DK + 4 * c));
-                qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
+                stage_keys(t, c, row, kh, key_dim, kv_stride);
             }
             for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
                 const uint t = idx / DELTA_RB;
-                const uint m = idx % DELTA_RB;
                 const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
-                vs[t][m] = ldf(pc.kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
+                stage_values(t, idx % DELTA_RB, row, h, slice, key_dim, kv_stride);
             }
             if (tid < tc) {
-                const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[tid]);
-                decays[tid] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
-                betas[tid] = l_sigmoid(ldf(pc.beta_in + 4 * (row * pc.n_v_heads + h)));
+                stage_gates(tid, uint64_t(seg.row0) + uint64_t(tree_nodes[tid]), h, dt, a);
             }
             barrier();
             for (uint t = 0; t < tc; t++) {
@@ -231,36 +309,7 @@ void main() {
                         s[j] = load_state(base + CHUNK_BYTES * (sub + DELTA_LPR * j));
                     }
                 }
-                const float decay = decays[t];
-                float sk0 = 0.0;
-                float sk1 = 0.0;
-                [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                    const vec4 k4 = ks[t][sub + DELTA_LPR * j];
-                    sk0 = fma(s[j].x, k4.x, sk0);
-                    sk1 = fma(s[j].y, k4.y, sk1);
-                    sk0 = fma(s[j].z, k4.z, sk0);
-                    sk1 = fma(s[j].w, k4.w, sk1);
-                }
-                float sk = sk0 + sk1;
-#if DELTA_LPR > 1
-                sk = subgroupClusteredAdd(sk, DELTA_LPR);
-#endif
-                const float d = betas[t] * (vs[t][r] - decay * sk);
-                float o0 = 0.0;
-                float o1 = 0.0;
-                [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                    const vec4 k4 = ks[t][sub + DELTA_LPR * j];
-                    const vec4 q4 = qs[t][sub + DELTA_LPR * j];
-                    s[j] = fma(vec4(decay), s[j], k4 * d);
-                    o0 = fma(s[j].x, q4.x, o0);
-                    o1 = fma(s[j].y, q4.y, o1);
-                    o0 = fma(s[j].z, q4.z, o0);
-                    o1 = fma(s[j].w, q4.w, o1);
-                }
-                float o = o0 + o1;
-#if DELTA_LPR > 1
-                o = subgroupClusteredAdd(o, DELTA_LPR);
-#endif
+                const float o = delta_row(t, r, sub);
                 if (sub == 0u) {
                     os[t][r] = o * scale;
                 }
@@ -283,7 +332,7 @@ void main() {
                 const uint t = idx / DELTA_RB;
                 const uint m = idx % DELTA_RB;
                 const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
-                FloatRef(pc.out_ + 4 * (row * value_dim + h * DK + slice * DELTA_RB + m)).v[0] =
+                FloatRef(pc.out_ + 4 * (row * value_dim + h * DV + slice * DELTA_RB + m)).v[0] =
                     os[t][m];
             }
             barrier();
@@ -301,65 +350,26 @@ void main() {
             const uint c = idx % CHUNKS;
             const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + t))
                                              : uint64_t(seg.row0) + t0 + t;
-            ks[t][c] = ldv4(pc.kv + 4 * (row * kv_stride + kh * DK + 4 * c));
-#if DELTA_WINDOW
-            qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
-#endif
+            stage_keys(t, c, row, kh, key_dim, kv_stride);
         }
         for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
             const uint t = idx / DELTA_RB;
-            const uint m = idx % DELTA_RB;
             const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + t))
                                              : uint64_t(seg.row0) + t0 + t;
-            vs[t][m] = ldf(pc.kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
+            stage_values(t, idx % DELTA_RB, row, h, slice, key_dim, kv_stride);
         }
         if (tid < tc) {
             const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + tid))
                                              : uint64_t(seg.row0) + t0 + tid;
-            decays[tid] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
-            betas[tid] = l_sigmoid(ldf(pc.beta_in + 4 * (row * pc.n_v_heads + h)));
+            stage_gates(tid, row, h, dt, a);
         }
         barrier();
 
         for (uint t = 0; t < tc; t++) {
-            const float decay = decays[t];
-            float sk0 = 0.0;
-            float sk1 = 0.0;
-            [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                const vec4 k4 = ks[t][sub + DELTA_LPR * j];
-                sk0 = fma(s[j].x, k4.x, sk0);
-                sk1 = fma(s[j].y, k4.y, sk1);
-                sk0 = fma(s[j].z, k4.z, sk0);
-                sk1 = fma(s[j].w, k4.w, sk1);
-            }
-            float sk = sk0 + sk1;
-#if DELTA_LPR > 1
-            sk = subgroupClusteredAdd(sk, DELTA_LPR);
-#endif
-            const float d = betas[t] * (vs[t][r] - decay * sk);
+            const float o = delta_row(t, r, sub);
 #if DELTA_WINDOW
-            float o0 = 0.0;
-            float o1 = 0.0;
-            [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                const vec4 k4 = ks[t][sub + DELTA_LPR * j];
-                const vec4 q4 = qs[t][sub + DELTA_LPR * j];
-                s[j] = fma(vec4(decay), s[j], k4 * d);
-                o0 = fma(s[j].x, q4.x, o0);
-                o1 = fma(s[j].y, q4.y, o1);
-                o0 = fma(s[j].z, q4.z, o0);
-                o1 = fma(s[j].w, q4.w, o1);
-            }
-            float o = o0 + o1;
-#if DELTA_LPR > 1
-            o = subgroupClusteredAdd(o, DELTA_LPR);
-#endif
             if (sub == 0u) {
                 os[t][r] = o * scale;
-            }
-#else
-            [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                const vec4 k4 = ks[t][sub + DELTA_LPR * j];
-                s[j] = fma(vec4(decay), s[j], k4 * d);
             }
 #endif
             [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
@@ -371,7 +381,7 @@ void main() {
         for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
             const uint t = idx / DELTA_RB;
             const uint m = idx % DELTA_RB;
-            FloatRef(pc.out_ + 4 * ((uint64_t(seg.row0) + t0 + t) * value_dim + h * DK +
+            FloatRef(pc.out_ + 4 * ((uint64_t(seg.row0) + t0 + t) * value_dim + h * DV +
                                     slice * DELTA_RB + m))
                 .v[0] = os[t][m];
         }

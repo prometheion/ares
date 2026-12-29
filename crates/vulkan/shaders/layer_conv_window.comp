@@ -14,8 +14,9 @@
 // kernel reads that state and never writes it.
 //
 // Output: the first key_dim channels (queries) go to `q_out` [rows][key_dim], the rest
-// (keys, then values) to `kv_out` [rows][conv_dim - key_dim]; the channels of queries and
-// keys are normalised per head of 128 channels when `norm_eps >= 0`:
+// (the keys of every update of the delta rule, then the values) to `kv_out`
+// [rows][conv_dim - key_dim]; the first norm_dim channels, queries and keys, are normalised
+// per head of 128 channels when `norm_eps >= 0`:
 // x / sqrt(sum(x^2) + eps).
 //
 // A cluster of 32 invocations handles 128 channels (a head) of a chunk of consecutive rows
@@ -35,6 +36,8 @@ layout(push_constant, std430) uniform Push {
     uint64_t kv_out;
     uint conv_dim;
     uint key_dim;
+    uint norm_dim;
+    uint apart_rows;
     uint kernel;
     uint chunk_rows;
     float norm_eps;
@@ -61,6 +64,22 @@ const uint MAX_TAPS = 8;
 #define WRITES_NOTHING(next)
 #endif
 
+// The raw projections of channel c lie at `at + 4 * row * stride`: the rows of one product,
+// conv_dim values each (apart_rows 0), or of three, one behind the other, each with room for
+// apart_rows rows: the queries (key_dim values a row), the keys of every update (up to
+// norm_dim) and the values (CUDA's `ares_projected`).
+void projected(uint c, out uint64_t at, out uint stride) {
+    if (pc.apart_rows == 0u) {
+        at = pc.qkv + 4 * uint64_t(c);
+        stride = pc.conv_dim;
+        return;
+    }
+    const uint first = c < pc.key_dim ? 0u : c < pc.norm_dim ? pc.key_dim : pc.norm_dim;
+    const uint end = c < pc.key_dim ? pc.key_dim : c < pc.norm_dim ? pc.norm_dim : pc.conv_dim;
+    at = pc.qkv + 4 * (uint64_t(first) * pc.apart_rows + (c - first));
+    stride = end - first;
+}
+
 void main() {
     const Seg seg = step_seg(pc.step, gl_WorkGroupID.z);
     const uint t0 = gl_WorkGroupID.y * pc.chunk_rows;
@@ -82,7 +101,10 @@ void main() {
     }
 #endif
     const uint kk = pc.kernel - 1;
-    const bool normed = pc.norm_eps >= 0.0 && c0 < 2 * pc.key_dim;
+    const bool normed = pc.norm_eps >= 0.0 && c0 < pc.norm_dim;
+    uint64_t raw;
+    uint raw_stride;
+    projected(c0, raw, raw_stride);
 
     // w[i] holds tap i of the four channels.
     vec4 w[MAX_TAPS];
@@ -114,8 +136,8 @@ void main() {
                     }
                     float input_;
                     if (cur >= 0) {
-                        input_ = ldf(pc.qkv + 4 * ((uint64_t(seg.row0) + uint64_t(cur)) *
-                                                      uint64_t(pc.conv_dim) + c0 + ch));
+                        input_ = ldf(raw + 4 * ((uint64_t(seg.row0) + uint64_t(cur)) *
+                                                    uint64_t(raw_stride) + ch));
                     } else {
                         const int depth = steps - 1;
                         const int past = behind - depth;
@@ -144,7 +166,7 @@ void main() {
             // Input number (t0 - kk + j) of the segment; negative numbers are in the state.
             const int at = int(t0) - int(kk) + int(j);
             if (at >= 0) {
-                win[j] = ldv4(pc.qkv + 4 * ((uint64_t(seg.row0) + uint(at)) * pc.conv_dim + c0));
+                win[j] = ldv4(raw + 4 * (uint64_t(seg.row0) + uint(at)) * raw_stride);
             } else {
                 [[unroll]] for (uint ch = 0; ch < 4; ch++) {
                     win[j][ch] = ldf(state + 4 * (uint64_t(c0 + ch) * kk + uint(at + int(kk))));
@@ -155,7 +177,7 @@ void main() {
 
     for (uint t = t0; t < t1; t++) {
         const uint64_t row = uint64_t(seg.row0) + t;
-        const vec4 x = ldv4(pc.qkv + 4 * (row * pc.conv_dim + c0));
+        const vec4 x = ldv4(raw + 4 * row * raw_stride);
         vec4 acc = vec4(0.0);
         [[unroll]] for (uint i = 0; i < MAX_TAPS; i++) {
             const vec4 input_ = i < kk ? win[min(i, MAX_TAPS - 2)] : (i == kk ? x : vec4(0.0));

@@ -127,17 +127,33 @@ vec4 hidden4(uint64_t gate, uint64_t up, uint act, float clamp_at) {
 }
 
 // The gated norm of a (row, head) item of `w` values (64, 128 or 256) at `orow` and `zrow`:
-//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (0) or sigmoid (1)
-// for the chunks of 4 values `lane` and `lane + 32` of a cluster of 32 invocations (zeros
+//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z)
+// with gate = silu, or sigmoid with GATE_SIGMOID in `gate_kind`; with GATE_IN_FRONT the gated
+// values are normed, y = x / sqrt(mean(x^2) + eps) * weight of x = o * gate(z) (CUDA's
+// `ares_gated_norm_item`). For the chunks of 4 values `lane` and `lane + 32` of a cluster of 32 invocations (zeros
 // past `w / 4`). Every invocation of the cluster calls it in the same control flow.
+const uint GATE_SIGMOID = 1u;
+const uint GATE_IN_FRONT = 2u;
+// Whether the gate is behind the norm and all heads have the same weights, as Qwen's: then no
+// value asks for the other form, which would cost these layers up to a tenth of the kernel
+// (`GATED_OTHER` in src/layers.rs makes the pipelines of the other).
+layout(constant_id = 102) const bool GATED_PLAIN = true;
+vec4 gate4(vec4 z, uint gate_kind) {
+    return (gate_kind & GATE_SIGMOID) == 0u ? l_silu(z) : l_sigmoid(z);
+}
 void gated_item(uint64_t orow, uint64_t zrow, uint64_t weight, uint lane, uint w, float eps,
                 uint gate_kind, out vec4 y[2]) {
     const uint chunks = w >> 2;
+    const bool front = !GATED_PLAIN && (gate_kind & GATE_IN_FRONT) != 0u;
     vec4 v[2];
     precise float ssq = 0.0;
     [[unroll]] for (uint k = 0; k < 2; k++) {
         const uint c = lane + 32 * k;
         v[k] = c < chunks ? ldv4(orow + 16 * c) : vec4(0.0);
+        if (front && c < chunks) {
+            precise vec4 x = v[k] * gate4(ldv4(zrow + 16 * c), gate_kind);
+            v[k] = x;
+        }
         ssq += dot(v[k], v[k]);
     }
     ssq = subgroupClusteredAdd(ssq, 32);
@@ -146,10 +162,11 @@ void gated_item(uint64_t orow, uint64_t zrow, uint64_t weight, uint lane, uint w
         const uint c = lane + 32 * k;
         y[k] = vec4(0.0);
         if (c < chunks) {
-            const vec4 zz = ldv4(zrow + 16 * c);
             const vec4 wt = ldv4(weight + 16 * c);
-            precise vec4 g = gate_kind == 0u ? l_silu(zz) : l_sigmoid(zz);
-            precise vec4 r = v[k] * scale * wt * g;
+            precise vec4 r = v[k] * scale * wt;
+            if (!front) {
+                r = r * gate4(ldv4(zrow + 16 * c), gate_kind);
+            }
             y[k] = r;
         }
     }

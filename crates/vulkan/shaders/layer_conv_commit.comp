@@ -16,11 +16,30 @@ layout(push_constant, std430) uniform Push {
     uint64_t conv_state;
     uint64_t slot_stride;
     uint conv_dim;
+    uint key_dim;
+    uint norm_dim;
+    uint apart_rows;
     uint kernel;
     uint which;
 } pc;
 
 const uint MAX_TAPS = 8;
+
+// The raw projections of channel c lie at `at + 4 * row * stride`: the rows of one product,
+// conv_dim values each (apart_rows 0), or of three, one behind the other, each with room for
+// apart_rows rows: the queries (key_dim values a row), the keys of every update (up to
+// norm_dim) and the values (CUDA's `ares_projected`).
+void projected(uint c, out uint64_t at, out uint stride) {
+    if (pc.apart_rows == 0u) {
+        at = pc.qkv + 4 * uint64_t(c);
+        stride = pc.conv_dim;
+        return;
+    }
+    const uint first = c < pc.key_dim ? 0u : c < pc.norm_dim ? pc.key_dim : pc.norm_dim;
+    const uint end = c < pc.key_dim ? pc.key_dim : c < pc.norm_dim ? pc.norm_dim : pc.conv_dim;
+    at = pc.qkv + 4 * (uint64_t(first) * pc.apart_rows + (c - first));
+    stride = end - first;
+}
 
 void main() {
     const Seg seg = step_seg(pc.step, gl_WorkGroupID.y);
@@ -34,6 +53,9 @@ void main() {
         return;
     }
     const uint kk = pc.kernel - 1;
+    uint64_t raw;
+    uint raw_stride;
+    projected(c, raw, raw_stride);
     const uint64_t state =
         pc.conv_state + 4 * (uint64_t(seg.slot) * pc.slot_stride + uint64_t(c) * kk);
     float old[MAX_TAPS - 1];
@@ -51,7 +73,7 @@ void main() {
             }
             FloatRef(state + 4 * i).v[0] =
                 at < kk ? kept
-                        : ldf(pc.qkv + 4 * (uint64_t(step_commit_row(pc.step, seg, at - kk)) * uint64_t(pc.conv_dim) + c));
+                        : ldf(raw + 4 * uint64_t(step_commit_row(pc.step, seg, at - kk)) * raw_stride);
         }
     }
 }

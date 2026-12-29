@@ -1,0 +1,41 @@
+# Golden Engram hash rows of the made-up deepseek41 model (Shape::tiny).
+# Made with llama.cpp's engram_hash (commit 2ce91a907516f72be176f3bd9eb39a578b033060,
+# src/models/deepseek41.cpp:242-279), copied into tools/deepseek41-reference/engram_hash_golden.cpp.
+# command: g++ -O2 -std=c++17 -o engram_hash_golden tools/deepseek41-reference/engram_hash_golden.cpp && ./engram_hash_golden > crates/model/tests/golden/deepseek41-engram.txt
+# format: case <layer> <position>; tokens <id> <image> ... (oldest first); rows <table row> ...
+case 1 0
+tokens 11 0
+rows 93 167 206 338 503 548 646 784 844 950 1063 1255 1266 1393
+case 4 0
+tokens 11 0
+rows 1522 1691 1733 1906 2012 2091 2191 2311 2454 2558 2729 2839 3020 3166
+case 1 1
+tokens 11 0 22 0
+rows 70 160 225 348 412 510 637 811 903 957 1126 1242 1361 1434
+case 1 2
+tokens 11 0 22 0 33 0
+rows 75 180 228 359 421 585 618 765 908 971 1133 1256 1318 1418
+case 1 3
+tokens 41 0 2 0 41 0 2 0
+rows 14 101 289 381 496 559 715 741 872 1025 1055 1265 1306 1390
+case 4 4
+tokens 11 0 2 0 33 0 41 0 44 0
+rows 1534 1637 1815 1948 2030 2174 2257 2348 2438 2565 2791 2811 2946 3152
+case 1 5
+tokens 5 0 5 0 5 0 5 0 5 0 5 0
+rows 83 131 228 353 485 603 686 747 910 1013 1139 1264 1364 1415
+case 4 8
+tokens 1 0 2 0 3 0 4 0 5 0 6 0 7 0 8 0 9 0
+rows 1491 1687 1778 1875 1975 2075 2292 2389 2503 2592 2738 2902 3045 3128
+case 1 10
+tokens 0 0 50 0 0 0 50 0 91 0 41 0 11 0 22 0 33 0
+rows 75 180 228 359 421 585 618 765 908 971 1133 1256 1318 1418
+case 4 20
+tokens 11 0 22 0 200 0 33 0 44 0 55 0 66 0 77 0 88 0
+rows 1514 1673 1741 1940 2032 2132 2243 2363 2486 2652 2713 2892 3042 3139
+case 1 30
+tokens 11 0 22 0 33 0 44 0 55 0 66 0 77 0 88 0 97 0
+rows 55 151 264 373 457 600 678 751 846 1027 1143 1158 1268 1459
+case 4 7
+tokens 41 0 41 0 2 0 41 0 2 0 41 0 2 0 41 0
+rows 1493 1665 1788 1856 1989 2081 2270 2378 2495 2564 2788 2890 2975 3164

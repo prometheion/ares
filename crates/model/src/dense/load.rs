@@ -31,9 +31,7 @@ use std::time::{Duration, Instant};
 use ares_core::Ledger;
 use ares_gpu::WeightPtr;
 use ares_gpu::{Arena as DeviceArena, Device as _, Kernels as _, Stream as _};
-use ares_gpu::{
-    Cuda, DevicePtr, EmbedRows, Gangs, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
-};
+use ares_gpu::{Cuda, DevicePtr, EmbedRows, Gangs, Gpu, KeptRows, Precision, WeightLayout};
 use ares_runtime::ModelError;
 
 use super::choose::{Balance, Chooser, LayoutReport, Layouts, MatrixShape, Prep, Usage};
@@ -53,7 +51,7 @@ use crate::pipeline::tensors::{
 use crate::pipeline::weights::{self, Arena, Item, LoraEmbed, LoraGroup};
 
 pub(crate) use crate::pipeline::weights::{
-    AttentionW, GateW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+    AttentionW, GateW, IndexerW, Mat, MixerW, ProjectionW, RecurrentW, StreamMixerW,
 };
 
 #[derive(Clone, Debug)]
@@ -712,6 +710,7 @@ fn stream_mixer<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     m: &StreamMixerTensors<'g>,
 ) -> StreamMixerW {
+    let m = m.low_rank().expect("the dense pipeline mixes streams by weights of low rank alone");
     StreamMixerW {
         norm: layout.floats(&m.norm),
         down: layout.arena.whole(&m.down),
@@ -916,23 +915,19 @@ fn block<'g, B: Gpu>(
         _ if heads.is_empty() => MixerW::Empty,
         MixerTensors::Recurrent(r) => {
             let rc = &c.recurrent;
-            let (dk, kd) = (rc.head_k_dim, rc.key_dim());
+            let qkv = r.qkv.one();
             let values = value_ranges(c, &slice.heads, rc.head_v_dim);
             let per_head = value_ranges(c, &slice.heads, 1);
-            // q of the key heads, k of the key heads, v of their value heads.
-            let mut channels = Vec::with_capacity(2 + values.len());
-            channels.push(heads.start * dk..heads.end * dk);
-            channels.push(kd + heads.start * dk..kd + heads.end * dk);
-            channels.extend(values.iter().map(|v| 2 * kd + v.start..2 * kd + v.end));
+            let channels = rc.channels(&heads);
             let k = rc.conv_kernel;
             let taps: Vec<f32> =
                 channels.iter().flat_map(|r| r.start * k..r.end * k).map(|i| r.conv[i]).collect();
-            let n_k = heads.len() as u32;
+            let shape = rc.kernel_shape(heads.len());
             // The four projections read the norm of the residual stream; the
             // output projection reads what the gated norm writes for it.
             let read = layout.choose(
                 &[
-                    rows_shape(&r.qkv, &channels),
+                    rows_shape(qkv, &channels),
                     rows_shape(&r.gate, &values),
                     rows_shape(&r.beta, &per_head),
                     rows_shape(&r.alpha, &per_head),
@@ -941,20 +936,12 @@ fn block<'g, B: Gpu>(
                 normed,
                 mixer_half,
             )?;
-            let gated = Prep::GatedNorm {
-                heads: n_k * (rc.n_v_heads / rc.n_k_heads) as u32,
-                width: dk as u32,
-            };
+            let gated = Prep::GatedNorm { heads: shape.n_v_heads, width: shape.head_v_dim };
             let out =
                 layout.choose(&[columns_shape(&r.out, &values)?], usage, gated, mixer_half)?;
             MixerW::Recurrent(RecurrentW {
-                shape: RecurrentShape {
-                    n_k_heads: n_k,
-                    n_v_heads: n_k * (rc.n_v_heads / rc.n_k_heads) as u32,
-                    head_dim: dk as u32,
-                    conv_kernel: k as u32,
-                },
-                qkv: layout.rows(&r.qkv, channels, read[0]),
+                shape,
+                qkv: ProjectionW::One(layout.rows(qkv, channels, read[0])),
                 z: layout.rows(&r.gate, values.clone(), read[1]),
                 beta: layout.rows(&r.beta, per_head.clone(), read[2]),
                 alpha: layout.rows(&r.alpha, per_head.clone(), read[3]),
@@ -963,6 +950,7 @@ fn block<'g, B: Gpu>(
                 dt_bias: layout.floats(&gather(&r.dt_bias, &per_head)),
                 ssm_a: layout.floats(&gather(&r.a, &per_head)),
                 ssm_norm: layout.floats(&r.norm),
+                norm_heads: 1,
             })
         }
         MixerTensors::Attention(a) => {
@@ -1108,7 +1096,8 @@ mod tests {
         // The tables as they printed when the digests were taken: without the fields added since,
         // where they say that a model has none of it (an indexer; an adapter; a matrix's factor; Muse
         // Glimmer's second norms, a gate apart from the queries, layers without rotation and its pairing of
-        // the rotated values). One that says otherwise stays, and changes the digest. The digest
+        // the rotated values; the delta product's updates, narrower values and norm of each head).
+        // One that says otherwise stays, and changes the digest. The digest
         // of the MTP block's model is older than a hand-over's weights (#297), which the other one
         // names.
         let mut tables = format!("{:?}", laid.tables);
@@ -1120,9 +1109,23 @@ mod tests {
             ", attn_post_norm: None, ffn_post_norm: None",
             ", gate: InQuery",
             ", rope: true, normal_rope: false",
+            ", head_v_dim: 128, updates: 1",
+            ", norm_heads: 1",
         ] {
             tables = tables.replace(absent, "");
         }
+        // A recurrent block's queries, keys and values, which may be three matrices since.
+        let mut pieces = tables.split("qkv: One(");
+        let first = pieces.next().unwrap_or_default().to_owned();
+        tables = pieces.fold(first, |text, rest| {
+            let mut depth = 1;
+            let end = rest.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            let (matrix, behind) = rest.split_at(end.expect("a closing bracket"));
+            text + "qkv: " + matrix + &behind[1..]
+        });
         if with_mtp {
             tables = tables.replace(", inbound: None", "");
         }

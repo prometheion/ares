@@ -318,6 +318,7 @@ fn block_roles(b: Block<'_>) -> (Vec<f32>, Vec<f32>, FfnTensors<'_>) {
 impl<'g> From<RecurrentWeights<'g>> for RecurrentTensors<'g> {
     fn from(r: RecurrentWeights<'g>) -> Self {
         let RecurrentWeights { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out } = r;
+        let qkv = crate::pipeline::Projection::One(qkv);
         RecurrentTensors { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out }
     }
 }

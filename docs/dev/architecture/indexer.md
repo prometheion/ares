@@ -317,11 +317,9 @@ the mean left in the key, the bias left out.
   products of one input take it in different forms. **Not run:** the kind under a tensor split, since
   the placement tests open only files that are what they say. A host test holds the list of what reads
   an attention block's input (`attention_readers`), which that path depends on.
-- **The made-up Mistral 5 Nano** runs when its other parts do. Its suite then covers this lane
-  without a line, with eight heads. The real file has four, so the case above has four. Until then
-  **no test runs the mixture's side of the weighted kind**: `index_input`, the weights' buffer and
-  the selection's argument in `mixture/part/halves.rs` are the dense side's twins and the halves
-  they are called from are shared, but no made-up mixture can have the kind.
+- **The made-up Mistral 5 Nano** runs in the mixture's suites since 2026-12-29
+  ([recurrent-kinds.md](recurrent-kinds.md#tests)), with eight heads and past the dense limit. The
+  real file has four, so the case above has four.
 
 A step that crosses the dense limit reads device-made lists for all of its rows. A row within the
 limit then takes another attention kernel than it takes alone (with K and V quantized, the direct
@@ -332,8 +330,8 @@ a conversation. The windows of the bit test end at the limit.
 ## What is left to others
 
 **The lane that brings Mistral 5 Nano:** its row in the table and the filling of the fields above
-from `nemochonk::Config` and `Weights`; attention without gate, norms and rotation in the mixture;
-the f32 form of the half's input from its stream read; how its picks spread on real text, how many
+from `nemochonk::Config` and `Weights` (done, with attention without a rotation in the mixture and
+the f32 form of the half's input); how its picks spread on real text, how many
 of its scores are negative, whether copies of far cells pay; its speed.
 
 **The lane that brings DeepSeek.** Done here for it: the weighted score at 32 x 128, 512 picks of

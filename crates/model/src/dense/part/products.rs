@@ -237,7 +237,7 @@ impl<B: Gpu> Part<B> {
         let shape = r.shape;
         let form = self.forms(&[&r.out], n)?;
         self.prepared_for(form);
-        let weight = self.w.at(r.ssm_norm);
+        let weight = (self.w.at(r.ssm_norm), r.norm_heads);
         // An adapted output projection reads the gated norm's f32 values as its low-rank
         // delta's input; the fused kernels write them too when this matrix is adapted.
         let f32_out = (r.out.lora != crate::pipeline::weights::NO_LORA
@@ -249,14 +249,14 @@ impl<B: Gpu> Part<B> {
             if form.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
                 self.layers.gated_norm_f16(
                     stream,
-                    self.gate,
+                    self.recurrent_norm,
                     o,
                     z,
                     weight,
                     self.at(self.s.act_h),
                     n,
                     shape.n_v_heads,
-                    shape.head_dim,
+                    shape.head_v_dim,
                     self.eps,
                     f32_out,
                 )?;
@@ -267,13 +267,13 @@ impl<B: Gpu> Part<B> {
                 let out = f32_out.map(|p| p.offset(at));
                 self.layers.gated_norm_quant(
                     stream,
-                    self.gate,
+                    self.recurrent_norm,
                     o.offset(at),
                     z.offset(at),
                     weight,
                     act,
                     rows * shape.n_v_heads,
-                    shape.head_dim,
+                    shape.head_v_dim,
                     self.eps,
                     out,
                 )?;

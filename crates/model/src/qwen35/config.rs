@@ -11,7 +11,7 @@
 use ares_gguf::Gguf;
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
-use crate::pipeline::shape::{FeedForward, LayerKind, Shape};
+use crate::pipeline::shape::{FeedForward, LayerKind, Shape, StreamMix};
 use crate::qwen35::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -222,7 +222,9 @@ impl Config {
                 n_v_heads,
                 head_k_dim: state_size,
                 head_v_dim: inner_size / n_v_heads,
-                gate: ares_gpu::OutputGate::Silu,
+                updates: 1,
+                key_eps: keys.float("attention.layer_norm_rms_epsilon")?,
+                norm: ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Silu),
             },
         };
 
@@ -276,7 +278,7 @@ impl Config {
             layers: (0..self.n_layer).map(kind).collect(),
             n_embd: self.n_embd,
             n_stream: 1,
-            mixer_rank: 0,
+            stream_mix: StreamMix::NONE,
             ff: vec![FeedForward::swiglu(self.n_ff); self.n_layer],
             lookup: None,
             n_vocab: self.n_vocab,
@@ -348,7 +350,9 @@ mod tests {
                 n_v_heads: 48,
                 head_k_dim: 128,
                 head_v_dim: 128,
-                gate: ares_gpu::OutputGate::Silu,
+                updates: 1,
+                key_eps: 1e-6,
+                norm: ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Silu),
             },
         }
     }
@@ -375,7 +379,7 @@ mod tests {
             (c.n_embd, c.n_vocab, c.n_ctx, c.rms_eps, c.n_nextn)
         );
         assert!((0..c.n_layer).all(|layer| s.n_ff(layer) == c.n_ff));
-        assert_eq!((s.n_stream, s.mixer_rank, s.wide()), (1, 0, c.n_embd));
+        assert_eq!((s.n_stream, s.stream_mix, s.wide()), (1, StreamMix::NONE, c.n_embd));
         assert_eq!((&s.attention, &s.recurrent), (&c.attention, &c.recurrent));
         for layer in 0..c.n_layer {
             assert_eq!(s.is_attention(layer), c.is_attention(layer), "layer {layer}");

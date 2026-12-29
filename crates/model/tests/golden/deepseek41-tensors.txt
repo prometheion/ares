@@ -1,5 +1,5 @@
-# Tensors of Unsloth's DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (six parts), made from the headers
-# in /var/tmp/ares-ds41files/headers.txt on 2026-12-28: name, GGUF dims, GGUF type id; no data.
+# Tensors of Unsloth's DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (six parts), made from the GGUF
+# headers of its six parts on 2026-12-28: name, GGUF dims, GGUF type id; no data.
 TENSOR output.weight [5120, 129280] type 14
 TENSOR output_norm.weight [5120] type 0
 TENSOR token_embd.weight [5120, 129280] type 8

@@ -3,7 +3,7 @@
 //! part (`part/ops.rs`, `part/products.rs`), and its feed-forward half, SwiGLU. The layer loop
 //! (`part/graph.rs`) calls them between its read and write of the half.
 
-use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape, Stream as _};
+use ares_gpu::{AttentionShape, DevicePtr, Gpu, Stream as _};
 use ares_runtime::ModelError;
 
 use crate::blocks::recurrent::Inputs;
@@ -88,9 +88,9 @@ impl<B: Gpu> Ops for Part<B> {
         &self,
         env: &StepEnv<'_, B>,
         at: &RecurrentAt,
-        shape: RecurrentShape,
+        r: &RecurrentW,
     ) -> Result<Inputs, ModelError> {
-        Part::recurrent_inputs(self, env, at, shape)
+        Part::recurrent_inputs(self, env, at, r)
     }
 
     unsafe fn recurrent_window(
