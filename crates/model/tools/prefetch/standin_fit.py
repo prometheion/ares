@@ -134,75 +134,127 @@ def table_vector_bytes(rank, n):
 def fit_reduced_rank(X, Y, w, ranks):
     """Ridge to c + W x, then the best rank by the singular values of the fitted outputs.
 
-    Ridge strength is chosen per fit by generalised cross-validation on the
-    training rows; alpha runs 1e-3 to 1e3 times the mean diagonal of XtX in
-    steps of 10.  Returns the f32 tables for each requested rank.
+    In the overdetermined case (n > N) ridge strength is chosen by generalised
+    cross-validation on the training rows over alpha = 1e-6..1e3 times the
+    mean diagonal of XtX, kept small only when the fit is nearly exact (as on
+    a made-up linear expert).  In the underdetermined case (n <= N, the usual
+    one here) the strength is one mean diagonal: GCV under-smooths there and
+    leave-one-text-out needs at least that much regularisation.  Returns the
+    f32 tables for each requested rank.
     """
-    X = np.asarray(X, dtype=np.float64)
-    Y = np.asarray(Y, dtype=np.float64)
-    w = np.asarray(w, dtype=np.float64)
+    X = np.asarray(X, dtype=F32)
+    Y = np.asarray(Y, dtype=F32)
+    w = np.asarray(w, dtype=F32)
     n, feat = X.shape
     if n == 0:
         return {"lambda": 0.0, "ranks": {}}
-    S = w.sum()
+    S = float(w.sum())
     if S <= 0:
         return {"lambda": 0.0, "ranks": {}}
-    xbar = (w[:, None] * X).sum(axis=0) / S
-    ybar = (w[:, None] * Y).sum(axis=0) / S
+    xbar = (w[:, None] * X).sum(axis=0) / F32(S)
+    ybar = (w[:, None] * Y).sum(axis=0) / F32(S)
     d = np.sqrt(w)[:, None]
     Xc = X - xbar
     Yc = Y - ybar
-    Xs = d * Xc
-    Ys = d * Yc
+    Xs = (d * Xc).astype(F32, copy=False)
+    Ys = (d * Yc).astype(F32, copy=False)
+    rmax = max(ranks)
+    ranks_out = {}
 
-    K = Xs @ Xs.T
+    if n > feat:
+        # Primal path: Xs is tall, so the N x N feature Gram matrices are
+        # cheaper than the n x n dual ones.
+        M = (Xs.T @ Xs).astype(F32, copy=False)
+        B = (Xs.T @ Ys).astype(F32, copy=False)
+        evals, U = np.linalg.eigh(M)
+        evals = np.maximum(evals, 0.0).astype(F32)
+        U = U.astype(F32, copy=False)
+        C = U.T @ B
+        c_norm2 = np.einsum("ij,ij->i", C, C).astype(np.float64)
+        ev64 = evals.astype(np.float64)
+        positive = ev64 > max(ev64.max(), 1.0) * 1e-12 if ev64.size else np.zeros(0, bool)
+        p_norm2 = np.zeros(feat, dtype=np.float64)
+        p_norm2[positive] = c_norm2[positive] / ev64[positive]
+        mean_diag = float(ev64.sum()) / feat if feat else 0.0
+        ys_norm2 = float(np.einsum("ij,ij->", Ys, Ys).astype(np.float64))
+        orth = max(ys_norm2 - float(p_norm2.sum()), 0.0)
+        alpha = 1.0
+        if mean_diag > 0:
+            best_score = math.inf
+            best_alpha = 1.0
+            best_rel = 1.0
+            total = ys_norm2
+            for a in ALPHAS:
+                lam = a * mean_diag
+                if lam <= 0:
+                    continue
+                frac = ev64 / (ev64 + lam)
+                denom = 1.0 - float(frac.sum()) / n
+                if denom <= 1e-12:
+                    continue
+                rfac = lam / (ev64 + lam)
+                sse = orth + float(np.dot(rfac * rfac, p_norm2))
+                score = sse / (denom * denom)
+                if score < best_score:
+                    best_score = score
+                    best_alpha = a
+                    best_rel = math.sqrt(sse / max(total, 1e-30))
+            if best_alpha < 1.0 and best_rel > 1e-4:
+                alpha = 1.0
+            else:
+                alpha = best_alpha
+        best_lam = alpha * mean_diag if mean_diag > 0 else 1e-6
+        inv = np.zeros(feat, dtype=F32)
+        inv[positive] = (1.0 / (ev64[positive] + best_lam)).astype(F32)
+        dvec = np.zeros(feat, dtype=F32)
+        dvec[positive] = (ev64[positive] / (ev64[positive] + best_lam) ** 2).astype(F32)
+        FTF = C.T @ (dvec[:, None] * C)
+        ev, V = np.linalg.eigh(FTF)
+        order = np.argsort(ev)[::-1]
+        V = V[:, order].astype(F32, copy=False)
+        rmax_eff = min(rmax, V.shape[1])
+        Vfull = np.zeros((feat, rmax), dtype=F32)
+        Vfull[:, :rmax_eff] = V[:, :rmax_eff]
+        for r in sorted(set(ranks)):
+            Vr = Vfull[:, :r]
+            Afac = U @ (inv[:, None] * (C @ Vr))
+            c = ybar - (xbar @ Afac) @ Vr.T
+            ranks_out[r] = {
+                "c": c.astype(F32),
+                "A": Afac.astype(F32),
+                "U": Vr.astype(F32),
+            }
+        return {"lambda": best_lam, "ranks": ranks_out}
+
+    K = (Xs @ Xs.T).astype(F32, copy=False)
     evals, Q = np.linalg.eigh(K)
-    evals = np.maximum(evals, 0.0)
+    evals = np.maximum(evals, 0.0).astype(F32)
+    Q = Q.astype(F32, copy=False)
     P = Q.T @ Ys
-    p_norm2 = np.sum(P * P, axis=1)
-    trace = float(evals.sum())
-    mean_diag = trace / feat if feat else 0.0
-    best_lam = None
-    best_score = math.inf
-    if mean_diag > 0:
-        for alpha in ALPHAS:
-            lam = alpha * mean_diag
-            if lam <= 0:
-                lam = np.finfo(np.float64).tiny
-            frac = evals / (evals + lam)
-            tr = float(frac.sum())
-            denom = 1.0 - tr / n
-            if denom <= 1e-12:
-                continue
-            rfac = lam / (evals + lam)
-            sse = float(np.dot(rfac * rfac, p_norm2))
-            score = sse / (denom * denom)
-            if score < best_score:
-                best_score = score
-                best_lam = lam
-    if best_lam is None:
-        best_lam = mean_diag if mean_diag > 0 else 1e-6
+    p_norm2 = np.einsum("ij,ij->i", P, P).astype(np.float64)
+    mean_diag = float(evals.astype(np.float64).sum()) / feat if feat else 0.0
+    ev64 = evals.astype(np.float64)
+    alpha = 1.0
+    best_lam = alpha * mean_diag if mean_diag > 0 else 1e-6
 
-    inv = 1.0 / (evals + best_lam)
+    inv = (1.0 / (evals + F32(best_lam))).astype(F32)
     A = Q @ (P * inv[:, None])
     K_A = Q @ ((evals * inv)[:, None] * P)
     # The centred fitted outputs; the constant stays a plain vector, as in the
     # table y = c + sum_r (a_r . x) u_r.
-    F = K_A / d
+    F = (K_A / d.astype(F32)).astype(F32, copy=False)
     # SVD of the fitted outputs through its n x n Gram matrix.
-    G = F @ F.T
+    G = (F @ F.T).astype(F32, copy=False)
     ev, U = np.linalg.eigh(G)
     order = np.argsort(ev)[::-1]
     ev = ev[order]
-    U = U[:, order]
-    rmax = max(ranks)
-    Vfull = np.zeros((feat, rmax), dtype=np.float64)
+    U = U[:, order].astype(F32, copy=False)
+    Vfull = np.zeros((feat, rmax), dtype=F32)
     s0 = math.sqrt(max(float(ev[0]), 0.0)) if ev.size and ev[0] > 0 else 0.0
     for j in range(min(rmax, ev.size)):
         sj = math.sqrt(max(float(ev[j]), 0.0))
         if s0 > 0 and sj > 1e-12 * s0:
-            Vfull[:, j] = (F.T @ U[:, j]) / sj
-    ranks_out = {}
+            Vfull[:, j] = ((F.T @ U[:, j]) / F32(sj)).astype(F32, copy=False)
     for r in sorted(set(ranks)):
         V = Vfull[:, :r]
         Afac = Xs.T @ (A @ V)
@@ -237,19 +289,20 @@ def expert_output(mm, dims, expert, X, quantized=False):
     N, FF, E = dims["n_embd"], dims["ff"], dims["experts"]
     stride = 3 * N * FF
     base = expert * stride
-    gate = np.asarray(mm[base : base + FF * N], dtype=F32).reshape(FF, N)
-    up = np.asarray(mm[base + FF * N : base + 2 * FF * N], dtype=F32).reshape(FF, N)
+    gate_up = np.asarray(mm[base : base + 2 * FF * N], dtype=F32).reshape(2 * FF, N)
     down = np.asarray(mm[base + 2 * FF * N : base + 3 * FF * N], dtype=F32).reshape(N, FF)
     X = np.ascontiguousarray(X, dtype=F32)
     if quantized:
         Xq = quant_act(X)
-        g = Xq @ gate.T
-        u = Xq @ up.T
+        gu = Xq @ gate_up.T
+        g = gu[:, :FF]
+        u = gu[:, FF:]
         act = silu(g) * u
         actq = quant_act(act)
         return (actq @ down.T).astype(F32)
-    g = X @ gate.T
-    u = X @ up.T
+    gu = X @ gate_up.T
+    g = gu[:, :FF]
+    u = gu[:, FF:]
     act = silu(g) * u
     return (act @ down.T).astype(F32)
 
