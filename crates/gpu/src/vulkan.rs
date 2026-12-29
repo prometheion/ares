@@ -1080,6 +1080,10 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         Ok(ares_vulkan::LayerKernels::load(kernels)?)
     }
 
+    fn prepare(&self, forms: &crate::LayerForms) -> Result<()> {
+        Ok(ares_vulkan::LayerKernels::prepare(self, forms)?)
+    }
+
     fn device(&self) -> &ares_vulkan::Device {
         ares_vulkan::LayerKernels::device(self)
     }

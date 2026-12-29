@@ -110,6 +110,7 @@ use crate::blocks::slots::Arena;
 use crate::blocks::step;
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::shape::StreamMix;
+use crate::pipeline::weights::layer_forms;
 use crate::pipeline::{ExpertTensors, Shape, Tensors};
 
 pub use crate::blocks::PAGE_ENTRY;
@@ -1177,6 +1178,8 @@ impl<B: MixtureGpu> Part<B> {
         let wide_state = (opts.max_rows > MAX_BATCH)
             .then(|| wide::State::open(device, &kernels, &w, opts, &f))
             .transpose()?;
+        let layers = B::LayerKernels::load(&kernels)?;
+        layers.prepare(&layer_forms(c, w.layers.iter().map(|layer| &layer.core), opts.state))?;
         let a = &c.attention;
         let with_experts = |(i, layer): (usize, &LayerW)| layer.ffn.moe().map(|_| i);
         let moes: Vec<usize> = w.layers.iter().enumerate().filter_map(with_experts).collect();
@@ -1197,7 +1200,7 @@ impl<B: MixtureGpu> Part<B> {
             flipped: false,
             opts: stored_opts,
             device: device.clone(),
-            layers: B::LayerKernels::load(&kernels)?,
+            layers,
             kernels,
             q4,
             attention,

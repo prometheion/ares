@@ -3,6 +3,8 @@
 //! backends take them as arguments.
 //! (`docs/dev/architecture/recurrent-kinds.md`)
 
+use crate::Activation;
+
 /// The geometry of a recurrent block: a delta rule that updates the matrix of every value head
 /// `updates` times a row, each update with a key and a value of its own, and reads it once with
 /// the row's query.
@@ -137,6 +139,29 @@ impl GatedNorm {
         };
         gate | u32::from(self.in_front) << 1
     }
+}
+
+/// A recurrent block as the kernels run it: its sizes, how its state is stored and its gated norm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecurrentForm {
+    pub shape: RecurrentShape,
+    /// Whether the matrices of the state are stored in f16, else in f32.
+    pub state_f16: bool,
+    pub norm: GatedNorm,
+    /// The value heads the weights of the norm are for: 1 where all share one head's.
+    pub norm_heads: u32,
+}
+
+/// The forms of the layer kernels that the layers of a model run: what a load makes ahead of the first
+/// step on a backend that makes a pipeline for each (`ares_vulkan::LayerKernels::prepare`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayerForms {
+    /// The recurrent layers, where the device has any.
+    pub recurrent: Option<RecurrentForm>,
+    /// What the dense parts and the shared experts make of their products.
+    pub activations: Vec<Activation>,
+    /// Whether constants mix the residual streams, in a step of their own between the halves.
+    pub fixed_streams: bool,
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@
 // that outlive it; the sizes of a launch never exceed them.
 #![allow(clippy::undocumented_unsafe_blocks, clippy::redundant_closure)]
 
-use ares_core::{Activation, GgmlType};
+use ares_core::{Activation, GgmlType, LayerForms, RecurrentForm};
 use ares_quant::act;
 use ares_vulkan::{
     AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, GatedNorm,
@@ -682,7 +682,15 @@ fn main() -> Result<()> {
             device: device.clone(),
         };
         println!("\n=== Vulkan{} {}", info.ordinal, info.name);
-        rig.layers.prepare()?;
+        for state_f16 in [false, true] {
+            let norm = GatedNorm { gate: OutputGate::Silu, in_front: product };
+            let norm_heads = if product { block.n_v_heads } else { 1 };
+            rig.layers.prepare(&LayerForms {
+                recurrent: Some(RecurrentForm { shape: block, state_f16, norm, norm_heads }),
+                activations: vec![Activation::PLAIN],
+                fixed_streams: false,
+            })?;
+        }
         if which == "all" || which == "decode" {
             run(&rig, block, &decode_configs(), "Decode steps", true, None);
         }

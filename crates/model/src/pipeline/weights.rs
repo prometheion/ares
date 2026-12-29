@@ -12,10 +12,10 @@ use std::sync::Arc;
 use crate::blocks::arena::{ALIGN, Ranges, Source, row_bytes};
 use crate::files::Matrix;
 use crate::lora::{LoraSet, PairKind};
-use crate::pipeline::shape::QueryNorm;
+use crate::pipeline::shape::{FeedForward, QueryNorm, Shape, StreamMix};
 use ares_core::GgmlType;
 use ares_cuda::{Kernels, WeightRange};
-use ares_gpu::{RecurrentShape, WeightLayout};
+use ares_gpu::{LayerForms, RecurrentForm, RecurrentShape, StateFormat, WeightLayout};
 
 /// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at offset `at` of the
 /// arena, in `layout`.
@@ -178,6 +178,38 @@ pub(crate) enum MixerW {
     Attention(AttentionW),
     /// The device holds no head of this block: its partial result is zero.
     Empty,
+}
+
+/// The forms of the layer kernels that a device's layers run, whose first halves are `mixers`, of a
+/// model of shape `c` whose recurrent states are stored in `state`: what its load makes ready
+/// (`LayerKernels::prepare`).
+pub(crate) fn layer_forms<'a>(
+    c: &Shape,
+    mut mixers: impl Iterator<Item = &'a MixerW>,
+    state: StateFormat,
+) -> LayerForms {
+    // All recurrent layers of a model have one form.
+    let recurrent = mixers.find_map(|mixer| match mixer {
+        MixerW::Recurrent(r) => Some(RecurrentForm {
+            shape: r.shape,
+            state_f16: state == StateFormat::F16,
+            norm: c.recurrent.norm,
+            norm_heads: r.norm_heads,
+        }),
+        MixerW::Attention(_) | MixerW::Empty => None,
+    });
+    let mut activations = Vec::new();
+    for ff in &c.ff {
+        let activation = match ff {
+            FeedForward::Dense { activation, .. } => *activation,
+            FeedForward::Experts(experts) => experts.shared_activation,
+            FeedForward::None => continue,
+        };
+        if !activations.contains(&activation) {
+            activations.push(activation);
+        }
+    }
+    LayerForms { recurrent, activations, fixed_streams: c.stream_mix == StreamMix::Fixed }
 }
 
 /// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
