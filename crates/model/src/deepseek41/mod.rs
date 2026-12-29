@@ -10,6 +10,7 @@
 
 pub mod config;
 mod error;
+pub mod reference;
 pub mod synthetic;
 pub mod weights;
 
