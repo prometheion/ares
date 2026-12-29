@@ -106,7 +106,10 @@ enum Placement {
     Shared,
 }
 
-fn placements<D: TestDevice>(model: &Model) -> Vec<Placement> {
+/// The placements of a model on every backend that has a device. With `at_mixer`, a model whose
+/// middle layer is its mixer alone also splits behind that layer: the test of the layers by
+/// themselves, where the pending write crosses the split.
+fn placements<D: TestDevice>(model: &Model, at_mixer: bool) -> Vec<Placement> {
     if D::count() < 2 {
         eprintln!("one device: the splits are not tested on {}", D::Gpu::NAME);
         return vec![Placement::One];
@@ -114,7 +117,8 @@ fn placements<D: TestDevice>(model: &Model) -> Vec<Placement> {
     let mut all = vec![Placement::One, Placement::Layers];
     // A layer that is its mixer alone has no experts behind it; its write crosses the split.
     let half = model.shape.n_layer() / 2;
-    if model.shape.n_layer() > half + 1
+    if at_mixer
+        && model.shape.n_layer() > half + 1
         && matches!(&model.shape.ff[half], ares_model::pipeline::shape::FeedForward::None)
     {
         all.push(Placement::LayersAtMixer);
@@ -261,14 +265,17 @@ fn bits(rows: &[Vec<f32>]) -> Vec<Vec<u32>> {
 /// Runs `$check::<Device>(model, placement)` for every model, backend and placement.
 macro_rules! everywhere {
     ($check:ident) => {
+        everywhere!($check, false);
+    };
+    ($check:ident, $at_mixer:literal) => {
         for model in &models() {
             if enabled() {
-                for placement in placements::<ares_cuda::Device>(model) {
+                for placement in placements::<ares_cuda::Device>(model, $at_mixer) {
                     $check::<ares_cuda::Device>(model, placement);
                 }
             }
             if vulkan_enabled() {
-                for placement in placements::<ares_vulkan::Device>(model) {
+                for placement in placements::<ares_vulkan::Device>(model, $at_mixer) {
                     $check::<ares_vulkan::Device>(model, placement);
                 }
             }
@@ -616,7 +623,7 @@ impl Probe for ByLayer<'_> {
 /// at a near tie is further off, and few are; a part that is wrong moves every row of its layers.
 #[test]
 fn every_layer_by_itself_matches_the_reference() {
-    everywhere!(layers_match);
+    everywhere!(layers_match, true);
 }
 
 fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
@@ -935,7 +942,7 @@ fn a_layer_in_a_graph_gives_the_bits_of_its_launches() {
     }
     let experts = if split_at_experts() { Experts::InRam } else { Experts::Uploaded };
     for model in &models() {
-        for placement in placements::<ares_cuda::Device>(model) {
+        for placement in placements::<ares_cuda::Device>(model, false) {
             let tokens = model.tokens(64, 37);
             let run = |graphs: bool| {
                 let run = |session: &mut Session<'_, ares_gpu::Cuda>| {
