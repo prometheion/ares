@@ -890,6 +890,32 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
             }
             .is_err()
         );
+        // A weight of no heads, and items that are no multiple of the weight heads, are refused.
+        let n = 3 * 64;
+        let (ob, zb, wb) = (
+            gpu.floats(&vec![0.0f32; n]),
+            gpu.floats(&vec![0.0f32; n]),
+            gpu.floats(&vec![0.0f32; 2 * 64]),
+        );
+        let act = gpu.empty(act::Layout::of(n as u64).bytes);
+        for (items, weight_heads) in [(1u32, 0u32), (3, 2)] {
+            // SAFETY: the buffers hold three items' values and the weight heads' norm.
+            let refused = unsafe {
+                gpu.layers.gated_norm_quant(
+                    &gpu.stream,
+                    GatedNorm::behind(OutputGate::Silu),
+                    ob.ptr(),
+                    zb.ptr(),
+                    (wb.ptr(), weight_heads),
+                    act.ptr(),
+                    items,
+                    64,
+                    1e-6,
+                    None,
+                )
+            };
+            assert!(refused.is_err(), "{items} items of {weight_heads} weight heads were taken");
+        }
     }
 }
 

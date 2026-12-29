@@ -834,6 +834,291 @@ fn any_cut_of_the_rows_of_a_recurrent_block_gives_the_same_bits() {
     }
 }
 
+/// The path from the root of a tree to `node`, root first.
+fn tree_path(parents: &[i32], node: usize) -> Vec<usize> {
+    let mut path = vec![node];
+    loop {
+        let last = *path.last().unwrap();
+        let parent = parents[last];
+        if parent < 0 {
+            break;
+        }
+        path.push(parent as usize);
+    }
+    path.reverse();
+    path
+}
+
+/// A draft tree of more than eight rows with a saved and restored branch, over three matrices:
+/// every node through the delta rule along its path, then a commit of a path that is not the
+/// first rows. Both kinds, both state formats, and both backends include this file.
+#[test]
+fn a_draft_tree_matches_the_reference_on_every_path_and_commits_later_rows() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for format in [StateFormat::F32, StateFormat::F16] {
+            for (variant, shape, layers) in kinds(&gpu, format) {
+                let what = format!("{} {variant} {format:?}", device.info().name);
+                let storage = match format {
+                    StateFormat::F32 => StateStorage::F32,
+                    StateFormat::F16 => StateStorage::F16,
+                };
+                let (kd, vd, cd, kk) = (
+                    shape.key_dim() as usize,
+                    shape.value_dim() as usize,
+                    shape.conv_dim() as usize,
+                    shape.conv_kernel as usize - 1,
+                );
+                let (kvd, nb, nv) =
+                    (shape.kv_dim() as usize, shape.beta_dim() as usize, shape.n_v_heads as usize);
+                let mut rng = Rng(0x7EE5_0000 + variant.len() as u64 + shape.updates as u64);
+                let mut p = Params {
+                    shape,
+                    taps: rng.floats(cd * shape.conv_kernel as usize, 0.6),
+                    dt_bias: rng.floats(nv, 1.0),
+                    ssm_a: rng.floats(nv, 1.5).iter().map(|v| -v.exp()).collect(),
+                };
+                if shape.updates > 1 {
+                    p.ssm_a[nv - 1] = -2550.0;
+                }
+                let round_state = |v: f32| match format {
+                    StateFormat::F32 => v,
+                    StateFormat::F16 => ares_quant::f16_to_f32(ares_quant::f32_to_f16(v)),
+                };
+                let conv_len = shape.conv_state_len() as usize;
+                let delta_len = shape.delta_state_len() as usize;
+                let window0 = rng.floats(cd * kk, 1.0);
+                let s0: Vec<f32> =
+                    rng.floats(delta_len, 0.3).into_iter().map(round_state).collect();
+                // One slot, with padding behind it that no kernel may write.
+                let (conv_stride, delta_stride) = (conv_len + 64, delta_len + 64);
+                let mut conv0 = vec![0.0f32; conv_stride];
+                conv0[..conv_len].copy_from_slice(&window0);
+                let mut delta0 = vec![0.0f32; delta_stride];
+                delta0[..delta_len].copy_from_slice(&s0);
+                let conv_b = gpu.floats(&conv0);
+                let delta_b = match format {
+                    StateFormat::F32 => gpu.floats(&delta0),
+                    StateFormat::F16 => gpu.bytes(
+                        &delta0
+                            .iter()
+                            .flat_map(|v| ares_quant::f32_to_f16(*v).to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                    ),
+                };
+                let (taps_b, dt_b, a_b) =
+                    (gpu.floats(&p.taps), gpu.floats(&p.dt_bias), gpu.floats(&p.ssm_a));
+
+                // Eleven rows: the root, its two branches A and B, two levels beneath them.
+                // The traversal saves the state at branching rows and restores it at later branches.
+                let parents = [-1i32, 0, 0, 1, 1, 3, 3, 4, 2, 2, 4];
+                let steps = [
+                    0x0100_0000u32,
+                    0x0200_0001,
+                    0x0300_0003,
+                    0x5,
+                    0x0003_0006,
+                    0x0202_0004,
+                    0x7,
+                    0x0002_000a,
+                    0x0101_0002,
+                    0x8,
+                    0x0001_0009,
+                ];
+                assert!(steps.iter().any(|w| (w >> 16) & 0xff != 0));
+                assert!(steps.iter().any(|w| (w >> 24) & 0xff != 0));
+                let n = parents.len();
+                let tokens = vec![0u32; n];
+                let segments =
+                    [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: false }];
+                let mut record =
+                    StepRecord::new_with_trees(&segments, &tokens, None, &[], &[true]).unwrap();
+                record.mark_tree(0).unwrap();
+                record.set_tree_arrays(&parents, &steps);
+                let dims = record.dims();
+                let step = gpu.bytes(record.as_bytes());
+                let qkv = rng.floats(n * cd, 1.5);
+                let alpha = rng.floats(n * nv, 2.0);
+                let beta_in = rng.floats(n * nb, 2.0);
+                let apart_rows = n as u32 + 3;
+                let apart = Some(apart_rows);
+                let raw = gpu.floats(&three_products(&shape, &qkv, n, apart_rows as usize));
+                let (alpha_b, beta_b) = (gpu.floats(&alpha), gpu.floats(&beta_in));
+                let q_b = gpu.empty((n * kd * 4) as u64);
+                let kv_b = gpu.empty((n * kvd * 4) as u64);
+                let out_b = gpu.empty((n * vd * 4) as u64);
+                let slots =
+                    steps.iter().map(|w| ((w >> 16) & 0xff).max((w >> 24) & 0xff)).max().unwrap()
+                        as usize;
+                let scratch = gpu.bytes(&vec![0u8; slots * delta_len * format.bytes() as usize]);
+                // SAFETY: the buffers hold the rows and the state of the tree.
+                unsafe {
+                    layers
+                        .conv_window(
+                            &gpu.stream,
+                            step.ptr(),
+                            dims,
+                            shape,
+                            Some(1e-6),
+                            (raw.ptr(), apart),
+                            taps_b.ptr(),
+                            conv_b.ptr(),
+                            conv_stride as u64,
+                            q_b.ptr(),
+                            kv_b.ptr(),
+                        )
+                        .unwrap();
+                    layers
+                        .delta_window(
+                            &gpu.stream,
+                            step.ptr(),
+                            dims,
+                            shape,
+                            format,
+                            q_b.ptr(),
+                            kv_b.ptr(),
+                            alpha_b.ptr(),
+                            beta_b.ptr(),
+                            dt_b.ptr(),
+                            a_b.ptr(),
+                            delta_b.ptr(),
+                            delta_stride as u64,
+                            out_b.ptr(),
+                            scratch.ptr(),
+                            delta_len as u64,
+                        )
+                        .unwrap();
+                }
+                let (got_q, got_kv, got_out) =
+                    (gpu.read(&q_b, n * kd), gpu.read(&kv_b, n * kvd), gpu.read(&out_b, n * vd));
+                // A tree window writes no state.
+                assert!(
+                    gpu.read(&conv_b, conv_stride) == conv0,
+                    "{what}: the tree window wrote the convolution state"
+                );
+                let got_delta = match format {
+                    StateFormat::F32 => gpu.read(&delta_b, delta_stride),
+                    StateFormat::F16 => gpu.read_f16(&delta_b, delta_stride),
+                };
+                assert!(got_delta == delta0, "{what}: the tree window wrote the matrices");
+                let (mut worst_qkv, mut worst_out) = (0.0f64, 0.0f64);
+                let limit = if format == StateFormat::F32 { 5e-5 } else { F16_OUTPUT_LIMIT };
+                for node in 0..n {
+                    let path = tree_path(&parents, node);
+                    let path_qkv: Vec<f32> = path
+                        .iter()
+                        .flat_map(|&r| qkv[r * cd..(r + 1) * cd].iter().copied())
+                        .collect();
+                    let path_alpha: Vec<f32> = path
+                        .iter()
+                        .flat_map(|&r| alpha[r * nv..(r + 1) * nv].iter().copied())
+                        .collect();
+                    let path_beta: Vec<f32> = path
+                        .iter()
+                        .flat_map(|&r| beta_in[r * nb..(r + 1) * nb].iter().copied())
+                        .collect();
+                    let seq = HostSeq { window: window0.clone(), s: s0.clone() };
+                    let w = ref_window(
+                        &p,
+                        &seq,
+                        &path_qkv,
+                        &path_alpha,
+                        &path_beta,
+                        path.len(),
+                        storage,
+                    );
+                    let last = path.len() - 1;
+                    let e_q = rel_max(
+                        &got_q[node * kd..(node + 1) * kd],
+                        &w.q[last * kd..(last + 1) * kd],
+                    );
+                    let e_kv = rel_max(
+                        &got_kv[node * kvd..(node + 1) * kvd],
+                        &w.kv[last * kvd..(last + 1) * kvd],
+                    );
+                    let e_out = rel_max(
+                        &got_out[node * vd..(node + 1) * vd],
+                        &w.out[last * vd..(last + 1) * vd],
+                    );
+                    assert!(
+                        e_q < 2e-6 && e_kv < 2e-6,
+                        "{what}: node {node} conv q {e_q} kv {e_kv}"
+                    );
+                    assert!(e_out < limit, "{what}: node {node} delta output {e_out}");
+                    worst_qkv = worst_qkv.max(e_q.max(e_kv));
+                    worst_out = worst_out.max(e_out);
+                }
+                // Commit a path that is not the first rows: root -> A -> A2 -> A2's child 10.
+                let path = [0u32, 1, 4, 10];
+                record.mark_commit(0).unwrap();
+                record.set_accepted(0, path.len() as u32).unwrap();
+                record.set_commit_path(0, &path).unwrap();
+                let commit_step = gpu.bytes(record.as_bytes());
+                // SAFETY: the kept buffers still hold the window's rows; one slot of state is there.
+                unsafe {
+                    layers
+                        .commit(
+                            &gpu.stream,
+                            commit_step.ptr(),
+                            dims,
+                            shape,
+                            format,
+                            (raw.ptr(), apart),
+                            kv_b.ptr(),
+                            alpha_b.ptr(),
+                            beta_b.ptr(),
+                            dt_b.ptr(),
+                            a_b.ptr(),
+                            conv_b.ptr(),
+                            conv_stride as u64,
+                            delta_b.ptr(),
+                            delta_stride as u64,
+                        )
+                        .unwrap();
+                }
+                let path_qkv: Vec<f32> = path
+                    .iter()
+                    .flat_map(|&r| qkv[r as usize * cd..(r as usize + 1) * cd].iter().copied())
+                    .collect();
+                let path_alpha: Vec<f32> = path
+                    .iter()
+                    .flat_map(|&r| alpha[r as usize * nv..(r as usize + 1) * nv].iter().copied())
+                    .collect();
+                let path_beta: Vec<f32> = path
+                    .iter()
+                    .flat_map(|&r| beta_in[r as usize * nb..(r as usize + 1) * nb].iter().copied())
+                    .collect();
+                let mut after = HostSeq { window: window0, s: s0 };
+                let w =
+                    ref_window(&p, &after, &path_qkv, &path_alpha, &path_beta, path.len(), storage);
+                ref_commit(&p, &mut after, &w, &path_qkv, path.len(), storage);
+                let got_conv = gpu.read(&conv_b, conv_stride);
+                let got_delta = match format {
+                    StateFormat::F32 => gpu.read(&delta_b, delta_stride),
+                    StateFormat::F16 => gpu.read_f16(&delta_b, delta_stride),
+                };
+                let e_conv = rel_max(&got_conv[..conv_len], &after.window);
+                let e_state = rel_max(&got_delta[..delta_len], &after.s);
+                let limit_state = if format == StateFormat::F32 { 2e-5 } else { 2e-3 };
+                assert!(e_conv < 1e-6, "{what}: committed convolution window {e_conv}");
+                assert!(e_state < limit_state, "{what}: committed matrices {e_state}");
+                assert!(
+                    got_conv[conv_len..].iter().all(|v| *v == 0.0),
+                    "{what}: wrote past the slot"
+                );
+                assert!(
+                    got_delta[delta_len..].iter().all(|v| *v == 0.0),
+                    "{what}: wrote past the slot"
+                );
+                report(&format!("{what} tree conv_rel_max"), worst_qkv);
+                report(&format!("{what} tree out_rel_max"), worst_out);
+                report(&format!("{what} tree committed_state_rel_max"), e_state);
+            }
+        }
+    }
+}
+
 /// The write of a half into streams that constants mix, and up to two reads behind it, against the
 /// reference: the streams, the reads' values and their codes; and each row by itself gives the bits
 /// it has beside others.
@@ -843,7 +1128,9 @@ fn a_step_of_streams_mixed_by_constants_matches_the_reference() {
     for device in gpus {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x57E9);
-        for (hc, n, rows) in [(3usize, 3072usize, 1usize), (3, 256, 8), (2, 4128, 3), (4, 32, 70)] {
+        for (hc, n, rows) in
+            [(3usize, 3072usize, 1usize), (3, 256, 8), (2, 4128, 3), (4, 32, 70), (3, 8192, 1)]
+        {
             let h = rng.floats(rows * hc * n, 1.0);
             let u = rng.floats(rows * n, 3.0);
             let keep: Vec<f32> = (0..hc).map(|_| 0.9 + 0.07 * rng.unit().abs()).collect();
@@ -945,6 +1232,80 @@ fn a_step_of_streams_mixed_by_constants_matches_the_reference() {
                     assert!(one.1 == all.1[row * n..(row + 1) * n], "{what}: a read of row {row}");
                 }
             }
+        }
+    }
+}
+
+/// The borders of the streams' step: its refusals, and the widest row (8192 values).
+#[test]
+fn the_stream_step_refuses_more_than_its_kernels_hold() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let b = gpu.floats(&[0.0; 32]);
+        let read = StreamRead { read: b.ptr(), norm: b.ptr(), act: b.ptr() };
+        let refused = |(hc, n): (u32, u32), reads: &[StreamRead]| {
+            // SAFETY: the validation refuses these before any buffer is read.
+            unsafe {
+                gpu.layers.stream_step(&gpu.stream, b.ptr(), None, reads, 1, (hc, n), 1e-5).is_err()
+            }
+        };
+        let what = device.info().name.clone();
+        assert!(refused((5, 32), &[read]), "{what}: 5 streams were taken");
+        assert!(refused((1, 8224), &[read]), "{what}: 8224 values were taken");
+        assert!(refused((1, 33), &[read]), "{what}: a width that is no multiple of 32 was taken");
+        assert!(refused((1, 32), &[read, read, read]), "{what}: 3 reads were taken");
+    }
+}
+
+/// A projection of three matrices must have room for every row of the step, in the convolution's
+/// window and its commit. `Some(rows)` with fewer rows is refused on both backends.
+#[test]
+fn a_projection_apart_below_the_rows_is_refused() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let shape = RecurrentShape::delta_rule(1, 1, 128, 4);
+        let (kd, cd) = (shape.key_dim() as usize, shape.conv_dim() as usize);
+        let kvd = shape.kv_dim() as usize;
+        let n = 2usize;
+        let segments = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: false }];
+        let record = StepRecord::new(&segments, &vec![0u32; n], None, &[]).unwrap();
+        let dims = record.dims();
+        let step = gpu.bytes(record.as_bytes());
+        let raw = gpu.empty((n * cd * 4) as u64);
+        let taps = gpu.empty((cd * shape.conv_kernel as usize * 4) as u64);
+        let conv_state = gpu.empty(shape.conv_state_len() * 4);
+        let q = gpu.empty((n * kd * 4) as u64);
+        let kv = gpu.empty((n * kvd * 4) as u64);
+        let what = device.info().name.clone();
+        // SAFETY: the buffers hold the step's rows; the apart below them is refused before a launch.
+        unsafe {
+            let window = gpu.layers.conv_window(
+                &gpu.stream,
+                step.ptr(),
+                dims,
+                shape,
+                Some(1e-6),
+                (raw.ptr(), Some(1)),
+                taps.ptr(),
+                conv_state.ptr(),
+                shape.conv_state_len(),
+                q.ptr(),
+                kv.ptr(),
+            );
+            assert!(window.is_err(), "{what}: conv_window took 1 row apart for 2 rows");
+            let commit = gpu.layers.conv_commit(
+                &gpu.stream,
+                step.ptr(),
+                dims,
+                shape,
+                CommitSet::Deferred,
+                (raw.ptr(), Some(1)),
+                conv_state.ptr(),
+                shape.conv_state_len(),
+            );
+            assert!(commit.is_err(), "{what}: conv_commit took 1 row apart for 2 rows");
         }
     }
 }

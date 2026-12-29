@@ -1156,6 +1156,14 @@ impl LayerKernels {
         kv_out: DevicePtr,
     ) -> Result<()> {
         checked(&shape)?;
+        if let Some(apart) = apart
+            && apart < dims.n_rows
+        {
+            return Err(invalid(
+                "convolution",
+                format!("{apart} rows apart for {} rows of the step", dims.n_rows),
+            ));
+        }
         for p in [qkv, q_out, kv_out] {
             check_align("convolution", p, 16)?;
         }
@@ -1501,6 +1509,14 @@ impl LayerKernels {
         conv_slot_stride: u64,
     ) -> Result<()> {
         checked(&shape)?;
+        if let Some(apart) = apart
+            && apart < dims.n_rows
+        {
+            return Err(invalid(
+                "convolution commit",
+                format!("{apart} rows apart for {} rows of the step", dims.n_rows),
+            ));
+        }
         if dims.n_segs == 0 {
             return Ok(());
         }
@@ -1686,6 +1702,12 @@ impl LayerKernels {
         }
         if let Some(out) = f32_out {
             check_align("gated norm f32 output", out, 16)?;
+        }
+        if weight_heads == 0 || !items.is_multiple_of(weight_heads) {
+            return Err(invalid(
+                "gated norm",
+                format!("weights of {weight_heads} heads for {items} items"),
+            ));
         }
         if items == 0 {
             return Ok(());
