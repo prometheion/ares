@@ -333,6 +333,7 @@ impl Config {
             lookup: None,
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
+            default_context: self.default_context,
             rms_eps: self.rms_eps,
             n_nextn: usize::from(self.block.is_some()),
             attention: pipeline::Attention {
@@ -557,5 +558,6 @@ mod tests {
         let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         assert_eq!(config.default_context, Some(1_048_576));
+        assert_eq!(config.shape().default_context, config.default_context);
     }
 }

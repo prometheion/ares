@@ -1,7 +1,7 @@
 # Recurrent blocks and streams of other kinds: what was measured
 
 For [architecture/recurrent-kinds.md](../architecture/recurrent-kinds.md). 2026-12-28 and 29, the
-branch against its base `3667aeee`. Class 12.0 is an RTX 5060 Ti (16 GB), 8.9 an RTX 4070, 8.6 an
+branch against its base, the branch of #596. Class 12.0 is an RTX 5060 Ti (16 GB), 8.9 an RTX 4070, 8.6 an
 RTX 3060. Class 7.5 is compiled and has run on no card.
 
 ## Accuracy
