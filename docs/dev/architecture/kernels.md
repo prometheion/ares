@@ -936,6 +936,19 @@ of 128 steps, so this matters for windows
 **Open.** Over long contexts the quantized formats are bound by decoding work, not memory, so
 `q4` is not yet faster than `f16` although it reads a quarter of the bytes.
 
+### Rows in host memory
+
+A row of a far entry that has no copy in VRAM is read over the link where it lies. How a kernel asks
+for it decides what that costs: `cp.async.cg`, which passes L1, asks the link of the RTX 5060 Ti for
+16 bytes at a time, and a cell of 544 bytes took 1250 ns, 16 times what the link needs for it.
+Through L1 a warp's pieces go together: `cp.async.ca` 85 to 109 ns, ordinary loads 88 to 111. A
+prefetch into L2 before `cp.async.cg` does not help. From VRAM `.ca` is 3 to 5 % slower than `.cg`,
+so the tensor-core kernel takes it only for the rows that `conv_rows` finds in host memory
+(`cp_async16_link`), and the prompt kernel for f16 cells of far entries. The direct kernel (up to 8
+query heads a KV head) loads through L1 anyway. `far_blocks.rs`
+(`cells_in_host_memory_cost_about_their_bytes_over_the_link`) holds both kernels to six times the
+link's time.
+
 ### Copies of far blocks
 
 `AttentionKernels::far_resolve`, `ares_attn_far_resolve` and `ares_attn_far_copy`

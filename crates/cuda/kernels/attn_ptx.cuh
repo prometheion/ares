@@ -14,6 +14,10 @@ static __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     ares_turing_copy16(dst, src, 16);
 }
 
+static __device__ __forceinline__ void cp_async16_link(void* dst, const void* src) {
+    ares_turing_copy16(dst, src, 16);
+}
+
 static __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
     ares_turing_copy8(dst, src, 8);
 }
@@ -25,6 +29,14 @@ static __device__ __forceinline__ void cp_async_wait() {}
 #else
 static __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src)
+                 : "memory");
+}
+
+// The same for a row in host memory, through L1 (`.ca`), which asks the link for the 16-byte pieces
+// of a warp together. Past L1 (`.cg`) the RTX 5060 Ti asks for each piece alone: 1250 ns a cell of
+// 544 bytes against 85 to 109 (`far_attention_bench`). From VRAM `.ca` is 3 to 5 % slower.
+static __device__ __forceinline__ void cp_async16_link(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src)
                  : "memory");
 }
 

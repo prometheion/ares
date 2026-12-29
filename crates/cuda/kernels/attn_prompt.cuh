@@ -485,8 +485,12 @@ static __device__ void attn_prompt_body(
             const uint8_t* src = conv ? conv_group(ent, cell, side, grp)
                                       : exact_pool + (size_t)ent * g.entry_e + head_e +
                                             (size_t)side * ATTN_TILE_CELLS * 2 * D + (size_t)r * 2 * D + grp * 64;
+            const bool link = conv && (ent & ATTN_FAR_BIT) != 0;
 #pragma unroll
-            for (int p = 0; p < 4; ++p) cp_async16(tile + swz<D>(row, 32 * grp + 8 * p), src + 16 * p);
+            for (int p = 0; p < 4; ++p) {
+                __half* dst = tile + swz<D>(row, 32 * grp + 8 * p);
+                if (link) cp_async16_link(dst, src + 16 * p); else cp_async16(dst, src + 16 * p);
+            }
         }
     };
 

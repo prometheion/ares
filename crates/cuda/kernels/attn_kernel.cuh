@@ -189,11 +189,12 @@ static __device__ ARES_HIP_INLINE void attn_body(
     }
     __syncthreads();
 
-    auto row_src = [&](uint32_t slot, uint32_t cell, int side) -> const uint8_t* {
+    auto row_src = [&](uint32_t slot, uint32_t cell, int side, bool& link) -> const uint8_t* {
         const uint32_t r = cell % ATTN_TILE_CELLS;
+        link = false;
         if (conv) {
             const uint8_t *kp, *vp;
-            conv_rows(g, conv_pool, far_pool, far_map, far_blocks, slot, r, (int)it.kv_head, kp, vp);
+            link = conv_rows(g, conv_pool, far_pool, far_map, far_blocks, slot, r, (int)it.kv_head, kp, vp);
             return side == 0 ? kp : vp;
         }
         return exact_pool + (size_t)slot * g.entry_e + head_e + (size_t)side * ATTN_TILE_CELLS * 2 * D +
@@ -216,8 +217,9 @@ static __device__ ARES_HIP_INLINE void attn_body(
             }
 #pragma unroll
             for (int u = 0; u < ATTN_ROWS_IN_FLIGHT; ++u) {
-                kp[u] = row_src(cell[2 * u + 1], cell[2 * u], 0);
-                vp[u] = row_src(cell[2 * u + 1], cell[2 * u], 1);
+                bool link;
+                kp[u] = row_src(cell[2 * u + 1], cell[2 * u], 0, link);
+                vp[u] = row_src(cell[2 * u + 1], cell[2 * u], 1, link);
             }
         };
         attn_copy_rows(m, nc, iw, iwn, rbk, rbv, raw + (size_t)((c & 1) * 2) * rawcap,
@@ -232,9 +234,16 @@ static __device__ ARES_HIP_INLINE void attn_body(
                 const uint32_t cell = m[slot * 3];
                 if (cell == CELL_NONE) continue;
                 if (lane < ppr) {  // ppr <= 32: one piece per lane
-                    const uint8_t* src = row_src(m[slot * 3 + 1], cell, side);
+                    bool link;
+                    const uint8_t* src = row_src(m[slot * 3 + 1], cell, side, link);
                     uint8_t* dst = base + (size_t)slot * rb + lane * piece;
-                    if (piece == 16) cp_async16(dst, src + lane * 16); else cp_async8(dst, src + lane * 8);
+                    if (piece == 8) {
+                        cp_async8(dst, src + lane * 8);
+                    } else if (link) {
+                        cp_async16_link(dst, src + lane * 16);
+                    } else {
+                        cp_async16(dst, src + lane * 16);
+                    }
                 }
             }
         }
