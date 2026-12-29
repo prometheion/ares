@@ -401,7 +401,6 @@ def analyze_layer(layer_dir, verbose=True):
     R = rows_total
     fit_text_of_row = np.zeros(R, dtype=np.int32)
     judge_gen = np.zeros(Rj, dtype=bool)
-    judge_text = np.zeros(Rj, dtype=np.int32)
     for ti, (a, b, prompt_rows, _) in enumerate(ranges["fit"]):
         for r in range(a, b):
             fit_text_of_row[r] = ti
@@ -409,7 +408,6 @@ def analyze_layer(layer_dir, verbose=True):
     for r, gi in enumerate(judge_indices):
         for ti, (a, b, prompt_rows, _) in enumerate(ranges["judge"]):
             if a <= gi < b:
-                judge_text[r] = ti
                 judge_gen[r] = (gi - a) >= prompt_rows
                 break
 
@@ -540,17 +538,16 @@ def analyze_layer(layer_dir, verbose=True):
             sum_i8 = {r: 0.0 for r in ranks}
             cnt_total = 0
             for t in range(texts_n):
+                held = picked[fit_text[picked] == t]
+                if held.size == 0:
+                    continue
                 allowed = fit_text != t
-                train_picked = picked[allowed[picked]]
                 rows_tr, w_tr, _ = select_rows(c, allowed, picked)
                 if rows_tr.size == 0:
                     continue
                 fit_t = fit_reduced_rank(
                     m_fit[rows_tr], Yc[rows_tr], w_tr, ranks
                 )
-                held = picked[fit_text[picked] == t]
-                if held.size == 0:
-                    continue
                 Xh = m_fit[held]
                 Yh = Yc[held]
                 for r in ranks:
