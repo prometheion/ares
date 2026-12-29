@@ -597,6 +597,7 @@ mod tests {
             lookup: None,
             n_vocab: 248_320,
             n_ctx: 262_144,
+            default_context: None,
             rms_eps: 1e-6,
             n_nextn: 1,
             attention: Attention {

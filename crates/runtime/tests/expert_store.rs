@@ -3170,6 +3170,9 @@ fn give_up_pieces_of_two_pools(
     // piece while its release holds its lock.
     assert_eq!(store.grow_ram(1).unwrap(), 0, "a piece on its way back is not locked");
     drop(released);
+    // A release is given back where no step runs; the gate may hold it behind
+    // another thread's change of page-locked memory until that ends.
+    ares_cuda::gate::settle();
     agree(&store, 0, "until they are dropped");
 
     // Once the releases are dropped, the lock between steps takes the large

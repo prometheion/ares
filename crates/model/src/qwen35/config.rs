@@ -59,6 +59,9 @@ pub struct Config {
     pub n_vocab: usize,
     /// The longest context the model was trained for (`context_length`).
     pub n_ctx: usize,
+    /// The context a load wishes for when `--context` names none; `None`:
+    /// the model's own context.
+    pub default_context: Option<u32>,
     /// The epsilon of every RMS norm and of the normalisation of queries and
     /// keys in the recurrent blocks (`attention.layer_norm_rms_epsilon`).
     pub rms_eps: f32,
@@ -197,6 +200,7 @@ impl Config {
             n_ff: keys.uint("feed_forward_length")?,
             n_vocab: 0,
             n_ctx,
+            default_context: None,
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
             attention_layers,
             n_nextn,
@@ -277,6 +281,7 @@ impl Config {
             lookup: None,
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
+            default_context: self.default_context,
             rms_eps: self.rms_eps,
             n_nextn: self.n_nextn,
             attention: self.attention.clone(),
@@ -321,6 +326,7 @@ mod tests {
             n_ff: 17408,
             n_vocab: 248_320,
             n_ctx: 262_144,
+            default_context: None,
             rms_eps: 1e-6,
             attention_layers: (0..64).map(|l| (l + 1) % 4 == 0).collect(),
             n_nextn: 1,
@@ -345,6 +351,16 @@ mod tests {
                 gate: ares_gpu::OutputGate::Silu,
             },
         }
+    }
+
+    #[test]
+    fn the_default_context_is_none_for_a_qwen35_file() {
+        use crate::qwen35::synthetic::{Shape as Made, Synthetic};
+        let bytes = Synthetic::new(Made::default()).bytes();
+        let dir = ares_testing::temp::TempDir::new("qwen35-default-context");
+        let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        assert_eq!((config.default_context, config.shape().default_context), (None, None));
     }
 
     /// The dense pipeline reads the shape where it read the configuration:

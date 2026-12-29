@@ -22,9 +22,8 @@ use crate::muse_glimmer::vision::image::{Order, normalize, patch_rows, position_
 use crate::muse_glimmer::vision::weights::{Linear, Matrix, Weights};
 use crate::qwen3vl::Resample;
 use crate::qwen3vl::error::{Error, Result};
-use crate::qwen3vl::reference::{
-    add, add_bias, attend, fast, half_rows, layer_norm, matmul, parallel, to_half,
-};
+use crate::qwen3vl::reference::{add, add_bias, half_rows, layer_norm, matmul, to_half};
+use crate::vision::reference::{AttentionShape, attention, merge, rotate};
 
 pub use crate::qwen3vl::reference::Rows;
 
@@ -195,8 +194,8 @@ impl<'a> Reference<'a> {
             let mut query = self.linear(&block.q, &normed, n);
             let mut key = self.linear(&block.k, &normed, n);
             let mut value = self.linear(&block.v, &normed, n);
-            self.rotate(&mut query, &rotation);
-            self.rotate(&mut key, &rotation);
+            rotate(&mut query, e, c.head_dim(), &rotation);
+            rotate(&mut key, e, c.head_dim(), &rotation);
             if half {
                 for v in query.iter_mut().chain(key.iter_mut()).chain(value.iter_mut()) {
                     *v = to_half(*v);
@@ -208,7 +207,15 @@ impl<'a> Reference<'a> {
             let whole = 0..n;
             let windows =
                 if c.is_global(l) { std::slice::from_ref(&whole) } else { &order.windows[..] };
-            let attended = self.attention(&query, &key, &value, windows);
+            let attended = attention(
+                &query,
+                &key,
+                &value,
+                AttentionShape { n_embd: e, head_dim: c.head_dim(), n_head: c.n_head },
+                self.threads,
+                windows,
+                half,
+            );
             tap(Stage::Attention(l), &attended);
             let out = self.linear(&block.out, &attended, n);
             tap(Stage::AttentionOut(l), &out);
@@ -227,7 +234,7 @@ impl<'a> Reference<'a> {
 
         let x = layer_norm(&w.post_ln, c.eps, &x);
         tap(Stage::PostNorm, &x);
-        let merged = merge(&x, e, &order);
+        let merged = merge(&x, e, &order.gather);
         tap(Stage::Merged, &merged);
         let rows = order.n_rows();
         let mut hidden = self.product(&w.mm[0], &merged, rows);
@@ -279,55 +286,6 @@ impl<'a> Reference<'a> {
         table
     }
 
-    /// Every head of the rows `x` (of `n_embd` values) rotated in place.
-    fn rotate(&self, x: &mut [f32], rotation: &[(f32, f32)]) {
-        let (e, d, pairs) =
-            (self.config.n_embd, self.config.head_dim(), self.config.head_dim() / 2);
-        for (row, angles) in x.chunks_exact_mut(e).zip(rotation.chunks_exact(pairs)) {
-            for head in row.chunks_exact_mut(d) {
-                for (pair, (cos, sin)) in head.as_chunks_mut::<2>().0.iter_mut().zip(angles) {
-                    let [a, b] = pair.map(f64::from);
-                    let (cos, sin) = (f64::from(*cos), f64::from(*sin));
-                    *pair = [(a * cos - b * sin) as f32, (a * sin + b * cos) as f32];
-                }
-            }
-        }
-    }
-
-    /// Softmax attention head by head, every patch of a window over the patches of its window.
-    fn attention(
-        &self,
-        query: &[f32],
-        key: &[f32],
-        value: &[f32],
-        windows: &[std::ops::Range<usize>],
-    ) -> Vec<f32> {
-        let (e, d) = (self.config.n_embd, self.config.head_dim());
-        let n = query.len() / e;
-        let scale = 1.0 / (d as f64).sqrt();
-        let half = self.arithmetic == Arithmetic::HalfOperands;
-        let mut out = vec![0.0f32; n * e];
-        for head in 0..self.config.n_head {
-            let of = |rows: &[f32]| -> Vec<f32> {
-                rows.chunks_exact(e).flat_map(|r| &r[head * d..(head + 1) * d]).copied().collect()
-            };
-            let (q, k, v) = (of(query), of(key), of(value));
-            for window in windows {
-                let (k, v) =
-                    (&k[window.start * d..window.end * d], &v[window.start * d..window.end * d]);
-                let q = &q[window.start * d..window.end * d];
-                let attended = parallel(self.threads, window.len(), |range| {
-                    fast(|| attend(&q[range.start * d..range.end * d], k, v, d, scale, half))
-                });
-                let rows = out[window.start * e..window.end * e].chunks_exact_mut(e);
-                for (dst, src) in rows.zip(attended.chunks_exact(d)) {
-                    dst[head * d..(head + 1) * d].copy_from_slice(src);
-                }
-            }
-        }
-        out
-    }
-
     /// `x` through a matrix and its bias: `n` rows.
     fn linear(&self, layer: &Linear<'_>, x: &[f32], n: usize) -> Vec<f32> {
         let mut y = self.product(&layer.weight, x, n);
@@ -376,22 +334,6 @@ impl<'a> Reference<'a> {
             }
         });
     }
-}
-
-/// The rows of the last norm (tower order, rows of `n`) as the adapter reads them: for every
-/// merged cell its four patches interleaved channel by channel, value `c * 4 + s` the channel
-/// `c` of patch `s` ([`Order::gather`]).
-fn merge(x: &[f32], n: usize, order: &Order) -> Vec<f32> {
-    let mut out = vec![0.0f32; order.gather.len() * n];
-    for (dst, cell) in out.chunks_exact_mut(4 * n).zip(order.gather.as_chunks::<4>().0) {
-        for (s, &row) in cell.iter().enumerate() {
-            let src = &x[row as usize * n..(row as usize + 1) * n];
-            for (c, v) in src.iter().enumerate() {
-                dst[c * 4 + s] = *v;
-            }
-        }
-    }
-    out
 }
 
 /// A block of 32 values as ggml's x86-64 path quantizes it for the dot product of a matrix of

@@ -842,7 +842,7 @@ impl<B: MixtureGpu> Flow<B> {
                     && !self.pass_paused.load(Ordering::Acquire)
             }
             WorkerLag::Stuck(from) => layer >= from,
-            WorkerLag::LayersAwaitAsk => false,
+            WorkerLag::LayersAwaitAsk | WorkerLag::AwaitAsk => false,
         } {
             self.check(started, "a test held the worker's thread back")?;
             self.pump()?;
@@ -1127,6 +1127,19 @@ impl<B: MixtureGpu> MixtureDevice<B> {
         }
     }
 
+    /// For tests: holds the first part of a pass after the first micro-batch of its first
+    /// group at its first layer until the engine has been asked something
+    /// ([`WorkerLag::AwaitAsk`]).
+    fn hold_until_ask(&self, step: &StepContext<'_, B>, asked: u32) -> Result<(), ModelError> {
+        let started = Instant::now();
+        while step.asks.load(Ordering::Acquire) as u32 == asked {
+            self.flow.check(started, "a test held a pass back until a request came")?;
+            self.flow.pump()?;
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
     /// Drops what this part keeps of a pass that has ended or was given up meanwhile.
     pub(super) fn forget_ended_pass(&mut self) {
         if let Some(run) = &self.pass_run
@@ -1332,6 +1345,14 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                         && run.next == group.micro.start + 1
                     {
                         self.hold_layers_until_ask(step, asked)?;
+                    }
+                    if self.flow.worker_lag == Some(WorkerLag::AwaitAsk)
+                        && self.index == 0
+                        && run.group == 0
+                        && i == 0
+                        && run.next == group.micro.start + 1
+                    {
+                        self.hold_until_ask(step, asked)?;
                     }
                     // The layer's experts are guessed once its first micro-batches are enqueued,
                     // as many as the ring of inboxes sends ahead: the uploads overlap the layer's
