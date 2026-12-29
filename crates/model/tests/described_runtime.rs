@@ -118,6 +118,106 @@ fn answer<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     (answer, wide, loans)
 }
 
+/// On a model with layers without experts, a pass on a split by layers records each part's
+/// stages under its layers with experts: the first pass read whole measures every one, and
+/// the next pass of several groups is decided by those numbers and handed over in groups.
+#[test]
+fn a_pass_on_a_split_records_stages_by_layers_with_experts() {
+    if enabled() {
+        measured_pass::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        measured_pass::<ares_vulkan::Device>();
+    }
+}
+
+fn measured_pass<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
+    if D::count() < 2 {
+        eprintln!("skipped: two devices for the split by layers");
+        return;
+    }
+    let (case, path) = described()
+        .into_iter()
+        .find(|(case, path)| {
+            let gguf = Gguf::open(path).unwrap();
+            let (shape, _) = case.describe(&gguf);
+            shape.n_moe() < shape.n_layer()
+        })
+        .expect("a described model with layers without experts");
+    let gguf = Gguf::open(&path).unwrap();
+    let (shape, _) = case.describe(&gguf);
+    let prompt = |seed| {
+        let mut rng = Rng(seed);
+        (0..700).map(|_| rng.below(shape.n_vocab as u64) as u32).collect::<Vec<_>>()
+    };
+    let (first_prompt, next_prompt, third_prompt) = (prompt(31), prompt(37), prompt(41));
+    let devices: Vec<D> = (0..2).map(<D as TestDevice>::open).collect();
+    let context = 1024;
+    let opts = ModelOptions {
+        part: Options {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            max_rows: 32,
+            own_rows: 32,
+            logit_rows: 8,
+            window_rows: 8,
+            max_slots: 2,
+            cells: context,
+            pool_pages: PAGES,
+            ..Options::default()
+        },
+        headroom: 512 << 20,
+        spread: Spread::Layers,
+        bounds: Some(vec![0, shape.n_layer() / 2, shape.n_layer()]),
+        reserve: Some(0),
+        cpu_workers: Some(2),
+        pass_rows: context,
+        hand_over: HandOver::Measured,
+        serve: Serve::Stream,
+        ..ModelOptions::default()
+    };
+    let row = case.architecture(&gguf);
+    let model =
+        Mixture::described(row, gguf, byte_tokenizer(None), "made", &devices, opts, context)
+            .unwrap();
+    let model = Arc::new(model);
+    let config =
+        RuntimeConfig { pages: PAGES, cells_per_page: 128, max_slots: 2, ..Default::default() };
+    let wrapped: Arc<dyn Model> = Arc::new(Wrapped::new(model.clone()).words().cache(false));
+    let mut gpu = GpuConfig::new(&config, &*wrapped);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
+    let ask = |id, prompt: &[u32], n| {
+        let answer = submit_words(&runtime, id, prompt, n);
+        answer.recv_timeout(Duration::from_secs(120)).expect("an answer in time").unwrap().tokens
+    };
+    let _ = ask(1, &first_prompt, 4);
+    let stages = model.pass_stage_costs().expect("the parts are open");
+    let first_choice = model.pass_hand_over().expect("a pass of several groups chose");
+    let what = format!("{}, 2 devices", case.name);
+    eprintln!("STAGES {what}: {stages:?}, first choice {first_choice:?}");
+    assert!(
+        stages.iter().all(|stage| stage.own.is_some() && stage.whole_wait.is_some()),
+        "{what}: stages {stages:?}"
+    );
+    assert!(
+        !first_choice.0 && first_choice.1.contains("has not run a pass read whole yet"),
+        "{what}: {first_choice:?}"
+    );
+    let _ = ask(2, &next_prompt, 4);
+    let (groups, why) = model.pass_hand_over().expect("a pass of several groups chose");
+    eprintln!("STAGES {what}: second choice groups {groups}: {why}");
+    assert!(
+        why.contains("device 0") && why.contains("wait"),
+        "{what}: the second pass is decided by the parts' numbers: {why}"
+    );
+    let _ = ask(3, &third_prompt, 4);
+    let (groups, why) = model.pass_hand_over().expect("a pass of several groups chose");
+    runtime.shutdown();
+    eprintln!("STAGES {what}: third choice groups {groups}: {why}");
+    assert!(groups, "{what}: {why}");
+}
+
 fn prompts_are_read<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
     let mut rng = Rng(23);
     for model in &described() {

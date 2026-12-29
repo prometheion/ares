@@ -466,6 +466,28 @@ mod tests {
         assert!(choose(&cards_after(&seen), &pass).groups);
     }
 
+    /// A part's stages are numbered by its layers with experts: with model layers without
+    /// experts before or between them, the observations at those numbers fill the waits that
+    /// `load` asks for, and the model's layer numbers would leave a gap.
+    #[test]
+    fn a_stage_is_numbered_by_the_layers_with_experts_across_a_gap() {
+        let mut cost = StageCost::default();
+        // Model layers 0 (no experts), 1 (experts), 2 (no experts), 3 (experts): the numbers
+        // among the layers with experts are 0 and 1.
+        let model_layers = [1usize, 3];
+        for (at, &layer) in model_layers.iter().enumerate() {
+            cost.observe(at, 100, 10 * MS, &waited(layer as u64), true);
+        }
+        let load = cost.load(model_layers.len()).expect("every layer with experts ran");
+        assert_eq!(load.whole, vec![1_000_000.0, 3_000_000.0]);
+        assert_eq!(load.groups, load.whole);
+        let mut by_model = StageCost::default();
+        for &layer in &model_layers {
+            by_model.observe(layer, 100, 10 * MS, &waited(layer as u64), true);
+        }
+        assert_eq!(by_model.load(model_layers.len()).unwrap_err(), 0);
+    }
+
     /// A part has no load until every layer has run a pass read whole; the first that has not
     /// is named.
     #[test]

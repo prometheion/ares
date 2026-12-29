@@ -705,10 +705,11 @@ impl<B: MixtureGpu> Flow<B> {
         self.pass.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |l| l.generation)
     }
 
-    /// Layer `at` of part `index` (counted from its first) took `layer` for a pass's group of
-    /// `rows` rows, and found and waited for what `stats` says: the measurement the choice of
-    /// the hand-over rests on (`hand_over.rs`; the caller measures only groups that
-    /// [`counts_for`]).
+    /// Layer `at` of part `index` (counted among its layers with experts) took `layer` for a
+    /// pass's group of `rows` rows, and found and waited for what `stats` says: the measurement
+    /// the choice of the hand-over rests on (`hand_over.rs`; the caller measures only groups
+    /// that [`counts_for`]). A layer without experts records no stage: its time stays
+    /// uncounted.
     pub(super) fn observe_stage(
         &self,
         index: usize,
@@ -1411,7 +1412,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     let whole = run.groups.len() == 1;
                     self.flow.observe_stage(
                         self.index,
-                        i,
+                        moe,
                         group.rows,
                         began.elapsed(),
                         &found,
