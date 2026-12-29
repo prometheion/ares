@@ -35,9 +35,10 @@
 //!
 //! - `tokenizer.ggml.model = gpt2`, byte-level BPE, with a pre-tokenizer
 //!   (`tokenizer.ggml.pre`) of the table in `pretok.rs`: `qwen35` (Qwen3.5, Qwen3.8 and
-//!   the models built on them), `qwen4` (Qwen4), `inkling2` (Muse Glimmer) and
-//!   `tekken-num3` (Mistral 5 Nano). A model file that names another vocabulary type or
-//!   pre-tokenizer gets an [`Error`] that names it; nothing falls back to another one.
+//!   the models built on them), `qwen4` (Qwen4), `inkling2` (Muse Glimmer),
+//!   `tekken-num3` (Mistral 5 Nano) and `joyai-llm` (DeepSeek-V4.1). A model file that
+//!   names another vocabulary type or pre-tokenizer gets an [`Error`] that names it;
+//!   nothing falls back to another one.
 //! - Chat templates in the dialect of Jinja that [`ChatTemplate`] describes. A template that
 //!   uses a filter, test, function, method or statement outside it is refused by
 //!   [`ChatTemplate::new`] with the name and the line, and not run.

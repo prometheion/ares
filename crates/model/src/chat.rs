@@ -740,6 +740,7 @@ mod tests {
             call_close: String::new(),
             before_calls: String::new(),
             between_calls: String::new(),
+            dsml: None,
         });
         text.preserved = preserved_tags(&text.tokenizer, &text.format);
         assert_eq!(text.preserved, [ids[0], ids[1], ids[2], ids[3]]);

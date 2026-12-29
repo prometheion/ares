@@ -48,6 +48,9 @@ impl Drift {
     /// The drifted form of `format`, or `None` when the format has no inner
     /// part after its marker.
     pub fn of(format: &ToolFormat) -> Option<Self> {
+        if format.dsml.is_some() {
+            return None;
+        }
         let trim = |piece: &str| piece.trim_matches(is_space).to_owned();
         let opener = trim(format.after_trigger());
         let close = trim(&format.call_close);

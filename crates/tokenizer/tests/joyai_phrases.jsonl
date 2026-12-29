@@ -1,0 +1,28 @@
+{"name":"01_english","text":"The quick brown fox jumps over the lazy dog.\n"}
+{"name":"02_english_contractions","text":"It's John's 'quoted' text — isn't it? They've done it; we'll see, and I'd say you're right.\n"}
+{"name":"03_german_umlauts","text":"Größe, Übung, Äpfel, Öl, Straße, schön, übermäßig, Fußgängerzone.\n"}
+{"name":"04_german_quotes","text":"Der März war kälter als der April; „Grüße aus München“, schrieb sie.\n"}
+{"name":"05_spanish_accents","text":"¿Dónde está el niño? ¡Mañana será otro día, corazón!\n"}
+{"name":"06_french_accents","text":"Élève à l'école, déjà vu, naïve façade, cœur, « c'est ça ».\n"}
+{"name":"07_code_python","text":"def foo(x: int) -> str:\n    return f\"value={x * 2:#x}\"\n"}
+{"name":"08_code_rust","text":"let v: Vec<&str> = vec![\"a\", \"b\"]; // comment\nif !v.is_empty() { println!(\"{:?}\", v); }\n"}
+{"name":"09_code_shell","text":"curl -s 'https://example.com/api?x=1&y=2' | jq '.items[] | .name'\n"}
+{"name":"10_numbers_ascii","text":"0 1 12 123 1234 12345 123456 1234567 3.14159 -42 +1000000 1e10 1_000_000\n"}
+{"name":"11_numbers_unicode","text":"١٢٣٤ ½ ² ① Ⅷ １２３４\n"}
+{"name":"12_cjk_chinese","text":"你好，世界！这是 DeepSeek-V4.1 的中文测试。\n"}
+{"name":"13_cjk_japanese","text":"こんにちは世界！カタカナとひらがな、漢字のテスト。\n"}
+{"name":"14_cjk_mixed","text":"DeepSeekV4中文2024年テスト123abc漢字\n"}
+{"name":"15_cjk_punctuation","text":"中文标点：，。！？；：“”‘’（）《》【】、\n"}
+{"name":"16_quotes_punctuation","text":"\"Hello, 'world'!\" — (test); [brackets] {braces} <angle> /slash\\backslash |pipe| ~tilde~ @#$%^&*\n"}
+{"name":"17_newlines","text":"line1\nline2\r\nline3\n\n  indented\t tabbed  \nend\n"}
+{"name":"18_whitespace_runs","text":"a  b   c    d\t\te \n \n x\u00a0y\u3000z\u2028w\u0085v\u000bq\u000cf\n"}
+{"name":"19_emoji_symbols","text":"😀👍🏽 👨‍👩‍👧‍👦 €£¥ ©®™ ✓✗ →←\n"}
+{"name":"20_combining_marks","text":"cafe\u0301 na\u00efve n\u0303 a\u0301\u0302\n"}
+{"name":"21_dsml_tokens","text":"<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜>"}
+{"name":"22_dsml_tool_call","text":"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n{\"city\": \"Berlin\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>\n"}
+{"name":"23_markdown","text":"# Title\n\n- item **bold** and `code`\n\n> quote\n"}
+{"name":"24_url_paths","text":"https://github.com/ggml-org/llama.cpp/blob/master/src/unicode.cpp#L1305\n"}
+{"name":"25_versions_dates","text":"v1.2.3-rc4+build.5678 (2024-12-22T20:30:00Z)\n"}
+{"name":"26_cyrillic","text":"Привет, мир! Ёжик в тумане.\n"}
+{"name":"27_control_chars","text":"a\u0001b \u0001abc \u0001! \u0007 x\u007fy \u001b[31mred\u001b[0m \u0080z \u200bq \ufeffr \u0378s \ue000t\n"}
+{"name":"28_mixed_languages","text":"Hello, 世界! Größe 123 — こんにちは « déjà vu » Привет 😀\n"}

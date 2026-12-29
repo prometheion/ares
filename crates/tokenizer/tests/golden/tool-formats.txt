@@ -44,8 +44,8 @@ deepseek-ai-DeepSeek-R1-Distill-Llama-8B.jinja: -
 deepseek-ai-DeepSeek-R1-Distill-Qwen-32B.jinja: -
 deepseek-ai-DeepSeek-V3.1.jinja: ｜><｜tool▁call▁begin｜> | <｜tool▁sep｜> | <｜tool▁call▁end
 deepseek-ai-DeepSeek-V3.2.jinja: -
-deepseek-ai-DeepSeek-V4-Flash-0731.jinja: -
-deepseek-ai-DeepSeek-V4.jinja: -
+deepseek-ai-DeepSeek-V4-Flash-0731.jinja: <｜DSML｜tool_calls>\n<｜DSML｜invoke name=\" | \">\n | </｜DSML｜invoke>\n</｜DSML｜tool_calls>
+deepseek-ai-DeepSeek-V4.jinja: <｜DSML｜tool_calls>\n<｜DSML｜invoke name=\" | \">\n | </｜DSML｜invoke>\n</｜DSML｜tool_calls>
 fireworks-ai-llama-3-firefunction-v2.jinja: refused (the chat template uses 'datetime', which depends on the clock (line 22), which is not supported)
 google-gemma-2-2b-it.jinja: -
 google-gemma-4-31B-it.jinja: -
