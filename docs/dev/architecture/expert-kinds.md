@@ -366,9 +366,8 @@ and nothing here measures that.
 **Mistral 5 Nano:** its row in the table; its draft block, which has these experts too. (The read in
 front of the mixer, the streams and the delta product are in
 [recurrent-kinds.md](recurrent-kinds.md).) Then speed: the record that leaves a mixer earlier; the routers of a
-pass as a sweep of their own; written CPU kernels for MXFP4, which decodes row by row today. **Nine
-of ten hidden codes are zero** (measured), so a down product that skips columns of zeros, as
-Basalt's CPU kernel does, is worth a trial there first.
+pass as a sweep of their own. **Nine of ten hidden codes are zero** (measured), so a down product
+that skips columns of zeros, as Basalt's CPU kernel does, is worth a trial there first.
 
 **DeepSeek-V4.1-Flash:** the bias of image cells; its description from the file (the clamps per
 layer, which must agree); pruning after #94, which this router already serves.
