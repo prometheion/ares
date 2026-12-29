@@ -225,8 +225,9 @@ Neither belongs to an architecture: both are read off the file, in `ares-tokeniz
 
 **A pre-tokenizer is a record of rules** (`Rules` in `crates/tokenizer/src/pretok.rs`), and the
 table `PRE_TOKENIZERS` gives the record for a name (`tokenizer.ggml.pre`). One scanner runs them
-all. A model whose words follow the rules there needs one row. A name the table does not have is
-refused with the names it has.
+all, except `joyai-llm`, which is three passes on what the last left (`split_joyai`). A model whose
+words follow the rules there needs one row. A name the table does not have is refused with the
+names it has.
 
 | Rule | Values |
 | --- | --- |
@@ -236,6 +237,7 @@ refused with the names it has.
 | `slashes` | whether punctuation takes the `/` behind it |
 | `whole_words` | whether a word that is a token is that token, whatever the merges would build |
 | `ends_of_turn` | the texts of the tokens that end a turn, also where the file does not name them |
+| `joyai` | three passes: digits in groups of three, runs of CJK, then the DeepSeek3 word pattern (DeepSeek-V4.1) |
 
 Rows are held to llama.cpp: the golden ids of the corpus, and millions of texts through
 `examples/fuzz.rs`.

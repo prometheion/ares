@@ -80,6 +80,7 @@ the release's notes.
 
 ### Bug fixes
 
+- A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole, in the tagged form and in DSML (#0)
 - On AMD cards through HIP the load no longer takes an upload for free when it prices experts in RAM, so the card may read the ones VRAM lacks itself (#514, #564)
 - A model on a file system without direct reads (a RAM disk) no longer ends in a "misaligned address" on a CUDA card that reads experts in RAM (#564)
 - On Vulkan a mixture no longer stops serving at a prompt that comes after a long request has ended (#551)

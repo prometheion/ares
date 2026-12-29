@@ -43,6 +43,7 @@ fn tagged() -> ares_api::ToolFormat {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -146,6 +147,7 @@ fn json_object() -> ares_api::ToolFormat {
         call_close: "}\n</tool_call>".into(),
         before_calls: "\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -182,6 +184,7 @@ fn a_call_that_ends_with_its_object_has_a_format() {
             call_close: String::new(),
             before_calls: String::new(),
             between_calls: String::new(),
+            dsml: None,
         }
     );
     assert_eq!(format.trigger(), "[TOOL_CALLS]");
@@ -221,4 +224,64 @@ fn the_collection_has_the_formats_it_had() {
     }
     let golden = dir.join("golden/tool-formats.txt");
     assert_eq!(std::fs::read_to_string(&golden).unwrap(), lines);
+}
+
+/// DeepSeek-V4.1's DSML form: a block of calls whose arguments say in their
+/// tag whether the value is text or JSON.
+const DSML_TEMPLATE: &str = "{%- for m in messages -%}\
+    {%- if m.role == 'assistant' -%}{{- m.content -}}\
+    {%- for tc in m.tool_calls -%}\
+    {%- set fn = tc.function -%}\
+    {%- if loop.first -%}{{- '\\n\\n<\u{ff5c}DSML\u{ff5c} calls>\\n' -}}{%- endif -%}\
+    {%- if not loop.first -%}{{- '\\n' -}}{%- endif -%}\
+    {{- '<\u{ff5c}DSML\u{ff5c} invoke name=\"' + fn.name + '\">\\n' -}}\
+    {%- for k, v in fn.arguments|items -%}\
+    {%- if not loop.first -%}{{- '\\n' -}}{%- endif -%}\
+    {{- '<\u{ff5c}DSML\u{ff5c} parameter name=\"' + k + '\" string=\"' + ('true' if v is string else 'false') + '\">' + (v if v is string else v|tojson) + '</\u{ff5c}DSML\u{ff5c} parameter>' -}}\
+    {%- endfor -%}\
+    {{- '\\n</\u{ff5c}DSML\u{ff5c} invoke>' -}}\
+    {%- endfor -%}\
+    {{- '\\n</\u{ff5c}DSML\u{ff5c} calls>' -}}\
+    {%- endif -%}\
+    {%- endfor -%}";
+
+#[test]
+fn the_dsml_tags_of_a_call_are_read_off_the_template() {
+    let template = ChatTemplate::new(DSML_TEMPLATE, "", "").expect("the template compiles");
+    let format = template.tool_format().expect("a DSML format");
+    assert_eq!(format.trigger(), "<\u{ff5c}DSML\u{ff5c} calls>");
+    assert_eq!(format.after_trigger(), "\n<\u{ff5c}DSML\u{ff5c} invoke name=\"");
+    let dsml = format.dsml.clone().expect("the DSML pieces");
+    assert_eq!(dsml.before_calls, "\n\n");
+    assert_eq!(dsml.calls_open, "<\u{ff5c}DSML\u{ff5c} calls>");
+    assert_eq!(dsml.calls_gap, "\n");
+    assert_eq!(dsml.between_calls, "\n");
+    assert_eq!(dsml.before_calls_close, "\n");
+    assert_eq!(dsml.calls_close, "</\u{ff5c}DSML\u{ff5c} calls>");
+    assert_eq!(dsml.invoke_open, "<\u{ff5c}DSML\u{ff5c} invoke name=\"");
+    assert_eq!(dsml.name_close, "\">");
+    assert_eq!(dsml.invoke_gap, "\n");
+    assert_eq!(dsml.invoke_close, "</\u{ff5c}DSML\u{ff5c} invoke>");
+    assert_eq!(dsml.param_open, "<\u{ff5c}DSML\u{ff5c} parameter name=\"");
+    assert_eq!(dsml.key_close, "\" string=\"");
+    assert_eq!((dsml.string_value.as_str(), dsml.json_value.as_str()), ("true", "false"));
+    assert_eq!(dsml.value_open, "\">");
+    assert_eq!(dsml.param_close, "</\u{ff5c}DSML\u{ff5c} parameter>");
+    assert_eq!(dsml.between_params, "\n");
+    assert!(!format.json_arguments());
+
+    // Another template spelling the block and the tags differently is read
+    // the same way.
+    let other = DSML_TEMPLATE.replace(" calls>", "function_calls>");
+    let template = ChatTemplate::new(&other, "", "").expect("the other template compiles");
+    let format = template.tool_format().expect("the other DSML format");
+    let dsml = format.dsml.expect("the DSML pieces");
+    assert_eq!(dsml.calls_open, "<\u{ff5c}DSML\u{ff5c}function_calls>");
+    assert_eq!(dsml.calls_close, "</\u{ff5c}DSML\u{ff5c}function_calls>");
+
+    // A template without the type attribute is no form this knows.
+    let untyped = DSML_TEMPLATE
+        .replace("'\" string=\"' + ('true' if v is string else 'false') + '\">'", "'\">'");
+    let template = ChatTemplate::new(&untyped, "", "").expect("the untyped template compiles");
+    assert_eq!(template.tool_format(), None);
 }

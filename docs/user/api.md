@@ -279,7 +279,9 @@ except `high` and `medium` (Anthropic's and OpenAI's defaults), which then mean 
 template's default (Flash-Next's template knows `low`, `medium` and `xhigh`, its
 default; Qwen4-35B-A3B's knows `low`, `high`, its default, `xhigh` and `off`, so
 `medium` is its `high`; Mistral 5 Nano's knows `low`, `high` and `max`, so `medium`
-is its `high` and `none` is refused, as it cannot switch thinking off); Messages
+is its `high` and `none` is refused, as it cannot switch thinking off; DeepSeek-V4.1's
+template gives `minimal` and `low` 50, `medium`, `high` (the default) and `xhigh` 75, and
+`max` 100, takes a number from 1 to 100 as it is, and thinking can be switched off); Messages
 takes `high` always, as the template's default.
 `chat_template_kwargs.reasoning_effort`, as Qwen4's model card sets it, is taken by the same
 rule when the template reads an effort (`reasoning_effort` wins when both are given). A
@@ -333,8 +335,9 @@ tools, the arguments follow the tool's JSON schema, string values with their
 `pattern`, `minLength`, `maxLength` and `format`. The model's template may write
 a call as tags around the name and each argument (Qwen3.8), as one JSON object
 between tags, as a marker, the name and one JSON object that ends the call
-(Mistral 5 Nano), or in a channel named after the tool (Muse Glimmer); the server
-reads the form off the template.
+(Mistral 5 Nano), as DeepSeek-V4.1's DSML block whose arguments say in their
+tag whether the value is text or JSON, or in a channel named after the tool
+(Muse Glimmer); the server reads the form off the template.
 
 | `tool_choice` | The reply |
 | --- | --- |
