@@ -362,23 +362,23 @@ fn an_architecture_without_an_implementation_is_refused_by_name() {
     assert!(self::stderr(&output).contains("declares no architecture"));
 }
 
-/// Mistral 5 Nano's files carry an MTP block, which no pipeline runs yet. A load that asks for it,
-/// by its kind or by a file of it, is refused with that sentence, before a device is touched.
+/// A file of the MTP block of another Mistral 5 model than the one that is loaded is refused by what
+/// differs, before a device is touched.
 #[test]
-fn a_block_no_pipeline_runs_is_refused_by_name() {
+fn a_block_of_another_model_is_refused_by_name() {
     let dir = scratch("nemochonk-model");
     let (model, block) = (dir.join("tiny.gguf"), dir.join("block.gguf"));
-    Synthetic::tiny(1).write(&model, Holds::ModelAndBlock).unwrap();
-    Synthetic::tiny(1).write(&block, Holds::Block).unwrap();
-    for drafter in ["mtp", block.to_str().unwrap()] {
-        let model = model.to_str().unwrap();
-        let output = ares(&["--port", "0", "--model", model, "--drafters", drafter]);
-        assert_eq!(output.status.code(), Some(1));
-        let refused = self::stderr(&output);
-        let why = "Ares does not run the MTP block of a nemochonk model yet";
-        assert!(refused.contains("--drafters") && refused.contains(why), "{refused}");
-        assert!(!refused.contains("listening"), "nothing is served: {refused}");
-    }
+    Synthetic::tiny(1).write(&model, Holds::Model).unwrap();
+    let mut other = Synthetic::tiny(1);
+    other.shape.n_vocab += 32;
+    other.write(&block, Holds::Block).unwrap();
+    let (model, block) = (model.to_str().unwrap(), block.to_str().unwrap());
+    let output = ares(&["--port", "0", "--model", model, "--drafters", block]);
+    assert_eq!(output.status.code(), Some(1));
+    let refused = self::stderr(&output);
+    let why = "the MTP block is of another model: its file describes the vocabulary differently";
+    assert!(refused.contains("--drafters") && refused.contains(why), "{refused}");
+    assert!(!refused.contains("listening"), "nothing is served: {refused}");
 }
 
 #[test]

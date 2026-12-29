@@ -479,14 +479,8 @@ mod tests {
         for named in ares_hub::table::models() {
             let text = plan_of(named.name);
             assert!(text.contains("Nothing else is sent or fetched"), "{text}");
-            // Mistral 5 Nano has an MTP block, which Ares does not run yet.
-            assert_eq!(text.contains("no drafter"), named.name == "mistral-5-nano", "{text}");
+            assert!(!text.contains("no drafter"), "{text}");
             assert!(!text.contains("has no MTP block"), "{text}");
-            if named.name == "mistral-5-nano" {
-                let why =
-                    "  no drafter: Ares does not run the MTP block of a nemochonk model yet\n";
-                assert!(text.contains(why), "{text}");
-            }
             if let Some(dflash) = &named.dflash {
                 let size = Bytes(dflash.file.bytes);
                 let file = format!("{} of {} ({size})", dflash.file.path, dflash.source.repository);

@@ -123,9 +123,9 @@ MODELS = [
             "Mistral 5 Ecosystem Open-Weight License",
             "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
         ),
-        # The repository has the MTP block in a file of its own, which Ares does not run yet.
-        "mtp": None,
-        "mtp_by_default": False,
+        # No quant carries the block. The first load with a setup measures whether it pays there.
+        "mtp": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "mtp_by_default": True,
         "dflash": None,
         "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ssm_a.weight"],
         "family_quant": "UD-Q4_K_XL",

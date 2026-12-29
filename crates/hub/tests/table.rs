@@ -63,10 +63,7 @@ fn every_entry_is_a_pinned_file() {
     // of an older revision do not (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
     for model in table::models() {
         assert!(!model.mtp_by_default || model.mtp.is_some(), "{}", model.name);
-        // Mistral 5 Nano's block is a file that Ares does not run yet, so the table has none.
-        let drafts = model.name != "mistral-5-nano";
-        assert_eq!(model.drafts_by_default(), drafts, "{}", model.name);
-        assert!(drafts || model.mtp.is_none(), "{}", model.name);
+        assert!(model.drafts_by_default(), "{}", model.name);
     }
     // RadixArk states no licence for its drafter of the 35B.
     assert!(table::named("qwen4-35b-a3b").unwrap().dflash.is_none());

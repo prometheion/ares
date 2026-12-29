@@ -1,11 +1,12 @@
 //! The `ares` binary and a made-up Mistral 5 Nano (`nemochonk::synthetic`, at sizes the kernels
 //! take): a mixture whose layers have three updates of a recurrent state, attention without a
 //! rotation, streams that constants mix, and experts, a dense part or nothing behind the mixer. The
-//! file holds the MTP block of the model behind the layers, which a load leaves alone.
+//! file holds the MTP block of the model behind the layers.
 //!
 //! The server loads it as any other mixture, on one device and split by layers, and answers prompts
 //! that are new, that come from the prompt cache, and two at once: each first token is held to the
-//! reference's logits.
+//! reference's logits. Without drafts (`--drafters none`) the load leaves the block alone; with them,
+//! from the model's file or from one of its own, the block drafts and the answers are the same.
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 ARES_TEST_VULKAN=1 cargo test -p ares-server --test nemochonk -- --test-threads=1
@@ -78,7 +79,8 @@ fn ask(server: &Client, prompt: &str) -> (usize, u64) {
     (first as usize, cached.as_u64().unwrap_or(0))
 }
 
-/// Serves the model with `flags` and asks it.
+/// Serves the model with `flags` and asks it. It drafts with its MTP block or with nothing, as
+/// `--drafters` among them says.
 fn answers(path: &Path, port: u16, flags: &[&str], prompts: &[String], want: &[Vec<f32>]) {
     let mut all = vec!["--context", "4096", "--parallel", "2", "--ram", "4G"];
     all.extend(flags);
@@ -102,7 +104,8 @@ fn answers(path: &Path, port: u16, flags: &[&str], prompts: &[String], want: &[V
         held(answer.expect("an answer"), at, "one of two at once");
     }
     let log = server.logged().join("\n");
-    assert!(!log.contains("MTP block, on device"), "the block of the file is left alone: {log}");
+    let drafts = !flags.contains(&"none");
+    assert_eq!(log.contains("MTP block, on device"), drafts, "{flags:?}: {log}");
     server.stop();
 }
 
@@ -115,6 +118,13 @@ fn model() -> (PathBuf, Vec<String>, Vec<Vec<f32>>) {
     (path, prompts, want)
 }
 
+/// The file of the model's block alone, beside the model's.
+fn block(model: &Path) -> String {
+    let path = model.with_file_name("block.gguf");
+    made_up().write(&path, Holds::Block).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
 #[test]
 fn a_made_up_mistral_5_nano_answers_on_cuda() {
     if std::env::var_os("ARES_TEST_CUDA").is_none() {
@@ -123,12 +133,17 @@ fn a_made_up_mistral_5_nano_answers_on_cuda() {
     }
     let (path, prompts, want) = model();
     let device = common::test_device().to_string();
-    answers(&path, port(18700, 0), &["--devices", &device], &prompts, &want);
+    let one = ["--devices", &device, "--drafters"];
+    let block = block(&path);
+    answers(&path, port(18700, 0), &[&one[..], &["none"]].concat(), &prompts, &want);
+    answers(&path, port(18700, 4), &[&one[..], &["mtp"]].concat(), &prompts, &want);
+    answers(&path, port(18700, 5), &[&one[..], &[&block]].concat(), &prompts, &want);
     if ares_cuda::devices().map_or(0, |devices| devices.len()) > 1 {
         // The default over two devices, and the split asked for.
-        answers(&path, port(18700, 1), &["--devices", "0,1"], &prompts, &want);
-        let split = ["--devices", "0,1", "--split", "layer", "--shares", "0.5,0.5"];
-        answers(&path, port(18700, 2), &split, &prompts, &want);
+        let two = ["--devices", "0,1", "--drafters"];
+        answers(&path, port(18700, 1), &[&two[..], &["none"]].concat(), &prompts, &want);
+        let split = ["mtp", "--split", "layer", "--shares", "0.5,0.5"];
+        answers(&path, port(18700, 2), &[&two[..], &split].concat(), &prompts, &want);
     }
 }
 
@@ -140,6 +155,7 @@ fn a_made_up_mistral_5_nano_answers_on_vulkan() {
     }
     let (path, prompts, want) = model();
     let device = common::test_device().to_string();
-    let backend = ["--backend", "vulkan", "--devices"];
-    answers(&path, port(18700, 3), &[&backend[..], &[&device]].concat(), &prompts, &want);
+    let backend = ["--backend", "vulkan", "--devices", &device, "--drafters"];
+    answers(&path, port(18700, 3), &[&backend[..], &["none"]].concat(), &prompts, &want);
+    answers(&path, port(18700, 6), &[&backend[..], &["mtp"]].concat(), &prompts, &want);
 }

@@ -1796,8 +1796,19 @@ pub(super) static MODELS: &[Named] = &[
             },
         ],
         tables: &[],
-        mtp: None,
-        mtp_by_default: false,
+        mtp: Some(Single {
+            source: Source {
+                repository: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+                revision: "230bd63684ec5070de38c6feecec8ce2767de429",
+            },
+            file: File {
+                path: "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+                bytes: 3530492736,
+                sha256: "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce",
+                older: &[],
+            },
+        }),
+        mtp_by_default: true,
         dflash: None,
         family: &[
             &[

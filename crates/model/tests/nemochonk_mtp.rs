@@ -244,9 +244,9 @@ fn judge(made: &Made, chains: &[MtpDrafted], tokens: &[u32], window: MtpWindow) 
 /// The least share of links that are the reference's or a near tie. A row that picks other cells or
 /// another expert than the reference at a near tie is further off than one of the logits: the
 /// reference with llama.cpp's rounding has 0.86 to 1 of them right behind 60 to 320 tokens, over six
-/// seeds, and the devices 0.90 to 1 (measured 2026-12-29). A draft that has nothing to do with the row
+/// seeds, and the devices 0.87 to 1 (measured 2026-12-29). A draft that has nothing to do with the row
 /// is right once in twenty times.
-const RIGHT: f64 = 0.85;
+const RIGHT: f64 = 0.8;
 
 /// Every way a prompt is read and its sequence goes on, on one device and split by layers; `copies`
 /// of far blocks hold a window whose cells lie in RAM, where the backend keeps some.

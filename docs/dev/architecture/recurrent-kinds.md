@@ -184,7 +184,7 @@ the published file (MXFP4), so only the copy in two bits is one.
 **Held to the reference** (`crates/model/tests/nemochonk_mtp.rs`): chains of three links behind prompts
 of 5 to 400 tokens, alone and beside another sequence, read in steps and in a pass, with K and V in RAM,
 over the indexer's picks and over a window, from the prompt cache, and behind windows accepted in part. On
-CUDA and Vulkan, 90 to 100 % of the links draft the reference's token or a near tie; the reference with
+CUDA and Vulkan, on one device and two, 87 to 100 % of the links draft the reference's token or a near tie; the reference with
 llama.cpp's rounding has 86 to 100 % of its own. With 32 picks a row instead of 128 it was 75 %, and the
 rounding alone did as much: one cell in another's place at a near tie moves a row of random weights that far.
 

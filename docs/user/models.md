@@ -94,7 +94,7 @@ other programs keep, or with `--vram`.
 | Flash-Next | in no quant; it is fetched beside them |
 | Qwen4 35B-A3B | in every quant |
 | Muse Glimmer 1.5 30B | no MTP block; it drafts with its official DFlash2 drafter by default |
-| Mistral 5 Nano | in no quant; Ares does not run it yet and fetches none |
+| Mistral 5 Nano | in no quant; it is fetched beside them |
 
 [What is fetched](#what-is-fetched) names the files, and [what drafts by default](#what-drafts-by-default)
 says whether the block drafts.
@@ -226,6 +226,7 @@ part. Two runs of the same request without drafts may part there too.
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the model's MTP block, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the model's MTP block, from a file of its own | `shared-` and self-contained variants alike (details below) |
 | the 27B's own MTP file (`MTP/mtp-Qwen3.8-27B-*.gguf`, architecture `qwen35`) | the model's MTP block, from a file of its own | its embedding and head are left; the model's are used |
+| Mistral 5 Nano's own MTP file (`mtp-NemoChonk-Nano-95B-A7B-Preview-*.gguf`, architecture `nemochonk`), or a model file with the block behind its layers | the model's MTP block | its embedding and head are left; the model's are used, whatever type its quant has them in. Its experts, 1.59 GiB, share the tiers |
 | a file of architecture `dflash` | a DFlash2 block drafter | for a mixture not under a layer split |
 | `none` | no drafter | the server does not speculate at all |
 | (always) | the n-gram drafter | takes part next to a model drafter, never alone |
@@ -272,7 +273,7 @@ skips the comparison.
 | --- | --- |
 | Qwen3.8 27B, Qwen3.8 Flash-Next, by name or by a file of theirs | the MTP block; DFlash2; both together; none |
 | Muse Glimmer 1.5 30B, by name or by file | DFlash2; none (it has no MTP block) |
-| Mistral 5 Nano | nothing: it answers without drafts |
+| Mistral 5 Nano, by name or by a file of it | the MTP block; none |
 | Qwen4 35B-A3B, by name or by file | the MTP block; none (its DFlash2 drafter has no stated licence and is not fetched). A file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) drafts with none |
 | A mixture file Ares does not know that carries a block | the block; none |
 | A dense file Ares does not know that carries a block | nothing: the block drafts |
@@ -334,6 +335,7 @@ fetched again for it.
 | Qwen3.8 27B with a block | `mtp` | the model file | none | 227, 133 MiB of 335 |
 | Qwen3.8 Flash-Next | `mtp` | `unsloth/Qwen3.8-Flash-Next-GGUF`: `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` | 2.60 GiB | 1447, 772 MiB |
 | Qwen4 35B-A3B (every quant carries its block) | `mtp` | the model file; for a file without one, `unsloth/Qwen4-35B-A3B-GGUF` at revision 252c8a4e: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | none (1.87 GiB) | written at the first load |
+| Mistral 5 Nano | `mtp` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3.29 GiB | 1718 MiB (its experts are in 4 bits already), 949 MiB |
 | Muse Glimmer 1.5 30B | `dflash` | `unsloth/Muse-Glimmer-1.5-30B-GGUF`: `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1.75 GiB | written at the first load |
 | Qwen3.8 27B | `dflash` | `incoai/Qwen3.8-27B-DFlash2-GGUF`: `Qwen3.8-27B-DFlash2-Q8_0.gguf` | 1.92 GiB | 1033, 602 MiB |
 | Qwen3.8 Flash-Next | `dflash` | `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`: `Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf` | 0.61 GiB | about 320, 187 MiB |

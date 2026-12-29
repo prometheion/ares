@@ -16,7 +16,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
 | Context | `--context`, or the model's default (262 144 for Muse Glimmer, of its 1 048 576) or own (262 144 for the 27B) as far as VRAM holds it | `--context`, or the model's default (262 144 for Qwen4 35B-A3B, of its 1 048 576) or own (Flash-Next) as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
 | Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too; not Mistral 5 Nano, which rotates no positions |
-| MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)); not yet on Mistral 5 Nano |
+| MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)) |
 | DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too; not yet on Mistral 5 Nano |
