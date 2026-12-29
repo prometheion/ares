@@ -1,6 +1,24 @@
 # How well can a trained guess name the experts a layer picks?
 
-Worth building: build the untrained input first, and it is b; the correction comes after an engine A/B shows that the drive's spare time is the limit. On decode, a to b at d=1 raises recall from 36 to 53 % and precision from 12 to 27 % on 35B, and from 44 to 57 % and 21 to 39 % on Flash-Next; at d=2 from 27 to 43 % and 6 to 10 % on 35B, and from 36 to 47 % and 13 to 21 % on Flash-Next (b named/picked %: 52.6/27.2 and 42.6/9.8, 56.8/38.5 and 46.6/21.0). That is 80-89 % of the recall gain at d=1 and 2 with no file, no fit, no per-quant data and no language dependence. The correction then is a rank-64 file of 70 MB on Qwen4-35B-A3B Q6_K and 116 MB on Qwen3.8-Flash-Next IQ2_XS; rank 16 (17 and 29 MB) keeps 47-83 % of d's recall gain over c and 41-81 % of its precision gain, rank 64 (70 and 116 MB) keeps nearly all of it (84-109 % recall, 71-88 % precision). Training adds 2 to 8 points of recall in decode and 4 to 7 points of precision, and at equal recall the correction reads 28 to 40 % fewer wasted bytes than c at d=1 and 2 (decode, from the curve); at d=3 and 4 plain c cannot reach its recall at the three bars. The shared expert in c is worth about 1 to 2 points over b, and about 1 once trained (e against d), so b, without the shared expert, is the input to build first. On German the precision does not gain (the fit is English). At d=1..4 the share of named cold experts picked rises from 31/11/7/5 % to 36/17/12/9 % on 35B and from 42/23/15/10 % to 49/29/20/15 % on Flash-Next against plain c; at d=3 and 4 on decode only 9 to 20 % are picked, so most read-ahead bytes are for nothing. The dense f32 matrix of the router shape is 247 MB and 771 MB. What an engine gains is not claimed.
+**A better input for the early router pays, and it needs no file.** Today the router of a layer T is asked early on what the
+router of an earlier layer read (a). Asked instead on the residual in the middle of that layer, through T's own second mixer
+(b), it names many more of the experts that only the drive holds. Decode, share of missing picks named / share of named cold
+experts that are picked, %:
+
+| | today (a) | b | with the shared expert (c) | trained correction (d) |
+|---|---|---|---|---|
+| 35B, one layer early | 35.9/12.1 | 52.6/27.2 | 54.7/30.7 | 57.0/35.7 |
+| 35B, two layers | 27.1/5.6 | 42.6/9.8 | 44.0/11.4 | 48.1/17.1 |
+| Flash-Next, one layer | 44.4/20.6 | 56.8/38.5 | 59.0/42.3 | 62.7/49.4 |
+| Flash-Next, two layers | 36.1/12.6 | 46.6/21.0 | 47.6/23.2 | 51.7/28.5 |
+
+- **Build b first.** The shared expert (c) adds 1 to 2 points.
+- **The correction (d) comes after an engine has shown that the drive's spare time is the limit.** At equal recall it reads 28 to
+  40 % fewer bytes for nothing at one and two layers. It is a file of 70 MB for the 35B and 116 MB for Flash-Next at rank 64,
+  made for each model and quant; rank 16 (17 and 29 MB) keeps 47 to 83 % of its gain in recall. On German, which the fit did
+  not hold, it gains no precision.
+- **Three and four layers early** 9 to 20 % of the named experts are picked at best: most of those reads are for nothing.
+- What an engine gains is not measured.
 
 ## Qwen4-35B-A3B Q6_K
 
