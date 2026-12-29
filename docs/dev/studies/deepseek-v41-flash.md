@@ -1021,7 +1021,7 @@ three-layer block (single-pass hyper-connections, window attention over the ring
 its mixture) and the confidence and Markov heads have a plainly written second calculation in
 `deepseek41_dspark.rs`; the heads follow llama.cpp's `build_dspark_markov_head`. It rounds
 nothing unless `Rounding` asks for it, reports ties, and refuses a seed that does not follow the last
-accepted row. `golden/deepseek41-dspark.txt` holds it to llama.cpp over 386 rows of eight made-up
+accepted row. `golden/deepseek41-dspark.txt` holds it to llama.cpp over 193 rows of eight made-up
 drafters: the worst relative RMS of the logits is 1.0e-6 on llama.cpp's taps and 2.5e-6 on those of our
 main reference. The as-trained option was never compared with the maker's code running, and leaves its
 bf16 casts out. Whether the maker rounds the input of `fc` depends on that weight being FP8, which the
