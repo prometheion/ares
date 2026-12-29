@@ -165,3 +165,23 @@ Of the 280 picks of a step 105 to 117 have no slot: 22 to 26 are uploaded, 83 to
 an expert and row on one core. The routers of later layers, applied early, do foretell picks here: of
 the experts they named, the layer's own router picked 55 % on machine A and 66 % on B. So a step is made of misses. What would shorten it, in this order: more slots
 (the default context), a kernel of the CPU for MXFP4, which has none written by hand, and drafts.
+
+## Several prompts in one pass: what it could win at most
+
+2026-12-29, machine A, before any code for it (#172). Prompts that arrive together are read one after the
+other, each in a pass of its own. A: four prompts of 1500 new tokens, each behind a conversation of 8000
+cached tokens, sent at once. B: one prompt of 6000 new tokens behind such a conversation: the pass that all
+four would share. The texts are new each time (prose, code, output of tools), one token is asked for, and
+the tiers go on from one usage profile. A B A B A B in each of two loads (the 35B one), exclusive, load average 2 to 7.
+
+| | Nano, A: four of 1500 | Nano, B: one of 6000 | 35B (UD-Q4_K_XL), A | 35B, B |
+| --- | ---: | ---: | ---: | ---: |
+| Last first token (s) | 8.58 to 9.15 | 6.21 to 6.27 | 3.04 to 3.26 | 2.45 to 2.48 |
+| First tokens of the four, about (s) | 2.2, 4.4, 6.6, 8.8 | all at 6.2 | 0.8, 1.5, 2.3, 3.1 | all at 2.5 |
+| Experts uploaded | 12 244 to 13 253 (38 to 41 GiB) | 9464 to 9615 (30 GiB) | 2180 to 2697 | 3931 to 4010 |
+| Experts computed by the CPU | 15 517 to 15 836 | none | 5933 to 6105 | none |
+| Time waited for experts | 75 to 76 % | 69 to 70 % | 37 to 40 % | 33 % |
+
+**A joint pass could bring the last of four such prompts at most 29 % sooner on Nano and 21 % on the 35B
+(means), and the first two would wait longer for it: on Nano the first token of the first comes after 6.2 s
+instead of 2.2, the mean of the four after 6.2 instead of 5.5.**
