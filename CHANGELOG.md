@@ -145,3 +145,4 @@ the release's notes.
 - The recurrent layers, residual streams and early router of Mistral 5 Nano run in the mixture pipeline, on CUDA and Vulkan, on made-up models; the model itself is not loaded yet (#597)
 - DeepSeek-V4.1-Flash has a CPU reference for the whole model and its DSpark drafter, held to llama.cpp on made-up files; the model does not run on a GPU yet (#598)
 - Two tests on several cards no longer fail by rounding or on a busy machine (#0)
+- A mixture stepped by hand, as in tests and tools, no longer frees its memory while a kernel still waits for the other card (#600)

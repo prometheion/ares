@@ -1022,9 +1022,27 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Part `index` is open, and `exit` lets its kernels go.
-    pub(super) fn open_exit(&self, index: usize, exit: Exit<B>) {
-        *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+    /// Part `index`, on `device`, is open: an exit lets its kernels go that wait for the other
+    /// part's flags, in steps that number `per_step` exchanges.
+    ///
+    /// # Safety
+    ///
+    /// `part` must be the flow's part `index`, on `device`, and live until [`Flow::close_exit`] has
+    /// been called for `index` or the flow has been dropped.
+    pub(super) unsafe fn open_exit(
+        &self,
+        index: usize,
+        part: &Part<B>,
+        device: &B::Device,
+        per_step: u32,
+    ) -> Result<(), ModelError> {
+        if let Some((flags, n)) = part.exchange_flags()? {
+            // SAFETY: the flags (and the mailbox's) are the part's, on its device, and the
+            // caller keeps the part until the exit is closed.
+            let exit = unsafe { Exit::new(device, flags, n, per_step)? };
+            *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+        }
+        Ok(())
     }
 
     /// Part `index` closes: its flags go.
