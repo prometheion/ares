@@ -190,7 +190,8 @@ out  = wo_b @ (g[0], .., g[7])                     (N)
   `2^ceil(log2(max|x| / 448))`, with `max|x|` at least 1e-4 (R `kernel.py:41-124`).
 - **Every product with a trained FP8 or FP4 matrix rounds its input with `round8` too** (R
   `model.py:181-212`): `wq_a`, `wq_b`, `wkv`, `wo_b`, Engram's matrix and all three of an expert and of the
-  shared expert. The formulas of this study leave it out. The indexer's query matrix is FP8 as well (it has a scale in the
+  shared expert. A routed expert's hidden values are multiplied by its weight first and rounded then
+  (R `model.py:850-853`). The formulas of this study leave it out. The indexer's query matrix is FP8 as well (it has a scale in the
   checkpoint), so its input is rounded too. Not rounded are the inputs of the matrices kept in BF16 or F32:
   compressor, the indexer's key matrix and `weights_proj`, `wo_a` (its input is rounded in the formula), router, head,
   hyper-connections. In Ares the products with quantized matrices round to 8 bits in their own way.
@@ -983,6 +984,66 @@ tensors. The header corrected or completed these points of the study:
 | 10 | DSpark: heads, block, confidence into the draft policy, requantized experts | Maya's `dspark_ref.py`; tokens equal with and without; A B A B |
 | 11 | Images | R `vision.py` on the CPU |
 | 12 | Two cards; Vulkan complete; `ares setup`, recommended sampling, features and models pages | the tests above on each placement |
+
+**Step 3 stands built** in `crates/model/src/deepseek41/reference/`: the CPU reference of sections 3.1 to
+3.4 and 3.6, the norms, the final mix and the output head, the attention block with its window ring, shared
+compressed cache and two-level indexer, the Engram hash and block, the hyper-connections with every Sinkhorn
+round from the description, the `sqrt(softplus)` router and clamped routed and shared experts, entries for
+an Engram layer, a feed-forward half and an attention block, the sequence state with windows and a commit of
+a prefix, the half-layer shortcut of section 4, and three rounding options: plain `f32` storage (the option
+the kernels are held to), the packed trained cache (round8 window latents, round4 compressed cells, round4p
+index keys), and `as trained`, which adds the maker's roundings on the way (`round8` of the attention's
+output and of the matrix inputs, `round4p` of the indexer's queries) and shows what the rounding is worth.
+Each part takes the description and the weights by role and returns the values after every stage, with sums
+in `f64`. The choices of the indexer, the candidate blocks and the router report a tie at their border; a
+window may name its rows as image rows, which cut the hash, get a zero Engram gate and use the vision router
+bias, and the window keeps one state and replays the accepted rows at commit.
+`crates/model/tests/deepseek41_reference.rs` and `deepseek41_attention.rs` hold each part to a plainly
+written calculation and the hash to llama.cpp's own `engram_hash` loop
+(`golden/deepseek41-engram.txt`); the hash head names its llama.cpp source and commit, and
+`tools/deepseek41-reference/` holds that generator, the logits runner, the loader and the llama.cpp patch
+with their README. `deepseek41_windows.rs` holds the
+whole model to the same bits under cuts of 1, 3, 7 and uneven rows, a rejected window part, two sequences
+beside each other, texts ending inside a compression group, the packed and as-trained options, image rows
+and the shortcut. The comparison's angles use the maker's `f32` table and the packed rounding refuses
+non-finite values with the place named. `deepseek41_llama.rs` holds the whole made-up model to llama.cpp's
+CPU path on texts of 5, 14, 50 and 108 tokens and one of 948 tokens, with and without Engram
+(`golden/deepseek41-tiny-logits.txt`, 1302 rows) and asserts that no golden text has a tie at a choice
+border: the worst relative RMS difference is 7.3e-6, within 2e-5 for texts up to 108 tokens and 1.5e-5 for
+the 948-token text. llama.cpp's copied tree needed its hard-coded four streams in `deepseek4.cpp`, `ggml.c`
+and the CPU `dsv4_hc_comb` op made general to run the nine-stream made-up model; that is a limitation of
+that tree, not a numerical difference.
+
+The DSpark drafter (section 5) has its own CPU reference in `crates/model/src/deepseek41/dspark/`: its
+description reads its own `dflash` file and checks it against the main model's `deepseek41.dspark`
+geometry, the tensors load by role, a made-up drafter file matches the made-up main model, the ring seed,
+three-layer block (single-pass hyper-connections, window attention over the ring and all block rows, and
+its mixture) and the confidence and Markov heads have a plainly written second calculation in
+`deepseek41_dspark.rs`; the heads follow llama.cpp's `build_dspark_markov_head`. It rounds
+nothing unless `Rounding` asks for it, reports ties, and refuses a seed that does not follow the last
+accepted row. `golden/deepseek41-dspark.txt` holds it to llama.cpp over 193 rows of eight made-up
+drafters: the worst relative RMS of the logits is 1.0e-6 on llama.cpp's taps and 2.5e-6 on those of our
+main reference. The as-trained option was never compared with the maker's code running, and leaves its
+bf16 casts out. Whether the maker rounds the input of `fc` depends on that weight being FP8, which the
+GGUF does not tell. No pipeline, expert tier
+or server path runs the drafter yet.
+
+The sources disagreed in five places. R and llama.cpp cut the Engram n-gram at an image token, an id outside
+the token map and the start of the text, replacing that token and all older ones with the pad token; the
+contributor's hash had no cut for an image or an out-of-range id, and this reference follows R and llama.cpp.
+R's `Gate.forward` and llama.cpp's main graph normalise the picked weights only when more than one expert is
+picked, while llama.cpp's DSpark graph normalises even a single pick with a 6.1e-5 clamp on the sum; this
+reference follows R and the main graph in the main model and in the drafter: a single pick is not divided; the contributor
+divided even for one pick, which the real model (six picks) never reaches. The contributor's oracle
+imitates R's bfloat16 and FP8/FP4 activation rounding, which
+llama.cpp and the other Ares references do not; the plain reference keeps `f32` storage with `f64` sums and
+matches llama.cpp, the packed-cache option follows the study's stored-cache formats, and the as-trained
+option adds the roundings on the way. R and the contributor multiply an unnormalised vector by the
+hyper-connection `hc_fn` and scale the result by its RMS,
+while llama.cpp normalises the vector before the matrix; the two are equal in exact arithmetic and differ
+only in `f32` rounding, and this reference follows R. Finally llama.cpp and R leave the order of equal ties
+in the indexer's cell and candidate-block choices open; this reference takes the lower index for both, as
+Caldera does for cells.
 
 Before step 0 comes question 1 of section 11: it needs no code in Ares, and it decides how much of step 9 is
 worth building. Steps 1 to 3 and 7 need no card. A first useful state is step 6; a fast one on small machines
