@@ -9,7 +9,7 @@
 //!   input, `silu(gate) * up` (or the expert's other activation), down, for the
 //!   rows of a step that picked the expert, straight on the file's quantized bytes (kernels written for
 //!   IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K and Q2_0 gate and up and for Q2_0,
-//!   Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL down, and every other weight
+//!   Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4 down, and every other weight
 //!   type through the reference decoder). The arithmetic is the device's: the
 //!   same int8 activations, exact integer sums per 32 values, the hidden
 //!   values quantized the same way. A row therefore loses nothing when the

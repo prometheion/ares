@@ -59,6 +59,7 @@ mod ternary;
 use ares_core::GgmlType;
 
 pub use error::{Error, Operation};
+pub use fp4::e8m0_to_f32_half;
 pub use half::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv::{
     GROUP_VALUES as KV_GROUP_VALUES, KvFormat, KvPolicy, TILE_CELLS as KV_TILE_CELLS, decode_row,

@@ -31,9 +31,9 @@
 //!   order once ([`store_hidden`]) and a plane multiplies them without the
 //!   codes being unpacked. The code means `c - 1`; the `-1` is the sum of the
 //!   hidden codes, taken off in integers.
-//! - **Down in blocks of 32** (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL,
+//! - **Down in blocks of 32** (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4,
 //!   [`Block32`]): a block decodes to 32 bytes in the order of its values
-//!   (nibbles, a fifth bit from `qh`, IQ4_NL's levels by a shuffle), which
+//!   (nibbles, a fifth bit from `qh`, IQ4_NL's and MXFP4's levels by a shuffle), which
 //!   multiply the hidden codes stored in that order with `maddubs` (or
 //!   AVX-VNNI's `dpbusd`) into an exact integer sum per block; a minimum is
 //!   added times the hidden codes' sum.
@@ -908,12 +908,14 @@ pub(super) enum Block32 {
     Q8_0,
     /// `{ f16 d; u8 qs[16] }`: `d * level[q]`.
     Iq4Nl,
+    /// `{ u8 e; u8 qs[16] }`: `e8m0(e) * level[q]`.
+    Mxfp4,
 }
 
 impl Block32 {
     /// The kinds, by a number that a kernel can take as a constant.
-    const ALL: [Block32; 6] =
-        [Self::Q4_0, Self::Q4_1, Self::Q5_0, Self::Q5_1, Self::Q8_0, Self::Iq4Nl];
+    const ALL: [Block32; 7] =
+        [Self::Q4_0, Self::Q4_1, Self::Q5_0, Self::Q5_1, Self::Q8_0, Self::Iq4Nl, Self::Mxfp4];
 
     fn of(ty: GgmlType) -> Option<Self> {
         Some(match ty {
@@ -923,6 +925,7 @@ impl Block32 {
             GgmlType::Q5_1 => Self::Q5_1,
             GgmlType::Q8_0 => Self::Q8_0,
             GgmlType::IQ4_NL => Self::Iq4Nl,
+            GgmlType::MXFP4 => Self::Mxfp4,
             _ => return None,
         })
     }
@@ -935,6 +938,7 @@ impl Block32 {
             Self::Q5_1 => GgmlType::Q5_1,
             Self::Q8_0 => GgmlType::Q8_0,
             Self::Iq4Nl => GgmlType::IQ4_NL,
+            Self::Mxfp4 => GgmlType::MXFP4,
         }
     }
 
@@ -1583,8 +1587,8 @@ fn bytes_of_bits(bits: u32) -> __m256i {
 /// What a block of [`Block32`] decodes to, in the order of its values: the
 /// 32 codes (unsigned for the kinds with a minimum, signed for the others:
 /// Q4_0's and Q5_0's codes less their offset of 8 and 16, Q8_0's bytes,
-/// IQ4_NL's levels), the scale `d`, and the minimum `m` (0 where the kind
-/// has none). A weight is `d * code + m`.
+/// IQ4_NL's and MXFP4's levels), the scale `d`, and the minimum `m` (0 where
+/// the kind has none). A weight is `d * code + m`.
 ///
 /// # Safety
 ///
@@ -1596,11 +1600,14 @@ unsafe fn decode_block32<const K: u8>(t: &Tables, blk: *const u8) -> (__m256i, f
     // SAFETY: the reads are inside the block of the kind; a nibble indexes
     // the 16 levels.
     unsafe {
-        let d = f16_at(blk);
         match kind {
-            Block32::Q4_0 => (_mm256_sub_epi8(nibbles(blk.add(2)), _mm256_set1_epi8(8)), d, 0.0),
-            Block32::Q4_1 => (nibbles(blk.add(4)), d, f16_at(blk.add(2))),
+            Block32::Q4_0 => {
+                let d = f16_at(blk);
+                (_mm256_sub_epi8(nibbles(blk.add(2)), _mm256_set1_epi8(8)), d, 0.0)
+            }
+            Block32::Q4_1 => (nibbles(blk.add(4)), f16_at(blk), f16_at(blk.add(2))),
             Block32::Q5_0 => {
+                let d = f16_at(blk);
                 let high = bytes_of_bits(blk.add(2).cast::<u32>().read_unaligned());
                 let codes = _mm256_or_si256(
                     nibbles(blk.add(6)),
@@ -1609,6 +1616,7 @@ unsafe fn decode_block32<const K: u8>(t: &Tables, blk: *const u8) -> (__m256i, f
                 (_mm256_sub_epi8(codes, _mm256_set1_epi8(16)), d, 0.0)
             }
             Block32::Q5_1 => {
+                let d = f16_at(blk);
                 let high = bytes_of_bits(blk.add(4).cast::<u32>().read_unaligned());
                 let codes = _mm256_or_si256(
                     nibbles(blk.add(8)),
@@ -1616,10 +1624,19 @@ unsafe fn decode_block32<const K: u8>(t: &Tables, blk: *const u8) -> (__m256i, f
                 );
                 (codes, d, f16_at(blk.add(2)))
             }
-            Block32::Q8_0 => (_mm256_loadu_si256(blk.add(2).cast()), d, 0.0),
+            Block32::Q8_0 => {
+                let d = f16_at(blk);
+                (_mm256_loadu_si256(blk.add(2).cast()), d, 0.0)
+            }
             Block32::Iq4Nl => {
+                let d = f16_at(blk);
                 let levels = _mm256_load_si256(t.iq4nl_levels.0.as_ptr().cast());
                 (_mm256_shuffle_epi8(levels, nibbles(blk.add(2))), d, 0.0)
+            }
+            Block32::Mxfp4 => {
+                let levels = _mm256_load_si256(t.mxfp4_levels.0.as_ptr().cast());
+                let codes = _mm256_shuffle_epi8(levels, nibbles(blk.add(1)));
+                (codes, ares_quant::e8m0_to_f32_half(*blk), 0.0)
             }
         }
     }
@@ -1852,6 +1869,9 @@ macro_rules! down_rows_in {
                                         DownKind::Block32(Block32::Q8_0) => block32!(Block32::Q8_0),
                                         DownKind::Block32(Block32::Iq4Nl) => {
                                             block32!(Block32::Iq4Nl)
+                                        }
+                                        DownKind::Block32(Block32::Mxfp4) => {
+                                            block32!(Block32::Mxfp4)
                                         }
                                         DownKind::Other(_) => {}
                                     }
@@ -2108,6 +2128,7 @@ mod tests {
             GgmlType::Q5_1,
             GgmlType::Q8_0,
             GgmlType::Q2_0,
+            GgmlType::MXFP4,
         ];
         for features in forms {
             for gate_ty in gates {
@@ -2259,6 +2280,50 @@ mod tests {
         }
         job.work();
         job.sums().expect("the job has run").to_vec()
+    }
+
+    /// Every nibble and the exponent bytes of an MXFP4 block decode as the
+    /// reference does, bit for bit, for a block that ends its allocation.
+    #[test]
+    fn a_block_of_mxfp4_decodes_as_the_reference() {
+        let features = Features::detect();
+        if !features.vector {
+            return;
+        }
+        let t = super::super::tables::tables();
+        for e in [0u8, 1, 2, 100, 127, 200, 254] {
+            let mut block = [0u8; 17];
+            block[0] = e;
+            for j in 0..16 {
+                block[1 + j] = j as u8 | ((15 - j) as u8) << 4;
+            }
+            // The block is the last of its buffer and ends its allocation.
+            let mut matrix = [0u8; 2 * 17];
+            matrix[17..].copy_from_slice(&block);
+            let mut want = [0.0f32; 32];
+            ares_quant::dequantize(GgmlType::MXFP4, &matrix[17..], &mut want)
+                .expect("a whole block");
+            // SAFETY: the CPU has x86-64-v3, and the pointer addresses the last
+            // whole block of the buffer.
+            let (codes, d, m) = unsafe {
+                super::decode_block32::<{ super::Block32::Mxfp4.number() }>(
+                    t,
+                    matrix.as_ptr().add(17),
+                )
+            };
+            assert_eq!(m, 0.0, "e = {e}: an MXFP4 block has no minimum");
+            let mut got = [0i8; 32];
+            // SAFETY: `got` is 32 bytes long.
+            unsafe { std::arch::x86_64::_mm256_storeu_si256(got.as_mut_ptr().cast(), codes) };
+            for (j, want) in want.iter().enumerate() {
+                let value = f32::from(got[j]) * d;
+                assert_eq!(
+                    value.to_bits(),
+                    want.to_bits(),
+                    "e = {e}, value {j}: {value} against {want}"
+                );
+            }
+        }
     }
 
     #[test]
