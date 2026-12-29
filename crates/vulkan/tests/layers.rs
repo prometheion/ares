@@ -702,11 +702,12 @@ fn swiglu_with_quantization_is_the_separate_kernels() {
     }
 }
 
-/// The other activations of a feed-forward part, in the form each of the two kernels writes: the
-/// formula of the reference, a value that is no number stays one, and a gate that the activation
-/// has no matrix for is refused, as is one that is missing.
+/// The other activations of a feed-forward part as `hidden_quant` writes the quantized form: the
+/// formula of the reference, and a value that is no number stays one. The f16 form is held in
+/// `qwen35_layout.rs` and `the_fused_kernels_write_the_f16_activations_of_a_conversion`. A gate
+/// that the activation has no matrix for is refused, as is one that is missing.
 #[test]
-fn every_activation_of_a_part_matches_its_formula_in_both_forms() {
+fn every_activation_of_a_part_matches_its_formula_when_quantized() {
     let Some(gpus) = gpus() else { return };
     let activations = [
         Activation::SwiGlu { clamp: Some(10.0) },
@@ -746,6 +747,55 @@ fn every_activation_of_a_part_matches_its_formula_in_both_forms() {
                 gpu.layers.hidden_quant(&gpu.stream, activation, gate, ub.ptr(), act.ptr(), 64)
             };
             assert!(other.is_err(), "{activation:?} with the other number of matrices");
+        }
+        // One value that is no number in gate and one in up stay ones, as the design says (the
+        // clamp is a comparison and a choice). An activation without a gate reads only up.
+        let (gate_nan, up_nan) = (n / 3 + 3, 2 * n / 3 + 5);
+        let (mut gate_at, mut up_at) = (gate.clone(), up.clone());
+        gate_at[gate_nan] = f32::NAN;
+        up_at[up_nan] = f32::NAN;
+        let (gb_nan, ub_nan) = (gpu.floats(&gate_at), gpu.floats(&up_at));
+        for activation in activations {
+            let gate_ptr = activation.has_gate().then(|| gb_nan.ptr());
+            let want = match activation.has_gate() {
+                true => activation.hidden(&wide(&gate), &wide(&up)),
+                false => activation.hidden(&wide(&up), &[]),
+            };
+            let layout = act::Layout::of(n as u64);
+            let act = gpu.empty(layout.bytes);
+            // SAFETY: the buffers hold `n` values and their activations.
+            unsafe {
+                gpu.layers
+                    .hidden_quant(
+                        &gpu.stream,
+                        activation,
+                        gate_ptr,
+                        ub_nan.ptr(),
+                        act.ptr(),
+                        n as u32,
+                    )
+                    .unwrap();
+            }
+            let bytes = gpu.read_bytes(&act, layout.bytes as usize);
+            let copy: Vec<f32> = bytes[layout.values_at as usize..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            assert_eq!(copy.len(), n);
+            let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+            let mut err = 0.0f64;
+            for (i, (got, expected)) in copy.iter().zip(&want).enumerate() {
+                let is_nan = i == up_nan || (activation.has_gate() && i == gate_nan);
+                if is_nan {
+                    assert!(got.is_nan(), "{activation:?}: value {i} is {got}, not a number");
+                } else {
+                    assert!(got.is_finite(), "{activation:?}: value {i} is {got}");
+                    err = err.max((f64::from(*got) - expected).abs());
+                }
+            }
+            assert!(err / scale < 1e-6, "{activation:?}: {:.2e} from the formula", err / scale);
         }
     }
 }

@@ -109,10 +109,19 @@ vec4 hidden4(uint64_t gate, uint64_t up, uint act, float clamp_at) {
                     act_squared_relu(u.z, clamp_at), act_squared_relu(u.w, clamp_at));
     }
     vec4 g = ldv4(gate);
-    // Choices and no min or max: a value that is no number passes as it is.
-    g = mix(g, vec4(clamp_at), greaterThan(g, vec4(clamp_at)));
-    u = mix(u, vec4(clamp_at), greaterThan(u, vec4(clamp_at)));
-    u = mix(u, vec4(-clamp_at), lessThan(u, vec4(-clamp_at)));
+    // Choices and no min or max: a value that is no number passes as it is. The device's compiler
+    // folds the choice into a minimum, which drops it, so each component names it first.
+    const float low = -clamp_at;
+    g = vec4(
+        isnan(g.x) ? g.x : (g.x > clamp_at ? clamp_at : g.x),
+        isnan(g.y) ? g.y : (g.y > clamp_at ? clamp_at : g.y),
+        isnan(g.z) ? g.z : (g.z > clamp_at ? clamp_at : g.z),
+        isnan(g.w) ? g.w : (g.w > clamp_at ? clamp_at : g.w));
+    u = vec4(
+        isnan(u.x) ? u.x : (u.x > clamp_at ? clamp_at : (u.x < low ? low : u.x)),
+        isnan(u.y) ? u.y : (u.y > clamp_at ? clamp_at : (u.y < low ? low : u.y)),
+        isnan(u.z) ? u.z : (u.z > clamp_at ? clamp_at : (u.z < low ? low : u.z)),
+        isnan(u.w) ? u.w : (u.w > clamp_at ? clamp_at : (u.w < low ? low : u.w)));
     precise vec4 y = l_silu(g) * u;
     return y;
 }

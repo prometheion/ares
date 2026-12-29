@@ -25,8 +25,8 @@
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Activation, Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels,
-    PrefillPath, ROWS_TILES, RowsPlan, Stream,
+    Activation, BiasOn, Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels,
+    PrefillPath, ROWS_TILES, RouterForm, RowsPlan, Score, Stream,
 };
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
 use common::{Rng, bytes_f32, f32_bytes, gpus};
@@ -800,6 +800,38 @@ fn wide_steps() -> [(u32, u32, Pattern); 4] {
         (17, 32, Pattern::Skewed),
         (65, 64, Pattern::OneExpertTakesEveryRow),
     ]
+}
+
+/// Mistral 5 Nano's widths: 768 values in, 4096 inside, MXFP4 without a gate behind a squared
+/// ReLU, and a router that reads 3072 values.
+fn mistral_shape() -> ExpertShape {
+    ExpertShape {
+        n_embd: 768,
+        n_ff: 4096,
+        n_experts: 12,
+        top_k: 4,
+        gate_ty: GgmlType::MXFP4,
+        down_ty: GgmlType::MXFP4,
+        form: ExpertForm {
+            router: RouterForm {
+                score: Score::Sigmoid,
+                bias_on: BiasOn::Score,
+                scale: 3.16,
+                floor: 1e-20,
+            },
+            activation: Activation::SquaredRelu { bound: 16.0 },
+            router_width: Some(3072),
+        },
+    }
+}
+
+/// Mistral 5 Nano's widths on every tile, with many rows.
+#[test]
+fn experts_of_mistrals_widths_match_the_reference_at_many_rows() {
+    let Some(gpus) = gpus() else { return };
+    let name = "Mistral's widths".into();
+    let layer = layer_of(name, mistral_shape(), 911, &mut random_blocks_of_one_size);
+    check_layer_of_types(gpus, &layer, 0x4d69_7374_7261_6c00, &wide_steps());
 }
 
 /// Every weight type at the widths of a real expert, as the type of gate and up and as the

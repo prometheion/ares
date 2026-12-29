@@ -193,6 +193,30 @@ fn layer_of(
     }
 }
 
+/// Mistral 5 Nano's widths: 768 values in, 4096 inside, MXFP4 without a gate behind a squared
+/// ReLU, and a router that reads 3072 values.
+fn mistral_layer(seed: u64) -> Layer<'static> {
+    let shape = ExpertShape {
+        n_embd: 768,
+        n_ff: 4096,
+        n_experts: 12,
+        top_k: 4,
+        gate_ty: GgmlType::MXFP4,
+        down_ty: GgmlType::MXFP4,
+        form: ExpertForm {
+            router: RouterForm {
+                score: Score::Sigmoid,
+                bias_on: BiasOn::Score,
+                scale: 3.16,
+                floor: 1e-20,
+            },
+            activation: Activation::SquaredRelu { bound: 16.0 },
+            router_width: Some(3072),
+        },
+    };
+    layer_of("Mistral's widths".into(), shape, seed, &mut random_blocks_of_one_size)
+}
+
 /// One row by the exact rule: every expert's score and what it ranks by, and the picks as
 /// (expert, weight), the first choice first.
 type Routed = (Vec<f32>, Vec<f32>, Vec<(u32, f32)>);
@@ -430,7 +454,24 @@ fn run_layer(gpu: &Gpu, layer: &Layer<'_>, x: &[f32], n_rows: u32, groups: bool)
     let shape = &layer.shape;
     let rig = Rig::new(gpu, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
     let record = rig.route(shape, x, n_rows, 77);
-    let parsed = RouteRecord::parse(&record, shape.top_k, n_rows).expect("a record");
+    let slots = load_experts(&rig, layer, &record, n_rows);
+    rig.enqueue_experts(shape, n_rows, groups.then_some(slots.len() as u32));
+    rig.stream.synchronize().unwrap();
+    let (hidden, out) = rig.read_out(shape, n_rows);
+    assert_eq!(rig.experts.hidden_order(shape), 0, "the hidden values are in their order");
+    Run { record, hidden, out, slots }
+}
+
+/// Loads the experts `record` picks into slots of `rig`, in a scrambled order so that a slot is
+/// never the expert's number, and returns the slot of each.
+fn load_experts(
+    rig: &Rig<'_>,
+    layer: &Layer<'_>,
+    record: &[u8],
+    n_rows: u32,
+) -> BTreeMap<u32, u32> {
+    let shape = &layer.shape;
+    let parsed = RouteRecord::parse(record, shape.top_k, n_rows).expect("a record");
     assert_eq!(parsed.token(), 77);
     let picked: Vec<u32> = parsed.groups().map(|g| g.expert).collect();
     assert_eq!(parsed.n_missing(), picked.len(), "the table was empty");
@@ -444,11 +485,7 @@ fn run_layer(gpu: &Gpu, layer: &Layer<'_>, x: &[f32], n_rows: u32, groups: bool)
         rig.set_entry(*expert, slot as i32);
         slots.insert(*expert, slot);
     }
-    rig.enqueue_experts(shape, n_rows, groups.then_some(picked.len() as u32));
-    rig.stream.synchronize().unwrap();
-    let (hidden, out) = rig.read_out(shape, n_rows);
-    assert_eq!(rig.experts.hidden_order(shape), 0, "the hidden values are in their order");
-    Run { record, hidden, out, slots }
+    slots
 }
 
 /// The deviations of a run from the references.
@@ -459,9 +496,16 @@ struct Deviation {
 }
 
 fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation {
+    check_route(layer, x, n_rows, &run.record);
+    check_experts(layer, x, n_rows, run)
+}
+
+/// The router of `run`: the picks and weights of every row for `x`, whose rows are the router's
+/// width.
+fn check_route(layer: &Layer<'_>, x: &[f32], n_rows: u32, run_record: &[u8]) {
     let shape = &layer.shape;
-    let (n, ff, k) = (shape.n_embd as usize, shape.n_ff as usize, shape.top_k as usize);
-    let record = RouteRecord::parse(&run.record, shape.top_k, n_rows).expect("a record");
+    let (n, k) = (shape.router_width() as usize, shape.top_k as usize);
+    let record = RouteRecord::parse(run_record, shape.top_k, n_rows).expect("a record");
 
     // The router: picks and weights of every row.
     for row in 0..n_rows as usize {
@@ -498,6 +542,14 @@ fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation 
         let scale = shape.form.router.scale;
         assert!((weights.iter().sum::<f32>() - scale).abs() < 1e-5 * scale);
     }
+}
+
+/// The experts of `run`: the hidden values and the output for `x`, whose rows are the experts'
+/// width.
+fn check_experts(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation {
+    let shape = &layer.shape;
+    let (n, ff, k) = (shape.n_embd as usize, shape.n_ff as usize, shape.top_k as usize);
+    let record = RouteRecord::parse(&run.record, shape.top_k, n_rows).expect("a record");
 
     // The groups: every picked expert once, ascending, with its rows.
     let groups: Vec<_> = record.groups().collect();
@@ -848,6 +900,51 @@ fn a_router_reads_rows_of_its_own_width() {
                 let want: Vec<u32> = want.iter().map(|w| w.0).collect();
                 assert_eq!(record.ids(row).collect::<Vec<_>>(), want, "row {row} of {n_rows}");
             }
+        }
+    }
+}
+
+/// Mistral 5 Nano's widths: experts of 768 values by 4096 in MXFP4 without a gate, behind a
+/// squared ReLU, and a router that reads 3072 values. Decode steps route over the router's width
+/// and compute the experts over their own width.
+#[test]
+fn experts_of_mistrals_widths_match_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    let layer = mistral_layer(711);
+    let shape = &layer.shape;
+    let (router_n, n) = (shape.router_width() as usize, shape.n_embd as usize);
+    let mut rng = Rng(713);
+    for n_rows in [1u32, 2, 4, 8] {
+        let x_router: Vec<f32> =
+            (0..n_rows as usize * router_n).map(|_| rng.activation()).collect();
+        let x_expert: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
+        for gpu in gpus {
+            let rig = Rig::new(gpu, &layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+            let record = rig.route(shape, &x_router, n_rows, 77);
+            check_route(&layer, &x_router, n_rows, &record);
+            let slots = load_experts(&rig, &layer, &record, n_rows);
+            // The router's activations were wider: quantize the experts' own width for them.
+            rig.x.write(0, &f32_bytes(&x_expert)).unwrap();
+            // SAFETY: the buffers were sized for this shape and number of rows.
+            unsafe {
+                rig.gpu
+                    .kernels
+                    .quantize_activations(
+                        &rig.stream,
+                        rig.x.ptr(),
+                        rig.act.ptr(),
+                        shape.n_embd,
+                        n_rows,
+                    )
+                    .unwrap();
+            }
+            rig.enqueue_experts(shape, n_rows, None);
+            rig.stream.synchronize().unwrap();
+            let (hidden, out) = rig.read_out(shape, n_rows);
+            assert_eq!(rig.experts.hidden_order(shape), 0, "the hidden values are in their order");
+            let run = Run { record, hidden, out, slots };
+            let dev = check_experts(&layer, &x_expert, n_rows, &run);
+            assert_close(&layer, &gpu.device, n_rows, &dev);
         }
     }
 }
