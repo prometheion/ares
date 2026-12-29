@@ -819,6 +819,54 @@ fn a_layer_run_alone_gives_the_rows_of_the_window() {
     assert_eq!(bits(&input), bits(&window.trunk_out));
 }
 
+#[test]
+fn after_shared_is_the_layer_behind_it_when_the_routed_experts_add_nothing() {
+    // The routed experts' down matrices are zero: their output is zero whatever the router
+    // picks, so the residual behind a layer is its shared expert written through the second
+    // mixer. `after_shared` writes that part on the residual in the middle of the layer.
+    let model = Synthetic::small(12);
+    let mut bytes = model.bytes();
+    let gguf = open("after-shared-zero", &bytes);
+    let spans: Vec<(usize, usize)> = gguf
+        .tensors()
+        .iter()
+        .filter(|t| t.name.ends_with(".ffn_down_exps.weight"))
+        .map(|t| (t.offset as usize, t.size as usize))
+        .collect();
+    assert_eq!(spans.len(), model.shape.n_layer);
+    drop(gguf);
+    for (offset, size) in spans {
+        bytes[offset..offset + size].fill(0);
+    }
+    let gguf = open("after-shared-zeroed", &bytes);
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let reference = Reference::new(&config, &weights);
+    let toks = tokens(&model.shape, 19, 3);
+    let mut recorder = Recorder::default();
+    let window = reference
+        .window_observed(&SequenceState::new(&config), &toks, LogitRows::None, &mut recorder)
+        .expect("window");
+    let n = toks.len();
+    let n_embd = config.n_embd;
+    let embedding = recorder.tensor_of(None, "embedding").expect("embedding");
+    let mut input = Vec::new();
+    for row in embedding.chunks_exact(n_embd) {
+        for _ in 0..config.n_stream {
+            input.extend_from_slice(row);
+        }
+    }
+    for (layer, want) in window.residual.iter().enumerate() {
+        let ngram = reference.after_ngram(layer, &SequenceState::new(&config), &toks, &input);
+        let r = ngram.as_ref().unwrap_or(&input);
+        let core = recorder.tensor_of(Some(layer), "attn_out").expect("core");
+        let mid = reference.after_core(layer, r, core, n);
+        let shared = reference.after_shared(layer, &mid, n);
+        assert_eq!(bits(&shared), bits(want), "layer {layer}");
+        input = want.clone();
+    }
+}
+
 /// Rounding a part's activations as the integer weight kernels do (#183) moves that part's
 /// quantized products a little and nothing else: no part gives the exact bits, a part whose
 /// matrices are floats (here the head, F32) keeps them, and every part together stays near the
