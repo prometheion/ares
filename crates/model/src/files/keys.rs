@@ -87,15 +87,19 @@ impl<'g> Keys<'g> {
         }
     }
 
-    /// A finite float above zero.
+    /// A finite float above zero that still is one as `f32`.
     pub(crate) fn float(&self, suffix: &str) -> Result<f32, FileError> {
         let value = self.value(suffix)?;
         let x =
             value.as_f64().ok_or_else(|| self.bad(suffix, format!("is {value}, not a float")))?;
-        if !(x.is_finite() && x > 0.0) {
-            return Err(self.bad(suffix, format!("is {x}, it must be positive")));
+        let narrowed = x as f32;
+        if !(x.is_finite() && x > 0.0 && narrowed.is_finite() && narrowed > 0.0) {
+            return Err(self.bad(
+                suffix,
+                format!("is {x}, it must be positive and fit a finite 32-bit float"),
+            ));
         }
-        Ok(x as f32)
+        Ok(narrowed)
     }
 
     /// An array of unsigned integers, `None` when the key is absent.
