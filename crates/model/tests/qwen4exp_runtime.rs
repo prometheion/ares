@@ -3083,11 +3083,22 @@ fn a_test_that_fails_in_the_middle_of_a_pass_leaves_the_devices_to_the_next() {
         let failed = std::thread::spawn({
             let (path, long, short) = (path.clone(), long.clone(), short.clone());
             move || {
-                let (runtime, model) = start_passing(&path, placement, 16, 512, 16);
+                // The pass stands still after its first micro-batch until the short request
+                // comes, so a loaded thread cannot let the pass end before it asks.
+                let (runtime, model) = start_serving_with_lag(
+                    &path,
+                    placement,
+                    16,
+                    512,
+                    16,
+                    Serve::Measured,
+                    None,
+                    RuntimeConfig::default(),
+                    Some(WorkerLag::AwaitAsk),
+                );
                 let passes = model.passes().expect("the parts are open");
                 let (long_rx, _) = submit_timed(&runtime, 2, &long, 8);
-                // The short request comes once the long prompt's pass has begun: a fixed sleep
-                // was not always enough on a loaded machine.
+                // The short request comes once the long prompt's pass has begun.
                 let waited = std::time::Instant::now();
                 while model.passes().expect("the parts are open") == passes {
                     assert!(

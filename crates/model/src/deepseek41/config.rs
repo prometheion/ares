@@ -2,7 +2,7 @@
 //! GGUF file (`docs/dev/studies/deepseek-v41-flash.md`, sections 2 and 3).
 //!
 //! From the contributor's `crates/model/src/deepseek41/config.rs` (ghasty3,
-//! #555), fitted to Ares's description: every layer carries its compression,
+//! #555, commit b0ad555b), fitted to Ares's description: every layer carries its compression,
 //! its source layers and whether it applies Engram; the clamps, the Engram
 //! table and the DSpark block are described as the file gives them.
 
@@ -216,9 +216,11 @@ pub struct Layer {
     pub indexer_source: Option<usize>,
     /// Whether the layer applies the Engram block (`ple.layers`).
     pub engram: bool,
-    /// Clamp of the routed experts' gate, from above (`swiglu_clamp_exp`).
+    /// Clamp of the routed experts' SwiGLU: the gate from above and `up` on
+    /// both sides (`swiglu_clamp_exp`).
     pub clamp_exp: f32,
-    /// Clamp of the shared expert's gate (`swiglu_clamp_shexp`).
+    /// Clamp of the shared expert's SwiGLU, its gate from above and `up` on
+    /// both sides (`swiglu_clamp_shexp`).
     pub clamp_shexp: f32,
 }
 
@@ -402,6 +404,13 @@ impl Config {
             beta_fast: keys.float("rope.scaling.yarn_beta_fast")?,
             beta_slow: keys.float("rope.scaling.yarn_beta_slow")?,
         };
+        if rope_scaling.beta_fast < rope_scaling.beta_slow {
+            return inconsistent(format!(
+                "rope.scaling.yarn_beta_fast {} is below rope.scaling.yarn_beta_slow {}",
+                rope_scaling.beta_fast, rope_scaling.beta_slow
+            ));
+        }
+        // The context is not compared with factor times original_context.
         let rope_freq_base = keys.float("rope.freq_base")?;
         let compressed_rope_freq_base = keys.float("attention.compress_rope_freq_base")?;
 
@@ -420,6 +429,17 @@ impl Config {
             candidate_top_k_blocks: size(&keys, "attention.indexer.candidate_top_k_blocks")?,
             candidate_block_size: size(&keys, "attention.indexer.candidate_block_size")?,
         };
+        let candidate_cells =
+            indexer.candidate_top_k_blocks.checked_mul(indexer.candidate_block_size).ok_or_else(
+                || Error::Inconsistent { what: "the candidate block cell count overflows".into() },
+            )?;
+        if indexer.top_k > candidate_cells {
+            return inconsistent(format!(
+                "attention.indexer.top_k is {}, more than the {candidate_cells} cells its \
+                 candidate blocks hold",
+                indexer.top_k
+            ));
+        }
 
         let raw_ratios = keys.required_uints("attention.compress_ratios")?;
         if raw_ratios.len() < n_layer {
@@ -775,9 +795,12 @@ fn engram_from_keys(keys: &Keys<'_>, n_layer: usize, n_vocab: usize) -> Result<E
     }
     let mut total_rows = 0u64;
     for (i, (&offset, &vocab)) in head_offsets.iter().zip(&head_vocab_sizes).enumerate() {
-        if vocab == 0 {
+        if vocab < 2 {
             return Err(Error::Inconsistent {
-                what: format!("{}[{i}] is 0", keys.name("ple.head_vocab_sizes")),
+                what: format!(
+                    "{}[{i}] is {vocab}, it must be at least 2",
+                    keys.name("ple.head_vocab_sizes")
+                ),
             });
         }
         if offset != total_rows {
@@ -788,9 +811,18 @@ fn engram_from_keys(keys: &Keys<'_>, n_layer: usize, n_vocab: usize) -> Result<E
                 ),
             });
         }
-        total_rows = total_rows.checked_add(vocab).ok_or_else(|| Error::Inconsistent {
+        let end = offset.checked_add(vocab).ok_or_else(|| Error::Inconsistent {
             what: format!("the Engram table row count overflows at head {i}"),
         })?;
+        if end > i32::MAX as u64 {
+            return Err(Error::Inconsistent {
+                what: format!(
+                    "the Engram table's head {i} ends at row {end}, beyond the 32-bit row count {}",
+                    i32::MAX
+                ),
+            });
+        }
+        total_rows = end;
     }
 
     let vocab_size = keys.uint("engram.vocab_size")?;
@@ -852,7 +884,7 @@ fn engram_from_keys(keys: &Keys<'_>, n_layer: usize, n_vocab: usize) -> Result<E
 /// Reads the DSpark description from the model's metadata.
 fn dspark(keys: &Keys<'_>, n_layer: usize, n_vocab: usize) -> Result<Dspark> {
     let block_size = size(keys, "dspark.block_size")?;
-    let noise_token = keys.uint("dspark.noise_token_id")?;
+    let noise_token = keys.uint0("dspark.noise_token_id")?;
     if noise_token >= n_vocab {
         return Err(Error::Inconsistent {
             what: format!(
@@ -878,6 +910,11 @@ fn dspark(keys: &Keys<'_>, n_layer: usize, n_vocab: usize) -> Result<Dspark> {
         }
     }
     let target_layers: Vec<usize> = raw_targets.iter().map(|&v| v as usize).collect();
+    if target_layers.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::Inconsistent {
+            what: format!("{} must be strictly increasing", keys.name("dspark.target_layers")),
+        });
+    }
     let markov_rank = size(keys, "dspark.markov_rank")?;
     let expert_count = size(keys, "dspark.expert_count")?;
     let expert_used_count = size(keys, "dspark.expert_used_count")?;

@@ -408,8 +408,9 @@ The table is a file of its own, the same for every quant, so a user can mix (G `
 | BF16 | 393.2 GB | 0 | 512 |
 
 **A trap:** the MXFP8 file says type 43, which llama.cpp uses for plain E4M3 without a scale. Newer
-llama.cpp refuses it, older read it wrong without an error (G `engram/README.md`). Ares has no type 43 and
-refuses it today.
+llama.cpp refuses it, older read it wrong without an error (G `engram/README.md`). Ares knows type 43
+as plain E4M3 (`GgmlType::F8_E4M3`) and decodes it row by row, without the MXFP8 block scales, so it
+would read that table wrong as the older llama.cpp did, until a row decoder for MXFP8 is written.
 
 - **Ares today.** Rows by the last tokens, read ahead, a row cache, a gate with the same formula
   (`crates/model/src/mixture/ngram.rs`, `crates/gpu/src/ngram.rs`).

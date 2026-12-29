@@ -15,6 +15,7 @@ pub mod config;
 mod error;
 pub mod reference;
 pub mod synthetic;
+pub mod vision;
 pub mod weights;
 
 pub use config::{Attention, Config, Delta, Experts, FeedForward, Layer, Mixer};

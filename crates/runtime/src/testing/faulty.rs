@@ -27,6 +27,10 @@ pub enum Failure {
     /// The part's `enqueue` panics, where panics unwind (not in the release
     /// profile, which aborts).
     Panic,
+    /// The part's `enqueue` returns an error in the first step that is not one of the
+    /// conductor's warm-up or measuring steps: while serving a request, after
+    /// [`Model::measuring`] is off.
+    Serving,
     /// A check of the part finds the sequences wrong that
     /// [`FaultWatch::new`](super::FaultWatch::new) with `token` and `after` names, in any
     /// step: the part goes on with the step and reports a fault of each
@@ -47,7 +51,8 @@ pub struct Fault {
     pub device: usize,
     /// The step of that part that fails, counted from 1 by the calls of
     /// `enqueue` it has had (the runtime's own warm-up steps are the first).
-    /// Ignored for [`Failure::Open`], [`Failure::Sequence`] and [`Failure::FarRoom`].
+    /// Ignored for [`Failure::Open`], [`Failure::Sequence`], [`Failure::FarRoom`] and
+    /// [`Failure::Serving`].
     pub step: u64,
     pub how: Failure,
 }
@@ -60,11 +65,18 @@ pub struct Faulty<M> {
     fault: Fault,
     /// For [`Failure::FarRoom`]: the room was given past the allowances.
     given_past: std::sync::atomic::AtomicBool,
+    /// Whether the conductor's warm-up or measurement steps run ([`Model::measuring`]).
+    measuring: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<M: Model> Faulty<M> {
     pub fn new(inner: M, fault: Fault) -> Self {
-        Self { inner, fault, given_past: std::sync::atomic::AtomicBool::new(false) }
+        Self {
+            inner,
+            fault,
+            given_past: std::sync::atomic::AtomicBool::new(false),
+            measuring: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
     /// For [`Failure::FarRoom`]: whether the conductor asked past the allowances.
@@ -277,6 +289,7 @@ impl<M: Model> Model for Faulty<M> {
     }
 
     fn measuring(&self, on: bool) {
+        self.measuring.store(on, std::sync::atomic::Ordering::Release);
         self.inner.measuring(on);
     }
 
@@ -300,6 +313,7 @@ impl<M: Model> Model for Faulty<M> {
             inner,
             fault: fails.then_some(self.fault),
             steps: 0,
+            measuring: self.measuring.clone(),
             watch,
             faults: Vec::new(),
         }))
@@ -310,6 +324,8 @@ struct FaultyPart {
     inner: Box<dyn DeviceModel>,
     fault: Option<Fault>,
     steps: u64,
+    /// Whether the conductor's warm-up or measurement steps run, for [`Failure::Serving`].
+    measuring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// For [`Failure::Sequence`]: the sequences found wrong, and the faults of the step.
     watch: Option<FaultWatch>,
     faults: Vec<SequenceFault>,
@@ -322,16 +338,21 @@ impl DeviceModel for FaultyPart {
 
     fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
         self.steps += 1;
-        if let Some(fault) = self.fault.filter(|f| f.step == self.steps) {
+        if let Some(fault) = self.fault {
             match fault.how {
-                Failure::Error => {
+                Failure::Error if fault.step == self.steps => {
                     return Err(ModelError::Invalid(format!(
                         "injected failure in step {}",
                         self.steps
                     )));
                 }
-                Failure::Panic => panic!("injected panic in step {}", self.steps),
-                Failure::Open | Failure::Sequence { .. } | Failure::FarRoom { .. } => {}
+                Failure::Panic if fault.step == self.steps => {
+                    panic!("injected panic in step {}", self.steps);
+                }
+                Failure::Serving if !self.measuring.load(std::sync::atomic::Ordering::Acquire) => {
+                    return Err(ModelError::Invalid("injected failure while serving".into()));
+                }
+                _ => {}
             }
         }
         self.faults.clear();

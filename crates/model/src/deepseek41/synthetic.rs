@@ -138,7 +138,7 @@ impl Shape {
                 layer(1, false, true, false, 17.0, 27.0),
             ],
             n_embd: 64,
-            n_stream: 3,
+            n_stream: 9,
             n_vocab: 97,
             n_ctx: 2048,
             n_head: 12,
@@ -147,18 +147,18 @@ impl Shape {
             q_lora_rank: 20,
             output_groups: 4,
             output_lora_rank: 14,
-            sliding_window: 7,
+            sliding_window: 11,
             indexer_heads: 10,
             indexer_key_dim: 24,
             indexer_top_k: 23,
             candidate_source_layer: 5,
             candidate_top_k_blocks: 6,
-            candidate_block_size: 2,
+            candidate_block_size: 17,
             n_expert: 31,
             n_expert_used: 13,
             expert_ff: 18,
-            engram_ngram_size: 9,
-            engram_heads_per_ngram: 11,
+            engram_ngram_size: 3,
+            engram_heads_per_ngram: 7,
             engram_row_dim: 22,
             engram_vocab_size: 400,
             engram_compressed_vocab: 50,
@@ -244,7 +244,7 @@ impl Synthetic {
         let mut file = GgufBuilder::new()
             .str("general.architecture", "deepseek41")
             .str("general.name", "ares synthetic deepseek41");
-        let sizes: [(&str, usize); 26] = [
+        let sizes: [(&str, usize); 25] = [
             ("block_count", n_layer),
             ("context_length", s.n_ctx),
             ("embedding_length", s.n_embd),
@@ -261,7 +261,6 @@ impl Synthetic {
             ("attention.indexer.head_count", s.indexer_heads),
             ("attention.indexer.key_length", s.indexer_key_dim),
             ("attention.indexer.top_k", s.indexer_top_k),
-            ("attention.indexer.candidate_source_layer", s.candidate_source_layer),
             ("attention.indexer.candidate_top_k_blocks", s.candidate_top_k_blocks),
             ("attention.indexer.candidate_block_size", s.candidate_block_size),
             ("expert_count", s.n_expert),
@@ -275,11 +274,11 @@ impl Synthetic {
         for (key, value) in sizes {
             file = file.u32(&format!("deepseek41.{key}"), value as u32);
         }
-        let ratios: Vec<u32> = s
+        let ratios: Vec<i32> = s
             .layers
             .iter()
-            .map(|kind| kind.compression as u32)
-            .chain(s.dspark.iter().flat_map(|d| d.target_layers.iter().map(|_| 0u32)))
+            .map(|kind| kind.compression as i32)
+            .chain(s.dspark.iter().flat_map(|d| d.target_layers.iter().map(|_| 0i32)))
             .collect();
         let kv_sources: Vec<u32> = s
             .layers
@@ -300,7 +299,11 @@ impl Synthetic {
         file = file
             .u32("deepseek41.hash_layer_count", 0)
             .str("deepseek41.rope.scaling.type", "yarn")
-            .u32_array("deepseek41.attention.compress_ratios", &ratios)
+            .i32(
+                "deepseek41.attention.indexer.candidate_source_layer",
+                s.candidate_source_layer as i32,
+            )
+            .i32_array("deepseek41.attention.compress_ratios", &ratios)
             .u32_array("deepseek41.attention.kv_source_layers", &kv_sources)
             .u32_array("deepseek41.attention.indexer.source_layers", &indexer_sources)
             .f32_array("deepseek41.swiglu_clamp_exp", &clamp_exp)
@@ -335,8 +338,8 @@ impl Synthetic {
                 offsets.push(running);
                 running += size;
             }
-            let token_map: Vec<u32> =
-                (0..s.n_vocab).map(|i| (i % s.engram_compressed_vocab) as u32).collect();
+            let token_map: Vec<i32> =
+                (0..s.n_vocab).map(|i| (i % s.engram_compressed_vocab) as i32).collect();
             file = file
                 .u32_array(
                     "deepseek41.ple.layers",
@@ -351,7 +354,7 @@ impl Synthetic {
                 .u32("deepseek41.engram.vocab_size", s.engram_vocab_size as u32)
                 .u32("deepseek41.engram.pad_token_id", s.engram_pad_token_id as u32)
                 .u32("deepseek41.engram.compressed_vocab_size", s.engram_compressed_vocab as u32)
-                .u32_array("deepseek41.engram.token_map", &token_map);
+                .i32_array("deepseek41.engram.token_map", &token_map);
         }
         if let Some(d) = &s.dspark {
             file = file

@@ -65,6 +65,10 @@ pub enum WorkerLag {
     /// filled the link with the next group's parcels; then it goes on to pause, with those
     /// parcels still in the link. For the test of a pause that drains them.
     LayersAwaitAsk,
+    /// On the first part, after the first micro-batch of a pass's first group at its first
+    /// layer, it stands still until the engine has been asked something, then goes on to
+    /// pause there. For a test that needs a request to cut into the pass whatever the load.
+    AwaitAsk,
 }
 
 /// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the

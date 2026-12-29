@@ -348,6 +348,10 @@ pub struct Shape {
     pub n_vocab: usize,
     /// The longest context the model was trained for.
     pub n_ctx: usize,
+    /// The context a load wishes for when `--context` names none: the load
+    /// takes the smaller of it, the model's own context and what memory holds.
+    /// `None`: the model's own context (today's behaviour).
+    pub default_context: Option<u32>,
     /// The epsilon of every RMS norm and of the normalisation of queries and
     /// keys in the recurrent layers.
     pub rms_eps: f32,
@@ -652,6 +656,7 @@ mod tests {
             lookup: None,
             n_vocab: 32,
             n_ctx,
+            default_context: None,
             rms_eps: 1e-5,
             n_nextn: 0,
             attention: Attention {

@@ -1145,8 +1145,19 @@ pub(super) fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
     // leave of it (`DeviceLoader::load`): that is another number for every set of them. A model that
     // keeps nothing in RAM that its speed or its context follow is not measured again for it.
     let in_ram = mixture(gguf) || crate::plan::AttentionKind::of(gguf).kv_in_ram();
+    // Without `--context` a model's default context decides what the load holds; a key
+    // without it would reuse a way found for another context.
+    let default = options
+        .context
+        .is_none()
+        .then(|| {
+            ares_model::architectures::of(gguf)
+                .and_then(|architecture| (architecture.shape)(gguf).ok())
+                .and_then(|shape| shape.default_context)
+        })
+        .flatten();
     format!(
-        "ares {} devices {} split {:?} shares {:?} ram {:?} vram {} context {:?} \
+        "ares {} devices {} split {:?} shares {:?} ram {:?} vram {} context {:?}{} \
          parallel {:?} kv {:?} keys {:?} window {:?} vocabulary {:?}{}",
         env!("CARGO_PKG_VERSION"),
         hardware(options),
@@ -1155,6 +1166,7 @@ pub(super) fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
         options.ram.filter(|_| in_ram),
         super::vram::cap_said(),
         options.context,
+        default.map(|tokens| format!(" default {tokens}")).unwrap_or_default(),
         options.parallel,
         options.kv,
         // The mixture's served format: the switch from f32 made the verdicts of f32 loads

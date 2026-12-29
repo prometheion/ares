@@ -1,10 +1,12 @@
 # The image tower
 
-Two projectors are built. `ares-model::qwen3vl` holds the one the Qwen models read images
+Two projectors are served. `ares-model::qwen3vl` holds the one the Qwen models read images
 through (`clip.projector_type = qwen3vl_merger`; one file per model, the same shape with other
 weights and another output width); `ares-model::muse_glimmer::vision` holds Muse Glimmer's
 (`clip.vision.projector_type = muse-glimmer-1.5`, [below](#muse-glimmers-projector)), which
-reuses its kernels, its homes and its device code where the two passes agree.
+reuses its kernels, its homes and its device code where the two passes agree. A third, Mistral 5
+Nano's `pixtral` projector, has its description, weights, image work and CPU reference in
+`ares-model::nemochonk::vision` ([below](#pixtrals-projector)), not yet served.
 `ares-model::vision` is what a model sees of either: it reads the projector type of a file and
 opens the projector it names (`vision::Projector`, `vision::TowerAt`), with the markers its
 images are written between in a prompt (`vision::Markers`). Qwen's sits beside `qwen35` and
@@ -259,6 +261,90 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   16384 x 56 and a 56 x 16384 image become 256 rows each (the prompt 405 tokens, against 158 with
   a 64 x 64 image of 9 rows) and are answered; before the fix the first became 274 rows, its pass
   failed and the model was taken down.
+
+## Pixtral's projector
+
+`ares-model::nemochonk::vision` holds Mistral 5 Nano's image tower and adapter
+(`clip.projector_type = pixtral`), each read strictly as Muse Glimmer's: an unknown `clip.*` key,
+another projector type, a missing key, a merge other than 2 x 2, a tensor the pass does not read (a
+bias, a second patch kernel) and a missing or misshapen tensor are refused by name. The graph is
+llama.cpp's `mtmd` for this projector (`models/pixtral.cpp` and `build_vit` in `mtmd-graph.cpp` at
+50283ac); it is not wired into `vision::Projector` or the server yet.
+
+**The description** (`config`, `weights`). The real file has 30 layers of 2048, 16 heads, a
+SiLU-gated part of 6144, patches of 14, a 2 x 2 merge, a projection width of 3072, a longest image
+side of 1540 pixels, rotation base 10000, epsilon 1e-5, and `clip.use_silu` true; the adapter's
+hidden width 3072 is read from `mm.1.weight`. Its tensors are one patch kernel (F32), the
+`[IMG_BREAK]` row, `v.pre_ln`, 30 blocks of RMS norm weights and BF16 q, k, v, out, gate, up and
+down matrices without biases, `mm.input_norm`, the F32 `mm.patch_merger`, and the BF16 adapter
+`mm.1` and `mm.2`. `v.pre_ln` and `v.post_ln` are optional and recorded in the description;
+`mm.input_norm` is required. The made-up projector (`synthetic`) has two layers, rope base 10000
+as llama.cpp's pixtral uses, and small sizes all different
+from each other (`patch` 3, width 32, heads 4 of 8, 44 feed-forward, adapter 26, output 20,
+longest side 36 and `vision.image_size` 48).
+
+**The image** (`image`). The size rule is llama.cpp's longest-edge preprocessor at
+`--image-max-tokens 3025` (55 x 55 merged cells; `mtmd-image.cpp:1083-1114`, `:192-233`,
+`mtmd-model.cpp:496-529`): when a side is longer than the longest side, both are scaled by its
+ratio and rounded to the nearest whole pixel, ties to even, at least one; both are then raised to
+the next multiple of patch times merge (28). By itself llama.cpp caps an image at 2116 tokens
+(`mtmd-model.h:297-300`), where 1540 x 1540 becomes 1288 x 1288; Ares keeps the maker's 3025 and
+gives 1540 x 1540. The resize is
+llama.cpp's OpenCV bicubic (`mtmd-image.cpp:37-93`): `a = -0.75`, four clamped taps in `f32`, no
+clipping, then `/ 255`, followed by `(value - mean) / std`. Patches come in raster order, each
+channel by channel and pixel row by column (`build_inp`); their 2D positions are `pos_w` = column
+and `pos_h` = row, no offset (`mtmd-subcontext.cpp:2067-2079`). Every 2 x 2 cell is gathered into
+one row of `4 * n_embd` channel-interleaved values (`c * 4 + s`, patches row by row) in cells'
+order. The output has one `[IMG_BREAK]` row (`v.token_embd.img_break`) after every line but the
+last (`pixtral.cpp:65-84`, `mtmd-model.cpp:5254-5265`); `[IMG_END]` is the text marker `mtmd`
+writes once after the image (`mtmd.cpp:1239-1248`, `:2278-2279`), with no opening marker.
+
+**The reference** (`reference`). Values are `f32`, sums accumulate in `f64` and round once, in an
+order fixed by the data, so rows are the same on any number of threads; the rotation's angles are
+built in `f32` as ggml builds them. The pass is the patch kernel; optional `v.pre_ln` RMS norm;
+each block's RMS norm, query, key, value, 2D rotation of adjacent pairs (the first half of the
+pairs turns by row, the second by column, interleaved frequencies), full attention over all
+patches, output matrix, residual, RMS norm, `silu(gate) * up`, down matrix and residual; optional
+`v.post_ln` RMS norm and the required `mm.input_norm` RMS norm; the merge; `mm.patch_merger`; `mm.1`, the tanh GELU and
+`mm.2`; then the `[IMG_BREAK]` rows. Every stage can be tapped (`Stage`). The rows include the
+break rows: `nx * ny + ny - 1` rows of `n_out` values. `Arithmetic::ForkCpu` adds llama.cpp's
+CPU roundings (`ares-side/reference-emulation.patch` of the review): the patch rows and kernel to
+f16, the inputs of BF16 matrices to bf16, queries, keys and values to f16 before attention, and the
+adapter GELU through f16.
+
+**How kernels are judged.** A kernel is held to the exact reference by the picture's mean row RMS
+over its rows, not row by row: from layer 19 a few tokens reach norms of 1e5 and amplify any
+rounding, so single rows can be far while the picture's mean stays small (llama.cpp's CPU path
+differs from the exact reference by 2.7e-2 mean on 300 x 170 with a worst row of 0.83, and by
+2.8e-2 mean with 1.40 on 616 x 420). In `Arithmetic::ForkCpu` the made-up projector's rows agree
+with llama.cpp's to 4.0e-4-7.5e-4 mean row RMS (Exact: 1.6e-3-2e-3).
+
+**Checked.**
+
+- `nemochonk_vision` (host): every refusal by name, the size table worked from llama.cpp's rule
+  by hand, the OpenCV bicubic values and normalisation, the raster patches and their positions,
+  the gather order, the row breaks and `[IMG_END]`, every stage's size and order, the one-line
+  property before attention, the attention stage against a plain loop computation, golden
+  values of the made-up projector held to 1e-6 (taken from the reference after that stage check),
+  and the made-up projector's rows in `Arithmetic::ForkCpu` against llama.cpp's rows for three
+  small pictures (`tests/golden/nemochonk-vision-llama.txt`, mean row relative RMS at most 1e-3).
+- `nemochonk_vision_real`: the real `mmproj-BF16.gguf` header's every size and tensor shape,
+  skipped unless `ARES_TEST_MISTRAL5_MMPROJ` names the file.
+
+Compared with llama.cpp 50283ac0 on the CPU (only the projector file, no language model) by the
+independent review:
+
+| Picture | Size (both) | Pixels | Rows, order, breaks | Row rel. RMS mean / median / worst |
+| --- | --- | --- | --- | --- |
+| 56x56 | 56x56 | identical | 5, break exact | 3.4e-3 / - / 5.6e-3 |
+| 300x170 | 308x196 | identical | 83 = 11x7+6, exact | 2.7e-2 / 7.5e-3 / 0.83 (row 41) |
+| 616x420 | 616x420 | identical | 344, exact | 2.8e-2 / 1.0e-2 / 1.40 (row 267) |
+| made-up, base 10000 (12x12, 40x20, 13x7) | same | identical | 5/20/7, exact | 1.6-2e-3 / - / 3.7e-3 |
+| 8 more (2000x700, 3000x2000, 1x1000, 4000x10 ...) | same | identical | not run | pixels only |
+
+Sizes, 33 pictures: 23 equal, 10 differ at llama.cpp's default (its 2116-token cap; Ares uses
+3025). `Arithmetic::ForkCpu` emulates llama.cpp's CPU roundings; on 300 x 170 it gives mean row
+RMS 1.28e-2 (worst row 19 at 0.176). What is still owed: kernels.
 
 ## Images in a prompt
 

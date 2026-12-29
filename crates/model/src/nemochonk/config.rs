@@ -215,6 +215,9 @@ pub struct Config {
     pub n_vocab: usize,
     /// The longest context the model was trained for (`context_length`).
     pub n_ctx: usize,
+    /// The context a load wishes for when `--context` names none: the model's
+    /// own, at most 1048576 tokens, where K and V cost next to nothing.
+    pub default_context: Option<u32>,
     /// The epsilon of every RMS norm (`attention.layer_norm_rms_epsilon`).
     pub rms_eps: f32,
     /// The bound of the activation of every feed-forward part ([`CLAMP`]).
@@ -280,6 +283,7 @@ impl Config {
             n_stream: size(&keys, "hyper_connection.count")?,
             n_vocab,
             n_ctx,
+            default_context: Some(1_048_576),
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
             clamp: CLAMP,
             layers,
@@ -434,4 +438,19 @@ fn layers(keys: &Keys<'_>, block_count: usize) -> Result<Vec<Layer>> {
             Ok(Layer { mixer, ffn })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nemochonk::synthetic::{Holds, Synthetic};
+
+    #[test]
+    fn the_default_context_is_1048576_from_a_synthetic_file() {
+        let bytes = Synthetic::tiny(1).bytes(Holds::ModelAndBlock);
+        let dir = ares_testing::temp::TempDir::new("nemochonk-default-context");
+        let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        assert_eq!(config.default_context, Some(1_048_576));
+    }
 }

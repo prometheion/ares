@@ -38,9 +38,72 @@ pub const DEFAULT_WINDOW: u32 = ares_cuda::MAX_BATCH;
 pub const DEFAULT_PARALLEL: u32 = 4;
 
 /// A single device is chosen for a model when it holds the weights and at
-/// least this much context (or the model's own context, if that is less).
+/// least this much context (or its wish, if that is less).
 /// Below that a split over more devices is the better default.
 pub const SINGLE_DEVICE_MIN_CONTEXT: u32 = 8192;
+
+/// The least context a sequence keeps when a model has a default context and
+/// the operator names `--parallel N`: when `N` sequences would leave one fewer
+/// tokens than this, the default grows to `N` times this many tokens.
+pub const DEFAULT_CONTEXT_PER_SEQUENCE: u32 = 65_536;
+
+/// What decided the context wanted when `--context` names none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WishCause {
+    /// The model's own context: no model default, or its own context is less
+    /// than the default or grown wish.
+    Own,
+    /// The model's default context.
+    Default,
+    /// The model's default grown for a named `--parallel N`.
+    Grown(u32),
+}
+
+/// The wish for a context without `--context`: its tokens, the model's
+/// declared default where it has one, and what decided the tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wish {
+    /// The tokens wanted, bounded by the model's own context.
+    pub tokens: u32,
+    /// The model's declared default context, where it has one.
+    pub default: Option<u32>,
+    /// What decided `tokens`.
+    pub cause: WishCause,
+}
+
+/// The context wanted when `--context` names none, for a model with
+/// `default_context`: the default, grown to `named_parallel * 64K` only when
+/// `--parallel` is named, bounded by the model's own context. Without a model
+/// default, or when the model's own context is smaller, `tokens` is the
+/// model's own context and `default` is `None` or the declared default.
+pub fn default_wish(
+    model_context: u32,
+    default_context: Option<u32>,
+    named_parallel: Option<u32>,
+) -> Wish {
+    let Some(default) = default_context else {
+        return Wish { tokens: model_context, default: None, cause: WishCause::Own };
+    };
+    let grown = match named_parallel {
+        Some(count) => default.max(count.saturating_mul(DEFAULT_CONTEXT_PER_SEQUENCE)),
+        None => default,
+    };
+    let tokens = grown.min(model_context);
+    let cause = if tokens == default && grown <= default {
+        WishCause::Default
+    } else if tokens == grown && grown > default {
+        WishCause::Grown(named_parallel.unwrap_or(1))
+    } else {
+        WishCause::Own
+    };
+    Wish { tokens, default: Some(default), cause }
+}
+
+/// The least context a device is chosen for: the named `--context`, else
+/// [`SINGLE_DEVICE_MIN_CONTEXT`] or the wish where that is less.
+pub fn smallest_context(options: &LoadOptions, wish: Wish) -> u32 {
+    options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(wish.tokens))
+}
 
 /// The device layer a model runs on (`--backend`): a fact about the machine, whose GPUs CUDA
 /// runs (the classes it was tested on), HIP runs (AMD's cards of a build with kernels for them)
@@ -566,7 +629,7 @@ impl AttentionKind {
 }
 
 /// The share of the room above the slots' floors that the near pages of K and V may take at
-/// most ([`near_room`]): as the indexer's keys of the model's own context ([`KEYS_SHARE`]), the
+/// most ([`near_room`]): as the indexer's keys of the context wanted ([`KEYS_SHARE`]), the
 /// experts keep at least as much again.
 pub const NEAR_SHARE: u64 = 2;
 
@@ -576,8 +639,8 @@ pub const NEAR_SHARE: u64 = 2;
 /// indexer's keys of `wanted` pages take their room, the keys counted at the `share` that
 /// [`key_pages`] fits them with. So the near pages never make the context the keys fit shorter
 /// than `wanted` where page 0 alone would not (review 1 of the near pages: counted at a share of
-/// 1 while the keys were fitted at [`KEYS_SHARE`], they cut the model's own context of the 35B
-/// by up to a quarter on a card with 2.6 GiB above the floor, while the outlook named all of it).
+/// 1 while the keys were fitted at [`KEYS_SHARE`], they cut the context wanted of the 35B by up
+/// to a quarter on a card with 2.6 GiB above the floor, while the outlook named all of it).
 pub fn near_room(
     room: &[u64],
     floor: &[u64],
@@ -601,7 +664,7 @@ pub fn near_room(
 }
 
 /// The share of the room above the slots' floors that the indexer's keys of the
-/// model's own context may take on a device when the operator named no context
+/// context wanted may take on a device when the operator named no context
 /// ([`key_pages`]): the experts keep at least as much again above their floor.
 pub const KEYS_SHARE: u64 = 2;
 
@@ -859,57 +922,60 @@ pub enum Bound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextPlan {
     /// The tokens of state for all sequences together that were wanted: the
-    /// operator's `--context`, or the model's own context (its file's context
-    /// length, the owner's rule of 2026-11-22) when none was named.
+    /// operator's `--context`, or the wish (the model's default, grown, or its
+    /// own context) when none was named.
     pub wanted: u32,
-    /// The tokens the pools are made for: what was wanted, or of the model's
-    /// own context what the devices and the RAM hold when it does not fit (a
+    /// The tokens the pools are made for: what was wanted, or of the context
+    /// wanted what the devices and the RAM hold when it does not fit (a
     /// context that was asked for and does not fit in VRAM is refused; one whose
     /// K and V are more than RAM gives them loads with a warning).
     pub held: u32,
     /// Whether the operator named the context.
     pub asked: bool,
+    /// The wish that decided `wanted` when none was named.
+    pub wish: Wish,
     /// Where the K and V lie: in RAM (indexed attention, [`KvRam::near`] pages near), with the RAM
     /// they have, or all of the state in VRAM (`None`).
     pub ram: Option<KvRam>,
-    /// What bounds the model's own context where the plan holds less of it.
+    /// What bounds the context wanted where the plan holds less of it.
     pub bound: Bound,
 }
 
 impl ContextPlan {
-    /// The plan for `asked` tokens (`None`: the model's own context,
-    /// `model_context`) when `pages_fit` pages fit on the devices beside the
-    /// model with `parallel` sequences: in VRAM, or for a model whose K and V
-    /// lie in RAM (`ram`) the pages whose indexer keys fit there; the K and V of
-    /// the model's own context then take no more than [`KvRam::share`] of RAM. A
-    /// context that was asked for is what was asked: one that does not fit in
-    /// VRAM is refused as it was asked, and one whose K and V take more than the
-    /// share warns ([`ContextPlan::ram_verdict`]). What fits of the model's own is
-    /// rounded down to whole thousands of tokens (1024) when it is not all of it,
-    /// so that the estimate behind it has a little slack.
+    /// The plan for `asked` tokens (`None`: `wish.tokens`) when `pages_fit`
+    /// pages fit on the devices beside the model with `parallel` sequences: in
+    /// VRAM, or for a model whose K and V lie in RAM (`ram`) the pages whose
+    /// indexer keys fit there; the K and V of the context wanted then take no
+    /// more than [`KvRam::share`] of RAM. A context that was asked for is what
+    /// was asked: one that does not fit in VRAM is refused as it was asked, and
+    /// one whose K and V take more than the share warns
+    /// ([`ContextPlan::ram_verdict`]). What fits of the context wanted is
+    /// rounded down to whole thousands of tokens (1024) when it is not all of
+    /// it, so that the estimate behind it has a little slack.
     pub fn new(
         asked: Option<u32>,
-        model_context: u32,
+        wish: Wish,
         pages_fit: u32,
         parallel: u32,
         ram: Option<KvRam>,
     ) -> Self {
         match asked {
             Some(context) => {
-                Self { wanted: context, held: context, asked: true, ram, bound: Bound::Vram }
+                Self { wanted: context, held: context, asked: true, wish, ram, bound: Bound::Vram }
             }
             None => {
+                let wanted = wish.tokens;
                 let ram_fit = ram.map_or(u32::MAX, |ram| ram.pages_in(ram.share()));
                 let bound = if ram_fit < pages_fit { Bound::Ram } else { Bound::Vram };
                 let fits = pool_tokens(pages_fit.min(ram_fit), parallel);
-                let held = if fits >= model_context {
-                    model_context
+                let held = if fits >= wanted {
+                    wanted
                 } else if fits >= 2048 {
                     fits / 1024 * 1024
                 } else {
                     fits
                 };
-                Self { wanted: model_context, held, asked: false, ram, bound }
+                Self { wanted, held, asked: false, wish, ram, bound }
             }
         }
     }
@@ -949,13 +1015,49 @@ impl ContextPlan {
     }
 
     /// The least context a model is served with when the devices hold less of
-    /// its own than that: [`SINGLE_DEVICE_MIN_CONTEXT`] tokens, or the model's
-    /// own where that is less. `None` when the plan holds at least that, and
-    /// always for a context the operator named: that one is what was asked,
-    /// however small, and fails only where it does not fit.
+    /// the context wanted than that: [`SINGLE_DEVICE_MIN_CONTEXT`] tokens, or
+    /// the context wanted where that is less. `None` when the plan holds at
+    /// least that, and always for a context the operator named: that one is
+    /// what was asked, however small, and fails only where it does not fit.
     pub fn too_short(&self) -> Option<u32> {
         let least = SINGLE_DEVICE_MIN_CONTEXT.min(self.wanted);
         (!self.asked && self.held < least).then_some(least)
+    }
+
+    /// The context wanted in words: both numbers where the context wanted is
+    /// not the model's declared default, and the cause.
+    fn wanted_text(&self) -> String {
+        match (self.wish.default, self.wish.cause) {
+            (None, _) => format!("the model's own context is {} tokens", self.wanted),
+            (Some(default), WishCause::Default) => {
+                format!("the model's default context is {default} tokens")
+            }
+            (Some(default), WishCause::Grown(count)) => format!(
+                "the model's default context is {default} tokens, grown to {} for {count} \
+                 sequences",
+                self.wanted
+            ),
+            (Some(default), WishCause::Own) => format!(
+                "the model's default context is {default} tokens and the model's own context \
+                 is {} tokens",
+                self.wanted
+            ),
+        }
+    }
+
+    /// Whether the context is exactly the model's declared default.
+    fn is_default(&self) -> bool {
+        self.wish.cause == WishCause::Default && self.held == self.wanted
+    }
+
+    /// The note that `--context` changes a context that is not exactly the
+    /// model's default.
+    fn change_note(&self) -> &'static str {
+        if self.wish.default.is_some() && !self.is_default() {
+            "; --context changes it"
+        } else {
+            ""
+        }
     }
 
     /// Why the context is what it is, for the plan's line in the log.
@@ -965,13 +1067,31 @@ impl ContextPlan {
         let Some(ram) = self.ram else {
             return match (self.asked, self.held == self.wanted) {
                 (true, _) => "as asked".into(),
-                (false, true) => "the model's own context, all of it in VRAM".into(),
-                (false, false) => format!(
-                    "the model's own context is {} tokens and the devices' VRAM holds {} of \
-                     them; this model's K and V do not move to RAM, so the context is what VRAM \
-                     holds",
-                    self.wanted, self.held
-                ),
+                (false, true) => {
+                    if self.wish.default.is_none() {
+                        "the model's own context, all of it in VRAM".into()
+                    } else {
+                        format!("{}, all of it in VRAM{}", self.wanted_text(), self.change_note())
+                    }
+                }
+                (false, false) => {
+                    if self.wish.default.is_none() {
+                        format!(
+                            "the model's own context is {} tokens and the devices' VRAM holds \
+                             {} of them; this model's K and V do not move to RAM, so the context \
+                             is what VRAM holds",
+                            self.wanted, self.held
+                        )
+                    } else {
+                        format!(
+                            "{}, and the devices' VRAM holds {} of them; this model's K and V \
+                             do not move to RAM, so the context is what VRAM holds{}",
+                            self.wanted_text(),
+                            self.held,
+                            self.change_note()
+                        )
+                    }
+                }
             };
         };
         let share = format!(
@@ -988,27 +1108,97 @@ impl ContextPlan {
         );
         match (self.asked, self.held == self.wanted, self.bound) {
             (true, _, _) => format!("as asked; {RAM}"),
-            (false, true, _) => format!("the model's own context; {RAM}"),
-            (false, false, Bound::Vram) => format!(
-                "the model's own context is {} tokens, and the indexer's keys of {} of them \
-                 fit in VRAM {}; {RAM}; name a context with --context to take more",
-                self.wanted,
-                self.held,
-                // A dense model has no tier of experts: its keys have what its weights leave.
-                match ram.tier {
-                    0 => "beside the weights",
-                    _ =>
-                        "beside the experts' slots (at most half of the room above the slots' \
-                          floor)",
+            (false, true, _) => {
+                if self.wish.default.is_none() {
+                    format!("the model's own context; {RAM}")
+                } else {
+                    format!("{}; {RAM}{}", self.wanted_text(), self.change_note())
                 }
-            ),
-            (false, false, Bound::Ram) => format!(
-                "the model's own context is {} tokens, and the RAM holds the K and V of {} of \
-                 them ({share}); {RAM}; name a context with --context to take more, or a larger \
-                 --ram",
-                self.wanted, self.held
-            ),
+            }
+            (false, false, Bound::Vram) => {
+                if self.wish.default.is_none() {
+                    format!(
+                        "the model's own context is {} tokens, and the indexer's keys of {} of \
+                         them fit in VRAM {}; {RAM}; name a context with --context to take more",
+                        self.wanted,
+                        self.held,
+                        // A dense model has no tier of experts: its keys have what its weights
+                        // leave.
+                        match ram.tier {
+                            0 => "beside the weights",
+                            _ =>
+                                "beside the experts' slots (at most half of the room above the \
+                                  slots' floor)",
+                        }
+                    )
+                } else {
+                    format!(
+                        "{}, and the indexer's keys of {} of them fit in VRAM {}; {RAM}{}",
+                        self.wanted_text(),
+                        self.held,
+                        match ram.tier {
+                            0 => "beside the weights",
+                            _ =>
+                                "beside the experts' slots (at most half of the room above the \
+                                  slots' floor)",
+                        },
+                        self.change_note()
+                    )
+                }
+            }
+            (false, false, Bound::Ram) => {
+                if self.wish.default.is_none() {
+                    format!(
+                        "the model's own context is {} tokens, and the RAM holds the K and V of \
+                         {} of them ({share}); {RAM}; name a context with --context to take \
+                         more, or a larger --ram",
+                        self.wanted, self.held
+                    )
+                } else {
+                    format!(
+                        "{}, and the RAM holds the K and V of {} of them ({share}); {RAM}{}",
+                        self.wanted_text(),
+                        self.held,
+                        self.change_note()
+                    )
+                }
+            }
         }
+    }
+
+    /// The load's line about a model's default context: none where `--context`
+    /// named one, or the model has no default. Where the context is not the
+    /// default, the line names both numbers and what decided it, and says that
+    /// `--context` changes it.
+    pub fn default_line(&self) -> Option<String> {
+        if self.asked {
+            return None;
+        }
+        let default = self.wish.default?;
+        let held = self.held;
+        let what = match self.wish.cause {
+            WishCause::Default if held == default => {
+                return Some(format!(
+                    "context: {held} tokens is this model's default; --context changes it"
+                ));
+            }
+            WishCause::Default => format!("this model's default is {default}, memory holds less"),
+            WishCause::Grown(count) => {
+                let grown = format!(
+                    "this model's default is {default}, grown for {count} sequences to {}",
+                    self.wanted
+                );
+                if held == self.wanted { grown } else { format!("{grown}, memory holds less") }
+            }
+            WishCause::Own => {
+                let own = format!(
+                    "this model's default is {default}, the model's own context is {}",
+                    self.wanted
+                );
+                if held == self.wanted { own } else { format!("{own}, memory holds less") }
+            }
+        };
+        Some(format!("context: {held} tokens; {what}; --context changes it"))
     }
 }
 
@@ -1221,6 +1411,16 @@ mod tests {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
     }
 
+    /// A model's own context as the wish (no model default).
+    fn own(model_context: u32) -> Wish {
+        default_wish(model_context, None, None)
+    }
+
+    /// A model's default context, with `--parallel` named as `named` where it is.
+    fn wished(model_context: u32, default: u32, named: Option<u32>) -> Wish {
+        default_wish(model_context, Some(default), named)
+    }
+
     #[test]
     fn sizes_are_numbers_with_a_binary_unit() {
         assert_eq!(parse_size("0"), Some(0));
@@ -1364,7 +1564,7 @@ mod tests {
 
     #[test]
     fn the_default_context_is_the_models_own_or_what_of_it_fits() {
-        let plan = |pages| ContextPlan::new(None, 262_144, pages, 2, None);
+        let plan = |pages| ContextPlan::new(None, own(262_144), pages, 2, None);
         // 700 pages for two sequences: 698 * 128 = 89344 tokens, rounded down,
         // of the model's 262144.
         assert_eq!(
@@ -1373,6 +1573,7 @@ mod tests {
                 wanted: 262_144,
                 held: 89_088,
                 asked: false,
+                wish: own(262_144),
                 ram: None,
                 bound: Bound::Vram
             }
@@ -1387,11 +1588,225 @@ mod tests {
         assert_eq!(plan(5).context(), 384);
         assert_eq!(plan(1).context(), 0);
         // A context that was asked for is what was asked, whatever fits.
-        let asked = ContextPlan::new(Some(500_000), 262_144, 10, 2, None);
+        let asked = ContextPlan::new(Some(500_000), own(262_144), 10, 2, None);
         assert_eq!(
             (asked.wanted, asked.held, asked.why().as_str()),
             (500_000, 500_000, "as asked")
         );
+    }
+
+    /// A model's default context is a wish: the smaller of it, the model's own
+    /// context and what memory holds. Growth comes only from a named
+    /// `--parallel`: a made-up default 131072 stays 131072 without it, becomes
+    /// 262144 with `--parallel 4` and 524288 with 8; Muse Glimmer's 262144
+    /// stays 262144 with `--parallel 4` and becomes 524288 with 8. `--context`
+    /// stays as asked.
+    #[test]
+    fn a_models_default_context_is_a_wish_bounded_by_memory_its_own_and_parallel() {
+        let (gib, per_page) = (1u64 << 30, 1_392_640);
+        let plenty = Some(KvRam {
+            free: 64 * gib,
+            from: RamFrom::Named,
+            tier: 0,
+            tier_floor: 0,
+            per_page,
+            near: 1,
+        });
+        let default = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!(default.context(), 262_144);
+        assert!(default.wish.cause == WishCause::Default && !default.asked);
+        assert!(
+            default.why().starts_with("the model's default context is 262144 tokens;"),
+            "{}",
+            default.why()
+        );
+        // Memory holds less than the default: less, rounded down as of the model's own.
+        let holding = |tokens| pool_pages(tokens, 1);
+        let short =
+            ContextPlan::new(None, wished(1_048_576, 262_144, None), holding(100_000), 1, plenty);
+        assert_eq!(short.context(), 100_000 / 1024 * 1024);
+        assert!(short.context() < 262_144);
+        // The model's own context is less than the default: that.
+        let own_context =
+            ContextPlan::new(None, wished(65_536, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!(own_context.context(), 65_536);
+        // --context above and below the default is exactly what was asked.
+        let above =
+            ContextPlan::new(Some(524_288), wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        let below =
+            ContextPlan::new(Some(131_072), wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!((above.context(), above.asked, above.default_line()), (524_288, true, None));
+        assert_eq!((below.context(), below.asked, below.default_line()), (131_072, true, None));
+        // --parallel 8: 262144 / 8 = 32768 is under 65536, so the default grows
+        // to 8 * 65536 = 524288, bounded by the model's own context and memory.
+        let eight =
+            ContextPlan::new(None, wished(1_048_576, 262_144, Some(8)), u32::MAX, 8, plenty);
+        assert_eq!(eight.context(), 524_288);
+        assert_eq!(eight.wish.cause, WishCause::Grown(8));
+        // A made-up model's default 131072: no named parallel is 131072; a
+        // named 4 grows to 262144; a named 8 grows to 524288; a model whose own
+        // context is 300000 bounds the grown wish at 300000.
+        let made_up = ContextPlan::new(None, wished(1_048_576, 131_072, None), u32::MAX, 1, plenty);
+        assert_eq!(made_up.context(), 131_072);
+        assert_eq!(made_up.wish.cause, WishCause::Default);
+        let made_up4 =
+            ContextPlan::new(None, wished(1_048_576, 131_072, Some(4)), u32::MAX, 4, plenty);
+        assert_eq!(made_up4.context(), 262_144);
+        let made_up8 =
+            ContextPlan::new(None, wished(1_048_576, 131_072, Some(8)), u32::MAX, 8, plenty);
+        assert_eq!(made_up8.context(), 524_288);
+        let bounded =
+            ContextPlan::new(None, wished(300_000, 131_072, Some(8)), u32::MAX, 8, plenty);
+        assert_eq!(bounded.context(), 300_000);
+        assert_eq!(bounded.wish.cause, WishCause::Own);
+        // Muse Glimmer's default 262144: --parallel 4 leaves it 262144; 8
+        // grows it to 524288.
+        let muse = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!(muse.context(), 262_144);
+        assert_eq!(muse.wish.cause, WishCause::Default);
+        let muse4 =
+            ContextPlan::new(None, wished(1_048_576, 262_144, Some(4)), u32::MAX, 4, plenty);
+        assert_eq!(muse4.context(), 262_144);
+        assert_eq!(muse4.wish.cause, WishCause::Default);
+        let muse8 =
+            ContextPlan::new(None, wished(1_048_576, 262_144, Some(8)), u32::MAX, 8, plenty);
+        assert_eq!(muse8.context(), 524_288);
+        assert_eq!(muse8.wish.cause, WishCause::Grown(8));
+        // No default keeps today's behaviour: the model's own context.
+        let today = ContextPlan::new(None, own(262_144), u32::MAX, 8, plenty);
+        assert_eq!((today.context(), today.wish.cause), (262_144, WishCause::Own));
+        // A dense model's default context in VRAM.
+        let dense = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, None);
+        assert_eq!(dense.context(), 262_144);
+        assert!(
+            dense.why().contains("the model's default context is 262144 tokens, all of it in VRAM"),
+            "{}",
+            dense.why()
+        );
+    }
+    /// The log line and `why` say what decided: the default, the growth, the
+    /// model's own, or memory, with both numbers where the context is not the
+    /// default and that `--context` changes it.
+    #[test]
+    fn the_context_log_and_why_say_what_decided() {
+        let (gib, per_page) = (1u64 << 30, 1_392_640);
+        let plenty = Some(KvRam {
+            free: 64 * gib,
+            from: RamFrom::Named,
+            tier: 0,
+            tier_floor: 0,
+            per_page,
+            near: 1,
+        });
+        // The default: context is the model's default.
+        let default = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!(
+            default.default_line().as_deref(),
+            Some("context: 262144 tokens is this model's default; --context changes it")
+        );
+        assert!(
+            default.why().contains("the model's default context is 262144 tokens"),
+            "{}",
+            default.why()
+        );
+        assert!(!default.why().contains("--context changes it"), "{}", default.why());
+        // Growth: both numbers, the growth, and --context changes it.
+        let grown =
+            ContextPlan::new(None, wished(1_048_576, 131_072, Some(4)), u32::MAX, 4, plenty);
+        let line = grown.default_line().unwrap();
+        assert!(line.contains("context: 262144 tokens;"), "{line}");
+        assert!(
+            line.contains("this model's default is 131072, grown for 4 sequences to 262144"),
+            "{line}"
+        );
+        assert!(line.ends_with("--context changes it"), "{line}");
+        assert!(
+            grown.why().contains(
+                "the model's default context is 131072 tokens, grown to 262144 for 4 sequences"
+            ),
+            "{}",
+            grown.why()
+        );
+        assert!(grown.why().contains("--context changes it"), "{}", grown.why());
+        // The model's own: both numbers, the model's own context, and --context changes it.
+        let own = ContextPlan::new(None, wished(65_536, 131_072, None), u32::MAX, 1, plenty);
+        let line = own.default_line().unwrap();
+        assert!(line.contains("context: 65536 tokens;"), "{line}");
+        assert!(
+            line.contains("this model's default is 131072, the model's own context is 65536"),
+            "{line}"
+        );
+        assert!(line.ends_with("--context changes it"), "{line}");
+        assert!(
+            own.why()
+                .contains("the model's default context is 131072 tokens and the model's own context is 65536 tokens"),
+            "{}",
+            own.why()
+        );
+        assert!(own.why().contains("--context changes it"), "{}", own.why());
+        // Memory (VRAM): both numbers, memory holds less, and --context changes it.
+        let holding = |tokens| pool_pages(tokens, 1);
+        let memory =
+            ContextPlan::new(None, wished(1_048_576, 262_144, None), holding(100_000), 1, None);
+        let held = memory.context();
+        let line = memory.default_line().unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "context: {held} tokens; this model's default is 262144, memory holds less; \
+                 --context changes it"
+            )
+        );
+        assert!(
+            memory.why().contains(&format!(
+                "the model's default context is 262144 tokens, and the devices' \
+                     VRAM holds {held} of them"
+            )),
+            "{}",
+            memory.why()
+        );
+        assert!(memory.why().contains("--context changes it"), "{}", memory.why());
+        // Memory (RAM): both numbers, the RAM holds the K and V of fewer, --context changes it.
+        let little = Some(KvRam {
+            free: 200 << 20,
+            from: RamFrom::Named,
+            tier: 0,
+            tier_floor: 0,
+            per_page,
+            near: 1,
+        });
+        let ram = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, little);
+        let held = ram.context();
+        assert!((8192..262_144).contains(&held), "{held}");
+        let line = ram.default_line().unwrap();
+        assert!(
+            line.contains(&format!("context: {held} tokens; this model's default is 262144")),
+            "{line}"
+        );
+        assert!(
+            line.contains("memory holds less") && line.ends_with("--context changes it"),
+            "{line}"
+        );
+        assert!(ram.why().contains("the RAM holds the K and V of"), "{}", ram.why());
+        assert!(ram.why().contains("--context changes it"), "{}", ram.why());
+        // A named --context has no default line.
+        let asked =
+            ContextPlan::new(Some(131_072), wished(1_048_576, 262_144, None), u32::MAX, 1, None);
+        assert_eq!(asked.default_line(), None);
+        assert_eq!(asked.why(), "as asked");
+    }
+
+    /// The least context a device is chosen for uses the wish: a small
+    /// default below 8192 lowers it, and a named --context is itself.
+    #[test]
+    fn the_smallest_context_for_a_device_follows_the_wish() {
+        let options = LoadOptions::new("model.gguf");
+        let small = default_wish(1_000_000, Some(4_096), None);
+        assert_eq!(smallest_context(&options, small), 4_096);
+        let named = LoadOptions { context: Some(2_000), ..options.clone() };
+        assert_eq!(smallest_context(&named, small), 2_000);
+        let none = own(1_000_000);
+        assert_eq!(smallest_context(&options, none), SINGLE_DEVICE_MIN_CONTEXT);
     }
 
     #[test]
@@ -1404,52 +1819,58 @@ mod tests {
         // A card with 10 GiB for slots and a floor of 1 GiB holds the keys of
         // the model's own context in half of the 9 GiB above the floor, and of
         // twice as many pages for a context that was named.
-        let own = key_pages(&[10 * gib], &[gib], &parts, KEYS_SHARE);
-        assert_eq!(own, (9 * gib / 2 / 196_608) as u32);
-        assert_eq!(key_pages(&[10 * gib], &[gib], &parts, 1), 2 * own);
-        let plan = ContextPlan::new(None, 262_144, own, 1, plenty);
+        let own_keys = key_pages(&[10 * gib], &[gib], &parts, KEYS_SHARE);
+        assert_eq!(own_keys, (9 * gib / 2 / 196_608) as u32);
+        assert_eq!(key_pages(&[10 * gib], &[gib], &parts, 1), 2 * own_keys);
+        let plan = ContextPlan::new(None, own(262_144), own_keys, 1, plenty);
         assert_eq!(plan.context(), 262_144);
         assert!(plan.why().starts_with("the model's own context; K and V in page-locked RAM"));
         // A small card: the keys of the model's own context do not fit in half of
         // what is above the floor, so the context is what does, in whole thousands.
         let small = key_pages(&[gib], &[600 * mib], &parts, KEYS_SHARE);
-        let plan = ContextPlan::new(None, 262_144, small, 4, plenty);
+        let plan = ContextPlan::new(None, own(262_144), small, 4, plenty);
         assert_eq!(plan.context(), pool_tokens(small, 4) / 1024 * 1024);
         assert!(plan.context() < 262_144 && plan.context() > 100_000, "{plan:?}");
         assert!(plan.why().contains("--context"), "{}", plan.why());
         // A context that was asked for, larger than the model's own as a total of
         // four sequences of 128k cells each, is what was asked.
-        let asked = ContextPlan::new(Some(524_288), 262_144, own, 4, plenty);
+        let asked = ContextPlan::new(Some(524_288), own(262_144), own_keys, 4, plenty);
         assert!(asked.asked && asked.context() == 524_288, "{asked:?}");
         // Of the model's own context the devices must hold the least a model is
         // served with; a context that was named may be smaller than that (a
         // small machine leaves its RAM to the experts) and is what was asked.
         let holding = |tokens| pool_pages(tokens, 1);
         assert_eq!(plan.too_short(), None);
-        assert_eq!(ContextPlan::new(None, 262_144, holding(8192), 1, plenty).too_short(), None);
         assert_eq!(
-            ContextPlan::new(None, 262_144, holding(4096), 1, plenty).too_short(),
+            ContextPlan::new(None, own(262_144), holding(8192), 1, plenty).too_short(),
+            None
+        );
+        assert_eq!(
+            ContextPlan::new(None, own(262_144), holding(4096), 1, plenty).too_short(),
             Some(SINGLE_DEVICE_MIN_CONTEXT)
         );
-        assert_eq!(ContextPlan::new(None, 4096, holding(4096), 1, plenty).too_short(), None);
-        assert_eq!(ContextPlan::new(None, 4096, holding(2048), 1, plenty).too_short(), Some(4096));
+        assert_eq!(ContextPlan::new(None, own(4096), holding(4096), 1, plenty).too_short(), None);
+        assert_eq!(
+            ContextPlan::new(None, own(4096), holding(2048), 1, plenty).too_short(),
+            Some(4096)
+        );
         for small in [2048, 4096] {
-            let named = ContextPlan::new(Some(small), 262_144, holding(small), 1, plenty);
+            let named = ContextPlan::new(Some(small), own(262_144), holding(small), 1, plenty);
             assert_eq!((named.context(), named.too_short()), (small, None));
         }
         assert!(asked.why().starts_with("as asked; K and V in page-locked RAM"), "{}", asked.why());
         // A worker without attention layers holds no keys.
         assert_eq!(
             key_pages(&[10 * gib, 10 * gib], &[gib, gib], &[parts[0], (0, 0)], KEYS_SHARE),
-            own
+            own_keys
         );
         // No room above the floor: no keys.
         assert_eq!(key_pages(&[gib], &[2 * gib], &parts, 1), 0);
     }
 
     /// The context follows the RAM (the owner, 2026-12-06): without `--context` the K and V of
-    /// the model's own context take what the tier of experts leaves of the free RAM, at least
-    /// half of it; a dense model has no tier and gives them all. A named context that takes more
+    /// the context wanted (the model's default or own) take what the tier of experts leaves of
+    /// the free RAM, at least half of it; a dense model has no tier and gives them all. A named context that takes more
     /// loads with a warning that says what is left, and is refused only where RAM cannot hold
     /// its K and V at all.
     #[test]
@@ -1465,7 +1886,7 @@ mod tests {
         assert!(!line(RamFrom::Named).contains('('));
         let refused = ContextPlan::new(
             Some(262_144),
-            262_144,
+            own(262_144),
             u32::MAX,
             1,
             Some(KvRam::new((gib, RamFrom::Heap), 0, (0, 0), page)),
@@ -1484,15 +1905,15 @@ mod tests {
         let ram = |free, tier| {
             Some(KvRam { free, from: RamFrom::Named, tier, tier_floor: 0, per_page, near: 1 })
         };
-        let own = |ram| ContextPlan::new(None, 262_144, u32::MAX, 1, ram);
+        let own_plan = |ram| ContextPlan::new(None, own(262_144), u32::MAX, 1, ram);
         // `--ram 8G`: the tier wants more than the 7.8 GiB that are free, so K and V get half,
         // 3.9 GiB, which holds the model's own context.
-        let eight = own(ram(8 * gib - 200 * mib, 12 * gib));
+        let eight = own_plan(ram(8 * gib - 200 * mib, 12 * gib));
         assert_eq!(eight.context(), 262_144);
         assert!(eight.ram_verdict(1).unwrap().unwrap().within);
         // `--ram 4G`: half of 3.8 GiB holds about 187k tokens, rounded down to thousands.
         let free = 4 * gib - 200 * mib;
-        let four = own(ram(free, 12 * gib));
+        let four = own_plan(ram(free, 12 * gib));
         let fits = pool_tokens(ram(free, 0).unwrap().pages_in(free / 2), 1);
         assert_eq!(four.context(), fits / 1024 * 1024);
         assert!((150_000..200_000).contains(&four.context()), "{four:?}");
@@ -1500,17 +1921,18 @@ mod tests {
         assert!(four.why().contains("the RAM holds the K and V of"), "{}", four.why());
         assert!(four.why().contains("half of the"), "{}", four.why());
         // A tier that wants little leaves K and V more than half: 1 GiB of 3 for the tier.
-        let little = own(ram(3 * gib, gib)).context();
-        assert!(little > own(ram(3 * gib, 12 * gib)).context(), "{little}");
+        let little = own_plan(ram(3 * gib, gib)).context();
+        assert!(little > own_plan(ram(3 * gib, 12 * gib)).context(), "{little}");
         // A dense model (no tier) gives K and V all of it.
         let dense = ram(2 * gib, 0).unwrap();
         assert_eq!(dense.share(), 2 * gib);
-        assert!(own(Some(dense)).why().contains("all of the"));
+        assert!(own_plan(Some(dense)).why().contains("all of the"));
         // The keys in VRAM still bound it where they hold less.
-        let keys = ContextPlan::new(None, 262_144, 300, 1, ram(64 * gib, 0));
+        let keys = ContextPlan::new(None, own(262_144), 300, 1, ram(64 * gib, 0));
         assert_eq!((keys.context(), keys.bound), (pool_tokens(300, 1) / 1024 * 1024, Bound::Vram));
         // A named context above the share loads, and the warning says what is left.
-        let named = ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, ram(3 * gib, 12 * gib));
+        let named =
+            ContextPlan::new(Some(262_144), own(262_144), u32::MAX, 1, ram(3 * gib, 12 * gib));
         let verdict = named.ram_verdict(1).unwrap().unwrap();
         assert!(!verdict.within);
         assert!(
@@ -1519,7 +1941,7 @@ mod tests {
             verdict.said
         );
         // One whose K and V the RAM cannot hold at all is refused.
-        let too_much = ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, ram(gib, 0));
+        let too_much = ContextPlan::new(Some(262_144), own(262_144), u32::MAX, 1, ram(gib, 0));
         let refused = too_much.ram_verdict(1).unwrap().unwrap_err();
         assert!(refused.contains("take up to"), "{refused}");
         // The tier of experts keeps its floor: a named context whose K and V would take it is
@@ -1534,13 +1956,15 @@ mod tests {
                 (12 * gib, floor),
                 per_page,
             );
-            ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, Some(ram)).ram_verdict(1).unwrap()
+            ContextPlan::new(Some(262_144), own(262_144), u32::MAX, 1, Some(ram))
+                .ram_verdict(1)
+                .unwrap()
         };
         assert!(floored(10 * mib).is_ok());
         let refused = floored(48 * mib).unwrap_err();
         assert!(refused.contains("keeps 48.0 MiB"), "{refused}");
         // A model whose state is all in VRAM has no verdict.
-        assert_eq!(ContextPlan::new(Some(4096), 4096, 100, 1, None).ram_verdict(1), None);
+        assert_eq!(ContextPlan::new(Some(4096), own(4096), 100, 1, None).ram_verdict(1), None);
     }
 
     /// The RAM the K and V of a pool take counts the pages that stay near, and the tier of

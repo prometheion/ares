@@ -215,7 +215,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4_35B_MMPROJ` | Qwen4-35B-A3B's image projector (`mmproj-F16.gguf`), for `real_qwen4` (on CUDA and, with `ARES_TEST_VULKAN=1`, on Vulkan) and the tower's tests |
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
-| `ARES_TEST_DEEPSEEK41` | DeepSeek-V4.1-Flash's first part (`DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf`, all metadata and no tensor), for the configuration (`deepseek41_real`) and the tokenizer's tests |
+| `ARES_TEST_DEEPSEEK41` | DeepSeek-V4.1-Flash's first part (`DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf`, all metadata and no tensor), for the configuration (`deepseek41_real`) |
 | `ARES_TEST_MISTRAL5_NANO` | Mistral 5 Nano, the first part of its split file (`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`), for the CPU reference (`nemochonk_real`) and the tokenizer's tests |
 | `ARES_TEST_MISTRAL5_NANO_MTP` | Mistral 5 Nano's MTP block alone (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`), for the same test |
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |

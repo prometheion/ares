@@ -1147,6 +1147,30 @@ mod tests {
         assert_ne!(key(&options, &named, &gguf), base);
     }
 
+    /// The cards key records the model's default context when `--context` is
+    /// absent: without it the 35B's key says `default 262144`; with
+    /// `--context 262144` it does not.
+    #[test]
+    fn the_cards_key_records_a_models_default_context() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let root = crate::load::fetch::hub_server::scratch("cards-default-context");
+        let made =
+            Synthetic { shape: Made { n_ctx: 1_048_576, ..Made::small() }, ..Synthetic::small(1) };
+        let path = root.join("model.gguf");
+        std::fs::write(&path, made.bytes()).unwrap();
+        let mut options = LoadOptions::new(&path);
+        options.cache = Some(root.clone());
+        let site = site();
+        let gguf = ares_gguf::Gguf::open(&path).unwrap();
+        let default_key = key(&options, &site, &gguf);
+        assert!(default_key.contains("context None default 262144"), "{default_key}");
+        let named = LoadOptions { context: Some(262_144), ..options.clone() };
+        let named_key = key(&named, &site, &gguf);
+        assert!(named_key.contains("context Some(262144)"), "{named_key}");
+        assert!(!named_key.contains(" default "), "{named_key}");
+        assert_ne!(default_key, named_key);
+    }
+
     /// A mixture's file with no tensors, enough for a load to see a mixture and its key.
     fn options_at(root: &Path) -> LoadOptions {
         let path = root.join("model.gguf");

@@ -20,10 +20,10 @@ pub enum EngineError {
     /// can fix it; the message says how.
     #[error("{0}")]
     InvalidRequest(String),
-    /// The prompt alone is longer than the model can attend to.
+    /// The prompt alone is longer than the context this server loaded holds.
     #[error(
-        "the prompt has {prompt_tokens} tokens but the model's context holds {limit}: \
-         shorten the conversation or the prompt"
+        "the prompt has {prompt_tokens} tokens but the context this server loaded holds {limit}: \
+         shorten the prompt, or load with a larger --context"
     )]
     ContextOverflow { prompt_tokens: u32, limit: u32 },
     /// The engine has no room for another request right now. Retrying later
@@ -55,6 +55,10 @@ mod tests {
         let error = EngineError::ContextOverflow { prompt_tokens: 9000, limit: 8192 };
         let message = error.to_string();
         assert!(message.contains("9000") && message.contains("8192"), "{message}");
+        assert!(message.contains("the context this server loaded holds 8192"), "{message}");
+        assert!(message.contains("shorten the prompt"), "{message}");
+        assert!(message.contains("--context"), "{message}");
+        assert!(!message.contains("model's context"), "{message}");
         assert!(EngineError::ModelNotFound("qwen".into()).to_string().contains("'qwen'"));
         assert_eq!(
             EngineError::InvalidRequest("max_tokens must be at least 1".into()).to_string(),

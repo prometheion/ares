@@ -234,6 +234,12 @@ fn the_small_header_loads_as_described() {
     let gguf = open("padding", &header());
     assert_eq!(gguf.u64("tokenizer.ggml.padding_token_id"), Some(1));
     assert_eq!(c.engram.as_ref().unwrap().pad_token_id, 2);
+
+    // Token id 0 is a valid DSpark noise token (BOS).
+    let mut e = header();
+    set(&mut e, "deepseek41.dspark.noise_token_id", Val::U32(0));
+    let c = load("noise-zero", &e);
+    assert_eq!(c.dspark.as_ref().expect("DSpark").noise_token_id, 0);
 }
 
 #[test]
@@ -347,7 +353,6 @@ fn a_key_or_value_the_implementation_does_not_know_is_refused_by_name() {
     add("engram.compressed_vocab_size", Val::U64(u32::MAX as u64 + 1), "32-bit token id");
 
     add("dspark.block_size", Val::U32(0), "is 0");
-    add("dspark.noise_token_id", Val::U32(0), "is 0");
     add("dspark.markov_rank", Val::U32(0), "is 0");
     add("dspark.expert_count", Val::U32(0), "is 0");
     add("dspark.expert_used_count", Val::U32(0), "is 0");
@@ -466,6 +471,12 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
             Val::U32(2),
             "not an indexer source layer",
         ),
+        ("deepseek41.attention.indexer.top_k", Val::U32(9), "more than the 8 cells"),
+        (
+            "deepseek41.rope.scaling.yarn_beta_fast",
+            Val::F32(0.5),
+            "below rope.scaling.yarn_beta_slow",
+        ),
         ("deepseek41.expert_used_count", Val::U32(9), "more than expert_count 8"),
         ("deepseek41.ple.layers", Val::U32s(vec![0, 7]), "beyond 5"),
         ("deepseek41.ple.layers", Val::U32s(vec![4, 0]), "strictly increasing"),
@@ -490,6 +501,11 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
             "is 0",
         ),
         (
+            "deepseek41.ple.head_vocab_sizes",
+            Val::U64s(vec![17, 1, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61]),
+            "is 1, it must be at least 2",
+        ),
+        (
             "deepseek41.engram.token_map",
             Val::U32s((0..31).map(|i| i % 16).collect()),
             "entries for a vocabulary of 32",
@@ -508,6 +524,8 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
         ("deepseek41.dspark.noise_token_id", Val::U32(32), "outside the vocabulary of 32"),
         ("deepseek41.dspark.target_layers", Val::U32s(vec![]), "has no entries"),
         ("deepseek41.dspark.target_layers", Val::U32s(vec![2, 5]), "names layer 5, beyond 5"),
+        ("deepseek41.dspark.target_layers", Val::U32s(vec![2, 2]), "must be strictly increasing"),
+        ("deepseek41.dspark.target_layers", Val::U32s(vec![3, 2]), "must be strictly increasing"),
         ("deepseek41.dspark.expert_used_count", Val::U32(3), "more than dspark.expert_count 2"),
     ];
     for (i, (key, val, why)) in cases.into_iter().enumerate() {
@@ -527,17 +545,18 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
     assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
     assert!(err.to_string().contains("candidate mask is shared across one ratio"), "{err}");
 
-    // An Engram table whose row count overflows u64.
+    // An Engram table whose rows pass i32 is refused, naming the head.
     let mut e = header();
-    let mut vocab = vec![1u64; 12];
+    let mut vocab = vec![2u64; 12];
     let mut offsets = vec![0u64; 12];
-    vocab[0] = u64::MAX;
-    offsets[1] = u64::MAX;
+    vocab[0] = i32::MAX as u64;
+    offsets[1] = i32::MAX as u64;
     set(&mut e, "deepseek41.ple.head_vocab_sizes", Val::U64s(vocab));
     set(&mut e, "deepseek41.ple.head_offsets", Val::U64s(offsets));
     let err = refused("relation-engram-overflow", &e);
     assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
-    assert!(err.to_string().contains("overflows at head 1"), "{err}");
+    assert!(err.to_string().contains("head 1 ends at row"), "{err}");
+    assert!(err.to_string().contains("beyond the 32-bit row count"), "{err}");
 }
 
 /// The metadata of the real UD-IQ2_XXS header, without its token list so that
@@ -623,6 +642,8 @@ fn real_header() -> Entries {
     );
     set(&mut e, "deepseek41.engram.vocab_size", Val::U32(16_000_000));
     set(&mut e, "deepseek41.engram.compressed_vocab_size", Val::U32(99_092));
+    // The golden test needs only the real token map's length (129 280); its
+    // values are made up.
     set(
         &mut e,
         "deepseek41.engram.token_map",
@@ -850,7 +871,7 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
     let gguf = open_bytes("tiny", &bytes);
     let c = Config::from_gguf(&gguf).expect("the made-up configuration");
     assert_eq!((c.n_layer, c.n_embd, c.n_vocab, c.n_ctx), (8, 64, 97, 2048));
-    assert_eq!((c.hyper_connection.count, c.wide()), (3, 192));
+    assert_eq!((c.hyper_connection.count, c.wide()), (9, 576));
     assert_eq!(c.hyper_connection.sinkhorn_iterations, shape.sinkhorn_iterations);
     assert_eq!(c.hyper_connection.epsilon, 1e-6);
     assert_eq!(c.rms_eps, 1e-5);
@@ -860,14 +881,14 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
     assert_eq!((a.rope_dim, a.q_lora_rank), (16, 20));
     assert_eq!((a.output_groups, a.output_lora_rank), (4, 14));
     assert_eq!((a.q_dim(), a.group_cols()), (480, 120));
-    assert_eq!(a.sliding_window, 7);
+    assert_eq!(a.sliding_window, 11);
     assert_eq!((a.rope_freq_base, a.compressed_rope_freq_base), (10_000.0, 160_000.0));
     assert_eq!((a.rope_scaling.factor, a.rope_scaling.original_context), (16.0, 512));
     assert_eq!((a.rope_scaling.beta_fast, a.rope_scaling.beta_slow), (32.0, 2.0));
     let ix = &a.indexer;
     assert_eq!((ix.n_head, ix.key_dim, ix.top_k), (10, 24, 23));
     assert_eq!((ix.candidate_source_layer, ix.candidate_top_k_blocks), (5, 6));
-    assert_eq!(ix.candidate_block_size, 2);
+    assert_eq!(ix.candidate_block_size, 17);
 
     assert_eq!((c.experts.count, c.experts.used, c.experts.ff), (31, 13, 18));
     assert_eq!(c.experts.shared, 1);
@@ -892,15 +913,15 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
 
     let e = c.engram.as_ref().expect("Engram");
     assert_eq!(e.layers, [1, 4]);
-    assert_eq!((e.ngram_size, e.heads_per_ngram, e.cols()), (9, 11, 88));
+    assert_eq!((e.ngram_size, e.heads_per_ngram, e.cols()), (3, 7, 14));
     assert_eq!(e.row_dim, 22);
-    assert_eq!(e.multipliers.len(), 2 * 9);
-    assert_eq!(e.head_vocab_sizes.len(), 2 * 88);
-    assert_eq!(e.head_offsets.len(), 2 * 88);
+    assert_eq!(e.multipliers.len(), 2 * 3);
+    assert_eq!(e.head_vocab_sizes.len(), 2 * 14);
+    assert_eq!(e.head_offsets.len(), 2 * 14);
     assert_eq!(e.head_vocab_sizes[0], 100);
     assert_eq!(e.head_offsets[1], 100);
     assert_eq!(e.table_rows, shape.engram_table_rows());
-    assert_eq!(e.table_rows, 33_000);
+    assert_eq!(e.table_rows, 3_178);
     assert_eq!(e.vocab_size, 400);
     assert_eq!(e.compressed_vocab_size, 50);
     assert_eq!(e.pad_token_id, 41);
@@ -916,7 +937,7 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
     let w = Weights::load(&gguf, &c).expect("the made-up weights");
     assert_eq!(w.layers.len(), 8);
     let table = w.engram_table.as_ref().expect("the Engram table");
-    assert_eq!((table.rows(), table.cols()), (33_000, 22));
+    assert_eq!((table.rows(), table.cols()), (3_178, 22));
     assert!(w.layers[2].compressor.as_ref().is_some_and(|c| c.gate.is_some()));
     assert!(w.layers[5].compressor.as_ref().is_some_and(|c| c.gate.is_none()));
     assert!(w.layers[0].compressor.is_none());
@@ -993,4 +1014,121 @@ fn the_made_up_file_refuses_a_missing_wrongly_shaped_or_unknown_tensor() {
             if name == "blk.3.not_a_tensor.weight"),
         "{e}"
     );
+}
+
+/// The GGUF kinds (type id and, for an array, element type id) of every
+/// metadata key the made-up file writes, read from the real part 1 header
+/// (`headers.txt` lines 2-97).
+fn real_key_kinds() -> Vec<(&'static str, u32, Option<u32>)> {
+    vec![
+        ("general.architecture", 8, None),
+        ("general.name", 8, None),
+        ("tokenizer.ggml.model", 8, None),
+        ("tokenizer.ggml.tokens", 9, Some(8)),
+        ("tokenizer.ggml.token_type", 9, Some(5)),
+        ("tokenizer.ggml.merges", 9, Some(8)),
+        ("tokenizer.ggml.padding_token_id", 4, None),
+        ("deepseek41.block_count", 4, None),
+        ("deepseek41.context_length", 4, None),
+        ("deepseek41.embedding_length", 4, None),
+        ("deepseek41.embedding_length_out", 4, None),
+        ("deepseek41.attention.head_count", 4, None),
+        ("deepseek41.attention.head_count_kv", 4, None),
+        ("deepseek41.attention.key_length", 4, None),
+        ("deepseek41.attention.value_length", 4, None),
+        ("deepseek41.rope.dimension_count", 4, None),
+        ("deepseek41.rope.freq_base", 6, None),
+        ("deepseek41.rope.scaling.type", 8, None),
+        ("deepseek41.rope.scaling.factor", 6, None),
+        ("deepseek41.rope.scaling.original_context_length", 4, None),
+        ("deepseek41.rope.scaling.yarn_beta_fast", 6, None),
+        ("deepseek41.rope.scaling.yarn_beta_slow", 6, None),
+        ("deepseek41.attention.layer_norm_rms_epsilon", 6, None),
+        ("deepseek41.attention.sliding_window", 4, None),
+        ("deepseek41.attention.q_lora_rank", 4, None),
+        ("deepseek41.attention.output_group_count", 4, None),
+        ("deepseek41.attention.output_lora_rank", 4, None),
+        ("deepseek41.attention.compress_ratios", 9, Some(5)),
+        ("deepseek41.attention.compress_rope_freq_base", 6, None),
+        ("deepseek41.attention.kv_source_layers", 9, Some(4)),
+        ("deepseek41.attention.indexer.head_count", 4, None),
+        ("deepseek41.attention.indexer.key_length", 4, None),
+        ("deepseek41.attention.indexer.top_k", 4, None),
+        ("deepseek41.attention.indexer.source_layers", 9, Some(4)),
+        ("deepseek41.attention.indexer.candidate_source_layer", 5, None),
+        ("deepseek41.attention.indexer.candidate_top_k_blocks", 4, None),
+        ("deepseek41.attention.indexer.candidate_block_size", 4, None),
+        ("deepseek41.expert_count", 4, None),
+        ("deepseek41.expert_used_count", 4, None),
+        ("deepseek41.expert_feed_forward_length", 4, None),
+        ("deepseek41.expert_shared_count", 4, None),
+        ("deepseek41.expert_weights_scale", 6, None),
+        ("deepseek41.expert_weights_norm", 7, None),
+        ("deepseek41.expert_gating_func", 4, None),
+        ("deepseek41.swiglu_clamp_exp", 9, Some(6)),
+        ("deepseek41.swiglu_clamp_shexp", 9, Some(6)),
+        ("deepseek41.hyper_connection.count", 4, None),
+        ("deepseek41.hyper_connection.sinkhorn_iterations", 4, None),
+        ("deepseek41.hyper_connection.epsilon", 6, None),
+        ("deepseek41.hash_layer_count", 4, None),
+        ("deepseek41.ple.layers", 9, Some(4)),
+        ("deepseek41.ple.ngram_size", 4, None),
+        ("deepseek41.ple.heads_per_ngram", 4, None),
+        ("deepseek41.embedding_length_per_layer_input", 4, None),
+        ("deepseek41.ple.layer_multipliers", 9, Some(10)),
+        ("deepseek41.ple.head_offsets", 9, Some(10)),
+        ("deepseek41.ple.head_vocab_sizes", 9, Some(10)),
+        ("deepseek41.engram.vocab_size", 4, None),
+        ("deepseek41.engram.pad_token_id", 4, None),
+        ("deepseek41.engram.compressed_vocab_size", 4, None),
+        ("deepseek41.engram.token_map", 9, Some(5)),
+        ("deepseek41.dspark.block_size", 4, None),
+        ("deepseek41.dspark.noise_token_id", 4, None),
+        ("deepseek41.dspark.target_layers", 9, Some(4)),
+        ("deepseek41.dspark.markov_rank", 4, None),
+        ("deepseek41.dspark.expert_count", 4, None),
+        ("deepseek41.dspark.expert_used_count", 4, None),
+    ]
+}
+
+#[test]
+fn the_made_up_files_keys_have_the_real_headers_kinds() {
+    use ares_model::deepseek41::synthetic::Synthetic;
+    let gguf = open_bytes("tiny-kinds", &Synthetic::tiny(1).bytes());
+    let mut found = std::collections::BTreeMap::new();
+    for (key, ty, bytes) in gguf.raw_metadata() {
+        let elem = (ty == ares_gguf::ValueType::Array)
+            .then(|| u32::from_le_bytes(bytes[..4].try_into().expect("an array's element type")));
+        found.insert(key.to_owned(), (ty as u32, elem));
+    }
+    let expected: std::collections::BTreeMap<String, (u32, Option<u32>)> =
+        real_key_kinds().into_iter().map(|(key, ty, elem)| (key.to_owned(), (ty, elem))).collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn the_matrices_load_in_other_types_on_the_golden_shapes() {
+    let base = golden_tensors();
+    for (name, ty) in [
+        ("f16", GgmlType::F16),
+        ("q8_0", GgmlType::Q8_0),
+        ("q4_k", GgmlType::Q4_K),
+        ("f8_e4m3", GgmlType::F8_E4M3),
+    ] {
+        let mut tensors = base.clone();
+        for tensor in &mut tensors {
+            if tensor.dims.len() >= 2 {
+                assert!(
+                    tensor.dims[0].is_multiple_of(u64::from(ty.block_values())),
+                    "{} has {} values a row, not a whole {ty:?} block",
+                    tensor.name,
+                    tensor.dims[0]
+                );
+                tensor.ty = ty;
+            }
+        }
+        let gguf = hollow(&real_header(), &tensors);
+        let config = Config::from_gguf(&gguf).unwrap_or_else(|e| panic!("{name}: {e}"));
+        Weights::load(&gguf, &config).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
