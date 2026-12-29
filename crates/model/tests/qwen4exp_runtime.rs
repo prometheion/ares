@@ -1594,7 +1594,8 @@ fn prompts_on_the_many_row_kernels(devices: &[ares_vulkan::Device], placement: P
     // With every page but the first in RAM the micro-batches read a copy of each layer's far
     // slots on the loan (`Part::pass_stage`), which on Vulkan come from the pool's pieces.
     let config = RuntimeConfig::default();
-    let (runtime, _) = start_passing_near_on(devices(), &path, placement, 512, 32, Some(1), config);
+    let (runtime, _) =
+        start_passing_near_on(devices(), &path, placement, 512, 32, Some(1), config, None);
     let far = ask(&runtime, 1, &prompt, 16);
     runtime.shutdown();
     near("a pass with K and V beyond VRAM", &far);
@@ -2090,6 +2091,7 @@ fn a_sequence_that_starts_beyond_vram_answers_as_in_vram_on_vulkan() {
             MAX_ROWS,
             near,
             RuntimeConfig::default(),
+            None,
         );
         let _ = ask(&runtime, 1, &first, 8);
         assert!(fill_every_slot(&model), "every expert has a slot on one device");
@@ -2134,7 +2136,7 @@ fn a_turn_behind_a_gap<D: GpuDevice>(
     for near in [None, Some(1)] {
         let config = RuntimeConfig::default();
         let (runtime, model) =
-            start_passing_near_on(open(), &path, placement, 512, 64, near, config);
+            start_passing_near_on(open(), &path, placement, 512, 64, near, config, None);
         warm(&model);
         let words: Vec<String> = long.iter().map(|t| format!("t{t}")).collect();
         let (tx, ended) = mpsc::channel();
@@ -2208,11 +2210,11 @@ fn start_passing_near(
     own: u32,
     near: Option<u32>,
 ) -> (Runtime, Arc<Mixture>) {
-    start_passing_near_with(path, placement, pass_rows, own, near, RuntimeConfig::default())
+    start_passing_near_with(path, placement, pass_rows, own, near, RuntimeConfig::default(), None)
 }
 
 /// [`start_passing_near`] with the runtime's settings `config` (its pages, cells per page and
-/// slots are the test's).
+/// slots are the test's) and a part held back with `lag` ([`WorkerLag`]).
 fn start_passing_near_with(
     path: &std::path::Path,
     placement: Placement,
@@ -2220,12 +2222,14 @@ fn start_passing_near_with(
     own: u32,
     near: Option<u32>,
     config: RuntimeConfig,
+    lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
-    start_passing_near_on(devices, path, placement, pass_rows, own, near, config)
+    start_passing_near_on(devices, path, placement, pass_rows, own, near, config, lag)
 }
 
 /// [`start_passing_near_with`] on `devices` of any backend, the ones `placement` names.
+#[allow(clippy::too_many_arguments)]
 fn start_passing_near_on<D: GpuDevice>(
     devices: Vec<D>,
     path: &std::path::Path,
@@ -2234,6 +2238,7 @@ fn start_passing_near_on<D: GpuDevice>(
     own: u32,
     near: Option<u32>,
     config: RuntimeConfig,
+    lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -2245,6 +2250,7 @@ where
     opts.pass_rows = pass_rows;
     opts.serve = Serve::Measured;
     opts.part.near_pages = near;
+    opts.worker_lag = lag;
     let inner =
         Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..config };
@@ -2906,14 +2912,27 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
     };
     for placement in placements() {
         let (runtime, _) =
-            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone());
+            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone(), None);
         let _ = ask(&runtime, 1, &history, 4);
         let long_alone = ask(&runtime, 2, &long, 8);
         let short_alone = ask(&runtime, 3, &short, 8);
         runtime.shutdown();
-        let (runtime, model) =
-            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone());
+        let (runtime, model) = start_passing_near_with(
+            &path,
+            placement,
+            512,
+            64,
+            Some(1),
+            config.clone(),
+            // The pass stands still after its first micro-batch until the short request
+            // comes, so a loaded thread cannot let the long pass end before it asks.
+            Some(WorkerLag::AwaitAsk),
+        );
+        // The history's own pass warms the checkpoint and runs free; the long prompt's pass
+        // is held after its first micro-batch until the short request is asked.
+        model.set_await_ask(false);
         let _ = ask(&runtime, 1, &history, 4);
+        model.set_await_ask(true);
         let passes_before = model.passes().expect("the parts are open");
         let begun = std::time::Instant::now();
         let (long_rx, long_first) = submit_timed(&runtime, 4, &long, 8);

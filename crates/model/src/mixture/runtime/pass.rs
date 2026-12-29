@@ -1347,6 +1347,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                         self.hold_layers_until_ask(step, asked)?;
                     }
                     if self.flow.worker_lag == Some(WorkerLag::AwaitAsk)
+                        && self.flow.await_ask_armed.load(Ordering::Acquire)
                         && self.index == 0
                         && run.group == 0
                         && i == 0
