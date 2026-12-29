@@ -1,0 +1,314 @@
+//! The attention block of the `deepseek41` reference: low-rank queries, one
+//! latent K and V, the sliding window, the compressed cache shared between
+//! layers, and the grouped low-rank output (`docs/dev/studies/deepseek-v41-flash.md`,
+//! sections 3.2 and 3.3).
+
+use crate::deepseek41::config::Config;
+use crate::deepseek41::reference::blocks::norm;
+use crate::deepseek41::reference::ops::{rope_apply, rope_frequencies};
+use crate::deepseek41::weights::Weights;
+use crate::reference::{dot, matmul, widen};
+
+/// One layer's rolling state (section 3.7 of the study).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LayerState {
+    /// The last `sliding_window` window latents, oldest first, `rows * head_dim`.
+    pub(crate) window: Vec<f32>,
+    /// The attention inputs of an incomplete compressor group, `rows * n_embd`.
+    pub(crate) pending: Vec<f32>,
+    /// The compressed latents of a K/V source layer, `cells * head_dim`.
+    pub(crate) compressed: Vec<f32>,
+    /// The indexer keys of a K/V source layer, `cells * index_key_dim`.
+    pub(crate) index_keys: Vec<f32>,
+}
+
+impl LayerState {
+    fn new() -> Self {
+        Self {
+            window: Vec::new(),
+            pending: Vec::new(),
+            compressed: Vec::new(),
+            index_keys: Vec::new(),
+        }
+    }
+}
+
+/// What a sequence carries from token to token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SequenceState {
+    pub(crate) position: usize,
+    pub(crate) layers: Vec<LayerState>,
+}
+
+impl SequenceState {
+    /// The state of a sequence that has not seen a token.
+    pub fn new(config: &Config) -> Self {
+        Self { position: 0, layers: (0..config.n_layer).map(|_| LayerState::new()).collect() }
+    }
+
+    /// The cell of the next token.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The sliding-window latents of a layer, oldest first.
+    pub fn window(&self, layer: usize) -> &[f32] {
+        &self.layers[layer].window
+    }
+
+    /// The compressed latents of a K/V source layer.
+    pub fn compressed(&self, layer: usize) -> &[f32] {
+        &self.layers[layer].compressed
+    }
+
+    /// The indexer keys of a K/V source layer.
+    pub fn index_keys(&self, layer: usize) -> &[f32] {
+        &self.layers[layer].index_keys
+    }
+}
+
+/// The selections shared within one row between attention layers: the picked
+/// compressed cells of each indexer source layer.
+#[derive(Clone, Debug, Default)]
+pub struct RowSelections {
+    pub(crate) top_k: Vec<Option<Vec<usize>>>,
+}
+
+impl RowSelections {
+    /// Empty selections for one row.
+    pub fn new(config: &Config) -> Self {
+        Self { top_k: vec![None; config.n_layer] }
+    }
+}
+
+/// The values of one attention block after each stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttentionStages {
+    /// The normed low-rank query, `q_lora_rank` values.
+    pub qr: Vec<f32>,
+    /// The queries before RoPE, `n_head * head_dim`.
+    pub q: Vec<f32>,
+    /// This layer's window latent, after RoPE, `head_dim` values.
+    pub kv: Vec<f32>,
+    /// The unrotated compressed latent of a K/V source layer, when its group
+    /// completed.
+    pub latent: Option<Vec<f32>>,
+    /// The rotated compressed latent written to the cache.
+    pub cell: Option<Vec<f32>>,
+    /// The indexer key written with the cell.
+    pub index_key: Option<Vec<f32>>,
+    /// The compressed cells the row read, ascending.
+    pub selected: Vec<usize>,
+    /// The attention output per head before the grouped projection, after the
+    /// inverse rotation.
+    pub heads: Vec<f32>,
+    /// The attention block's output, `n_embd` values.
+    pub output: Vec<f32>,
+}
+
+fn layer_freqs(config: &Config, ratio: usize) -> Vec<f64> {
+    let a = &config.attention;
+    let s = &a.rope_scaling;
+    if ratio > 0 {
+        rope_frequencies(
+            a.rope_dim,
+            s.original_context,
+            f64::from(a.compressed_rope_freq_base),
+            f64::from(s.factor),
+            f64::from(s.beta_fast),
+            f64::from(s.beta_slow),
+        )
+    } else {
+        rope_frequencies(
+            a.rope_dim,
+            0,
+            f64::from(a.rope_freq_base),
+            f64::from(s.factor),
+            f64::from(s.beta_fast),
+            f64::from(s.beta_slow),
+        )
+    }
+}
+
+/// Runs the attention block of `layer` on the normed input `m` at position
+/// `pos`, advancing the layer's caches in `state` and returning the values
+/// after each stage. Texts with no more visible compressed cells than the
+/// indexer's `top_k` read every visible cell; longer ones need the indexer.
+pub fn attention_block(
+    config: &Config,
+    weights: &Weights<'_>,
+    layer: usize,
+    state: &mut SequenceState,
+    pos: usize,
+    m: &[f32],
+    selections: &mut RowSelections,
+) -> AttentionStages {
+    let a = &config.attention;
+    let lw = &weights.layers[layer];
+    let kind = &config.layers[layer];
+    let n = config.n_embd;
+    let hd = a.head_dim;
+    let rd = a.rope_dim;
+    let ratio = kind.compression;
+    assert_eq!(m.len(), n, "the attention input is one row of n_embd values");
+    let freqs = layer_freqs(config, ratio);
+
+    let qr = norm(config, &matmul(1, &lw.q_a, m, 1), &lw.q_a_norm);
+    let mut q = matmul(1, &lw.q_b, &qr, 1);
+    for h in 0..a.n_head {
+        rope_apply(&mut q[h * hd + hd - rd..(h + 1) * hd], &freqs, pos, false);
+    }
+
+    let kv_raw = norm(config, &matmul(1, &lw.kv, m, 1), &lw.kv_a_norm);
+    let mut kv = kv_raw;
+    rope_apply(&mut kv[hd - rd..], &freqs, pos, false);
+
+    let window = &mut state.layers[layer].window;
+    window.extend_from_slice(&kv);
+    let rows = window.len() / hd;
+    if rows > a.sliding_window {
+        window.drain(0..(rows - a.sliding_window) * hd);
+    }
+
+    let mut latent = None;
+    let mut cell_stage = None;
+    let mut index_stage = None;
+    if ratio > 0 && config.is_kv_source(layer) {
+        let comp = lw.compressor.as_ref().expect("a K/V source layer has a compressor");
+        let latent_now = if ratio == 1 {
+            let projected = matmul(1, &comp.kv, m, 1);
+            Some(norm(config, &projected, &comp.norm))
+        } else {
+            let pending = &mut state.layers[layer].pending;
+            pending.extend_from_slice(m);
+            if pending.len() == ratio * n {
+                let inputs = std::mem::take(pending);
+                let mut vs = Vec::with_capacity(ratio);
+                let mut gs = Vec::with_capacity(ratio);
+                let gate_w = comp.gate.as_ref().expect("a ratio above 1 has a block gate");
+                for t in 0..ratio {
+                    let row = &inputs[t * n..(t + 1) * n];
+                    vs.push(matmul(1, &comp.kv, row, 1));
+                    gs.push(matmul(1, gate_w, row, 1));
+                }
+                let mut pooled = vec![0.0f32; hd];
+                for (d, out) in pooled.iter_mut().enumerate() {
+                    let max = gs.iter().map(|g| f64::from(g[d])).fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = gs.iter().map(|g| (f64::from(g[d]) - max).exp()).collect();
+                    let sum: f64 = exps.iter().sum();
+                    let acc: f64 = vs.iter().zip(&exps).map(|(v, &e)| e * f64::from(v[d])).sum();
+                    *out = (acc / sum) as f32;
+                }
+                Some(norm(config, &pooled, &comp.norm))
+            } else {
+                None
+            }
+        };
+        if let Some(unrotated) = latent_now {
+            let rot_pos = (pos / ratio) * ratio;
+            let ix = lw.indexer.as_ref().expect("a K/V source layer is an indexer source");
+            let k_w = ix.k.as_ref().expect("a K/V source layer owns the index keys");
+            let k_norm = ix.k_norm.as_ref().expect("a K/V source layer owns the index keys");
+            let kd = a.indexer.key_dim;
+            let k_raw = matmul(1, k_w, &unrotated, 1);
+            let mut index_key = norm(config, &k_raw, k_norm);
+            rope_apply(&mut index_key[kd - rd..], &freqs, rot_pos, false);
+
+            let mut cell = unrotated.clone();
+            rope_apply(&mut cell[hd - rd..], &freqs, rot_pos, false);
+            state.layers[layer].index_keys.extend_from_slice(&index_key);
+            state.layers[layer].compressed.extend_from_slice(&cell);
+            latent = Some(unrotated);
+            cell_stage = Some(cell);
+            index_stage = Some(index_key);
+        }
+    }
+
+    let src = kind.kv_source;
+    let selected: Vec<usize> = match src {
+        Some(source) if ratio > 0 => {
+            let visible = (pos + 1) / ratio;
+            let cells = state.layers[source].compressed.len() / hd;
+            assert_eq!(cells, visible, "the source layer has one cell per visible group");
+            if config.is_indexer_source(layer) {
+                assert!(
+                    visible <= a.indexer.top_k,
+                    "the text is past the indexer's limit and needs the indexer"
+                );
+                let picked: Vec<usize> = (0..visible).collect();
+                selections.top_k[layer] = Some(picked.clone());
+                picked
+            } else {
+                let picker = kind.indexer_source.expect("a compressed layer has an indexer source");
+                selections.top_k[picker].clone().expect("the indexer source layer ran in this row")
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    let window = &state.layers[layer].window;
+    let window_rows = window.len() / hd;
+    let cells = src.map_or(&[][..], |source| state.layers[source].compressed.as_slice());
+    let scale = 1.0 / (hd as f64).sqrt();
+    let mut heads = vec![0.0f32; a.q_dim()];
+    for h in 0..a.n_head {
+        let qh = &q[h * hd..(h + 1) * hd];
+        let qw = widen(qh);
+        let sink = f64::from(lw.attn_sinks[h]);
+        let mut logits = Vec::with_capacity(window_rows + selected.len());
+        let mut max = sink;
+        for r in 0..window_rows {
+            let key = &window[r * hd..(r + 1) * hd];
+            let score = dot(&qw, key) * scale;
+            logits.push(score);
+            max = max.max(score);
+        }
+        for &index in &selected {
+            let key = &cells[index * hd..(index + 1) * hd];
+            let score = dot(&qw, key) * scale;
+            logits.push(score);
+            max = max.max(score);
+        }
+        let mut den = (sink - max).exp();
+        let mut acc = vec![0.0f64; hd];
+        for (i, &score) in logits.iter().enumerate() {
+            let weight = (score - max).exp();
+            den += weight;
+            let key = if i < window_rows {
+                &window[i * hd..(i + 1) * hd]
+            } else {
+                let index = selected[i - window_rows];
+                &cells[index * hd..(index + 1) * hd]
+            };
+            for (acc, &v) in acc.iter_mut().zip(key) {
+                *acc += weight * f64::from(v);
+            }
+        }
+        let head = &mut heads[h * hd..(h + 1) * hd];
+        for (out, &v) in head.iter_mut().zip(&acc) {
+            *out = (v / den) as f32;
+        }
+        rope_apply(&mut head[hd - rd..], &freqs, pos, true);
+    }
+
+    let group_cols = a.group_cols();
+    let mut joined = Vec::with_capacity(a.output_groups * a.output_lora_rank);
+    for g in 0..a.output_groups {
+        let w = lw.output_a.slice(g * a.output_lora_rank..(g + 1) * a.output_lora_rank);
+        let part = matmul(1, &w, &heads[g * group_cols..(g + 1) * group_cols], 1);
+        joined.extend_from_slice(&part);
+    }
+    let output = matmul(1, &lw.output_b, &joined, 1);
+
+    AttentionStages {
+        qr,
+        q,
+        kv,
+        latent,
+        cell: cell_stage,
+        index_key: index_stage,
+        selected,
+        heads,
+        output,
+    }
+}

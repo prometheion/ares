@@ -12,7 +12,11 @@
 //! by role; the values after each stage are returned so tests and later
 //! kernels can compare them one by one.
 
+mod attention;
 mod blocks;
+mod ops;
+
+pub use attention::{AttentionStages, RowSelections, SequenceState, attention_block};
 
 pub use blocks::{
     EngramStages, EngramToken, Mixes, MoeStages, Routed, engram_apply, engram_block, engram_gates,
@@ -29,6 +33,7 @@ pub mod pieces {
         engram_token, expert_ffn, final_mix, hc_mix, hc_read, hc_write, moe, norm, output_head,
         routed_experts, router, router_pick, router_scores, shared_expert, swiglu_clamped,
     };
+    pub use super::ops::{rope_apply, rope_frequencies};
     pub use crate::reference::{matmul, rms_norm, rms_scale, sigmoid, silu, softplus};
 }
 
