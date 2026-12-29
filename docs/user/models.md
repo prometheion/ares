@@ -164,7 +164,8 @@ on the CPU.
 
 A model is trained to a context of its own: 262 144 tokens for Qwen3.8 27B and Flash-Next. Qwen4
 35B-A3B's files say 1 048 576, so Ares serves it unscaled up to that. Past it the model has never
-seen the positions, so Ares scales them with YaRN, as llama.cpp and vLLM do:
+seen the positions, so Ares scales them with YaRN, as llama.cpp and vLLM do (Mistral 5 Nano rotates
+no positions, so YaRN does not apply to it and a request holds at most its own context):
 
 - A file that carries llama.cpp's `rope.scaling` keys is run with the scaling they name; one of
   another kind than `yarn` is refused.

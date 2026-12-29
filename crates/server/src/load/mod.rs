@@ -1115,6 +1115,12 @@ fn log_rope(
     scalable: bool,
     served: u32,
 ) {
+    if let Some(most) = options.max_request_context.filter(|&most| !scalable && most > served) {
+        tracing::warn!(
+            "rope: --max-request-context {most} asks for more than the {served} tokens this \
+             model serves a request at: it cannot scale its positions"
+        );
+    }
     if let Some(file) = file {
         if served > trained {
             tracing::info!(
@@ -1212,6 +1218,31 @@ mod tests {
             ..LoadOptions::new("model.gguf")
         };
         assert_eq!(served_context(&options, trained, None, false), trained);
+    }
+
+    /// `--max-request-context` above what a model that cannot scale its positions serves is
+    /// warned of, naming both the bound asked and what a request holds (Mistral 5 Nano's
+    /// 2 097 152 against its 1 048 576).
+    #[test]
+    fn a_bound_a_model_cannot_scale_is_warned_of_with_both_numbers() {
+        let trained = 1_048_576;
+        let options = LoadOptions {
+            context: Some(2_097_152),
+            max_request_context: Some(2_097_152),
+            ..LoadOptions::new("model.gguf")
+        };
+        let lines = json_lines(|| log_rope(&options, trained, None, false, trained));
+        let messages: Vec<&str> =
+            lines.iter().filter_map(|line| line["fields"]["message"].as_str()).collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("2097152") && messages[0].contains("1048576"), "{messages:?}");
+        // A bound at the trained context is silent, and one a scalable model takes is the
+        // YaRN warning.
+        let at_trained = LoadOptions { max_request_context: Some(trained), ..options.clone() };
+        assert!(json_lines(|| log_rope(&at_trained, trained, None, false, trained)).is_empty());
+        let lines = json_lines(|| log_rope(&options, 262_144, None, true, 2_097_152));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0]["fields"]["message"].as_str().unwrap().contains("YaRN"), "{lines:?}");
     }
 
     /// Memory of a model that another thread holds a moment after the runtime's last handle:

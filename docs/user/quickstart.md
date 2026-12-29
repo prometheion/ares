@@ -20,7 +20,7 @@ ares-linux-x86_64/ares --version
 | Item | Needed for |
 | --- | --- |
 | Linux on x86_64 with glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and newer) | running |
-| Linux 6.0 or newer with io_uring on (`uname -r`; `sysctl kernel.io_uring_disabled` says 0, or that there is no such key), such as Ubuntu 24.04 or Debian 12 | mixtures of experts: Flash-Next, Qwen4 35B-A3B |
+| Linux 6.0 or newer with io_uring on (`uname -r`; `sysctl kernel.io_uring_disabled` says 0, or that there is no such key), such as Ubuntu 24.04 or Debian 12 | mixtures of experts: Flash-Next, Qwen4 35B-A3B, Mistral 5 Nano |
 | For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, but are [not checked on such a card](hardware.md#gpus) | NVIDIA cards |
 | For HIP: ROCm 7 or newer (`libamdhip64.so.7`) and an RX 9000 card (RDNA 4), which is much faster this way with several requests at once ([hardware.md](hardware.md#amd-cards-through-hip)) | AMD cards, optional |
 | Otherwise a Vulkan 1.2 driver and the Vulkan loader (Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers`) | AMD cards; Intel and integrated GPUs are [tried on one device](hardware.md#vulkan) |
