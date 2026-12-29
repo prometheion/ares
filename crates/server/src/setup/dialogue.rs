@@ -91,10 +91,10 @@ pub fn run(
     });
     match steps.load(&model) {
         Ok(_) if !named.drafts_by_default() => {
-            terminal.write(if named.mtp.is_some() {
-                "  no drafter (--drafters mtp drafts with the model's MTP block)\n"
+            terminal.write(&if named.mtp.is_some() {
+                "  no drafter (--drafters mtp drafts with the model's MTP block)\n".to_owned()
             } else {
-                "  no drafter (Ares knows none of this model)\n"
+                format!("  no drafter ({})\n", no_block(named))
             });
         }
         Ok(chosen) if chosen.is_empty() => {
@@ -482,6 +482,11 @@ mod tests {
             // Mistral 5 Nano has an MTP block, which Ares does not run yet.
             assert_eq!(text.contains("no drafter"), named.name == "mistral-5-nano", "{text}");
             assert!(!text.contains("has no MTP block"), "{text}");
+            if named.name == "mistral-5-nano" {
+                let why =
+                    "  no drafter: Ares does not run the MTP block of a nemochonk model yet\n";
+                assert!(text.contains(why), "{text}");
+            }
             if let Some(dflash) = &named.dflash {
                 let size = Bytes(dflash.file.bytes);
                 let file = format!("{} of {} ({size})", dflash.file.path, dflash.source.repository);

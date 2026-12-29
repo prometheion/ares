@@ -277,6 +277,31 @@ fn muse_glimmer_gets_a_preset_that_drafts_by_default() {
     assert!(!std::fs::read_to_string(&path).unwrap().contains("drafters"));
 }
 
+/// Mistral 5 Nano has an MTP block that no pipeline runs yet: the plan and the line after the
+/// load say the same thing, and not that Ares knows none of the model's drafters.
+#[test]
+fn mistral_5_nano_says_the_same_thing_about_its_drafter_before_and_after_the_load() {
+    let mut steps = Fake::new("nano-no-drafter");
+    let named = table::named("mistral-5-nano").unwrap();
+    assert!(!named.drafts_by_default() && named.mtp.is_none());
+    let views = {
+        let mut options = LoadOptions::new("");
+        options.named = Some(named);
+        recommend(named, &steps.machine, &options).quants
+    };
+    let first = views.iter().position(|view| view.fits && view.refused.is_none()).unwrap();
+    let quant = (first + 1).to_string();
+    let mut terminal = Script::new(&["5", &quant, "y", "nano.ini"]);
+    let path = run(&options(), &mut terminal, &mut steps).unwrap();
+    let out = terminal.out;
+    let why = "Ares does not run the MTP block of a nemochonk model yet";
+    assert!(out.contains(&format!("  no drafter: {why}\n")), "{out}");
+    assert!(out.contains(&format!("  no drafter ({why})\n")), "{out}");
+    assert!(!out.contains("Ares knows none of this model"), "{out}");
+    assert_eq!(read(&path).models[0].id, "mistral-5-nano");
+    assert_eq!(steps.loaded[0].load.quant.as_deref(), Some(views[first].quant));
+}
+
 #[test]
 fn the_end_of_the_input_or_a_no_writes_nothing() {
     for (lines, ended, fetched) in [
