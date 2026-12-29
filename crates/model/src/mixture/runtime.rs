@@ -749,7 +749,7 @@ impl<B: MixtureGpu> Mixture<B> {
         Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// For tests with [`WorkerLag::AwaitAsk`]: turns the hold of a pass on or off, so
+    /// For tests with [`WorkerLag::AwaitAsk`](super::WorkerLag::AwaitAsk): turns the hold of a pass on or off, so
     /// that a pass before the one a request must cut into (one that warms a checkpoint)
     /// can run free.
     pub fn set_await_ask(&self, on: bool) {
