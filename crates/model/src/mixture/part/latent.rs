@@ -71,7 +71,9 @@ impl<B: MixtureGpu> Part<B> {
             if self.reads_int8(rows, &w.up) {
                 self.quantize_rows(stream, sum, act, rows)?;
             }
-            self.product(stream, &w.up, act, self.act_f32(act, self.width, rows), y, rows)?;
+            // The norm wrote the plain f32 rows in place in `sum`; the adapter's delta
+            // reads them there whatever form the weight product reads.
+            self.product(stream, &w.up, act, sum, y, rows)?;
             Ok(self.kernels.add_f32(stream, out, y, rows * self.n)?)
         }
     }
