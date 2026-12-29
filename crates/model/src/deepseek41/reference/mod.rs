@@ -16,9 +16,9 @@ mod blocks;
 
 pub use blocks::{
     EngramStages, EngramToken, Mixes, MoeStages, Routed, engram_apply, engram_block, engram_gates,
-    engram_gather, engram_hash, engram_project, engram_token, expert_ffn, hc_mix, hc_read,
-    hc_write, moe, routed_experts, router, router_pick, router_scores, shared_expert,
-    swiglu_clamped,
+    engram_gather, engram_hash, engram_project, engram_token, expert_ffn, final_mix, hc_mix,
+    hc_read, hc_write, moe, norm, output_head, routed_experts, router, router_pick, router_scores,
+    shared_expert, swiglu_clamped,
 };
 
 /// The operations of the reference that GPU kernels are held to one by one.
@@ -26,14 +26,50 @@ pub use blocks::{
 pub mod pieces {
     pub use super::blocks::{
         engram_apply, engram_block, engram_gates, engram_gather, engram_hash, engram_project,
-        engram_token, expert_ffn, hc_mix, hc_read, hc_write, moe, routed_experts, router,
-        router_pick, router_scores, shared_expert, swiglu_clamped,
+        engram_token, expert_ffn, final_mix, hc_mix, hc_read, hc_write, moe, norm, output_head,
+        routed_experts, router, router_pick, router_scores, shared_expert, swiglu_clamped,
     };
     pub use crate::reference::{matmul, rms_norm, rms_scale, sigmoid, silu, softplus};
 }
 
 use crate::deepseek41::config::Config;
 use crate::deepseek41::weights::Weights;
+
+/// The values of a layer's feed-forward half after each stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedForwardStages {
+    /// The hyper-connection coefficients of the half.
+    pub mixes: Mixes,
+    /// The collapse of the streams with the attention half's pre weights.
+    pub collapsed: Vec<f32>,
+    /// The normed input of the mixture.
+    pub input: Vec<f32>,
+    /// The mixture of experts: routing, routed sum, shared expert and output.
+    pub moe: MoeStages,
+    /// The streams after the write.
+    pub output: Vec<f32>,
+}
+
+/// Runs the feed-forward half of `layer` on the streams `h`. `collapse` is the
+/// pre weight from the attention half's mix, which this half reads the streams
+/// with; the new pending pre for the next layer's attention is this half's
+/// `mixes.pre`. The vision router bias is used inside an image.
+pub fn feed_forward_half(
+    config: &Config,
+    weights: &Weights<'_>,
+    layer: usize,
+    h: &[f32],
+    collapse: &[f32],
+    image: bool,
+) -> FeedForwardStages {
+    let lw = &weights.layers[layer];
+    let mixes = hc_mix(config, &lw.hc_ffn, h);
+    let collapsed = final_mix(config, h, collapse);
+    let input = norm(config, &collapsed, &lw.ffn_norm);
+    let moe = moe(config, layer, &lw.moe, &input, image);
+    let output = hc_write(config, h, &moe.output, &mixes.post, &mixes.comb);
+    FeedForwardStages { mixes, collapsed, input, moe, output }
+}
 
 /// Runs the Engram layer `layer` on the streams `h` at `position`, hashing the
 /// token window `tokens` itself and returning the values after every stage.

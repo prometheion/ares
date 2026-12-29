@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use ares_gguf::Gguf;
 use ares_model::deepseek41::reference::{
-    EngramToken, engram_hash, engram_layer, engram_token, hc_mix, hc_read, hc_write, moe,
-    routed_experts, router, router_pick, router_scores, shared_expert, swiglu_clamped,
+    EngramToken, engram_hash, engram_layer, engram_token, feed_forward_half, final_mix, hc_mix,
+    hc_read, hc_write, moe, norm, output_head, routed_experts, router, router_pick, router_scores,
+    shared_expert, swiglu_clamped,
 };
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::weights::EngramWeights;
@@ -634,6 +635,150 @@ fn the_mixture_matches_a_plain_calculation() {
         .map(|(&r, &s)| (f64::from(r) + f64::from(s)) as f32)
         .collect();
     close(&stages.output, &plain_out, "moe output");
+}
+
+fn plain_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let mean: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
+    let scale = 1.0 / (mean + f64::from(eps)).sqrt();
+    x.iter().zip(weight).map(|(&v, &w)| (f64::from(v) * scale * f64::from(w)) as f32).collect()
+}
+
+#[test]
+fn the_norms_final_mix_and_output_head_match_a_plain_calculation() {
+    let gguf = open("head", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let h: Vec<f32> = (0..hc * n).map(|i| ((i * 31 % 59) as f32 - 29.0) * 0.02).collect();
+    let pre: Vec<f32> = match hc {
+        3 => vec![0.55, 0.3, 0.15],
+        _ => panic!("the made-up model has three streams"),
+    };
+
+    let mixed = final_mix(&config, &h, &pre);
+    let plain_mixed: Vec<f32> = (0..n)
+        .map(|d| {
+            let mut sum = 0.0f64;
+            for s in 0..hc {
+                sum += f64::from(pre[s]) * f64::from(h[s * n + d]);
+            }
+            sum as f32
+        })
+        .collect();
+    close(&mixed, &plain_mixed, "final mix");
+
+    let x: Vec<f32> = (0..n).map(|i| ((i * 7 % 11) as f32 - 5.0) * 1e-3).collect();
+    let weight = &weights.layers[1].ffn_norm;
+    let got_norm = norm(&config, &x, weight);
+    close(&got_norm, &plain_norm(&x, weight, config.rms_eps), "norm");
+    let wrong_eps = plain_norm(&x, weight, 1e-20);
+    assert_ne!(got_norm, wrong_eps, "the norm must use the description's epsilon");
+
+    let logits = output_head(&config, &weights.output, &weights.output_norm, &h, &pre);
+    assert_eq!(logits.len(), config.n_vocab);
+    let normed = plain_norm(&mixed, &weights.output_norm, config.rms_eps);
+    let plain_logits = plain_matvec(&weights.output, &normed);
+    close(&logits, &plain_logits, "output head");
+}
+
+/// A plainly written mixture of experts for the feed-forward half.
+fn plain_moe(
+    config: &Config,
+    layer: usize,
+    moe_w: &ares_model::deepseek41::weights::MoeWeights<'_>,
+    x: &[f32],
+) -> Vec<f32> {
+    let scores = plain_scores(&plain_matvec(&moe_w.router, x));
+    let mut biased: Vec<(usize, f64)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (i, f64::from(s) + f64::from(moe_w.router_bias[i])))
+        .collect();
+    biased.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let ids: Vec<usize> = biased.iter().take(config.experts.used).map(|p| p.0).collect();
+    let sum: f64 = ids.iter().map(|&id| f64::from(scores[id])).sum();
+    let weights: Vec<f32> = ids
+        .iter()
+        .map(|&id| {
+            (f64::from(config.experts.weights_scale) * f64::from(scores[id]) / (sum + 1e-20)) as f32
+        })
+        .collect();
+    let mut routed = vec![0.0f64; config.n_embd];
+    for (&id, &w) in ids.iter().zip(&weights) {
+        let out = plain_ffn(
+            &moe_w.gate_exps.expert(id),
+            &moe_w.up_exps.expert(id),
+            &moe_w.down_exps.expert(id),
+            x,
+            config.layers[layer].clamp_exp,
+        );
+        for (r, &v) in routed.iter_mut().zip(&out) {
+            *r += f64::from(w) * f64::from(v);
+        }
+    }
+    let shared = plain_ffn(
+        &moe_w.shared_gate,
+        &moe_w.shared_up,
+        &moe_w.shared_down,
+        x,
+        config.layers[layer].clamp_shexp,
+    );
+    routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect()
+}
+
+#[test]
+fn the_feed_forward_half_matches_a_plain_calculation() {
+    let gguf = open("ffn-half", 2);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let h: Vec<f32> = (0..hc * n).map(|i| ((i * 37 % 61) as f32 - 30.0) * 0.025).collect();
+    let pre: Vec<f32> = match hc {
+        3 => vec![0.6, 0.25, 0.15],
+        _ => panic!("the made-up model has three streams"),
+    };
+    for layer in [0usize, 1, 5] {
+        let lw = &weights.layers[layer];
+        let stages = feed_forward_half(&config, &weights, layer, &h, &pre, false);
+        let (pre_out, post, comb) =
+            plain_hc_mix(&config, &lw.hc_ffn, &h, config.hyper_connection.sinkhorn_iterations);
+        close(&stages.mixes.pre, &pre_out, "mix pre");
+        close(&stages.mixes.post, &post, "mix post");
+        close(&stages.mixes.comb, &comb, "mix comb");
+        let collapsed: Vec<f32> = (0..n)
+            .map(|d| {
+                let mut sum = 0.0f64;
+                for s in 0..hc {
+                    sum += f64::from(pre[s]) * f64::from(h[s * n + d]);
+                }
+                sum as f32
+            })
+            .collect();
+        close(&stages.collapsed, &collapsed, "collapsed");
+        let normed = plain_norm(&collapsed, &lw.ffn_norm, config.rms_eps);
+        close(&stages.input, &normed, "ffn input");
+        let plain_out = plain_moe(&config, layer, &lw.moe, &normed);
+        close(&stages.moe.output, &plain_out, "moe output");
+        let want: Vec<f32> = (0..hc * n)
+            .map(|at| {
+                let (t, d) = (at / n, at % n);
+                let mut sum = f64::from(post[t]) * f64::from(plain_out[d]);
+                for s in 0..hc {
+                    sum += f64::from(comb[s * hc + t]) * f64::from(h[s * n + d]);
+                }
+                sum as f32
+            })
+            .collect();
+        close(&stages.output, &want, "ffn output");
+        assert_eq!(stages.moe.output.len(), n);
+
+        // The collapse is the argument from the attention half, not this half's pre.
+        let mut other = pre.clone();
+        other.rotate_left(1);
+        let changed = feed_forward_half(&config, &weights, layer, &h, &other, false);
+        assert_ne!(stages.output, changed.output, "layer {layer}");
+        assert_ne!(stages.mixes.pre, pre, "the layer has its own next pre");
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 
 use crate::deepseek41::config::{Config, Engram};
 use crate::deepseek41::weights::{EngramWeights, Matrix, MoeWeights, StreamMixer};
-use crate::reference::{matmul, rms_scale, sigmoid, silu, softplus};
+use crate::reference::{matmul, rms_norm, rms_scale, sigmoid, silu, softplus};
 
 /// One token as the Engram hash sees it: its id and whether it is an image
 /// token, which cuts the n-gram and gets no Engram contribution.
@@ -485,4 +485,31 @@ pub fn moe(
     let output =
         routed.iter().zip(&shared).map(|(&r, &s)| (f64::from(r) + f64::from(s)) as f32).collect();
     MoeStages { routing, routed, shared, output }
+}
+
+/// The RMS norm with the description's epsilon: `x / sqrt(mean(x^2) + eps) *
+/// weight`.
+pub fn norm(config: &Config, x: &[f32], weight: &[f32]) -> Vec<f32> {
+    assert_eq!(x.len(), weight.len(), "one weight per input value");
+    let mut out = vec![0.0f32; x.len()];
+    rms_norm(x, weight, config.rms_eps, &mut out);
+    out
+}
+
+/// The final mix of the streams: `sum_s pre[s] * h[s]`.
+pub fn final_mix(config: &Config, h: &[f32], pre: &[f32]) -> Vec<f32> {
+    hc_read(config, h, pre)
+}
+
+/// The logits of one row: `output @ (rms(final_mix(h, pre)) * output_norm)`.
+pub fn output_head(
+    config: &Config,
+    output: &Matrix<'_>,
+    output_norm: &[f32],
+    h: &[f32],
+    pre: &[f32],
+) -> Vec<f32> {
+    let mixed = final_mix(config, h, pre);
+    let normed = norm(config, &mixed, output_norm);
+    matmul(1, output, &normed, 1)
 }
