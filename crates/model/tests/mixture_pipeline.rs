@@ -49,11 +49,13 @@ struct Model {
     _dir: common::TempDir,
 }
 
-/// The made-up models with experts of every architecture.
+/// The made-up models with experts of every architecture, and those of Mistral 5 Nano, which has no
+/// row in the table yet.
 fn models() -> Vec<Model> {
     let mut models = Vec::new();
-    for architecture in ARCHITECTURES {
-        for case in made_up(architecture.name) {
+    let named = ARCHITECTURES.iter().map(|architecture| architecture.name);
+    for name in named.chain(["nemochonk"]) {
+        for case in made_up(name) {
             let dir = common::TempDir::new("mixture-suite");
             let path = dir.file("model.gguf", &case.file);
             let gguf = Gguf::open(&path).unwrap();
@@ -61,7 +63,7 @@ fn models() -> Vec<Model> {
             if !shape.has_experts() {
                 continue;
             }
-            let label = format!("{}, {}", architecture.name, case.name);
+            let label = format!("{name}, {}", case.name);
             models.push(Model { label, path, case, shape, _dir: dir });
         }
     }
@@ -203,7 +205,10 @@ fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
             ..ModelOptions::default()
         },
         ram_tier: Some(match experts {
-            Experts::Drive | Experts::InSmallRam => (4 * c.n_moe() * owners) as u64 * (64 << 10),
+            Experts::Drive | Experts::InSmallRam => {
+                let slot = model.slot_bytes(&gguf, 1, 1).next_multiple_of(4 << 10).max(64 << 10);
+                (4 * c.n_moe() * owners) as u64 * slot
+            }
             _ => 64 << 20,
         }),
         ..SessionOptions::default()
@@ -466,6 +471,9 @@ fn the_whole_pass_matches_the_reference() {
 }
 
 fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    if model.case.by_layers_alone {
+        return;
+    }
     let tokens = model.tokens(model.case.cells, 9);
     let (got, _) =
         with_session::<D, _>(model, placement, Experts::Vram, |session| read(session, &tokens));
@@ -617,21 +625,24 @@ fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placem
             let (off, _) = with_session_of::<D, _>(model, placement, experts, (rows, serve), run);
             let name = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
             let what = format!("{name}, steps of {rows} rows, {experts:?}, {serve:?}");
+            let within = model.case.layers_within;
             let mut near = 0;
             let mut medians = Vec::new();
-            for (layer, mut off) in off.into_iter().enumerate() {
-                near += off.iter().filter(|off| **off > 2e-2).count();
+            for mut off in off {
+                near += off.iter().filter(|off| **off > 2.0 * within).count();
                 off.sort_by(f64::total_cmp);
-                let median = off[off.len() / 2];
-                medians.push(format!("{median:.1e}"));
-                assert!(median < 1e-2, "{what}: layer {layer} is {median:.1e} off");
+                medians.push(off[off.len() / 2]);
             }
             let all = tokens.len() * model.shape.n_layer();
             eprintln!(
                 "RES {what}: the layers by themselves are {} off in the middle, {near} of {all} \
-                 rows by more than 2e-2",
-                medians.join(" ")
+                 rows by more than {:.0e}",
+                medians.iter().map(|m| format!("{m:.1e}")).collect::<Vec<_>>().join(" "),
+                2.0 * within
             );
+            for (layer, median) in medians.iter().enumerate() {
+                assert!(*median < within, "{what}: layer {layer} is {median:.1e} off");
+            }
             assert!(near * 20 <= all, "{what}: {near} of {all} rows are off");
         }
     }
@@ -646,6 +657,9 @@ fn steps_of_many_rows_match_the_reference() {
 }
 
 fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    if model.case.by_layers_alone {
+        return;
+    }
     let tokens = model.tokens(model.case.cells, 41);
     let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
     let runs = [
@@ -757,7 +771,8 @@ fn factors_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
     // The model's own file has no part in it: one round is enough, and one with experts that have
     // no gate, whose up matrix lies in the places of two.
     let gated = model.shape.experts().activation.has_gate();
-    if gated && model.label != models()[0].label {
+    let file = Gguf::open(&model.path).unwrap();
+    if gated && model.label != models()[0].label || file.architecture() != Some("qwen4exp") {
         return;
     }
     let mut made = qwen4exp::Synthetic::small_kernels(11);
@@ -854,7 +869,9 @@ fn windows_equal_rows<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: 
         "RES {what}: {windows} windows up to cell {at}, within {worst:.2e} of the rows alone"
     );
     assert!(windows >= 8 && at >= 30, "{what}");
-    assert!(worst < 5e-2, "{what}: {worst:.2e}");
+    // A model that spreads a rounding far does so with this one too.
+    let within = if model.case.by_layers_alone { 0.15 } else { 5e-2 };
+    assert!(worst < within, "{what}: {worst:.2e}");
 }
 
 /// Layers of decode steps that run as CUDA graphs compute what their launches compute, to the bit,

@@ -287,12 +287,12 @@ fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
     assert_eq!(shape.n_layer(), config.n_layer);
     let s = &model.shape;
     assert_eq!(
-        (shape.n_embd, shape.n_stream, shape.mixer_rank),
+        (shape.n_embd, shape.n_stream, shape.stream_mix.rank()),
         (s.n_embd, s.n_stream, s.mixer_rank)
     );
     let ff = model.shape.dense_ff.unwrap();
     assert_eq!(shape.ff, vec![FeedForward::swiglu(ff); config.n_layer]);
-    assert_eq!(shape.recurrent.gate, ares_gpu::OutputGate::Sigmoid);
+    assert_eq!(shape.recurrent.norm, ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Sigmoid));
     assert_eq!(shape.recurrent.head_k_dim, config.recurrent.head_dim);
     assert_eq!(shape.recurrent.value_dim(), config.recurrent.value_dim());
     for (layer, kind) in shape.layers.iter().enumerate() {
@@ -331,13 +331,16 @@ fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
     let tensors = Tensors::from(weights.clone());
     assert!(tensors.output_norm.is_empty() && tensors.mtp.is_none());
     assert!(same(tensors.output.as_ref().unwrap(), &weights.output));
-    let head = tensors.head_mixer.as_ref().expect("the head's mixer");
+    let head = tensors.head_mixer.as_ref().and_then(|m| m.low_rank()).expect("the head's mixer");
     assert!(same(&head.down, &weights.output_mixer.down) && head.inject.is_none());
     for (layer, (t, w)) in tensors.layers.iter().zip(&weights.layers).enumerate() {
         let streams = t.streams.as_ref().expect("the stream mixers");
-        assert!(same(&streams.mixer.up, &w.attn_mixer.up), "layer {layer}");
-        assert!(same(&streams.ffn.as_ref().unwrap().down, &w.ffn_mixer.down), "layer {layer}");
-        assert_eq!(streams.mixer.norm, w.attn_mixer.norm, "layer {layer}");
+        assert!(same(&streams.mixer.low_rank().unwrap().up, &w.attn_mixer.up), "layer {layer}");
+        assert!(
+            same(&streams.ffn.as_ref().unwrap().low_rank().unwrap().down, &w.ffn_mixer.down),
+            "layer {layer}"
+        );
+        assert_eq!(streams.mixer.low_rank().unwrap().norm, w.attn_mixer.norm, "layer {layer}");
         match (&t.mixer, &w.mixer) {
             (MixerTensors::Attention(a), Mixer::Attention(b)) => {
                 let ix = a.indexer.as_ref().expect("the indexer");
@@ -346,7 +349,7 @@ fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
                 assert!(same(&a.q, &b.q) && same(&a.out, &b.out), "layer {layer}");
             }
             (MixerTensors::Recurrent(a), Mixer::Recurrent(b)) => {
-                assert!(same(&a.qkv, &b.qkv) && same(&a.out, &b.out), "layer {layer}");
+                assert!(same(a.qkv.one(), &b.qkv) && same(&a.out, &b.out), "layer {layer}");
                 assert_eq!(a.a, b.a, "layer {layer}");
             }
             _ => panic!("layer {layer}: another kind"),

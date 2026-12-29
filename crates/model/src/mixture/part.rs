@@ -54,9 +54,9 @@ use std::sync::Arc;
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
     ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures, DevicePtr,
-    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat, ListHandOver,
-    ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams, Route,
-    Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
+    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, GatedNorm, KeptRows, KeyFormat,
+    ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, Precision, ReadWrite, RopeParams, Route,
+    Segment, SelectionRule, StateFormat, StepDims, StepRecord, StreamRead, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -90,7 +90,8 @@ use regions::{LIST_CORE, LIST_MOE, LIST_RECORD};
 
 use super::board::Board;
 use super::load::{
-    DeviceWeights, FfnW, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
+    DeviceWeights, FfnW, FixedReadW, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW,
+    StreamMixerW, StreamsW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use super::session::IndexerOut;
@@ -108,6 +109,7 @@ use crate::blocks::rows::{self, HostTable};
 use crate::blocks::slots::Arena;
 use crate::blocks::step;
 use crate::mixture::backend::prelude::*;
+use crate::pipeline::shape::StreamMix;
 use crate::pipeline::{ExpertTensors, Shape, Tensors};
 
 pub use crate::blocks::PAGE_ENTRY;
@@ -548,10 +550,13 @@ enum Input {
 enum Pending {
     /// The recurrent or attention half: whether this part computed a share
     /// of it, and the exchange in which the peers' shares cross ([`Crossing`]).
-    Core { own: bool, exchange: Option<Crossing> },
+    Core { own: bool, exchange: Option<Crossing>, by: Option<DevicePtr> },
     /// The mixture of experts: the exchange in which the peers' shares
     /// cross, and whether this part computed the shared expert.
-    Moe { exchange: Option<Crossing>, shared: bool },
+    ///
+    /// `by` of either half has the constants the streams take the output with
+    /// ([`StreamsW::Fixed`]); `None` where the half's read made what weighs it.
+    Moe { exchange: Option<Crossing>, shared: bool, by: Option<DevicePtr> },
 }
 
 /// An exchange of partial outputs: its number and, on a mixer, how many of its workers send
@@ -622,6 +627,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     moes: Vec<usize>,
     /// Whether the reads run as two fused launches.
     fused: bool,
+    /// Whether the streams are mixed by constants ([`StreamMix::Fixed`]).
+    fixed: bool,
     /// Which of the two residual buffers holds the residual.
     flipped: bool,
     opts: Options,
@@ -648,8 +655,10 @@ pub struct Part<B: MixtureGpu = Cuda> {
     rope: RopeParams,
     /// The width of an attention head.
     attn_head_dim: u32,
-    /// How the gated norm of a recurrent block gates its output ([`crate::pipeline::shape::Recurrent::gate`]).
-    gate: OutputGate,
+    /// How a recurrent block gates and norms its output ([`crate::pipeline::shape::Recurrent::norm`]).
+    recurrent_norm: GatedNorm,
+    /// The values a row of the scratch of the mixers' gate holds ([`frame::parts_width`]).
+    parts_width: u64,
     /// The scratch the part keeps for good, laid out as `f.own`.
     scratch: B::DeviceBuffer,
     /// Where the scratch of the running step starts: `scratch`, or the VRAM
@@ -797,7 +806,7 @@ impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
 #[derive(Debug)]
 pub struct PartSetup<'a, B: MixtureGpu = Cuda> {
     /// The architecture of the model, which the memory accounts name the part's memory by.
-    pub name: &'static str,
+    pub name: &'a str,
     /// Which part of the placement this is.
     pub index: usize,
     /// What the part is to the residual streams.
@@ -895,7 +904,7 @@ impl<B: MixtureGpu> Part<B> {
     pub(super) fn measure_mixers(&self) {
         let mixers = self.w.layers.iter().flat_map(LayerW::stream_mixers);
         let mut shapes: Vec<(ares_gpu::MixerReadShape, bool)> = Vec::new();
-        for m in mixers.chain(self.w.head.map(|h| h.mixer)) {
+        for m in mixers.chain(self.w.head.and_then(|h| h.mixer.low_rank().copied())) {
             let f16 = [Some(m.down), m.inject, Some(m.up)]
                 .into_iter()
                 .flatten()
@@ -1011,25 +1020,25 @@ impl<B: MixtureGpu> Part<B> {
         label: &str,
     ) -> Result<Self, ModelError> {
         let mut mixer_types = Vec::new();
+        let head_mixer = w.head.and_then(|h| h.mixer.low_rank().copied());
         let mixers = w.layers.iter().flat_map(LayerW::stream_mixers);
-        for mixer in mixers.chain(w.head.map(|h| h.mixer)) {
+        for mixer in mixers.chain(head_mixer) {
             mixer_types.extend([mixer.down.ty, mixer.up.ty]);
             mixer_types.extend(mixer.inject.map(|m| m.ty));
         }
         let q4 = B::q4(device)?;
         let lora_mixers =
-            w.layers.iter().flat_map(LayerW::stream_mixers).chain(w.head.map(|h| h.mixer)).any(
-                |m| {
-                    m.down.lora != crate::pipeline::weights::NO_LORA
-                        || m.up.lora != crate::pipeline::weights::NO_LORA
-                        || m.inject.is_some_and(|m| m.lora != crate::pipeline::weights::NO_LORA)
-                },
-            );
-        let fused = !lora_mixers
+            w.layers.iter().flat_map(LayerW::stream_mixers).chain(head_mixer).any(|m| {
+                m.down.lora != crate::pipeline::weights::NO_LORA
+                    || m.up.lora != crate::pipeline::weights::NO_LORA
+                    || m.inject.is_some_and(|m| m.lora != crate::pipeline::weights::NO_LORA)
+            });
+        let fused = c.stream_mix != StreamMix::Fixed
+            && !lora_mixers
             && q4.mixer.reads_fused(
                 c.n_stream as u32,
                 c.n_embd as u32,
-                c.mixer_rank as u32,
+                c.stream_mix.rank() as u32,
                 &mixer_types,
             );
         if role != Role::Whole && !fused {
@@ -1184,6 +1193,7 @@ impl<B: MixtureGpu> Part<B> {
             role,
             first: starts,
             fused,
+            fixed: c.stream_mix == StreamMix::Fixed,
             flipped: false,
             opts: stored_opts,
             device: device.clone(),
@@ -1197,12 +1207,12 @@ impl<B: MixtureGpu> Part<B> {
             width: c.experts().width as u32,
             hc: c.n_stream as u32,
             wide: c.wide() as u32,
-            rank: c.mixer_rank as u32,
+            rank: c.stream_mix.rank() as u32,
             eps: c.rms_eps,
             mixer: Mixer {
                 hc: c.n_stream as u32,
                 n: c.n_embd as u32,
-                rank: c.mixer_rank as u32,
+                rank: c.stream_mix.rank() as u32,
                 eps: c.rms_eps,
             },
             n_vocab: c.n_vocab as u32,
@@ -1214,7 +1224,8 @@ impl<B: MixtureGpu> Part<B> {
                 yarn: a.rope.yarn.map(|y| y.device(a.rope.dim, a.rope.freq_base)),
             },
             attn_head_dim: a.head_dim as u32,
-            gate: c.recurrent.gate,
+            recurrent_norm: c.recurrent.norm,
+            parts_width: frame::parts_width(c),
             base: scratch.ptr(),
             scratch,
             lent_s,
@@ -2486,18 +2497,28 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.mark(stream, Phase::Exchange)?;
             if has_attention {
-                self.layers.rope_table(
-                    stream,
-                    self.inbox_at(ib.record),
-                    dims,
-                    self.at(self.f.s.rope),
-                    self.rope,
-                )?;
+                self.rotary_rows(stream, dims)?;
             }
         }
         // A sequence that starts in a slot starts from zero state.
         self.state.clear_starting(stream, env.segments)?;
         self.mark(stream, Phase::Other)
+    }
+
+    /// The rotary table of the rows of the record in the inbox, of a model whose attention rotates
+    /// something.
+    ///
+    /// # Safety
+    ///
+    /// The inbox holds the record of `dims`, whose rows the scratch has room for.
+    unsafe fn rotary_rows(&self, stream: &B::Stream, dims: StepDims) -> Result<(), ModelError> {
+        if self.rope.dim == 0 {
+            return Ok(());
+        }
+        let (step, table) = (self.inbox_at(self.f.inbox.record), self.at(self.f.s.rope));
+        // SAFETY: the caller's.
+        unsafe { self.layers.rope_table(stream, step, dims, table, self.rope)? };
+        Ok(())
     }
 
     /// `y = m x` for the `rows` rows of activations at `act`, with the decode
@@ -2826,12 +2847,71 @@ impl<B: MixtureGpu> Part<B> {
         }
     }
 
+    /// The step between two halves of a residual whose streams are mixed by constants
+    /// ([`StreamsW::Fixed`]): the write `write` of the half before, then the read of every one of
+    /// `reads`, whose rows go to the address beside it as activations.
+    fn fixed_step(
+        &mut self,
+        stream: &B::Stream,
+        write: Option<ReadWrite>,
+        reads: &[(FixedReadW, DevicePtr)],
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let own = |w: ReadWrite| w.own.ok_or_else(|| invalid("nothing of this part to write"));
+        let write = write.map(|w| Ok::<_, ModelError>((own(w)?, w.inj))).transpose()?;
+        let (r, hc, n) = (self.r(), self.hc, self.n);
+        let reads: Vec<StreamRead> = reads
+            .iter()
+            .map(|(w, act)| StreamRead {
+                read: self.w.at(w.read),
+                norm: self.w.at(w.norm),
+                act: *act,
+            })
+            .collect();
+        // SAFETY: scratch of this part sized for the most rows; weights in the arena.
+        unsafe { self.layers.stream_step(stream, r, write, &reads, rows, (hc, n), self.eps)? };
+        self.mark(stream, Phase::Mixers)
+    }
+
+    /// The read in front of a half or of the head, after the write `write` of the half block
+    /// before it: by constants, with what router and experts read there (`early`) in the same
+    /// launch, or through the mixer of low rank ([`Part::read_low_rank`]).
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        &mut self,
+        stream: &B::Stream,
+        mixer: &StreamsW,
+        (write, relayed): (Option<ReadWrite>, u64),
+        inj: Option<DevicePtr>,
+        m: DevicePtr,
+        early: Option<(FixedReadW, DevicePtr)>,
+        push: Option<Push>,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        match mixer {
+            StreamsW::Fixed(read, _) => {
+                if push.is_some() {
+                    return Err(invalid("streams mixed by constants are read on one device"));
+                }
+                let reads = [Some((*read, m)), early];
+                let reads: Vec<_> = reads.into_iter().flatten().collect();
+                self.fixed_step(stream, write, &reads, rows)
+            }
+            StreamsW::LowRank(_) if early.is_some() => {
+                Err(invalid("a read in front of the mixer from streams mixed by weights"))
+            }
+            StreamsW::LowRank(mixer) => {
+                self.read_low_rank(stream, mixer, (write, relayed), inj, m, push, rows)
+            }
+        }
+    }
+
     /// The read of a stream mixer, after the write `write` of the half block
     /// before it (with the regions its peers on the host route send, [`Part::take_write`]):
     /// leaves the mixed input as activations at `m` (with `push` in the peer's memory as
     /// well) and the inject values in `inj`.
     #[allow(clippy::too_many_arguments)]
-    fn read(
+    fn read_low_rank(
         &mut self,
         stream: &B::Stream,
         mixer: &StreamMixerW,
@@ -2993,18 +3073,18 @@ impl<B: MixtureGpu> Part<B> {
         let relayed = |x: Option<Crossing>| x.map_or(0, |x| x.relayed);
         let write = match self.pending.take() {
             None => return (None, 0),
-            Some(Pending::Core { own, exchange }) => (
+            Some(Pending::Core { own, exchange, by }) => (
                 ReadWrite {
                     own: own.then(|| self.at(s.p)),
-                    inj: self.at(s.inj_a),
+                    inj: by.unwrap_or_else(|| self.at(s.inj_a)),
                     peers: exchange.and_then(|x| self.arrivals(x)),
                 },
                 relayed(exchange),
             ),
-            Some(Pending::Moe { exchange, .. }) => (
+            Some(Pending::Moe { exchange, by, .. }) => (
                 ReadWrite {
                     own: Some(self.at(s.out)),
-                    inj: self.at(s.inj_f),
+                    inj: by.unwrap_or_else(|| self.at(s.inj_f)),
                     peers: exchange.and_then(|x| self.arrivals(x)),
                 },
                 relayed(exchange),
@@ -3038,7 +3118,7 @@ impl<B: MixtureGpu> Part<B> {
             Some(Pending::Core { exchange: Some(x), .. }) => {
                 Some((Some(self.at(s.p)), None, None, depart(x)))
             }
-            Some(Pending::Moe { exchange: Some(x), shared }) => Some((
+            Some(Pending::Moe { exchange: Some(x), shared, .. }) => Some((
                 Some(self.at(s.out)),
                 shared.then(|| self.at(s.ysh)),
                 shared.then(|| self.at(s.s)),
@@ -3097,6 +3177,9 @@ impl<B: MixtureGpu> Part<B> {
         let (Some(write), relayed) = self.take_write() else { return Ok(()) };
         let s = self.f.s;
         let rows = env.record.dims().n_rows;
+        if self.fixed {
+            return self.fixed_step(env.stream, Some(write), &[], rows);
+        }
         self.relay_partial(env.stream, Some(write), relayed, rows)?;
         let r = self.r();
         // SAFETY: scratch of this part; the write names the last half
@@ -3221,7 +3304,11 @@ impl<B: MixtureGpu> Part<B> {
             count: core_peers,
             token: self.exchange_no(env, i, X_CORE_INPUT),
         });
-        self.read(stream, &attn_mixer, write, Some(self.at(s.inj_a)), self.at(s.m), push, rows)?;
+        // Router and experts that read the streams as they are here.
+        let early = layer.ffn.moe().and_then(|moe| moe.early).zip(self.moe_of(i));
+        let early = early.map(|(read, k)| (read, self.router_rows(k, rows, true)));
+        let (inj, m) = (self.at(s.inj_a), self.at(s.m));
+        self.read(stream, &attn_mixer, write, Some(inj), m, early, push, rows)?;
         // The residual streams before this layer are in place now.
         self.dflash_tap(env, layer.layer)?;
         let own = match self.core(i, &layer.core)? {
@@ -3233,6 +3320,7 @@ impl<B: MixtureGpu> Part<B> {
         };
         self.pending = Some(Pending::Core {
             own,
+            by: self.taken_by(&attn_mixer),
             exchange: push.map(|_| Crossing {
                 no: self.exchange_no(env, i, X_CORE_PARTIAL),
                 regions: core_peers,
@@ -3240,18 +3328,21 @@ impl<B: MixtureGpu> Part<B> {
             }),
         });
         let Some(ffn_mixer) = ffn_mixer else {
-            // A layer that is its mixer alone. What the next read would write with its norm lies
-            // in buffers of this half, which that layer's first half takes again (and in a pass
-            // the next micro-batch): it is written now.
-            self.flush(env)?;
+            // A layer that is its mixer alone. The next read could write its output with its own
+            // launch, but where that output lies, the next micro-batch of a pass puts another, and
+            // what weighs it in streams mixed by weights is what that read makes anew: it is
+            // written now, unless constants weigh it and the next layer comes next.
+            if !self.fixed || self.pass_record().is_some() {
+                self.flush(env)?;
+            }
             return Ok(false);
         };
         // The mixture of experts. Its input stays where the host can copy it
         // from until the next step: a miss is computed from it. A dense part's is read here only.
-        let wide = Self::is_wide(rows);
         let moe = self.moe_of(i);
+        // Where router and experts have rows of their own already, it is the shared expert's.
         let m = match moe {
-            Some(moe) if !wide => self.acts.ptr().offset(moe as u64 * self.f.act_stride),
+            Some(moe) if early.is_none() => self.router_rows(moe, rows, false),
             _ => self.at(s.m),
         };
         let write = self.take_write();
@@ -3261,7 +3352,7 @@ impl<B: MixtureGpu> Part<B> {
             count: n_peers,
             token: self.exchange_no(env, i, X_MOE_INPUT),
         });
-        self.read(stream, &ffn_mixer, write, Some(self.at(s.inj_f)), m, push, rows)?;
+        self.read(stream, &ffn_mixer, write, Some(self.at(s.inj_f)), m, None, push, rows)?;
         let shared = match &layer.ffn {
             FfnW::Experts(moe) => {
                 self.moe(env, i, moe, hold)?;
@@ -3280,6 +3371,7 @@ impl<B: MixtureGpu> Part<B> {
             FfnW::None => return Err(invalid("a read in front of no feed-forward part")),
         };
         self.pending = Some(Pending::Moe {
+            by: self.taken_by(&ffn_mixer),
             exchange: push.map(|_| Crossing {
                 no: self.exchange_no(env, i, X_MOE_PARTIAL),
                 regions: n_peers,
@@ -3288,6 +3380,27 @@ impl<B: MixtureGpu> Part<B> {
             shared,
         });
         Ok(self.held.is_some())
+    }
+
+    /// The constants the streams take the output of the half behind `mixer` with, where they are
+    /// constants ([`Pending`]).
+    fn taken_by(&self, mixer: &StreamsW) -> Option<DevicePtr> {
+        match mixer {
+            StreamsW::LowRank(_) => None,
+            StreamsW::Fixed(_, by) => by.map(|by| self.w.at(by)),
+        }
+    }
+
+    /// Where the rows lie that the router and the routed experts of the part's `k`-th layer with
+    /// experts read in a step of `rows` rows, as activations. In a decode step the host copies them
+    /// until the next one: a buffer of each layer's own. In a wide step it is the mixed input of
+    /// the half, or with `early` rows that were read in front of the layer's mixer.
+    fn router_rows(&self, k: usize, rows: u32, early: bool) -> DevicePtr {
+        match (Self::is_wide(rows), early) {
+            (false, _) => self.acts.ptr().offset(k as u64 * self.f.act_stride),
+            (true, false) => self.at(self.f.s.m),
+            (true, true) => self.at(self.f.s.early),
+        }
     }
 
     /// The recurrent or attention half of layer `i` with where its state lies, for the Qwen4
@@ -3325,6 +3438,7 @@ impl<B: MixtureGpu> Part<B> {
                 core::core(self, env, Core::Recurrent(r, at))?;
                 let regions = self.regions.as_ref().map_or(0, |r| r.0[i]);
                 self.pending = Some(Pending::Core {
+                    by: None,
                     own: true,
                     exchange: Some(Crossing {
                         no: self.exchange_no(env, i, X_CORE_PARTIAL),
@@ -3365,6 +3479,7 @@ impl<B: MixtureGpu> Part<B> {
         // In a pass the shared expert's gated output is in the experts' output already.
         let in_pass = self.pass_record().is_some();
         self.pending = Some(Pending::Moe {
+            by: None,
             exchange: Some(Crossing {
                 no: self.exchange_no(env, i, X_MOE_PARTIAL),
                 regions: self.regions.as_ref().map_or(0, |r| r.1),
@@ -3482,7 +3597,9 @@ impl<B: MixtureGpu> Part<B> {
         }
         let s = self.f.s;
         let at = self.expert_at[k];
-        let m = self.acts.ptr().offset(k as u64 * self.f.act_stride);
+        let m = self.router_rows(k, rows, w.early.is_some());
+        // The shared expert's, which are the router's but where that read in front of the mixer.
+        let half = if w.early.is_some() { self.at(s.m) } else { m };
         let record = self.records.ptr().offset(k as u64 * self.f.record_stride);
         let cap = w.shape.top_k * rows;
         let n_peers = self.peers.len() as u32;
@@ -3581,7 +3698,7 @@ impl<B: MixtureGpu> Part<B> {
             {
                 // The shared expert, scaled by its scalar gate: what the
                 // routed experts add their weighted outputs to.
-                self.shared_gated(stream, shared, m, rows)?;
+                self.shared_gated(stream, shared, half, rows)?;
                 self.mark(stream, Phase::Dense)?;
             }
         }
@@ -3712,7 +3829,7 @@ impl<B: MixtureGpu> Part<B> {
         }
         let rows = dims.n_rows;
         let write = self.take_write();
-        self.read(stream, &head.mixer, write, None, self.at(s.m), None, rows)?;
+        self.read(stream, &head.mixer, write, None, self.at(s.m), None, None, rows)?;
         let bytes = dims.n_out as usize * self.n_vocab as usize * 4;
         // SAFETY: `picked`, `act_p` and `head` hold `logit_rows` rows
         // (`check` bounds `n_out`), the pinned buffer the same.
@@ -3975,6 +4092,7 @@ impl<B: MixtureGpu> Part<B> {
                             step,
                             dims,
                             &at,
+                            r.qkv.is_apart(),
                             self.w.at(r.dt_bias),
                             self.w.at(r.ssm_a),
                             self.state.ptr(),

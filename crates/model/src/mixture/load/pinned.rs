@@ -161,12 +161,22 @@ fn describe_arena(arena: &Arena<'_>, tables: &str, base: usize) -> String {
 fn as_pinned(mut tables: String) -> String {
     let form = format!(", form: {:?}", ares_gpu::ExpertForm::PLAIN);
     let activation = format!(" activation: {:?},", ares_gpu::Activation::PLAIN);
-    for plain in [&form, &activation, ", router_bias: None", ", latent: None"] {
+    for plain in [
+        &form,
+        &activation,
+        ", router_bias: None",
+        ", latent: None",
+        ", early: None",
+        ", head_v_dim: 128, updates: 1",
+        ", norm_heads: 1",
+    ] {
         tables = tables.replace(plain, "");
     }
     // The scalar gate and the gate matrix of a shared expert, and the mixer in front of the second
     // half, were no options, and every layer had experts.
     let options = [
+        ("qkv: One(", "qkv: "),
+        ("LowRank(", ""),
         ("inp: Some(", "inp: "),
         (", gate: Some(", ", gate: "),
         ("}, Some(StreamMixerW", "}, StreamMixerW"),

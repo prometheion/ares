@@ -1,4 +1,5 @@
-//! The **recurrent block**: the layers of the gated delta rule on a device,
+//! The **recurrent block**: the layers of a delta rule on a device (of the gated delta rule, or of
+//! the delta product, whose rows update the state more than once),
 //! with the state of every sequence slot (a convolution window and the
 //! delta-rule matrices of each layer) and the inputs a draft window keeps.
 //!
@@ -54,6 +55,8 @@ pub(crate) fn place(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
     format: StateFormat,
+    /// The epsilon in the norm of queries and keys.
+    key_eps: f32,
     /// The most rows of a draft window.
     window: u64,
     kept: u64,
@@ -62,9 +65,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// No layers yet, for windows of up to `window_rows` rows (0: no windows).
-    pub(crate) fn new(format: StateFormat, window_rows: u32) -> Self {
-        Self { format, window: u64::from(window_rows), kept: 0, max_delta: 0 }
+    /// No layers yet, for windows of up to `window_rows` rows (0: no windows); `key_eps` is the
+    /// epsilon in the norm of their queries and keys.
+    pub(crate) fn new(format: StateFormat, window_rows: u32, key_eps: f32) -> Self {
+        Self { format, key_eps, window: u64::from(window_rows), kept: 0, max_delta: 0 }
     }
 
     /// Places a layer of `shape` in `slot`, behind the extents declared there
@@ -75,9 +79,9 @@ impl Layout {
         let mut kept = [0u64; 4];
         let sizes = [
             u64::from(shape.conv_dim()),
-            u64::from(shape.key_dim() + shape.value_dim()),
+            u64::from(shape.kv_dim()),
             u64::from(shape.n_v_heads),
-            u64::from(shape.n_v_heads),
+            u64::from(shape.beta_dim()),
         ];
         for (at, size) in kept.iter_mut().zip(sizes) {
             *at = self.kept;
@@ -114,9 +118,22 @@ impl Layout {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Inputs {
     pub qkv: DevicePtr,
+    /// `None` where one product writes `qkv`; else three do, the queries, the keys and the values,
+    /// one behind the other, each with room for this many rows ([`Inputs::parts`]).
+    pub apart: Option<u32>,
     pub kv: DevicePtr,
     pub alpha: DevicePtr,
     pub beta: DevicePtr,
+}
+
+impl Inputs {
+    /// Where the products of the queries, of the keys and of the values of a layer of `shape` write
+    /// their rows, where they are three.
+    pub(crate) fn parts(&self, shape: RecurrentShape) -> [DevicePtr; 3] {
+        let rows = u64::from(self.apart.unwrap_or(0));
+        [0, shape.key_dim(), shape.norm_dim()]
+            .map(|channel| self.qkv.offset(u64::from(channel) * rows * 4))
+    }
 }
 
 /// The recurrent layers of a device: how their delta-rule matrices are stored,
@@ -124,6 +141,9 @@ pub(crate) struct Inputs {
 #[derive(Debug)]
 pub(crate) struct Recurrent<B: Gpu = Cuda> {
     format: StateFormat,
+    key_eps: f32,
+    /// The most rows of a draft window, which the kept inputs have room for.
+    window: u32,
     kept: Option<B::DeviceBuffer>,
     /// Branch states of tree rows, one layer's delta matrices per branch
     /// slot, reused by every layer in turn. Every tree of a step uses a
@@ -161,7 +181,8 @@ impl<B: Gpu> Recurrent<B> {
         } else {
             (None, 0)
         };
-        Ok(Self { format, kept, tree, tree_branch_stride })
+        let (key_eps, window) = (layout.key_eps, layout.window as u32);
+        Ok(Self { format, key_eps, window, kept, tree, tree_branch_stride })
     }
 
     /// Bytes a draft window's kept inputs take.
@@ -181,7 +202,8 @@ impl<B: Gpu> Recurrent<B> {
         match (&self.kept, deferred) {
             (Some(kept), true) => {
                 let k = |i: usize| kept.ptr().offset(layer.kept[i]);
-                Ok(Inputs { qkv: k(0), kv: k(1), alpha: k(2), beta: k(3) })
+                let apart = scratch.apart.map(|_| self.window);
+                Ok(Inputs { qkv: k(0), apart, kv: k(1), alpha: k(2), beta: k(3) })
             }
             (None, true) => Err(invalid("no draft windows were reserved")),
             _ => Ok(scratch),
@@ -210,7 +232,6 @@ impl<B: Gpu> Recurrent<B> {
         step: DevicePtr,
         dims: StepDims,
         layer: &Layer,
-        eps: f32,
         io: &Inputs,
         q: DevicePtr,
         out: DevicePtr,
@@ -236,8 +257,8 @@ impl<B: Gpu> Recurrent<B> {
                 step,
                 dims,
                 shape,
-                Some(eps),
-                io.qkv,
+                Some(self.key_eps),
+                (io.qkv, io.apart),
                 taps,
                 conv,
                 conv_stride,
@@ -268,7 +289,7 @@ impl<B: Gpu> Recurrent<B> {
                 dims,
                 shape,
                 CommitSet::Direct,
-                io.qkv,
+                (io.qkv, io.apart),
                 conv,
                 conv_stride,
             )?;
@@ -278,7 +299,8 @@ impl<B: Gpu> Recurrent<B> {
 
     /// Commits the draft windows of the last step to the state of `layer`:
     /// `step` is a record with that step's deferred segments and their
-    /// accepted rows, whose inputs are kept.
+    /// accepted rows, whose inputs are kept; `apart` says that three products wrote the
+    /// convolution's ([`Inputs::apart`]).
     ///
     /// # Safety
     ///
@@ -293,6 +315,7 @@ impl<B: Gpu> Recurrent<B> {
         step: DevicePtr,
         dims: StepDims,
         layer: &Layer,
+        apart: bool,
         dt_bias: DevicePtr,
         ssm_a: DevicePtr,
         arena: DevicePtr,
@@ -308,7 +331,7 @@ impl<B: Gpu> Recurrent<B> {
                 dims,
                 layer.shape,
                 self.format,
-                k(0),
+                (k(0), apart.then_some(self.window)),
                 k(1),
                 k(2),
                 k(3),

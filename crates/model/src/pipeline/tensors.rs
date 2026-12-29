@@ -14,7 +14,9 @@ use ares_core::Activation;
 use ares_gpu::IndexNorm;
 use ares_runtime::expert_store::cpu::ExpertFactors;
 
-use super::shape::{CellScore, Experts, FeedForward, Indexer, QueryNorm, Shape};
+use super::shape::{
+    CellScore, Experts, FeedForward, Indexer, LayerKind, QueryNorm, Shape, StreamMix,
+};
 use crate::files::{ExpertPlace, ExpertStack, Matrix};
 
 /// Every tensor of a model that its pipeline reads. The rows of an n-gram table are none of them
@@ -48,6 +50,35 @@ impl<'g> Tensors<'g> {
         self.output.as_ref().unwrap_or(&self.embedding)
     }
 
+    /// Refuses recurrent blocks and stream mixers that are not those `shape` describes, as
+    /// [`Tensors::check_feed_forward`] does the feed-forward parts.
+    pub fn check_mixers(&self, shape: &Shape) -> Result<(), String> {
+        let (n_stream, n_embd) = (shape.n_stream, shape.n_embd);
+        let kind = |m: &StreamMixerTensors<'_>, writes: bool| {
+            m.is(shape.stream_mix, n_stream, n_embd, writes)
+        };
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let (MixerTensors::Recurrent(r), LayerKind::Recurrent) =
+                (&layer.mixer, shape.layers[i])
+            {
+                r.check(shape).map_err(|what| format!("layer {i}, recurrent block: {what}"))?;
+            }
+            let Some(streams) = &layer.streams else { continue };
+            let halves = [Some(&streams.mixer), streams.ffn.as_ref()];
+            if !halves.into_iter().flatten().all(|m| kind(m, true))
+                || streams.routed.as_ref().is_some_and(|read| !read.is(n_stream, n_embd))
+            {
+                return Err(format!("layer {i}: its stream mixers are not {:?}", shape.stream_mix));
+            }
+        }
+        match &self.head_mixer {
+            Some(mixer) if !kind(mixer, false) => {
+                Err(format!("the head's stream mixer is not {:?}", shape.stream_mix))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Refuses feed-forward parts that are not those `shape` describes: the two halves of a
     /// description come from one file, and what both of them say has to agree.
     pub fn check_feed_forward(&self, shape: &Shape) -> Result<(), String> {
@@ -65,9 +96,16 @@ impl<'g> Tensors<'g> {
             };
             let streams = layer.streams.as_ref();
             let read = streams.is_none_or(|s| s.ffn.is_some() != (*ff == FeedForward::None));
-            let checked = match read {
-                true => checked,
-                false => Err("a stream mixer in front of nothing, or none in front of it".into()),
+            let early = streams.and_then(|s| s.routed.as_ref());
+            let checked = match checked {
+                Err(what) => Err(what),
+                Ok(()) if !read => {
+                    Err("a stream mixer in front of nothing, or none in front of it".into())
+                }
+                Ok(()) if ff.experts().is_some_and(|e| e.early) != early.is_some() => {
+                    Err("a read in front of the layer's mixer for no experts, or none".into())
+                }
+                Ok(()) => Ok(()),
             };
             checked.map_err(|what| format!("layer {i}, feed-forward part: {what}"))?;
         }
@@ -105,12 +143,74 @@ pub struct LayerStreams<'g> {
     pub mixer: StreamMixerTensors<'g>,
     /// In front of the feed-forward part; `None` for a layer without one.
     pub ffn: Option<StreamMixerTensors<'g>>,
+    /// What the router and the routed experts read in front of the layer's mixer, where they do
+    /// ([`Experts::early`](super::shape::Experts::early)).
+    pub routed: Option<FixedRead>,
 }
 
-/// A stream mixer of `n_stream` streams of `n_embd` values and rank `mixer_rank`
-/// ([`super::Shape`]).
+/// What reads the input of a half, or of the head, from a residual of several streams
+/// ([`StreamMix`]).
 #[derive(Clone, Debug)]
-pub struct StreamMixerTensors<'g> {
+pub enum StreamMixerTensors<'g> {
+    LowRank(LowRankMixer<'g>),
+    Fixed(FixedMixer),
+}
+
+impl<'g> StreamMixerTensors<'g> {
+    /// The mixer of low rank, where it is one.
+    pub fn low_rank(&self) -> Option<&LowRankMixer<'g>> {
+        match self {
+            Self::LowRank(mixer) => Some(mixer),
+            Self::Fixed(_) => None,
+        }
+    }
+
+    /// Whether it is of the kind `mix`, for `n_stream` streams of `n_embd` values; with `writes`
+    /// it takes the output of a half back into them.
+    fn is(&self, mix: StreamMix, n_stream: usize, n_embd: usize, writes: bool) -> bool {
+        match (self, mix) {
+            (Self::LowRank(m), StreamMix::LowRank { rank }) => {
+                m.down.rows() == rank && m.inject.is_some() == writes
+            }
+            (Self::Fixed(m), StreamMix::Fixed) => {
+                let weights = [&m.keep, &m.write].map(|w| w.len());
+                m.read.is(n_stream, n_embd)
+                    && weights == if writes { [n_stream; 2] } else { [0; 2] }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A read of the streams by constants: `rms(sum_s read[s] * h[s]) * norm`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedRead {
+    /// What the sum takes of each stream.
+    pub read: Vec<f32>,
+    /// The weight of the norm of the sum, `n_embd` values.
+    pub norm: Vec<f32>,
+}
+
+impl FixedRead {
+    fn is(&self, n_stream: usize, n_embd: usize) -> bool {
+        self.read.len() == n_stream && self.norm.len() == n_embd
+    }
+}
+
+/// A half's read and write of the streams by constants of the layer: the write of its output `u`
+/// is `h[s] = keep[s] * h[s] + write[s] * u`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedMixer {
+    pub read: FixedRead,
+    /// What each stream keeps of itself, and what it takes of the output; both empty in front of
+    /// the head, which writes nothing back.
+    pub keep: Vec<f32>,
+    pub write: Vec<f32>,
+}
+
+/// A stream mixer of `n_stream` streams of `n_embd` values and a rank ([`StreamMix::LowRank`]).
+#[derive(Clone, Debug)]
+pub struct LowRankMixer<'g> {
     /// The weight of the streams' norm, a value per value and stream.
     pub norm: Vec<f32>,
     /// The streams' normed values to the low rank, per stream.
@@ -131,12 +231,46 @@ pub enum MixerTensors<'g> {
     Attention(AttentionTensors<'g>),
 }
 
-/// The tensors of a recurrent block. Its channels are the queries and the keys of every key
-/// head, then the values of every value head, in that order.
+/// The projection of a recurrent block's input to its channels: the queries of every key head, the
+/// keys of every update, the values of every update
+/// ([`Recurrent::conv_dim`](super::shape::Recurrent::conv_dim)).
+#[derive(Clone, Debug)]
+pub enum Projection<'g> {
+    /// One matrix, `n_embd` to the channels.
+    One(Matrix<'g>),
+    /// A matrix for the queries, for the keys and for the values, each of a type of its own.
+    Apart([Matrix<'g>; 3]),
+}
+
+impl<'g> Projection<'g> {
+    /// Its matrices.
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix<'g>> {
+        match self {
+            Self::One(m) => std::slice::from_ref(m),
+            Self::Apart(parts) => parts.as_slice(),
+        }
+        .iter()
+    }
+
+    /// The one matrix.
+    ///
+    /// # Panics
+    ///
+    /// Panics for three: the dense pipeline, which asks, opens no model with them (they come with
+    /// the delta product, [`super::Shape::check_dense`]).
+    pub fn one(&self) -> &Matrix<'g> {
+        match self {
+            Self::One(m) => m,
+            Self::Apart(_) => panic!("queries, keys and values are three matrices"),
+        }
+    }
+}
+
+/// The tensors of a recurrent block.
 #[derive(Clone, Debug)]
 pub struct RecurrentTensors<'g> {
-    /// The queries, keys and values in one projection, `n_embd` to the channels.
-    pub qkv: Matrix<'g>,
+    /// The queries, keys and values.
+    pub qkv: Projection<'g>,
     /// The gate of the output norm, `n_embd` to the values.
     pub gate: Matrix<'g>,
     /// The convolution: its taps for each channel, channel by channel; the last tap multiplies
@@ -146,14 +280,51 @@ pub struct RecurrentTensors<'g> {
     pub dt_bias: Vec<f32>,
     /// The decay's rate per value head, a negative number.
     pub a: Vec<f32>,
-    /// The input of beta, `n_embd` to the value heads.
+    /// The input of beta, `n_embd` to the value heads, update by update.
     pub beta: Matrix<'g>,
     /// The input of the decay, `n_embd` to the value heads.
     pub alpha: Matrix<'g>,
-    /// The weight of the gated norm over a value head.
+    /// The weight of the gated norm: over a value head, the same for all, or over each of them.
     pub norm: Vec<f32>,
     /// The output projection, the values to `n_embd`.
     pub out: Matrix<'g>,
+}
+
+impl RecurrentTensors<'_> {
+    /// The value heads the norm has weights for: 1, or all of a model of shape `c`.
+    pub(crate) fn norm_heads(&self, c: &Shape) -> usize {
+        self.norm.len() / c.recurrent.head_v_dim.max(1)
+    }
+
+    /// Refuses tensors that are not those of the recurrent layers of `c`.
+    fn check(&self, c: &Shape) -> Result<(), String> {
+        let r = &c.recurrent;
+        let (keys, values) = (r.updates * r.key_dim(), r.updates * r.value_dim());
+        let rows: Vec<usize> = self.qkv.matrices().map(Matrix::rows).collect();
+        let projected = match &self.qkv {
+            Projection::One(_) => rows == [r.conv_dim()],
+            Projection::Apart(_) => rows == [r.key_dim(), keys, values],
+        };
+        if !projected {
+            return Err(format!("{rows:?} rows of queries, keys and values"));
+        }
+        let of = |m: &Matrix<'_>, rows: usize| m.rows() == rows && m.cols() == c.n_embd;
+        let input = [(&self.gate, r.value_dim()), (&self.beta, r.beta_dim())];
+        if !input.into_iter().chain([(&self.alpha, r.n_v_heads)]).all(|(m, rows)| of(m, rows)) {
+            return Err("the gate, the betas or the decay's input are of other heads".into());
+        }
+        if (self.out.cols(), self.out.rows()) != (r.value_dim(), c.n_embd) {
+            return Err("the output projection does not read the values".into());
+        }
+        let floats = [self.conv.len(), self.dt_bias.len(), self.a.len()];
+        if floats != [r.conv_dim() * r.conv_kernel, r.n_v_heads, r.n_v_heads] {
+            return Err("the taps or the decay's parameters are of other heads".into());
+        }
+        if ![r.head_v_dim, r.value_dim()].contains(&self.norm.len()) {
+            return Err(format!("a norm of {} values", self.norm.len()));
+        }
+        Ok(())
+    }
 }
 
 /// Where the output gate of an attention block is.

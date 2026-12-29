@@ -5,7 +5,7 @@
 //! (the step's scratch, the recurrent state's arena, the K/V group and the step's plans) so
 //! that the graph names only what it computes.
 
-use ares_gpu::{AttentionShape, DeviceBuffer as _, DevicePtr, Gpu, RecurrentShape};
+use ares_gpu::{AttentionShape, DeviceBuffer as _, DevicePtr, Gpu};
 use ares_gpu::{Kernels as _, LayerKernels as _, PlanBuffers as _};
 use ares_runtime::ModelError;
 
@@ -65,21 +65,22 @@ impl<B: Gpu> Part<B> {
     }
 
     /// Where the recurrent block of `state` reads its inputs from and writes them to, for a
-    /// layer of `shape`: a step that verifies drafts keeps them until its commit, any other
+    /// layer of weights `r`: a step that verifies drafts keeps them until its commit, any other
     /// step uses the scratch every layer shares.
     pub(crate) fn recurrent_inputs(
         &self,
         env: &StepEnv<'_, B>,
         state: &RecurrentAt,
-        shape: RecurrentShape,
+        r: &RecurrentW,
     ) -> Result<Inputs, ModelError> {
-        let s = self.s;
+        let (s, shape) = (self.s, r.shape);
         let deferred = env.segments.iter().any(|s| !s.direct);
         let scratch = Inputs {
             qkv: self.rows(s.w1, shape.conv_dim()),
-            kv: self.rows(s.kv, shape.key_dim() + shape.value_dim()),
+            apart: None,
+            kv: self.rows(s.kv, shape.kv_dim()),
             alpha: self.rows(s.alpha, shape.n_v_heads),
-            beta: self.rows(s.beta, shape.n_v_heads),
+            beta: self.rows(s.beta, shape.beta_dim()),
         };
         self.rec.inputs(state, deferred, scratch)
     }
@@ -110,7 +111,6 @@ impl<B: Gpu> Part<B> {
                 env.step,
                 env.dims,
                 state,
-                self.eps,
                 io,
                 q,
                 out,

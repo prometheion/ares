@@ -9,7 +9,7 @@
 use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::{ModelError, Split};
 
-use super::super::load::{AttentionW, BlockW, GateW, Mat, MixerW};
+use super::super::load::{AttentionW, BlockW, GateW, Mat, MixerW, ProjectionW};
 use super::{Part, StepEnv};
 use crate::blocks::invalid;
 use crate::dense::halves;
@@ -94,7 +94,10 @@ impl<B: Gpu> Part<B> {
         match half {
             Half::Mixer => match &block.mixer {
                 MixerW::Recurrent(r) => {
-                    let mats = [&r.qkv, &r.z, &r.beta, &r.alpha, &r.alpha, &r.alpha, &r.alpha];
+                    let ProjectionW::One(qkv) = &r.qkv else {
+                        unreachable!("the dense pipeline opens no projection in three matrices")
+                    };
+                    let mats = [qkv, &r.z, &r.beta, &r.alpha, &r.alpha, &r.alpha, &r.alpha];
                     Some(self.readers_of(block.attn_norm, mats, 4))
                 }
                 MixerW::Attention(a) => {

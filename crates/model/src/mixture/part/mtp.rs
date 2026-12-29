@@ -357,7 +357,16 @@ impl<B: MixtureGpu> Part<B> {
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
         let write = self.take_write();
-        self.read(env.stream, &mixer, write, Some(self.at(s.inj_a)), self.at(s.m), None, rows)?;
+        self.read(
+            env.stream,
+            &mixer,
+            write,
+            Some(self.at(s.inj_a)),
+            self.at(s.m),
+            None,
+            None,
+            rows,
+        )?;
         let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
         core::follow(self, env, a, (i, at))
     }

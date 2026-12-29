@@ -240,9 +240,9 @@ impl<'a> Estimate<'a> {
             * (3 * d
                 + cd.max(2 * hq).max(f)
                 + vd.max(hkv).max(f)
-                + 2 * r.n_v_heads as u64
+                + (r.n_v_heads + r.beta_dim()) as u64
                 + kd.max(hq)
-                + (kd + vd).max(hq)
+                + (r.kv_dim() as u64).max(hq)
                 + vd.max(hq).max(c.indexer_input() as u64)
                 + 2 * hkv)
             + 4 * a.rope.dim as u64
@@ -250,7 +250,6 @@ impl<'a> Estimate<'a> {
             // A residual of several streams and its mixer; the indexer of an attention layer.
             + c.streams_row_bytes()
             + c.attention_indexer().map_or(0, |ix| ix.row_bytes());
-        let values_per_key = (r.n_v_heads / r.n_k_heads.max(1)) as u64;
 
         placement
             .devices
@@ -289,11 +288,8 @@ impl<'a> Estimate<'a> {
                         weights += part_of(mixer, heads, r.n_k_heads);
                         // The convolution's window and the delta-rule
                         // matrices of the heads this device computes.
-                        let keys = heads as u64 * r.head_k_dim as u64;
-                        let value_heads = heads as u64 * values_per_key;
-                        let values = value_heads * r.head_v_dim as u64;
-                        let conv = (2 * keys + values) * (r.conv_kernel as u64).saturating_sub(1);
-                        let delta = value_heads * (r.head_k_dim * r.head_v_dim) as u64;
+                        let shape = r.kernel_shape(heads);
+                        let (conv, delta) = (shape.conv_state_len(), shape.delta_state_len());
                         per_sequence += (conv + delta) * options.state.bytes();
                         max_delta = max_delta.max(delta * options.state.bytes());
                     }
@@ -837,7 +833,9 @@ mod tests {
                 n_v_heads: 48,
                 head_k_dim: 128,
                 head_v_dim: 128,
-                gate: ares_gpu::OutputGate::Silu,
+                updates: 1,
+                key_eps: 1e-6,
+                norm: ares_gpu::GatedNorm::behind(ares_gpu::OutputGate::Silu),
             },
         }
     }
@@ -896,7 +894,7 @@ mod tests {
     /// trunk with four streams of rank 320 and an indexer of 16 heads of 256 on its attention
     /// layers) by hand, with the MTP block.
     fn shape_h() -> Shape {
-        use crate::pipeline::shape::{CellScore, Indexer, LayerKind, QueryNorm};
+        use crate::pipeline::shape::{CellScore, Indexer, LayerKind, QueryNorm, StreamMix};
         use ares_gpu::IndexNorm;
         let mut c = config_27b().shape();
         let indexer = Indexer {
@@ -913,7 +911,7 @@ mod tests {
                 *ix = Some(indexer);
             }
         }
-        (c.n_stream, c.mixer_rank) = (4, 320);
+        (c.n_stream, c.stream_mix) = (4, StreamMix::LowRank { rank: 320 });
         c
     }
 

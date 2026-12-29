@@ -81,22 +81,46 @@ impl Mat {
 // The weights of a layer's halves by role, one table for both pipelines (each fills them with
 // its own cut of the tensors: a device's slice under a split, the whole layer otherwise).
 
+/// The projection to a recurrent block's channels on a device ([`crate::pipeline::Projection`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProjectionW {
+    One(Mat),
+    /// The queries', the keys' and the values'.
+    Apart([Mat; 3]),
+}
+
+impl ProjectionW {
+    pub fn matrices(&self) -> &[Mat] {
+        match self {
+            Self::One(m) => std::slice::from_ref(m),
+            Self::Apart(parts) => parts,
+        }
+    }
+
+    /// Whether three products write the channels, each into rows of its own.
+    pub fn is_apart(&self) -> bool {
+        matches!(self, Self::Apart(_))
+    }
+}
+
 /// A device's slice of a recurrent block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecurrentW {
     /// The geometry of the slice: its key heads and their value heads.
     pub shape: RecurrentShape,
-    pub qkv: Mat,
+    pub qkv: ProjectionW,
     pub z: Mat,
     pub beta: Mat,
     pub alpha: Mat,
     pub out: Mat,
     /// Offsets of f32 vectors: the taps of the convolution, the decay bias and
-    /// factor per value head, the weight of the gated norm.
+    /// factor per value head, the weights of the gated norm.
     pub taps: u64,
     pub dt_bias: u64,
     pub ssm_a: u64,
     pub ssm_norm: u64,
+    /// The value heads the norm has weights for: 1 for all, or each.
+    pub norm_heads: u32,
 }
 
 /// Where the output gate of an attention block is on a device
@@ -165,6 +189,33 @@ pub(crate) struct StreamMixerW {
     pub down: Mat,
     pub up: Mat,
     pub inject: Option<Mat>,
+}
+
+/// A read of the streams by constants on a device: the offsets of its `f32` weights and of its
+/// norm's ([`crate::pipeline::FixedRead`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FixedReadW {
+    pub read: u64,
+    pub norm: u64,
+}
+
+/// What stands in front of a half, or of the head, of a residual of several streams on a device
+/// ([`crate::pipeline::StreamMixerTensors`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StreamsW {
+    LowRank(StreamMixerW),
+    /// The read, and the offset of the weights of the write behind the half: what every stream
+    /// keeps, then what it takes. `None` in front of the head.
+    Fixed(FixedReadW, Option<u64>),
+}
+
+impl StreamsW {
+    pub fn low_rank(&self) -> Option<&StreamMixerW> {
+        match self {
+            Self::LowRank(mixer) => Some(mixer),
+            Self::Fixed(..) => None,
+        }
+    }
 }
 
 /// One tensor of an arena.

@@ -133,9 +133,10 @@ fn shape_of(architecture: &Architecture, gguf: &Gguf) -> Result<Shape, architect
     Ok(shape)
 }
 
-/// The row of the model in `gguf` in the table of architectures.
-fn architecture_of(gguf: &Gguf) -> Result<&'static Architecture, Error> {
-    architectures::read(gguf).map_err(|e| Error::invalid(e.to_string()))
+/// The name of the architecture of the model in `gguf`, by which the books of memory call its parts: a
+/// caller that describes the model itself need not have a row in the table.
+fn architecture_name(gguf: &Gguf) -> Result<&str, Error> {
+    gguf.architecture().ok_or_else(|| Error::invalid("a file that names no architecture"))
 }
 
 /// The indexer of every attention layer of a mixture ([`Shape::check_mixture`]).
