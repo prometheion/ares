@@ -104,6 +104,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`general-pipelines.md`](studies/general-pipelines.md) | 2026-12-24 | The two pipelines made general: where a name or an assumption decides today, what six models that may come need, the description, the table of architectures, the tests and the steps |
 | [`mistral-5-nano.md`](studies/mistral-5-nano.md) | 2026-12-24 | Mistral 5 Nano (NemoChonk-Nano-95B-A7B) before it is built (#411): its exact mathematics, the files, memory and speed on 12 GB of VRAM, what the mixture pipeline assumes that it breaks, a build order around a tiny made-up model |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
+| [`kv-across-layers.md`](studies/kv-across-layers.md) | 2026-12-29 | Do the attention layers share enough of K and V for one code per token: q4/q8, per-layer PCA, one shared PCA and a linear predictor on the 27B and Muse Glimmer |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
 | [`engines-survey.md`](studies/engines-survey.md) | 2026-11-09 | Techniques of other engines worth taking, by feature |
 | [`serving-engines-code-survey.md`](studies/serving-engines-code-survey.md) | 2026-11-10 | How vLLM, SGLang, FlashInfer and others build their fast parts, read in their code |
