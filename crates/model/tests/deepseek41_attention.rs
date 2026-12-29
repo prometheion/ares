@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 
 use ares_gguf::Gguf;
-use ares_model::deepseek41::reference::{RowSelections, SequenceState, attention_block};
+use ares_model::deepseek41::reference::{
+    RowSelections, SequenceState, attention_block, candidate_blocks, pick_cells,
+};
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::weights::Matrix;
 use ares_model::deepseek41::{Config, Weights};
@@ -105,15 +107,55 @@ fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum()
 }
 
+fn plain_pick(scores: &[f64], top_k: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    let mut chosen = order[..top_k.min(scores.len())].to_vec();
+    chosen.sort_unstable();
+    chosen
+}
+
+fn plain_blocks(scores: &[f64], topk_blocks: usize, block_size: usize) -> Vec<bool> {
+    let width = scores.len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let blocks = width.div_ceil(block_size);
+    let mut best = vec![f64::NEG_INFINITY; blocks];
+    for (b, slot) in best.iter_mut().enumerate() {
+        let end = ((b + 1) * block_size).min(width);
+        for &v in &scores[b * block_size..end] {
+            *slot = slot.max(v);
+        }
+    }
+    let last = (width - 1) / block_size;
+    best[last] = f64::INFINITY;
+    let mut order: Vec<usize> = (0..blocks).collect();
+    order.sort_by(|&a, &b| best[b].total_cmp(&best[a]).then(a.cmp(&b)));
+    let mut keep = vec![false; width];
+    for b in order.into_iter().take(topk_blocks.min(blocks)) {
+        if best[b] > f64::NEG_INFINITY {
+            let end = ((b + 1) * block_size).min(width);
+            for v in &mut keep[b * block_size..end] {
+                *v = true;
+            }
+        }
+    }
+    keep
+}
+
+type PlainRows = Vec<Vec<Vec<f32>>>;
+type PlainPicks = Vec<Vec<Vec<usize>>>;
+
 /// The attention block of every layer over `positions` tokens, written
-/// plainly with decoded matrices, sequential `f64` sums and no indexer
-/// selection (the texts stay below its limit). `inputs[pos][layer]` is the
-/// attention's normed input.
+/// plainly with decoded matrices, sequential `f64` sums and its own indexer
+/// selection. `inputs[pos][layer]` is the attention's normed input. Returns
+/// the outputs and the selected compressed cells of every row and layer.
 fn plain_attention(
     config: &Config,
     weights: &Weights<'_>,
     inputs: &[Vec<Vec<f32>>],
-) -> Vec<Vec<Vec<f32>>> {
+) -> (PlainRows, PlainPicks) {
     let a = &config.attention;
     let eps = config.rms_eps;
     let hd = a.head_dim;
@@ -138,7 +180,10 @@ fn plain_attention(
     );
     let mut states = vec![PlainLayer::default(); config.n_layer];
     let mut out = vec![vec![Vec::new(); config.n_layer]; inputs.len()];
+    let mut selected_out = vec![vec![Vec::new(); config.n_layer]; inputs.len()];
     for (pos, row_inputs) in inputs.iter().enumerate() {
+        let mut row_topk: Vec<Option<Vec<usize>>> = vec![None; config.n_layer];
+        let mut row_candidate: Option<Vec<bool>> = None;
         for layer in 0..config.n_layer {
             let lw = &weights.layers[layer];
             let kind = &config.layers[layer];
@@ -201,12 +246,68 @@ fn plain_attention(
                 }
             }
 
-            let selected: Vec<Vec<f32>> = if ratio > 0 {
-                let src = kind.kv_source.expect("a compressed layer has a source");
+            let selected: Vec<Vec<f32>> = if let Some(src) = kind.kv_source.filter(|_| ratio > 0) {
                 let visible = (pos + 1).checked_div(ratio).unwrap_or(0);
-                assert!(visible <= a.indexer.top_k, "below the indexer limit");
                 assert_eq!(states[src].cells.len(), visible);
-                states[src].cells[..visible].to_vec()
+                let indices = if config.is_indexer_source(layer) {
+                    if visible <= a.indexer.top_k {
+                        (0..visible).collect::<Vec<_>>()
+                    } else {
+                        let ix = lw.indexer.as_ref().expect("an indexer source has weights");
+                        let nh = a.indexer.n_head;
+                        let kd = a.indexer.key_dim;
+                        let mut qi = plain_matvec(&ix.q_b, &qr);
+                        for e in 0..nh {
+                            plain_rope(
+                                &mut qi[e * kd + kd - rd..(e + 1) * kd],
+                                &freqs_comp,
+                                pos,
+                                false,
+                            );
+                        }
+                        let w_raw = plain_matvec(&ix.proj, m);
+                        let wscale = 1.0 / ((kd * nh) as f64).sqrt();
+                        let weights: Vec<f64> =
+                            w_raw.iter().map(|&v| f64::from(v) * wscale).collect();
+                        let keys = &states[src].index_keys;
+                        let mut scores = vec![0.0f64; visible];
+                        for (j, score) in scores.iter_mut().enumerate() {
+                            let ik = &keys[j];
+                            for e in 0..nh {
+                                let d = dot_f64(&qi[e * kd..(e + 1) * kd], ik);
+                                if d > 0.0 {
+                                    *score += d * weights[e];
+                                }
+                            }
+                        }
+                        if layer == a.indexer.candidate_source_layer {
+                            let mask = plain_blocks(
+                                &scores,
+                                a.indexer.candidate_top_k_blocks,
+                                a.indexer.candidate_block_size,
+                            );
+                            row_candidate = Some(mask);
+                        } else if a.indexer.candidate_source_layer < layer {
+                            let mask = row_candidate.as_ref().expect("the candidate source ran");
+                            assert_eq!(mask.len(), scores.len());
+                            for (score, &keep) in scores.iter_mut().zip(mask) {
+                                if !keep {
+                                    *score = f64::NEG_INFINITY;
+                                }
+                            }
+                        }
+                        plain_pick(&scores, a.indexer.top_k)
+                    }
+                } else {
+                    let picker =
+                        kind.indexer_source.expect("a compressed layer has an indexer source");
+                    row_topk[picker].clone().expect("the indexer source ran in this row")
+                };
+                if config.is_indexer_source(layer) {
+                    row_topk[layer] = Some(indices.clone());
+                }
+                selected_out[pos][layer] = indices.clone();
+                indices.iter().map(|&j| states[src].cells[j].clone()).collect()
             } else {
                 Vec::new()
             };
@@ -260,7 +361,7 @@ fn plain_attention(
             }
         }
     }
-    out
+    (out, selected_out)
 }
 
 fn inputs(config: &Config, tokens: usize) -> Vec<Vec<Vec<f32>>> {
@@ -283,7 +384,7 @@ fn the_attention_below_the_indexer_limit_matches_a_plain_calculation() {
     let (config, weights) = load(&gguf);
     let n_tokens = 16;
     let inputs = inputs(&config, n_tokens);
-    let want = plain_attention(&config, &weights, &inputs);
+    let (want, want_selected) = plain_attention(&config, &weights, &inputs);
     let mut state = SequenceState::new(&config);
     for (pos, row_inputs) in inputs.iter().enumerate() {
         let mut selections = RowSelections::new(&config);
@@ -298,17 +399,60 @@ fn the_attention_below_the_indexer_limit_matches_a_plain_calculation() {
                 &mut selections,
             );
             close(&stages.output, &want[pos][layer], &format!("pos {pos} layer {layer}"));
-            let ratio = config.layers[layer].compression;
-            if ratio > 0 {
-                let visible = (pos + 1).checked_div(ratio).unwrap_or(0);
-                assert_eq!(
-                    stages.selected,
-                    (0..visible).collect::<Vec<_>>(),
-                    "pos {pos} layer {layer}"
-                );
-            } else {
-                assert!(stages.selected.is_empty());
+            assert_eq!(stages.selected, want_selected[pos][layer], "pos {pos} layer {layer}");
+        }
+    }
+}
+
+#[test]
+fn the_two_choices_break_ties_by_the_lower_index() {
+    let scores = [1.0, 5.0, 5.0, 2.0, -3.0];
+    assert_eq!(pick_cells(&scores, 3), vec![1, 2, 3]);
+    assert_eq!(pick_cells(&scores, 2), vec![1, 2]);
+    assert_eq!(pick_cells(&scores, 9), vec![0, 1, 2, 3, 4]);
+    assert_eq!(pick_cells(&[2.0; 4], 2), vec![0, 1]);
+
+    let blocks = [5.0, 0.0, 5.0, 0.0, 1.0, 1.0];
+    assert_eq!(candidate_blocks(&blocks, 2, 2), vec![true, true, false, false, true, true]);
+    assert_eq!(candidate_blocks(&blocks, 5, 2), vec![true; 6]);
+    assert_eq!(
+        candidate_blocks(&[10.0, 0.0, 9.0, 0.0, 1.0, 0.0], 1, 2),
+        vec![false, false, false, false, true, true]
+    );
+}
+
+#[test]
+fn the_attention_with_the_indexer_and_candidates_matches_a_plain_calculation() {
+    let gguf = open("above", 2);
+    let (config, weights) = load(&gguf);
+    let n_tokens = 104;
+    let inputs = inputs(&config, n_tokens);
+    let (want, want_selected) = plain_attention(&config, &weights, &inputs);
+    let mut state = SequenceState::new(&config);
+    let mut candidate_seen = false;
+    for (pos, row_inputs) in inputs.iter().enumerate() {
+        let mut selections = RowSelections::new(&config);
+        for layer in 0..config.n_layer {
+            let stages = attention_block(
+                &config,
+                &weights,
+                layer,
+                &mut state,
+                pos,
+                &row_inputs[layer],
+                &mut selections,
+            );
+            close(&stages.output, &want[pos][layer], &format!("pos {pos} layer {layer}"));
+            assert_eq!(stages.selected, want_selected[pos][layer], "pos {pos} layer {layer}");
+            if pos + 1 == n_tokens && layer == config.attention.indexer.candidate_source_layer {
+                let mask =
+                    stages.candidate_mask.as_ref().expect("the candidate source picked blocks");
+                assert_eq!(mask.len(), n_tokens);
+                assert!(mask.iter().any(|&b| !b), "the candidate mask cut nothing");
+                assert!(mask.iter().any(|&b| b));
+                candidate_seen = true;
             }
         }
     }
+    assert!(candidate_seen);
 }

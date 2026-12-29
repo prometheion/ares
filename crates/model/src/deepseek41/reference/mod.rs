@@ -16,7 +16,9 @@ mod attention;
 mod blocks;
 mod ops;
 
-pub use attention::{AttentionStages, RowSelections, SequenceState, attention_block};
+pub use attention::{
+    AttentionStages, RowSelections, SequenceState, attention_block, candidate_blocks, pick_cells,
+};
 
 pub use blocks::{
     EngramStages, EngramToken, Mixes, MoeStages, Routed, engram_apply, engram_block, engram_gates,

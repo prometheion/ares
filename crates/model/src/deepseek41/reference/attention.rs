@@ -68,16 +68,18 @@ impl SequenceState {
 }
 
 /// The selections shared within one row between attention layers: the picked
-/// compressed cells of each indexer source layer.
+/// compressed cells of each indexer source layer and the candidate-block mask
+/// of the candidate source layer.
 #[derive(Clone, Debug, Default)]
 pub struct RowSelections {
     pub(crate) top_k: Vec<Option<Vec<usize>>>,
+    pub(crate) candidate: Option<Vec<bool>>,
 }
 
 impl RowSelections {
     /// Empty selections for one row.
     pub fn new(config: &Config) -> Self {
-        Self { top_k: vec![None; config.n_layer] }
+        Self { top_k: vec![None; config.n_layer], candidate: None }
     }
 }
 
@@ -99,11 +101,63 @@ pub struct AttentionStages {
     pub index_key: Option<Vec<f32>>,
     /// The compressed cells the row read, ascending.
     pub selected: Vec<usize>,
+    /// The indexer queries before packing, `n_head * key_dim`, when the
+    /// indexer ran.
+    pub index_query: Option<Vec<f32>>,
+    /// The indexer's per-head weight, scaled by `1 / sqrt(key_dim * n_head)`.
+    pub index_weights: Option<Vec<f32>>,
+    /// The candidate-block mask of the candidate source layer over the visible
+    /// cells, when it picked blocks.
+    pub candidate_mask: Option<Vec<bool>>,
     /// The attention output per head before the grouped projection, after the
     /// inverse rotation.
     pub heads: Vec<f32>,
     /// The attention block's output, `n_embd` values.
     pub output: Vec<f32>,
+}
+
+/// The `top_k` cells of the largest score, largest first and equal scores by
+/// lower index, returned in ascending cell order. Fewer cells than `top_k`
+/// returns all of them.
+pub fn pick_cells(scores: &[f64], top_k: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    let mut chosen = order[..top_k.min(scores.len())].to_vec();
+    chosen.sort_unstable();
+    chosen
+}
+
+/// The candidate-block mask of one row over its visible cells: blocks of
+/// `block_size` cells scored by their best cell, the block with the newest
+/// visible cell pinned in, and the `topk_blocks` best blocks kept. Equal block
+/// scores keep the lower block.
+pub fn candidate_blocks(scores: &[f64], topk_blocks: usize, block_size: usize) -> Vec<bool> {
+    let width = scores.len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let blocks = width.div_ceil(block_size);
+    let mut best = vec![f64::NEG_INFINITY; blocks];
+    for (b, slot) in best.iter_mut().enumerate() {
+        let end = ((b + 1) * block_size).min(width);
+        for &v in &scores[b * block_size..end] {
+            *slot = slot.max(v);
+        }
+    }
+    let last = (width - 1) / block_size;
+    best[last] = f64::INFINITY;
+    let mut order: Vec<usize> = (0..blocks).collect();
+    order.sort_by(|&a, &b| best[b].total_cmp(&best[a]).then(a.cmp(&b)));
+    let mut keep = vec![false; width];
+    for b in order.into_iter().take(topk_blocks.min(blocks)) {
+        if best[b] > f64::NEG_INFINITY {
+            let end = ((b + 1) * block_size).min(width);
+            for v in &mut keep[b * block_size..end] {
+                *v = true;
+            }
+        }
+    }
+    keep
 }
 
 fn layer_freqs(config: &Config, ratio: usize) -> Vec<f64> {
@@ -224,18 +278,64 @@ pub fn attention_block(
         }
     }
 
-    let src = kind.kv_source;
+    let src = kind.kv_source.filter(|_| ratio > 0);
+    let mut index_query = None;
+    let mut index_weights = None;
+    let mut candidate_mask = None;
     let selected: Vec<usize> = match src {
-        Some(source) if ratio > 0 => {
+        Some(source) => {
             let visible = (pos + 1) / ratio;
             let cells = state.layers[source].compressed.len() / hd;
             assert_eq!(cells, visible, "the source layer has one cell per visible group");
             if config.is_indexer_source(layer) {
-                assert!(
-                    visible <= a.indexer.top_k,
-                    "the text is past the indexer's limit and needs the indexer"
-                );
-                let picked: Vec<usize> = (0..visible).collect();
+                let picked = if visible <= a.indexer.top_k {
+                    (0..visible).collect::<Vec<_>>()
+                } else {
+                    let ix = lw.indexer.as_ref().expect("an indexer source has weights");
+                    let nh = a.indexer.n_head;
+                    let kd = a.indexer.key_dim;
+                    let mut qi = matmul(1, &ix.q_b, &qr, 1);
+                    for e in 0..nh {
+                        rope_apply(&mut qi[e * kd + kd - rd..(e + 1) * kd], &freqs, pos, false);
+                    }
+                    let proj = matmul(1, &ix.proj, m, 1);
+                    let wscale = 1.0 / ((kd * nh) as f64).sqrt();
+                    let weights: Vec<f64> = proj.iter().map(|&v| f64::from(v) * wscale).collect();
+                    let qw: Vec<Vec<f64>> =
+                        (0..nh).map(|e| widen(&qi[e * kd..(e + 1) * kd])).collect();
+                    let keys = &state.layers[source].index_keys;
+                    let mut scores = vec![0.0f64; visible];
+                    for (j, score) in scores.iter_mut().enumerate() {
+                        let ik = &keys[j * kd..(j + 1) * kd];
+                        for e in 0..nh {
+                            let d = dot(&qw[e], ik);
+                            if d > 0.0 {
+                                *score += d * weights[e];
+                            }
+                        }
+                    }
+                    if layer == a.indexer.candidate_source_layer {
+                        let mask = candidate_blocks(
+                            &scores,
+                            a.indexer.candidate_top_k_blocks,
+                            a.indexer.candidate_block_size,
+                        );
+                        candidate_mask = Some(mask.clone());
+                        selections.candidate = Some(mask);
+                    } else if a.indexer.candidate_source_layer < layer {
+                        let mask =
+                            selections.candidate.as_ref().expect("the candidate source ran first");
+                        assert_eq!(mask.len(), scores.len());
+                        for (score, &keep) in scores.iter_mut().zip(mask) {
+                            if !keep {
+                                *score = f64::NEG_INFINITY;
+                            }
+                        }
+                    }
+                    index_query = Some(qi);
+                    index_weights = Some(weights.iter().map(|&v| v as f32).collect());
+                    pick_cells(&scores, a.indexer.top_k)
+                };
                 selections.top_k[layer] = Some(picked.clone());
                 picked
             } else {
@@ -243,7 +343,7 @@ pub fn attention_block(
                 selections.top_k[picker].clone().expect("the indexer source layer ran in this row")
             }
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
 
     let window = &state.layers[layer].window;
@@ -308,6 +408,9 @@ pub fn attention_block(
         cell: cell_stage,
         index_key: index_stage,
         selected,
+        index_query,
+        index_weights,
+        candidate_mask,
         heads,
         output,
     }
