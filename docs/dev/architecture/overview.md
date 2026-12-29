@@ -494,7 +494,8 @@ failed, not one left waiting for it.
   and repeats until its own stream is idle, since pushes it queued before still run
   (`Mesh::release_waiters_until_idle`). Released kernels add meaningless values in a step
   nobody reads. A mixture's own exchanges are released the same way (`Flow::drain`,
-  `ares_cuda::Escape`), serving the store meanwhile (#135).
+  `ares_cuda::Escape`), serving the store meanwhile (#135). A hand-driven `Session` ends the
+  same way: it drains until every stream is idle, closes the exits, and only then frees its parts.
 - **Parts that wait for each other.** A part that fails to build tells the model
   (`Model::abandon`), so parts waiting for its measurements go on at once. A part whose step
   failed tells it too (`DeviceModel::step_failed`, also for a panic the model did not see).

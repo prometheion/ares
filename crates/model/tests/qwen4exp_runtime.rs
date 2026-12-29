@@ -1594,7 +1594,8 @@ fn prompts_on_the_many_row_kernels(devices: &[ares_vulkan::Device], placement: P
     // With every page but the first in RAM the micro-batches read a copy of each layer's far
     // slots on the loan (`Part::pass_stage`), which on Vulkan come from the pool's pieces.
     let config = RuntimeConfig::default();
-    let (runtime, _) = start_passing_near_on(devices(), &path, placement, 512, 32, Some(1), config);
+    let (runtime, _) =
+        start_passing_near_on(devices(), &path, placement, 512, 32, Some(1), config, None);
     let far = ask(&runtime, 1, &prompt, 16);
     runtime.shutdown();
     near("a pass with K and V beyond VRAM", &far);
@@ -2090,6 +2091,7 @@ fn a_sequence_that_starts_beyond_vram_answers_as_in_vram_on_vulkan() {
             MAX_ROWS,
             near,
             RuntimeConfig::default(),
+            None,
         );
         let _ = ask(&runtime, 1, &first, 8);
         assert!(fill_every_slot(&model), "every expert has a slot on one device");
@@ -2134,7 +2136,7 @@ fn a_turn_behind_a_gap<D: GpuDevice>(
     for near in [None, Some(1)] {
         let config = RuntimeConfig::default();
         let (runtime, model) =
-            start_passing_near_on(open(), &path, placement, 512, 64, near, config);
+            start_passing_near_on(open(), &path, placement, 512, 64, near, config, None);
         warm(&model);
         let words: Vec<String> = long.iter().map(|t| format!("t{t}")).collect();
         let (tx, ended) = mpsc::channel();
@@ -2208,11 +2210,11 @@ fn start_passing_near(
     own: u32,
     near: Option<u32>,
 ) -> (Runtime, Arc<Mixture>) {
-    start_passing_near_with(path, placement, pass_rows, own, near, RuntimeConfig::default())
+    start_passing_near_with(path, placement, pass_rows, own, near, RuntimeConfig::default(), None)
 }
 
 /// [`start_passing_near`] with the runtime's settings `config` (its pages, cells per page and
-/// slots are the test's).
+/// slots are the test's) and a part held back with `lag` ([`WorkerLag`]).
 fn start_passing_near_with(
     path: &std::path::Path,
     placement: Placement,
@@ -2220,12 +2222,14 @@ fn start_passing_near_with(
     own: u32,
     near: Option<u32>,
     config: RuntimeConfig,
+    lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
-    start_passing_near_on(devices, path, placement, pass_rows, own, near, config)
+    start_passing_near_on(devices, path, placement, pass_rows, own, near, config, lag)
 }
 
 /// [`start_passing_near_with`] on `devices` of any backend, the ones `placement` names.
+#[allow(clippy::too_many_arguments)]
 fn start_passing_near_on<D: GpuDevice>(
     devices: Vec<D>,
     path: &std::path::Path,
@@ -2234,6 +2238,7 @@ fn start_passing_near_on<D: GpuDevice>(
     own: u32,
     near: Option<u32>,
     config: RuntimeConfig,
+    lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -2245,6 +2250,7 @@ where
     opts.pass_rows = pass_rows;
     opts.serve = Serve::Measured;
     opts.part.near_pages = near;
+    opts.worker_lag = lag;
     let inner =
         Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..config };
@@ -2906,22 +2912,34 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
     };
     for placement in placements() {
         let (runtime, _) =
-            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone());
+            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone(), None);
         let _ = ask(&runtime, 1, &history, 4);
         let long_alone = ask(&runtime, 2, &long, 8);
         let short_alone = ask(&runtime, 3, &short, 8);
         runtime.shutdown();
-        let (runtime, model) =
-            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone());
+        let (runtime, model) = start_passing_near_with(
+            &path,
+            placement,
+            512,
+            64,
+            Some(1),
+            config.clone(),
+            // The pass stands still after its first micro-batch until the short request
+            // comes, so a loaded thread cannot let the long pass end before it asks.
+            Some(WorkerLag::AwaitAsk),
+        );
+        // The history's own pass warms the checkpoint and runs free; the long prompt's pass
+        // is held after its first micro-batch until the short request is asked.
+        model.set_await_ask(false);
         let _ = ask(&runtime, 1, &history, 4);
+        model.set_await_ask(true);
         let passes_before = model.passes().expect("the parts are open");
         let begun = std::time::Instant::now();
         let (long_rx, long_first) = submit_timed(&runtime, 4, &long, 8);
         // The short request comes once the long prompt's pass has begun. The long prompt
         // restores the history's checkpoint first, and a short request asked before its pass
         // begins reads its own prompt as a pass of one micro-batch with a copy of the far
-        // slots (#195), the first of two, between no pieces (2026-12-16, the RTX 4070 under
-        // load: a fixed 5 ms was not always enough).
+        // slots (#195), the first of two, between no pieces.
         let waited = std::time::Instant::now();
         while model.passes().expect("the parts are open") == passes_before {
             assert!(
@@ -2931,18 +2949,22 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
             std::thread::sleep(Duration::from_micros(50));
         }
         let asked = begun.elapsed();
-        let (short_rx, short_first) = submit_timed(&runtime, 5, &short, 8);
+        let (short_rx, short_first, passes_at_short) =
+            submit_timed_watching(&runtime, Some(&model), 5, &short, 8);
         let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
         let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
         let counters = runtime.snapshot().expect("the runtime is running").counters;
         let paused = counters.steps_paused;
         let passes = model.passes().expect("the parts are open") - passes_before;
+        let passes_at_short =
+            passes_at_short.lock().unwrap().expect("the short request wrote text") - passes_before;
         runtime.shutdown();
         let (short_at, long_at) =
             (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
         eprintln!(
             "CUT FAR {placement:?}: short asked after {asked:?}, its first token after {:?}; the \
-             long prompt's after {:?}; {paused} steps paused; {passes} passes lent for",
+             long prompt's after {:?}; {paused} steps paused; {passes} passes lent for, \
+             {passes_at_short} at the short request",
             short_at.duration_since(begun),
             long_at.duration_since(begun),
         );
@@ -2955,7 +2977,12 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
         assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
         assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
         // The long prompt's pass alone: the short request's step runs on the own scratch.
-        assert_eq!(passes, 1, "{placement:?}: a step between the pieces took a loan of its own");
+        // By its first text its step has run and the pass is still paused; the long
+        // prompt's later rows may then read as a pass of their own to copy the far slots.
+        assert_eq!(
+            passes_at_short, 1,
+            "{placement:?}: a step between the pieces took a loan of its own"
+        );
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
     }
@@ -3008,6 +3035,9 @@ fn long_prompts_that_come_at_once_are_read_one_after_the_other() {
 /// When a request's first text arrived, once it has.
 type FirstText = Arc<Mutex<Option<std::time::Instant>>>;
 
+/// The model's pass count when the request's first text arrived, once it has.
+type PassesAtFirstText = Arc<Mutex<Option<u64>>>;
+
 /// [`submit`], which also notes when the request's first text arrived.
 fn submit_timed(
     runtime: &Runtime,
@@ -3015,15 +3045,36 @@ fn submit_timed(
     prompt: &[u32],
     max_tokens: u32,
 ) -> (mpsc::Receiver<Result<Vec<u32>, String>>, FirstText) {
+    let (rx, first, _) = submit_timed_watching(runtime, None, id, prompt, max_tokens);
+    (rx, first)
+}
+
+/// [`submit_timed`], which also notes `model`'s pass count when the request's first text
+/// arrived: the sink runs on the conductor's thread before the next step is planned.
+fn submit_timed_watching(
+    runtime: &Runtime,
+    model: Option<&Arc<Mixture>>,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+) -> (mpsc::Receiver<Result<Vec<u32>, String>>, FirstText, PassesAtFirstText) {
     let (tx, rx) = mpsc::channel();
     let first = Arc::new(Mutex::new(None));
+    let passes = Arc::new(Mutex::new(None));
     let text = Arc::new(Mutex::new(String::new()));
     let sink = {
-        let (text, first) = (text.clone(), first.clone());
+        let (text, first, passes) = (text.clone(), first.clone(), passes.clone());
+        let model = model.cloned();
         EventSink::new(move |event| {
             match event {
                 Event::Text(piece) => {
                     first.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                    if let Some(model) = &model {
+                        passes
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| model.passes().expect("the parts are open"));
+                    }
                     text.lock().unwrap().push_str(&piece);
                 }
                 Event::Done { .. } => {
@@ -3056,7 +3107,7 @@ fn submit_timed(
             sink,
         )
         .unwrap();
-    (rx, first)
+    (rx, first, passes)
 }
 
 /// A test that fails while its engine is in the middle of a prompt read layer by layer leaves

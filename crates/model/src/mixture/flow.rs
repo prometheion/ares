@@ -261,6 +261,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) pass_choice: Mutex<Option<Choice>>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
+    /// For tests with [`WorkerLag::AwaitAsk`]: whether the hold is on
+    /// ([`Mixture::set_await_ask`](super::Mixture::set_await_ask)).
+    pub(super) await_ask_armed: AtomicBool,
     /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
     pub(super) layers_lag_at: AtomicBool,
     /// The far pools of the parts and of the MTP block (`blocks/far.rs`), what
@@ -442,6 +445,7 @@ impl<B: MixtureGpu> Flow<B> {
             hand_over: HandOver::Measured,
             pass_choice: Mutex::new(None),
             worker_lag: None,
+            await_ask_armed: AtomicBool::new(true),
             layers_lag_at: AtomicBool::new(false),
             far: FarPools::default(),
             far_totals: Vec::new(),
@@ -1018,9 +1022,27 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Part `index` is open, and `exit` lets its kernels go.
-    pub(super) fn open_exit(&self, index: usize, exit: Exit<B>) {
-        *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+    /// Part `index`, on `device`, is open: an exit lets its kernels go that wait for the other
+    /// part's flags, in steps that number `per_step` exchanges.
+    ///
+    /// # Safety
+    ///
+    /// `part` must be the flow's part `index`, on `device`, and live until [`Flow::close_exit`] has
+    /// been called for `index` or the flow has been dropped.
+    pub(super) unsafe fn open_exit(
+        &self,
+        index: usize,
+        part: &Part<B>,
+        device: &B::Device,
+        per_step: u32,
+    ) -> Result<(), ModelError> {
+        if let Some((flags, n)) = part.exchange_flags()? {
+            // SAFETY: the flags (and the mailbox's) are the part's, on its device, and the
+            // caller keeps the part until the exit is closed.
+            let exit = unsafe { Exit::new(device, flags, n, per_step)? };
+            *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+        }
+        Ok(())
     }
 
     /// Part `index` closes: its flags go.
