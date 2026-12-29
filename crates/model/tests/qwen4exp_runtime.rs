@@ -7593,7 +7593,7 @@ const MISPLACED: u32 = 7;
 
 /// A device part of the model's that is handed a record that puts one sequence a cell before
 /// where it is, as a conductor that lost track of the sequence would write it: the sequence
-/// whose first rows hold [`MISPLACED`], in the step of it that `watch` names. Every part is
+/// whose prompt holds [`MISPLACED`], in the step of it that `watch` names. Every part is
 /// handed the same record, so the parts of a split agree; the model's own check of the n-gram
 /// feed finds the sequence wrong.
 struct Misplaced {

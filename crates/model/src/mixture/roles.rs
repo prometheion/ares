@@ -812,8 +812,8 @@ struct Runner<'a, B: MixtureGpu = Cuda> {
     parts: &'a mut [Part<B>],
     streams: &'a [B::Stream],
     pools: &'a [B::DeviceBuffer],
-    /// Per device and layer of its part, where each expert the device owns is (0 for the
-    /// others): the tables of a wide step's round.
+    /// Per device and layer with experts of its part, where each expert the device owns is (0
+    /// for the others): the tables of a wide step's round.
     addresses: &'a [Vec<Vec<u64>>],
     /// Whether the devices share every layer; otherwise each holds a range of layers.
     shared: bool,
@@ -944,13 +944,15 @@ impl<B: MixtureGpu> Runner<'_, B> {
         Ok(started.elapsed())
     }
 
-    /// The picks of layer `i` the mixer's router made, once they have reached the host.
+    /// The picks of layer `i` among those with experts the mixer's router made, once they have reached the host.
     fn picks(&self, mixer: usize, i: usize) -> Result<Vec<u8>, Error> {
         let board = self.parts[mixer].board();
         let waiting = Instant::now();
         while !board.arrived(i)? {
             if waiting.elapsed() > Duration::from_secs(30) {
-                return Err(Error::invalid(format!("the picks of layer {i} did not arrive")));
+                return Err(Error::invalid(format!(
+                    "the picks of layer {i} among those with experts did not arrive"
+                )));
             }
             std::hint::spin_loop();
         }
