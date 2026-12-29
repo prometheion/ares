@@ -87,5 +87,4 @@ $W/dspark-run "$CARGO_TARGET_TMPDIR/deepseek41-dspark-<variant>-main.gguf" \
 ```
 
 The golden file records the cases, the single-pick exception and the format in
-its head. `mutate-dspark.py` applies each mutation of the DSpark reference in
-turn and runs `deepseek41_dspark`, to check that the tests catch them.
+its head.
