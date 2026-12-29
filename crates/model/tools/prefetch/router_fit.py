@@ -27,11 +27,11 @@ import json
 import os
 import sys
 
-# Reference BLAS here is single-threaded and slow; a process a pair uses one
-# BLAS thread and the pool uses the cores.
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
+# Each forked worker handles one pair on one BLAS thread, so the pool uses
+# the cores without oversubscribing them.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
 
 import multiprocessing
 import numpy as np
