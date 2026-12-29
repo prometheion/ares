@@ -236,8 +236,8 @@ name is always the one that drafts, and so is a kind you name. A request can tur
 `"draft": false`.
 
 `--draft-vocab` limits the tokens a model drafter proposes ([draft-vocab.md](draft-vocab.md) has
-the ready lists and how to make one). The ready lists exist for the Qwen tokenizer (`qwen35-*`)
-and Muse Glimmer's (`inkling2-*`); on a tensor split a list is also what lets a drafter see tokens
+the ready lists and how to make one). The ready lists exist for the Qwen tokenizer (`qwen35-*`),
+Muse Glimmer's (`inkling2-*`) and Mistral 5 Nano's (`tekken-*`); on a tensor split a list is also what lets a drafter see tokens
 whose head rows are on the other card. `--window` sets the rows of a sequence's window. Both need a
 model drafter.
 

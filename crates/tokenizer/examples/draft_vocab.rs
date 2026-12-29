@@ -1005,6 +1005,7 @@ mod tests {
             let variable = match prefix {
                 "qwen35" => "ARES_TEST_QWEN38_27B",
                 "inkling2" => "ARES_TEST_MUSE",
+                "tekken" => "ARES_TEST_MISTRAL5_NANO",
                 other => panic!("ready files of an unknown tokenizer: {other}"),
             };
             std::env::var_os(variable).map(|path| Model::open(&path.to_string_lossy()).unwrap())

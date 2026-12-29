@@ -131,6 +131,13 @@ MIXES = {
         ("inkling2-general.txt", "English, code and shell", 0.995,
          {"wiki-en": 0.3, "docs-en": 0.2, "code": 0.3, "shell": 0.2}),
     ],
+    "tekken-num3": [
+        ("tekken-en.txt", "English", 0.995, {"wiki-en": 0.6, "docs-en": 0.4}),
+        ("tekken-code.txt", "Code, with its English documents", 0.995,
+         {"code": 0.75, "docs-en": 0.25}),
+        ("tekken-general.txt", "English, code and shell", 0.995,
+         {"wiki-en": 0.3, "docs-en": 0.2, "code": 0.3, "shell": 0.2}),
+    ],
 }
 
 
