@@ -129,6 +129,9 @@ impl Synthetic {
             .bool("dflash.has_confidence_head", c.has_confidence_head)
             .str("tokenizer.ggml.model", "gpt2")
             .str_array("tokenizer.ggml.tokens", &tokens)
+            .i32_array("tokenizer.ggml.token_type", &vec![1; c.n_vocab])
+            .str_array::<&str>("tokenizer.ggml.merges", &[])
+            .u32("tokenizer.ggml.padding_token_id", 1)
             .u32("tokenizer.ggml.mask_token_id", c.noise_token);
         let mut out = Writer { synthetic: self, builder: file };
         out.matrix("fc.weight", &[c.target_layers.len() * n, n], 1.0);

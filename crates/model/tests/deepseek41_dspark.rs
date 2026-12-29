@@ -7,8 +7,10 @@ use ares_gguf::Gguf;
 use ares_model::deepseek41::Config as MainConfig;
 use ares_model::deepseek41::Error;
 use ares_model::deepseek41::dspark::{Config, Reference, State, Synthetic, Weights};
-use ares_model::deepseek41::reference::pieces::round8;
-use ares_model::deepseek41::synthetic::{Shape as MainShape, Synthetic as MainSynthetic};
+use ares_model::deepseek41::reference::{
+    LogitRows, Reference as MainReference, Rounding, SequenceState,
+};
+use ares_model::deepseek41::synthetic::{Kind, Shape as MainShape, Synthetic as MainSynthetic};
 use ares_model::deepseek41::weights::{Matrix, MoeWeights, StreamMixer, Weights as MainWeights};
 use ares_model::files::FileError;
 
@@ -115,12 +117,365 @@ fn the_tensors_load_by_role_and_a_wrong_shape_is_refused_by_name() {
     );
 }
 
+struct Variant {
+    name: &'static str,
+    seed: u64,
+    engram: bool,
+    tweak: fn(&mut Config, &mut MainShape),
+}
+
+fn noop(_: &mut Config, _: &mut MainShape) {}
+
+/// The review's variant d1 (one expert used) is left out of the golden:
+/// llama.cpp's DSpark graph normalises a single pick (with a 6.1e-5 sum
+/// clamp), while R's `Gate.forward` and this reference do not divide a single
+/// pick; `a_single_pick_is_not_normalised` checks our choice.
+fn variants() -> Vec<Variant> {
+    vec![
+        Variant { name: "a", seed: 1, engram: true, tweak: noop },
+        Variant { name: "b", seed: 2, engram: false, tweak: noop },
+        Variant {
+            name: "c",
+            seed: 3,
+            engram: true,
+            tweak: |c, m| {
+                c.window = 5;
+                m.sliding_window = 5;
+                c.block = 7;
+                c.target_layers = vec![3, 5, 7];
+                let d = m.dspark.as_mut().unwrap();
+                d.block_size = 7;
+                d.target_layers = vec![3, 5, 7];
+            },
+        },
+        Variant {
+            name: "d2",
+            seed: 4,
+            engram: false,
+            tweak: |c, _| {
+                c.clamp_exp = vec![0.7, 0.5, 0.9];
+                c.clamp_shexp = vec![10.0; 3];
+            },
+        },
+        Variant {
+            name: "d2s",
+            seed: 4,
+            engram: false,
+            tweak: |c, _| {
+                c.clamp_exp = vec![10.0; 3];
+                c.clamp_shexp = vec![0.6, 0.8, 0.4];
+            },
+        },
+        Variant {
+            name: "d3",
+            seed: 4,
+            engram: false,
+            tweak: |c, _| {
+                c.rope_base = 500.0;
+            },
+        },
+        Variant {
+            name: "d4",
+            seed: 4,
+            engram: false,
+            tweak: |c, _| {
+                c.hc.sinkhorn_iterations = 7;
+            },
+        },
+        Variant {
+            name: "e",
+            seed: 5,
+            engram: true,
+            tweak: |c, _| {
+                c.n_layer = 2;
+                c.clamp_exp.truncate(2);
+                c.clamp_shexp.truncate(2);
+                c.eps = 1e-20;
+            },
+        },
+    ]
+}
+
+fn main_shape(engram: bool) -> MainShape {
+    let mut shape = MainShape::tiny();
+    if !engram {
+        for layer in &mut shape.layers {
+            let mut kind: Kind = *layer;
+            kind.engram = false;
+            *layer = kind;
+        }
+    }
+    shape
+}
+
+struct GoldenWindow {
+    p0: u32,
+    anchor: u32,
+    tokens: Vec<u32>,
+    conf: Vec<f32>,
+    logits: Vec<Vec<f32>>,
+}
+
+struct GoldenCase {
+    name: String,
+    layers: Vec<u32>,
+    text: Vec<u32>,
+    taps: Vec<Vec<f32>>,
+    windows: Vec<GoldenWindow>,
+}
+
+fn parse_dspark_golden(text: &str) -> Vec<GoldenCase> {
+    let mut cases: Vec<GoldenCase> = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words[0] {
+            "case" => cases.push(GoldenCase {
+                name: words[1].to_owned(),
+                layers: Vec::new(),
+                text: Vec::new(),
+                taps: Vec::new(),
+                windows: Vec::new(),
+            }),
+            "layers" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                case.layers = words[1..].iter().map(|w| w.parse().unwrap()).collect();
+            }
+            "text" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                let n: usize = words[1].parse().unwrap();
+                case.text = words[2..].iter().map(|w| w.parse().unwrap()).collect();
+                assert_eq!(case.text.len(), n);
+            }
+            "tap" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                let pos: usize = words[1].parse().unwrap();
+                assert_eq!(pos, case.taps.len());
+                case.taps.push(words[2..].iter().map(|w| w.parse().unwrap()).collect());
+            }
+            "window" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                case.windows.push(GoldenWindow {
+                    p0: words[1].parse().unwrap(),
+                    anchor: words[2].parse().unwrap(),
+                    tokens: Vec::new(),
+                    conf: Vec::new(),
+                    logits: Vec::new(),
+                });
+            }
+            "tokens" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                let w = case.windows.last_mut().expect("a window line comes first");
+                w.tokens = words[1..].iter().map(|v| v.parse().unwrap()).collect();
+            }
+            "conf" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                let w = case.windows.last_mut().expect("a window line comes first");
+                w.conf = words[1..].iter().map(|v| v.parse().unwrap()).collect();
+            }
+            "logits" => {
+                let case = cases.last_mut().expect("a case line comes first");
+                let w = case.windows.last_mut().expect("a window line comes first");
+                let row: usize = words[1].parse().unwrap();
+                assert_eq!(row, w.logits.len());
+                w.logits.push(words[2..].iter().map(|v| v.parse().unwrap()).collect());
+            }
+            other => panic!("unknown golden line word {other:?}: {line}"),
+        }
+    }
+    cases
+}
+
+fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
+    let (mut err, mut norm) = (0.0f64, 0.0f64);
+    for (&g, &w) in got.iter().zip(want) {
+        let d = f64::from(g) - f64::from(w);
+        err += d * d;
+        norm += f64::from(w) * f64::from(w);
+    }
+    (err / norm.max(1e-300)).sqrt()
+}
+
+/// Worst logits relative RMS allowed with llama.cpp's own taps.
+const BOUND_LLAMA_TAPS: f64 = 2e-6;
+/// Worst logits relative RMS allowed with our main reference's taps.
+const BOUND_OWN_TAPS: f64 = 5e-6;
+/// Worst confidence difference allowed.
+const BOUND_CONFIDENCE: f64 = 5e-6;
+
+#[test]
+fn the_dspark_drafter_matches_llama_cpp() {
+    let golden = include_str!("golden/deepseek41-dspark.txt");
+    let cases = parse_dspark_golden(golden);
+    assert!(cases.len() >= 3, "the golden file has the draft windows");
+    let mut worst_llama = 0.0f64;
+    let mut worst_own = 0.0f64;
+    let mut worst_conf = 0.0f64;
+    let mut rows = 0usize;
+    for case in &cases {
+        let variant = variants()
+            .into_iter()
+            .find(|v| v.name == case.name)
+            .unwrap_or_else(|| panic!("unknown variant {}", case.name));
+        let mut shape = main_shape(variant.engram);
+        let mut synthetic = Synthetic::tiny(variant.seed);
+        (variant.tweak)(&mut synthetic.config, &mut shape);
+        assert_eq!(synthetic.config.target_layers, case.layers);
+        assert_eq!(synthetic.config.block, case.windows[0].tokens.len());
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let main_path = dir.join(format!("deepseek41-dspark-{}-main.gguf", case.name));
+        let dft_path = dir.join(format!("deepseek41-dspark-{}-drafter.gguf", case.name));
+        let scenario_path = dir.join(format!("deepseek41-dspark-{}-scenario.txt", case.name));
+        MainSynthetic { shape: shape.clone(), seed: variant.seed }
+            .write(&main_path)
+            .expect("the test directory is writable");
+        synthetic.write(&dft_path).expect("the test directory is writable");
+        let scenario = format!(
+            "L {}\nS {} {}\nW {} {}\n",
+            case.layers.iter().map(u32::to_string).collect::<Vec<_>>().join(" "),
+            case.text.len(),
+            case.text.iter().map(u32::to_string).collect::<Vec<_>>().join(" "),
+            case.windows.len(),
+            case.windows.iter().map(|w| w.p0.to_string()).collect::<Vec<_>>().join(" "),
+        );
+        std::fs::write(&scenario_path, scenario).expect("the test directory is writable");
+
+        let main_gguf = Gguf::open(&main_path).expect("the main model");
+        let main = MainConfig::from_gguf(&main_gguf).expect("the main description");
+        let mw = MainWeights::load(&main_gguf, &main).expect("the main weights");
+        let dft_gguf = Gguf::open(&dft_path).expect("the drafter file");
+        let c = Config::from_gguf(&dft_gguf).expect("the drafter description");
+        let w = Weights::load(&dft_gguf, &c).expect("the drafter weights");
+        let reference = Reference::new(&c, &w);
+        let embed = |id: u32| {
+            let mut row = vec![0.0f32; c.n_embd];
+            mw.token_embd.decode_row(id as usize, &mut row);
+            row
+        };
+        let head = |x: &[f32]| ares_model::reference::matmul(1, &mw.output, x, 1);
+
+        let main_reference = MainReference::new(&main, &mw);
+        let mut main_state = SequenceState::new(&main);
+        let window = main_reference.forward(&mut main_state, &case.text, LogitRows::None);
+        let hc = main.hyper_connection.count;
+        let positions = case.text.len();
+        let mut our_taps = Vec::with_capacity(positions);
+        for pos in 0..positions {
+            let mut tap = Vec::new();
+            for &layer in &c.target_layers {
+                let layer = layer as usize;
+                assert!(!main.layers[layer].engram, "the golden taps are not at Engram layers");
+                let r = window.residual_row(layer - 1, pos).expect("a residual row");
+                for d in 0..c.n_embd {
+                    let mut sum = 0.0f32;
+                    for stream in 0..hc {
+                        sum += r[stream * c.n_embd + d];
+                    }
+                    tap.push(sum / hc as f32);
+                }
+            }
+            our_taps.push(tap);
+        }
+        assert_eq!(case.taps.len(), positions);
+
+        for (label, taps, bound) in
+            [("llama taps", &case.taps, BOUND_LLAMA_TAPS), ("our taps", &our_taps, BOUND_OWN_TAPS)]
+        {
+            let mut state = State::new(&c);
+            let mut injected = 0usize;
+            let (mut case_worst, mut case_conf) = (0.0f64, 0.0f64);
+            for golden_window in &case.windows {
+                let p0 = golden_window.p0 as usize;
+                if p0 > injected {
+                    reference.seed(&mut state, injected as u32, &taps[injected..p0]);
+                    injected = p0;
+                }
+                let got =
+                    reference.draft(&state, golden_window.anchor, golden_window.p0, embed, head);
+                assert_eq!(got.tokens, golden_window.tokens, "{} {label} window {p0}", case.name);
+                for row in 0..c.block {
+                    let diff = relative_rms(&got.logits[row], &golden_window.logits[row]);
+                    case_worst = case_worst.max(diff);
+                    let conf = f64::from((got.confidence[row] - golden_window.conf[row]).abs());
+                    case_conf = case_conf.max(conf);
+                    rows += 1;
+                }
+            }
+            eprintln!(
+                "{} [{label}]: worst logits rel rms {case_worst:.3e}, worst conf {case_conf:.3e}",
+                case.name
+            );
+            assert!(
+                case_worst <= bound,
+                "{} [{label}]: worst relative difference {case_worst:.3e} is above {bound:.1e}",
+                case.name
+            );
+            assert!(
+                case_conf <= BOUND_CONFIDENCE,
+                "{} [{label}]: worst confidence difference {case_conf:.3e} is above {BOUND_CONFIDENCE:.1e}",
+                case.name
+            );
+            if label == "llama taps" {
+                worst_llama = worst_llama.max(case_worst);
+            } else {
+                worst_own = worst_own.max(case_worst);
+            }
+            worst_conf = worst_conf.max(case_conf);
+        }
+    }
+    eprintln!(
+        "all {rows} rows: worst llama taps {worst_llama:.3e}, worst our taps {worst_own:.3e}, worst confidence {worst_conf:.3e}"
+    );
+}
+
 fn close(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: lengths");
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
         let diff = f64::from(g - w).abs();
         let limit = 3e-4 * f64::from(w.abs()).max(1.0);
         assert!(diff <= limit, "{what}[{i}]: {g} against {w}");
+    }
+}
+
+fn plain_e4m3(x: f64) -> f64 {
+    const MAX: f64 = 448.0;
+    let x = x.clamp(-MAX, MAX);
+    if x == 0.0 {
+        return x;
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let a = x.abs();
+    if a < 2f64.powi(-6) {
+        let code = (a * 512.0).round_ties_even().clamp(0.0, 8.0);
+        return sign * code * 2f64.powi(-9);
+    }
+    let mut exp = a.log2().floor() as i32;
+    let mut mant = (a / 2f64.powi(exp) * 8.0).round_ties_even();
+    if mant == 16.0 {
+        exp += 1;
+        mant = 8.0;
+    }
+    if exp > 8 {
+        return sign * MAX;
+    }
+    if exp == 8 && mant > 14.0 {
+        mant = 14.0;
+    }
+    sign * (mant / 8.0) * 2f64.powi(exp)
+}
+
+/// An independent plain E4M3 block rounding: groups of 32, one power-of-two
+/// scale, `max|x|` at least `1e-4`.
+fn plain_round8(values: &mut [f32]) {
+    for group in values.chunks_mut(32) {
+        let amax = group.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs())).max(1e-4);
+        let scale = 2f64.powf((amax / 448.0).log2().ceil());
+        for v in group {
+            let q = (f64::from(*v) / scale).clamp(-448.0, 448.0);
+            *v = (plain_e4m3(q) * scale) as f32;
+        }
     }
 }
 
@@ -270,10 +625,15 @@ fn plain_ffn(
     down: &Matrix<'_>,
     x: &[f32],
     limit: f32,
+    trained: bool,
 ) -> Vec<f32> {
-    let g = plain_matvec(gate, x);
-    let u = plain_matvec(up, x);
-    let act: Vec<f32> = g
+    let mut input = x.to_vec();
+    if trained {
+        plain_round8(&mut input);
+    }
+    let g = plain_matvec(gate, &input);
+    let u = plain_matvec(up, &input);
+    let mut act: Vec<f32> = g
         .iter()
         .zip(&u)
         .map(|(&g, &u)| {
@@ -283,6 +643,9 @@ fn plain_ffn(
             (silu * f64::from(u)) as f32
         })
         .collect();
+    if trained {
+        plain_round8(&mut act);
+    }
     plain_matvec(down, &act)
 }
 
@@ -291,6 +654,7 @@ fn plain_moe(
     layer: usize,
     moe: &MoeWeights<'_>,
     x: &[f32],
+    trained: bool,
 ) -> (Vec<f32>, Vec<u32>) {
     let e = &config.experts;
     let logits = plain_matvec(&moe.router, x);
@@ -323,13 +687,20 @@ fn plain_moe(
             &moe.down_exps.expert(ex),
             x,
             config.clamp_exp[layer],
+            trained,
         );
         for (sum, &v) in routed.iter_mut().zip(&out) {
             *sum += f64::from(weight) * f64::from(v);
         }
     }
-    let shared =
-        plain_ffn(&moe.shared_gate, &moe.shared_up, &moe.shared_down, x, config.clamp_shexp[layer]);
+    let shared = plain_ffn(
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+        x,
+        config.clamp_shexp[layer],
+        trained,
+    );
     let output = routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect();
     (output, ids)
 }
@@ -341,6 +712,7 @@ fn plain_attention(
     layer: usize,
     inputs: &[Vec<f32>],
     positions: &[u32],
+    trained: bool,
 ) -> Vec<Vec<f32>> {
     let lw = &weights.layers[layer];
     let hd = config.head_dim;
@@ -351,8 +723,16 @@ fn plain_attention(
     let mut queries = Vec::new();
     let mut block_kv = Vec::new();
     for (r, input) in inputs.iter().enumerate() {
-        let qr = plain_norm(&plain_matvec(&lw.q_a, input), &lw.q_a_norm, config.eps);
-        let mut q = plain_matvec(&lw.q_b, &qr);
+        let mut input_in = input.clone();
+        if trained {
+            plain_round8(&mut input_in);
+        }
+        let qr = plain_norm(&plain_matvec(&lw.q_a, &input_in), &lw.q_a_norm, config.eps);
+        let mut qr_in = qr.clone();
+        if trained {
+            plain_round8(&mut qr_in);
+        }
+        let mut q = plain_matvec(&lw.q_b, &qr_in);
         for h in 0..config.n_head {
             plain_rope(
                 &mut q[h * hd + hd - rd..(h + 1) * hd],
@@ -362,9 +742,11 @@ fn plain_attention(
             );
         }
         queries.push(q);
-        let mut kv = plain_norm(&plain_matvec(&lw.kv, input), &lw.kv_a_norm, config.eps);
+        let mut kv = plain_norm(&plain_matvec(&lw.kv, &input_in), &lw.kv_a_norm, config.eps);
         plain_rope(&mut kv[hd - rd..], &freqs, positions[r] as usize, false);
-        round8(&mut kv);
+        if trained {
+            plain_round8(&mut kv);
+        }
         block_kv.push(kv);
     }
     let p0 = positions[0];
@@ -411,7 +793,9 @@ fn plain_attention(
                 true,
             );
         }
-        round8(&mut heads);
+        if trained {
+            plain_round8(&mut heads);
+        }
         let group_cols = q_dim / config.output_groups;
         let oa = lw.output_a.decode();
         let mut joined = Vec::new();
@@ -426,6 +810,9 @@ fn plain_attention(
                 joined.push(sum as f32);
             }
         }
+        if trained {
+            plain_round8(&mut joined);
+        }
         outputs.push(plain_matvec(&lw.output_b, &joined));
     }
     outputs
@@ -438,6 +825,7 @@ fn plain_block(
     ids: &[u32],
     p0: u32,
     embed: impl Fn(u32) -> Vec<f32>,
+    trained: bool,
 ) -> (Vec<Vec<f32>>, Vec<Vec<Vec<u32>>>) {
     let n = config.n_embd;
     let hc = config.hc.count;
@@ -479,7 +867,8 @@ fn plain_block(
             attn_in.push(plain_norm(&collapsed, &lw.attn_norm, config.eps));
             attn_pre.push((pre_m, post_m, comb_m));
         }
-        let attn_out = plain_attention(config, weights, state, layer, &attn_in, &positions);
+        let attn_out =
+            plain_attention(config, weights, state, layer, &attn_in, &positions, trained);
         let mut after_attn = Vec::new();
         for r in 0..rows {
             after_attn.push(plain_hc_write(
@@ -510,7 +899,7 @@ fn plain_block(
         let mut layer_routes = Vec::new();
         let mut next_h = Vec::new();
         for r in 0..rows {
-            let (moe_out, picked) = plain_moe(config, layer, &lw.moe, &ffn_in[r]);
+            let (moe_out, picked) = plain_moe(config, layer, &lw.moe, &ffn_in[r], trained);
             layer_routes.push(picked);
             next_h.push(plain_hc_write(
                 n,
@@ -530,27 +919,49 @@ fn plain_block(
 }
 
 #[test]
-fn the_seed_rounds_the_ring_of_its_taps() {
+fn the_seed_matches_a_plain_calculation() {
     let drafter = Synthetic::tiny(1);
     let gguf = open("seed-drafter", drafter.bytes());
     let config = Config::from_gguf(&gguf).expect("the description");
     let weights = Weights::load(&gguf, &config).expect("the tensors");
-    let reference = Reference::new(&config, &weights);
-    let mut state = State::new(&config);
     let width = config.target_layers.len() * config.n_embd;
     let tap: Vec<f32> = (0..width).map(|i| (((i * 13) % 37) as f32 - 18.0) * 0.03).collect();
     let pos = 5u32;
-    reference.seed(&mut state, pos, std::slice::from_ref(&tap));
-    assert_eq!(state.ring_positions(0), vec![pos]);
     let freqs = plain_frequencies(config.rope_dim, config.rope_base);
-    let c = plain_norm(&plain_matvec(&weights.fc, &tap), &weights.enc_output_norm, config.eps);
-    for (layer, lw) in weights.layers.iter().enumerate() {
-        let mut want = plain_norm(&plain_matvec(&lw.kv, &c), &lw.kv_a_norm, config.eps);
-        plain_rope(&mut want[config.head_dim - config.rope_dim..], &freqs, pos as usize, false);
-        round8(&mut want);
-        let got = state.ring(layer, pos).expect("the seeded ring cell");
-        close(got, &want, &format!("ring layer {layer}"));
+    for (rounding, trained, ring_round) in [
+        (Rounding::Plain, false, false),
+        (Rounding::Packed, false, true),
+        (Rounding::AsTrained, true, true),
+    ] {
+        let reference = Reference::new(&config, &weights).rounding(rounding);
+        let mut state = State::new(&config);
+        reference.seed(&mut state, pos, std::slice::from_ref(&tap));
+        assert_eq!(state.ring_positions(0), vec![pos]);
+        let mut tap_in = tap.clone();
+        if trained {
+            plain_round8(&mut tap_in);
+        }
+        let mut main_in =
+            plain_norm(&plain_matvec(&weights.fc, &tap_in), &weights.enc_output_norm, config.eps);
+        if trained {
+            plain_round8(&mut main_in);
+        }
+        for (layer, lw) in weights.layers.iter().enumerate() {
+            let mut want = plain_norm(&plain_matvec(&lw.kv, &main_in), &lw.kv_a_norm, config.eps);
+            plain_rope(&mut want[config.head_dim - config.rope_dim..], &freqs, pos as usize, false);
+            if ring_round {
+                plain_round8(&mut want);
+            }
+            let got = state.ring(layer, pos).expect("the seeded ring cell");
+            close(got, &want, &format!("ring {rounding:?} layer {layer}"));
+        }
     }
+}
+
+fn embed_row(main_weights: &MainWeights<'_>, n: usize, id: u32) -> Vec<f32> {
+    let mut row = vec![0.0f32; n];
+    main_weights.token_embd.decode_row(id as usize, &mut row);
+    row
 }
 
 type PlainDraft = (Vec<u32>, Vec<Vec<f32>>, Vec<f32>, Vec<Vec<f32>>, Vec<Vec<Vec<u32>>>);
@@ -562,15 +973,12 @@ fn plain_draft(
     main_weights: &MainWeights<'_>,
     anchor: u32,
     p0: u32,
+    trained: bool,
 ) -> PlainDraft {
-    let embed = |id: u32| {
-        let mut row = vec![0.0f32; config.n_embd];
-        main_weights.token_embd.decode_row(id as usize, &mut row);
-        row
-    };
+    let embed = |id: u32| embed_row(main_weights, config.n_embd, id);
     let mut ids = vec![anchor];
     ids.extend(std::iter::repeat_n(config.noise_token, config.block - 1));
-    let (hidden, routes) = plain_block(config, weights, state, &ids, p0, embed);
+    let (hidden, routes) = plain_block(config, weights, state, &ids, p0, embed, trained);
     let mut tokens = Vec::new();
     let mut logits = Vec::new();
     let mut confidence = Vec::new();
@@ -616,34 +1024,41 @@ fn the_heads_match_a_plain_calculation() {
     let gguf = open("heads-drafter", drafter.bytes());
     let config = Config::from_gguf(&gguf).expect("the description");
     let weights = Weights::load(&gguf, &config).expect("the tensors");
-    let reference = Reference::new(&config, &weights);
-    let mut state = State::new(&config);
     let width = config.target_layers.len() * config.n_embd;
     let taps: Vec<Vec<f32>> = (0..15)
         .map(|p| (0..width).map(|i| (((p * 7 + i * 11) % 41) as f32 - 20.0) * 0.02).collect())
         .collect();
-    reference.seed(&mut state, 0, &taps);
     let anchor = 5u32;
     let p0 = 15u32;
-    let embed = |id: u32| {
-        let mut row = vec![0.0f32; config.n_embd];
-        main_weights.token_embd.decode_row(id as usize, &mut row);
-        row
-    };
+    let embed = |id: u32| embed_row(&main_weights, config.n_embd, id);
     let head = |x: &[f32]| plain_matvec(&main_weights.output, x);
-    let got = reference.draft(&state, anchor, p0, embed, head);
-    let (want_tokens, want_logits, want_confidence, want_hidden, want_routes) =
-        plain_draft(&config, &weights, &state, &main_weights, anchor, p0);
-    assert_eq!(got.tokens, want_tokens);
-    assert_eq!(got.routes, want_routes);
-    assert_eq!(got.logits.len(), config.block);
-    assert_eq!(got.confidence.len(), config.block);
-    for r in 0..config.block {
-        close(&got.hidden[r], &want_hidden[r], &format!("hidden {r}"));
-        close(&got.logits[r], &want_logits[r], &format!("logits {r}"));
-        assert!((got.confidence[r] - want_confidence[r]).abs() < 1e-5, "confidence {r}");
-        assert!(got.confidence[r] > 0.0 && got.confidence[r] < 1.0, "confidence {r}");
-        assert!((got.tokens[r] as usize) < config.n_vocab);
+    let mut plain_hidden = None;
+    for (rounding, trained) in [(Rounding::Plain, false), (Rounding::AsTrained, true)] {
+        let reference = Reference::new(&config, &weights).rounding(rounding);
+        let mut state = State::new(&config);
+        reference.seed(&mut state, 0, &taps);
+        let got = reference.draft(&state, anchor, p0, embed, head);
+        let (want_tokens, want_logits, want_confidence, want_hidden, want_routes) =
+            plain_draft(&config, &weights, &state, &main_weights, anchor, p0, trained);
+        assert_eq!(got.tokens, want_tokens, "{rounding:?}");
+        assert_eq!(got.routes, want_routes, "{rounding:?}");
+        assert_eq!(got.logits.len(), config.block);
+        assert_eq!(got.confidence.len(), config.block);
+        for r in 0..config.block {
+            close(&got.hidden[r], &want_hidden[r], &format!("{rounding:?} hidden {r}"));
+            close(&got.logits[r], &want_logits[r], &format!("{rounding:?} logits {r}"));
+            assert!(
+                (got.confidence[r] - want_confidence[r]).abs() < 1e-5,
+                "{rounding:?} confidence {r}"
+            );
+            assert!(got.confidence[r] > 0.0 && got.confidence[r] < 1.0, "confidence {r}");
+            assert!((got.tokens[r] as usize) < config.n_vocab);
+        }
+        if let Some(plain) = &plain_hidden {
+            assert_ne!(&got.hidden, plain, "the as-trained option rounds something");
+        } else {
+            plain_hidden = Some(got.hidden.clone());
+        }
     }
 }
 
@@ -656,26 +1071,31 @@ fn the_block_matches_a_plain_calculation() {
     let gguf = open("block-drafter", drafter.bytes());
     let config = Config::from_gguf(&gguf).expect("the description");
     let weights = Weights::load(&gguf, &config).expect("the tensors");
-    let reference = Reference::new(&config, &weights);
-    let mut state = State::new(&config);
     let width = config.target_layers.len() * config.n_embd;
     let taps: Vec<Vec<f32>> = (0..15)
         .map(|p| (0..width).map(|i| (((p * 7 + i * 11) % 41) as f32 - 20.0) * 0.02).collect())
         .collect();
-    reference.seed(&mut state, 0, &taps);
     let mut ids = vec![config.noise_token; config.block];
     ids[0] = 5;
     let p0 = 15u32;
-    let embed = |id: u32| {
-        let mut row = vec![0.0f32; config.n_embd];
-        main_weights.token_embd.decode_row(id as usize, &mut row);
-        row
-    };
-    let got = reference.block(&state, &ids, p0, embed);
-    let (want_hidden, want_routes) = plain_block(&config, &weights, &state, &ids, p0, embed);
-    assert_eq!(got.routes, want_routes);
-    assert_eq!(got.hidden.len(), config.block);
-    for (r, (g, w)) in got.hidden.iter().zip(&want_hidden).enumerate() {
-        close(g, w, &format!("block hidden row {r}"));
+    let embed = |id: u32| embed_row(&main_weights, config.n_embd, id);
+    let mut plain_hidden = None;
+    for (rounding, trained) in [(Rounding::Plain, false), (Rounding::AsTrained, true)] {
+        let reference = Reference::new(&config, &weights).rounding(rounding);
+        let mut state = State::new(&config);
+        reference.seed(&mut state, 0, &taps);
+        let got = reference.block(&state, &ids, p0, embed);
+        let (want_hidden, want_routes) =
+            plain_block(&config, &weights, &state, &ids, p0, embed, trained);
+        assert_eq!(got.routes, want_routes, "{rounding:?}");
+        assert_eq!(got.hidden.len(), config.block);
+        for (r, (g, w)) in got.hidden.iter().zip(&want_hidden).enumerate() {
+            close(g, w, &format!("{rounding:?} block hidden row {r}"));
+        }
+        if let Some(plain) = &plain_hidden {
+            assert_ne!(&got.hidden, plain, "the as-trained option rounds something");
+        } else {
+            plain_hidden = Some(got.hidden.clone());
+        }
     }
 }

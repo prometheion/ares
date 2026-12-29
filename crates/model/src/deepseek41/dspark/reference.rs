@@ -5,7 +5,7 @@ use crate::deepseek41::dspark::config::Config;
 use crate::deepseek41::dspark::weights::{Layer, Weights};
 use crate::deepseek41::reference::pieces::{rope_apply, rope_frequencies, round8};
 use crate::deepseek41::reference::{
-    hc_mix_values, hc_read_values, hc_write_values, swiglu_clamped,
+    Rounding, hc_mix_values, hc_read_values, hc_write_values, swiglu_clamped,
 };
 use crate::deepseek41::weights::MoeWeights;
 use crate::reference::{dot, matmul, rms_norm, sigmoid, softplus, widen};
@@ -101,14 +101,25 @@ pub struct Reference<'a, 'g> {
     config: &'a Config,
     weights: &'a Weights<'g>,
     freqs: Vec<f32>,
+    rounding: Rounding,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
-    /// A reference for `weights`, loaded for `config`.
+    /// A reference for `weights`, loaded for `config`, with no rounding.
     pub fn new(config: &'a Config, weights: &'a Weights<'g>) -> Self {
         let freqs =
             rope_frequencies(config.rope_dim, 0, f64::from(config.rope_base), 1.0, 0.0, 0.0);
-        Self { config, weights, freqs }
+        Self { config, weights, freqs, rounding: Rounding::Plain }
+    }
+
+    /// The maker's roundings the reference applies. `Packed` rounds the
+    /// stored ring latents with `round8`; `AsTrained` also rounds the block
+    /// latents and attention output and the inputs of the quantized matrices
+    /// (`fc`, `wq_a`, `wq_b`, `wkv`, `wo_b`, and the routed and shared
+    /// experts), as the maker's forward does.
+    pub fn rounding(mut self, rounding: Rounding) -> Self {
+        self.rounding = rounding;
+        self
     }
 
     /// Feeds the target model's taps into every layer's ring. `taps[j]` is
@@ -120,17 +131,28 @@ impl<'a, 'g> Reference<'a, 'g> {
         assert_eq!(state.window, c.window, "the state belongs to another drafter");
         assert_eq!(state.rings.len(), c.n_layer, "the state has another block count");
         let width = c.target_layers.len() * c.n_embd;
+        let trained = self.rounding == Rounding::AsTrained;
         for (i, tap) in taps.iter().enumerate() {
             assert_eq!(tap.len(), width, "a tap row has {width} values");
             let pos = start_pos
                 .checked_add(i as u32)
                 .expect("a ring position fits in a 32-bit token position");
-            let z = matmul(1, &self.weights.fc, tap, 1);
+            let mut tap_in = tap.clone();
+            if trained {
+                round8(&mut tap_in);
+            }
+            let z = matmul(1, &self.weights.fc, &tap_in, 1);
             let main_x = self.rms(&z, &self.weights.enc_output_norm);
+            let mut main_in = main_x.clone();
+            if trained {
+                round8(&mut main_in);
+            }
             for (layer, lw) in self.weights.layers.iter().enumerate() {
-                let mut kv = self.rms(&matmul(1, &lw.kv, &main_x, 1), &lw.kv_a_norm);
+                let mut kv = self.rms(&matmul(1, &lw.kv, &main_in, 1), &lw.kv_a_norm);
                 rope_apply(&mut kv[c.head_dim - c.rope_dim..], &self.freqs, pos as usize, false);
-                round8(&mut kv);
+                if self.rounding != Rounding::Plain {
+                    round8(&mut kv);
+                }
                 state.set(layer, pos, kv);
             }
         }
@@ -321,11 +343,20 @@ impl<'a, 'g> Reference<'a, 'g> {
         let rd = c.rope_dim;
         let q_dim = c.n_head * hd;
         let scale = 1.0 / (hd as f64).sqrt();
+        let trained = self.rounding == Rounding::AsTrained;
         let mut queries = Vec::with_capacity(inputs.len());
         let mut block_kv = Vec::with_capacity(inputs.len());
         for (r, input) in inputs.iter().enumerate() {
-            let qr = self.rms(&matmul(1, &lw.q_a, input, 1), &lw.q_a_norm);
-            let mut q = matmul(1, &lw.q_b, &qr, 1);
+            let mut input_in = input.clone();
+            if trained {
+                round8(&mut input_in);
+            }
+            let qr = self.rms(&matmul(1, &lw.q_a, &input_in, 1), &lw.q_a_norm);
+            let mut qr_in = qr.clone();
+            if trained {
+                round8(&mut qr_in);
+            }
+            let mut q = matmul(1, &lw.q_b, &qr_in, 1);
             for h in 0..c.n_head {
                 rope_apply(
                     &mut q[h * hd + hd - rd..(h + 1) * hd],
@@ -335,9 +366,11 @@ impl<'a, 'g> Reference<'a, 'g> {
                 );
             }
             queries.push(q);
-            let mut kv = self.rms(&matmul(1, &lw.kv, input, 1), &lw.kv_a_norm);
+            let mut kv = self.rms(&matmul(1, &lw.kv, &input_in, 1), &lw.kv_a_norm);
             rope_apply(&mut kv[hd - rd..], &self.freqs, positions[r] as usize, false);
-            round8(&mut kv);
+            if trained {
+                round8(&mut kv);
+            }
             block_kv.push(kv);
         }
         let ring = state.ring_rows(layer, positions[0]);
@@ -375,13 +408,18 @@ impl<'a, 'g> Reference<'a, 'g> {
                 }
                 rope_apply(&mut head[hd - rd..], &self.freqs, positions[r] as usize, true);
             }
-            round8(&mut heads);
+            if trained {
+                round8(&mut heads);
+            }
             let group_cols = q_dim / c.output_groups;
             let mut joined = Vec::with_capacity(c.output_groups * c.output_lora_rank);
             for g in 0..c.output_groups {
                 let w = lw.output_a.slice(g * c.output_lora_rank..(g + 1) * c.output_lora_rank);
                 let part = matmul(1, &w, &heads[g * group_cols..(g + 1) * group_cols], 1);
                 joined.extend_from_slice(&part);
+            }
+            if trained {
+                round8(&mut joined);
             }
             outputs.push(matmul(1, &lw.output_b, &joined, 1));
         }
@@ -442,9 +480,17 @@ impl<'a, 'g> Reference<'a, 'g> {
         x: &[f32],
         limit: f32,
     ) -> Vec<f32> {
-        let g = matmul(1, gate, x, 1);
-        let u = matmul(1, up, x, 1);
-        let act = swiglu_clamped(&g, &u, limit);
+        let trained = self.rounding == Rounding::AsTrained;
+        let mut input = x.to_vec();
+        if trained {
+            round8(&mut input);
+        }
+        let g = matmul(1, gate, &input, 1);
+        let u = matmul(1, up, &input, 1);
+        let mut act = swiglu_clamped(&g, &u, limit);
+        if trained {
+            round8(&mut act);
+        }
         matmul(1, down, &act, 1)
     }
 }
