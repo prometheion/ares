@@ -4,7 +4,7 @@
 //! with one rounding per result. No rounding of another engine is imitated.
 
 use crate::deepseek41::config::{Config, Engram};
-use crate::deepseek41::weights::{EngramWeights, Matrix};
+use crate::deepseek41::weights::{EngramWeights, Matrix, StreamMixer};
 use crate::reference::{matmul, rms_scale, sigmoid};
 
 /// One token as the Engram hash sees it: its id and whether it is an image
@@ -192,4 +192,142 @@ pub fn engram_block(
     let gates = engram_gates(config, w, h, &projection, image);
     let output = engram_apply(h, &projection, &gates);
     EngramStages { rows: rows.to_vec(), gathered, projection, gates, output }
+}
+
+/// The coefficients of one hyper-connection mixer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mixes {
+    /// The collapse weights of the streams (`pre`).
+    pub pre: Vec<f32>,
+    /// The weight of the sublayer output in each new stream (`post`).
+    pub post: Vec<f32>,
+    /// The mixing matrix `C[j][k]` of `hc` rows of `hc` columns: source `j`,
+    /// destination `k`.
+    pub comb: Vec<f32>,
+}
+
+fn hc_norm_rows(comb: &mut [f64], hc: usize, eps: f64) {
+    for j in 0..hc {
+        let row = &mut comb[j * hc..(j + 1) * hc];
+        let sum: f64 = row.iter().sum::<f64>() + eps;
+        for v in row {
+            *v /= sum;
+        }
+    }
+}
+
+fn hc_norm_cols(comb: &mut [f64], hc: usize, eps: f64) {
+    for k in 0..hc {
+        let sum: f64 = (0..hc).map(|j| comb[j * hc + k]).sum::<f64>() + eps;
+        for j in 0..hc {
+            comb[j * hc + k] /= sum;
+        }
+    }
+}
+
+/// The mix of one half of a layer:
+///
+/// ```text
+/// z       = fn @ (h as one vector) / sqrt(mean(h^2) + eps)
+/// pre[s]  = sigmoid(z[s] * scale[0] + base[s]) + eps
+/// post[s] = 2 * sigmoid(z[hc + s] * scale[1] + base[hc + s])
+/// C[j][k] = z[2 hc + j hc + k] * scale[2] + base[2 hc + j hc + k]
+/// C       = softmax of each row j over k, plus eps
+/// C       = C / (column sums + eps)
+/// (iterations - 1) times: rows, then columns
+/// ```
+///
+/// The mean is over all `hc * n_embd` values of `h`.
+pub fn hc_mix(config: &Config, mixer: &StreamMixer<'_>, h: &[f32]) -> Mixes {
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let wide = hc * n;
+    assert_eq!(h.len(), wide, "one vector of hc * n_embd values");
+    let n_mix = hc * (2 + hc);
+    let mut z = matmul(1, &mixer.function, h, 1);
+    assert_eq!(z.len(), n_mix, "one mix value per pre, post and matrix entry");
+    let rsqrt = rms_scale(h, config.rms_eps);
+    for v in &mut z {
+        *v = (f64::from(*v) * rsqrt) as f32;
+    }
+    let eps = f64::from(config.hyper_connection.epsilon);
+    let scale = &mixer.scale;
+    let base = &mixer.base;
+    let mut pre = vec![0.0f32; hc];
+    let mut post = vec![0.0f32; hc];
+    for s in 0..hc {
+        let raw = f64::from(z[s]) * f64::from(scale[0]) + f64::from(base[s]);
+        pre[s] = (sigmoid(raw) + eps) as f32;
+        let raw = f64::from(z[hc + s]) * f64::from(scale[1]) + f64::from(base[hc + s]);
+        post[s] = (2.0 * sigmoid(raw)) as f32;
+    }
+    let mut comb = vec![0.0f64; hc * hc];
+    for j in 0..hc {
+        let row = &mut comb[j * hc..(j + 1) * hc];
+        let mut max = f64::NEG_INFINITY;
+        for (k, v) in row.iter_mut().enumerate() {
+            let at = 2 * hc + j * hc + k;
+            let raw = f64::from(z[at]) * f64::from(scale[2]) + f64::from(base[at]);
+            *v = raw;
+            max = max.max(raw);
+        }
+        let mut sum = 0.0f64;
+        for v in row.iter_mut() {
+            let e = (*v - max).exp();
+            *v = e;
+            sum += e;
+        }
+        for v in row.iter_mut() {
+            *v = *v / sum + eps;
+        }
+    }
+    hc_norm_cols(&mut comb, hc, eps);
+    for _ in 1..config.hyper_connection.sinkhorn_iterations {
+        hc_norm_rows(&mut comb, hc, eps);
+        hc_norm_cols(&mut comb, hc, eps);
+    }
+    Mixes { pre, post, comb: comb.into_iter().map(|v| v as f32).collect() }
+}
+
+/// Collapses the streams to one: `out = sum_s weight[s] * h[s]`.
+pub fn hc_read(config: &Config, h: &[f32], weight: &[f32]) -> Vec<f32> {
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    assert_eq!(h.len(), hc * n, "one row of n_embd per stream");
+    assert_eq!(weight.len(), hc, "one weight per stream");
+    let mut out = vec![0.0f32; n];
+    for (d, o) in out.iter_mut().enumerate() {
+        let mut sum = 0.0f64;
+        for (s, &w) in weight.iter().enumerate() {
+            sum += f64::from(w) * f64::from(h[s * n + d]);
+        }
+        *o = sum as f32;
+    }
+    out
+}
+
+/// Writes a sublayer output back to the streams, reading the mixing matrix by
+/// columns:
+///
+/// ```text
+/// out[t] = post[t] * y + sum_s C[s][t] * h[s]
+/// ```
+pub fn hc_write(config: &Config, h: &[f32], y: &[f32], post: &[f32], comb: &[f32]) -> Vec<f32> {
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    assert_eq!(h.len(), hc * n, "one row of n_embd per stream");
+    assert_eq!(y.len(), n, "one sublayer output of n_embd values");
+    assert_eq!(post.len(), hc, "one post weight per stream");
+    assert_eq!(comb.len(), hc * hc, "one hc x hc mixing matrix");
+    let mut out = vec![0.0f32; hc * n];
+    for (t, (&p, stream)) in post.iter().zip(out.chunks_exact_mut(n)).enumerate() {
+        for (d, (o, &yy)) in stream.iter_mut().zip(y).enumerate() {
+            let mut sum = f64::from(p) * f64::from(yy);
+            for s in 0..hc {
+                sum += f64::from(comb[s * hc + t]) * f64::from(h[s * n + d]);
+            }
+            *o = sum as f32;
+        }
+    }
+    out
 }

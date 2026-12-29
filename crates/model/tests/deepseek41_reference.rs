@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 use ares_gguf::Gguf;
-use ares_model::deepseek41::reference::{EngramToken, engram_hash, engram_layer, engram_token};
+use ares_model::deepseek41::reference::{
+    EngramToken, engram_hash, engram_layer, engram_token, hc_mix, hc_read, hc_write,
+};
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::weights::EngramWeights;
 use ares_model::deepseek41::{Config, Engram, Weights};
@@ -239,6 +241,171 @@ fn the_engram_layer_matches_a_plain_calculation() {
         close(&stages.output, &plain.output, "output");
         assert_eq!(stages.output.len(), h.len());
     }
+}
+
+/// The hyper-connection mixes of `mixer` on `h`, written plainly, with
+/// `iterations` Sinkhorn rounds.
+fn plain_hc_mix(
+    config: &Config,
+    mixer: &ares_model::deepseek41::weights::StreamMixer<'_>,
+    h: &[f32],
+    iterations: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let wide = hc * n;
+    let n_mix = hc * (2 + hc);
+    let eps = f64::from(config.hyper_connection.epsilon);
+    let matrix = mixer.function.decode();
+    let mean_square = h.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / wide as f64;
+    let rsqrt = 1.0 / (mean_square + f64::from(config.rms_eps)).sqrt();
+    let mut z = vec![0.0f64; n_mix];
+    for r in 0..n_mix {
+        let mut sum = 0.0f64;
+        for (i, &x) in h.iter().enumerate() {
+            sum += f64::from(matrix[r * wide + i]) * f64::from(x);
+        }
+        z[r] = sum * rsqrt;
+    }
+    let mut pre = vec![0.0f32; hc];
+    let mut post = vec![0.0f32; hc];
+    for i in 0..hc {
+        let raw = z[i] * f64::from(mixer.scale[0]) + f64::from(mixer.base[i]);
+        pre[i] = (1.0 / (1.0 + (-raw).exp()) + eps) as f32;
+        let raw = z[hc + i] * f64::from(mixer.scale[1]) + f64::from(mixer.base[hc + i]);
+        post[i] = (2.0 / (1.0 + (-raw).exp())) as f32;
+    }
+    let mut comb = vec![0.0f64; hc * hc];
+    for j in 0..hc {
+        let mut row = Vec::with_capacity(hc);
+        for k in 0..hc {
+            let at = 2 * hc + j * hc + k;
+            let raw = z[at] * f64::from(mixer.scale[2]) + f64::from(mixer.base[at]);
+            row.push(raw);
+        }
+        let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = row.iter().map(|&v| (v - max).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for k in 0..hc {
+            comb[j * hc + k] = exps[k] / sum + eps;
+        }
+    }
+    let norm_cols = |c: &mut [f64]| {
+        for k in 0..hc {
+            let sum: f64 = (0..hc).map(|j| c[j * hc + k]).sum::<f64>() + eps;
+            for j in 0..hc {
+                c[j * hc + k] /= sum;
+            }
+        }
+    };
+    let norm_rows = |c: &mut [f64]| {
+        for j in 0..hc {
+            let sum: f64 = (0..hc).map(|k| c[j * hc + k]).sum::<f64>() + eps;
+            for k in 0..hc {
+                c[j * hc + k] /= sum;
+            }
+        }
+    };
+    norm_cols(&mut comb);
+    for _ in 1..iterations {
+        norm_rows(&mut comb);
+        norm_cols(&mut comb);
+    }
+    (pre, post, comb.into_iter().map(|v| v as f32).collect())
+}
+
+#[test]
+fn the_hyper_connections_match_a_plain_calculation() {
+    let gguf = open("hc", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let h: Vec<f32> = (0..hc * n).map(|i| ((i * 17 % 53) as f32 - 26.0) * 0.07).collect();
+    for layer in [0usize, 1, 4] {
+        for mixer in [&weights.layers[layer].hc_attn, &weights.layers[layer].hc_ffn] {
+            let mixes = hc_mix(&config, mixer, &h);
+            let (pre, post, comb) =
+                plain_hc_mix(&config, mixer, &h, config.hyper_connection.sinkhorn_iterations);
+            close(&mixes.pre, &pre, "pre");
+            close(&mixes.post, &post, "post");
+            close(&mixes.comb, &comb, "comb");
+            assert!(mixes.pre.iter().all(|&p| p >= config.hyper_connection.epsilon));
+
+            let read = hc_read(&config, &h, &mixes.pre);
+            let plain_read: Vec<f32> = (0..n)
+                .map(|d| {
+                    let mut sum = 0.0f64;
+                    for s in 0..hc {
+                        sum += f64::from(mixes.pre[s]) * f64::from(h[s * n + d]);
+                    }
+                    sum as f32
+                })
+                .collect();
+            close(&read, &plain_read, "read");
+
+            let y: Vec<f32> = (0..n).map(|i| (i as f32) * 0.02 - 0.9).collect();
+            let out = hc_write(&config, &h, &y, &mixes.post, &mixes.comb);
+            let plain_write: Vec<f32> = (0..hc * n)
+                .map(|at| {
+                    let (t, d) = (at / n, at % n);
+                    let mut sum = f64::from(mixes.post[t]) * f64::from(y[d]);
+                    for s in 0..hc {
+                        sum += f64::from(mixes.comb[s * hc + t]) * f64::from(h[s * n + d]);
+                    }
+                    sum as f32
+                })
+                .collect();
+            close(&out, &plain_write, "write");
+        }
+    }
+
+    // The write reads the matrix by columns: its transpose gives other streams.
+    let comb: Vec<f32> = (1..=9).map(|v| v as f32 / 10.0).collect();
+    let post = [0.25f32, 0.5, 0.75];
+    let y: Vec<f32> = (0..n).map(|i| (i as f32) * 0.3 - 2.0).collect();
+    let h_small: Vec<f32> = (0..3 * n).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let out = hc_write(&config, &h_small, &y, &post, &comb);
+    let transposed: Vec<f32> = (0..9).map(|r| comb[(r % 3) * 3 + r / 3]).collect();
+    let other = hc_write(&config, &h_small, &y, &post, &transposed);
+    assert_ne!(out, other);
+    for t in 0..3 {
+        for d in 0..n {
+            let mut want = f64::from(post[t]) * f64::from(y[d]);
+            for s in 0..3 {
+                want += f64::from(comb[s * 3 + t]) * f64::from(h_small[s * n + d]);
+            }
+            assert_eq!(out[t * n + d], want as f32);
+        }
+    }
+}
+
+#[test]
+fn one_sinkhorn_round_is_not_twenty() {
+    let gguf = open("hc-rounds", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let h: Vec<f32> = (0..hc * n).map(|i| ((i * 13 % 41) as f32 - 20.0) * 0.05).collect();
+    let mixer = &weights.layers[2].hc_ffn;
+    let one = {
+        let mut c = config.clone();
+        c.hyper_connection.sinkhorn_iterations = 1;
+        hc_mix(&c, mixer, &h)
+    };
+    let twenty = {
+        let mut c = config.clone();
+        c.hyper_connection.sinkhorn_iterations = 20;
+        hc_mix(&c, mixer, &h)
+    };
+    let (pre, post, comb) = plain_hc_mix(&config, mixer, &h, 1);
+    close(&one.pre, &pre, "one pre");
+    close(&one.post, &post, "one post");
+    close(&one.comb, &comb, "one comb");
+    let (_, _, comb20) = plain_hc_mix(&config, mixer, &h, 20);
+    close(&twenty.comb, &comb20, "twenty comb");
+    let apart: f32 =
+        one.comb.iter().zip(&twenty.comb).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(apart > 1e-4, "one Sinkhorn round gave the same matrix as twenty: {apart}");
 }
 
 #[test]

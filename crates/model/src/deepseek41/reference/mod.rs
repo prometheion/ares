@@ -15,8 +15,8 @@
 mod blocks;
 
 pub use blocks::{
-    EngramStages, EngramToken, engram_apply, engram_block, engram_gates, engram_gather,
-    engram_hash, engram_project, engram_token,
+    EngramStages, EngramToken, Mixes, engram_apply, engram_block, engram_gates, engram_gather,
+    engram_hash, engram_project, engram_token, hc_mix, hc_read, hc_write,
 };
 
 /// The operations of the reference that GPU kernels are held to one by one.
@@ -24,7 +24,7 @@ pub use blocks::{
 pub mod pieces {
     pub use super::blocks::{
         engram_apply, engram_block, engram_gates, engram_gather, engram_hash, engram_project,
-        engram_token,
+        engram_token, hc_mix, hc_read, hc_write,
     };
     pub use crate::reference::{matmul, rms_norm, rms_scale, sigmoid, silu, softplus};
 }
