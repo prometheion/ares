@@ -113,6 +113,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`moe-offload-survey.md`](studies/moe-offload-survey.md) | 2026-11-10 | How the engines Run My AI credits offload mixtures of experts |
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: other engines' code, a design under the drive's budget, predictors measured offline, a ranked plan |
 | [`trained-guess.md`](studies/trained-guess.md) | 2026-12-29 | How well a trained guess names the experts a layer picks: ridge corrections on recordings of the 35B and Flash-Next, by distance, kind and prompt/generated rows |
+| [`stand-ins.md`](studies/stand-ins.md) | 2026-12-30 | Stand-ins for an expert only on the drive: low-rank tables, another expert and leaving out on the 35B (#94) |
 | [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels, with ranked levers |
 | [`hyperflare-maya-mflashkv.md`](studies/hyperflare-maya-mflashkv.md) | 2026-12-15 | What Ares can take from Hyperflare, Project Maya and MFlashKV: 34 levers ranked, each checked against Ares and the licences |
 | [`radiance.md`](studies/radiance.md) | 2026-12-24 | Why Radiance reads prompts of Qwen4-35B-A3B at 12 000 tokens a second on an RX 9070 XT, where Ares's prompt time goes beside it, and what Ares can take, ranked |
