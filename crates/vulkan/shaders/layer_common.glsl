@@ -134,13 +134,17 @@ vec4 hidden4(uint64_t gate, uint64_t up, uint act, float clamp_at) {
 // past `w / 4`). Every invocation of the cluster calls it in the same control flow.
 const uint GATE_SIGMOID = 1u;
 const uint GATE_IN_FRONT = 2u;
+// Whether the gate is behind the norm and all heads have the same weights, as Qwen's: then no
+// value asks for the other form, which would cost these layers up to a tenth of the kernel
+// (`GATED_OTHER` in src/layers.rs makes the pipelines of the other).
+layout(constant_id = 102) const bool GATED_PLAIN = true;
 vec4 gate4(vec4 z, uint gate_kind) {
     return (gate_kind & GATE_SIGMOID) == 0u ? l_silu(z) : l_sigmoid(z);
 }
 void gated_item(uint64_t orow, uint64_t zrow, uint64_t weight, uint lane, uint w, float eps,
                 uint gate_kind, out vec4 y[2]) {
     const uint chunks = w >> 2;
-    const bool front = (gate_kind & GATE_IN_FRONT) != 0u;
+    const bool front = !GATED_PLAIN && (gate_kind & GATE_IN_FRONT) != 0u;
     vec4 v[2];
     precise float ssq = 0.0;
     [[unroll]] for (uint k = 0; k < 2; k++) {

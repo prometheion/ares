@@ -34,7 +34,7 @@ void main() {
     const uint chunks = pc.w >> 2;
     const uint64_t n_values = uint64_t(pc.items) * pc.w;
     vec4 y[2];
-    const uint head = pc.weight_heads > 1u ? uint(item) % pc.weight_heads : 0u;
+    const uint head = !GATED_PLAIN && pc.weight_heads > 1u ? uint(item) % pc.weight_heads : 0u;
     gated_item(pc.o + 4 * item * pc.w, pc.z + 4 * item * pc.w,
                pc.weight + 4 * uint64_t(head) * pc.w, lane, pc.w, pc.eps, pc.gate_kind, y);
     [[unroll]] for (uint k = 0; k < 2; k++) {

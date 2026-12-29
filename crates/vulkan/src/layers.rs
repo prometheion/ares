@@ -633,9 +633,10 @@ pub struct LayerKernels {
     gather_rows: Arc<Lazy>,
     rope_table: Arc<Lazy>,
     attn_prep: Arc<Lazy>,
-    gated_norm_quant: Arc<Lazy>,
+    /// Of the gated norm, the form of Qwen's layers and the others' ([`gated_form`]).
+    gated_norm_quant: [Arc<Lazy>; 2],
     hidden_quant: ByActivation,
-    gated_norm_f16: Arc<Lazy>,
+    gated_norm_f16: [Arc<Lazy>; 2],
     hidden_f16: ByActivation,
     place_rows: Arc<Lazy>,
     partial_to_wire: Arc<Lazy>,
@@ -688,6 +689,16 @@ pub(crate) fn gate_of(activation: Activation, gate: Option<DevicePtr>) -> Result
     }
 }
 
+/// The value of `GATED_PLAIN` in `shaders/layer_common.glsl` for the forms of the gated norm that are
+/// not Qwen's.
+const GATED_OTHER: &[(u32, u32)] = &[(102, 0)];
+
+/// Which pipeline of the gated norm computes `norm` with weights for `weight_heads` heads: the first
+/// has the gate behind the norm and one weight for all heads, the second computes every form.
+fn gated_form(norm: GatedNorm, weight_heads: u32) -> usize {
+    usize::from(norm.in_front || weight_heads != 1)
+}
+
 impl LayerKernels {
     /// Loads the layer kernels on the device of `kernels`, whose codebooks the embedding
     /// gather decodes the i-quants with. No pipeline is made yet: a kernel's is made when it is
@@ -710,6 +721,11 @@ impl LayerKernels {
             |name: &str| -> Result<Arc<Lazy>> { Ok(Lazy::new_clusters(device, image(name)?)) };
         let narrow = |name: &str| -> Result<Arc<Lazy>> {
             Ok(Lazy::new_warped(device, forms(name)?.next().expect("a shader has a variant")))
+        };
+        let gated = |name: &str| -> Result<[Arc<Lazy>; 2]> {
+            let plain = lazy(name)?;
+            let other = Lazy::specialized(std::slice::from_ref(&plain), GATED_OTHER).remove(0);
+            Ok([plain, other])
         };
         let delta = DELTA_VARIANTS
             .iter()
@@ -734,9 +750,9 @@ impl LayerKernels {
             gather_rows: lazy("layer_gather_rows")?,
             rope_table: lazy("layer_rope_table")?,
             attn_prep: narrow("layer_attn_prep")?,
-            gated_norm_quant: lazy("layer_gated_norm_quant")?,
+            gated_norm_quant: gated("layer_gated_norm_quant")?,
             hidden_quant: ByActivation::new(vec![lazy("layer_hidden_quant")?]),
-            gated_norm_f16: lazy("layer_gated_norm_f16")?,
+            gated_norm_f16: gated("layer_gated_norm_f16")?,
             hidden_f16: ByActivation::new(vec![lazy("layer_hidden_f16")?]),
             place_rows: lazy("layer_place_rows")?,
             partial_to_wire: lazy("layer_partial_to_wire")?,
@@ -779,9 +795,9 @@ impl LayerKernels {
             &self.gather_rows,
             &self.rope_table,
             &self.attn_prep,
-            &self.gated_norm_quant,
+            &self.gated_norm_quant[0],
             &self.hidden_quant.of(Activation::PLAIN)[0],
-            &self.gated_norm_f16,
+            &self.gated_norm_f16[0],
             &self.hidden_f16.of(Activation::PLAIN)[0],
             &self.place_rows,
             &self.partial_to_wire,
@@ -1611,7 +1627,10 @@ impl LayerKernels {
             .u32(weight_heads)
             .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches layer_gated_norm_quant.comp.
-        unsafe { self.gated_norm_quant.get()?.launch(stream, self.grid(items.div_ceil(8)), args) }
+        unsafe {
+            let form = &self.gated_norm_quant[gated_form(norm, weight_heads)];
+            form.get()?.launch(stream, self.grid(items.div_ceil(8)), args)
+        }
     }
 
     /// The hidden values of a feed-forward part (what `activation` makes of the products `gate` and
@@ -1712,7 +1731,10 @@ impl LayerKernels {
             .u32(weight_heads)
             .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches layer_gated_norm_f16.comp.
-        unsafe { self.gated_norm_f16.get()?.launch(stream, self.grid(n_rows), args) }
+        unsafe {
+            let form = &self.gated_norm_f16[gated_form(norm, weight_heads)];
+            form.get()?.launch(stream, self.grid(n_rows), args)
+        }
     }
 
     /// The hidden values of a feed-forward part (what `activation` makes of the products `gate`

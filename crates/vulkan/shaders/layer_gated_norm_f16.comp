@@ -32,7 +32,7 @@ layout(push_constant, std430) uniform Push {
 shared float peak[8];
 
 uint64_t head_weight(uint h) {
-    return pc.weight + (pc.weight_heads > 1u ? 4 * uint64_t(h) * pc.w : uint64_t(0));
+    return pc.weight + (!GATED_PLAIN && pc.weight_heads > 1u ? 4 * uint64_t(h) * pc.w : uint64_t(0));
 }
 
 void main() {
