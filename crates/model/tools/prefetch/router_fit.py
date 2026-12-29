@@ -45,7 +45,6 @@ import numpy as np
 
 SCALES = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1000.0)
 CURVE_TARGETS = (0.5, 0.35, 0.2)
-CURVE_NAMES = ("50", "35", "20")
 
 # Filled before the pool is forked; workers inherit the arrays.
 STATE = {}
@@ -125,8 +124,9 @@ def fit_ridge(X, Y, folds, ranks=False):
         xk = X[s:end]
         oof[s:end] = xk @ bk
         if ranks:
-            oof16[s:end] = xk @ truncate(bk, 16)
-            oof64[s:end] = xk @ truncate(bk, 64)
+            b16, b64 = truncate_pair(bk)
+            oof16[s:end] = xk @ b16
+            oof64[s:end] = xk @ b64
     if ranks:
         return lam, B, oof, oof16, oof64
     return lam, B, oof
@@ -136,6 +136,15 @@ def truncate(B, rank):
     u, s, vt = np.linalg.svd(B, full_matrices=False)
     r = min(rank, len(s))
     return (u[:, :r] * s[:r]) @ vt[:r, :]
+
+
+def truncate_pair(B):
+    u, s, vt = np.linalg.svd(B, full_matrices=False)
+    out = []
+    for rank in (16, 64):
+        r = min(rank, len(s))
+        out.append((u[:, :r] * s[:r]) @ vt[:r, :])
+    return out[0], out[1]
 
 
 def _rank_and_masks(logits):
@@ -358,8 +367,7 @@ def worker_pair(task):
             fit_d = corrected
             fit_f16 = logits_c_fit + oof16
             fit_f64 = logits_c_fit + oof64
-            B16 = truncate(B, 16)
-            B64 = truncate(B, 64)
+            B16, B64 = truncate_pair(B)
             judge_d = logits_c_judge + c_judge @ B
             judge_f16 = logits_c_judge + c_judge @ B16
             judge_f64 = logits_c_judge + c_judge @ B64
@@ -673,7 +681,8 @@ def pct(a, b):
 
 def pooled(agg, d, var, group):
     """Sum one judging group (kind-prompt or kind-gen) over layers."""
-    groups = agg[str(d)][var]
+    groups = agg.get(d) if d in agg else agg[str(d)]
+    groups = groups[var]
     m = groups.get(group)
     if m is None:
         return None
@@ -684,6 +693,35 @@ def pooled(agg, d, var, group):
         "used": m["used"],
         "curve": m["curve"],
     }
+
+
+def aggregate_variant(s, d, var, split, kinds):
+    tot_cp = tot_f = tot_n = tot_u = 0
+    for kind in kinds:
+        m = pooled(s["agg"], d, var, f"{kind}-{split}")
+        if m is None:
+            continue
+        tot_cp += m["cold_picks"]
+        tot_f += m["found"][0]
+        tot_n += m["named"][0]
+        tot_u += m["used"][0]
+    return tot_cp, tot_f, tot_n, tot_u
+
+
+def aggregate_curve(s, d, split, kinds, i):
+    cp = f = n = u = w = rows = 0
+    for kind in kinds:
+        m = pooled(s["agg"], d, "d", f"{kind}-{split}")
+        if m is None:
+            continue
+        cp += m["curve"]["picks"]
+        f += m["curve"]["found"][i]
+        n += m["curve"]["named"][i]
+        u += m["curve"]["used"][i]
+        w += m["curve"]["waste_bytes"][i]
+        rows += m["curve"]["rows"]
+    waste = w * s["pairs"][str(d)] / max(1, rows) / 1e6
+    return cp, f, n, u, waste
 
 
 def table_lines(s):
@@ -705,91 +743,111 @@ def table_lines(s):
     )
     vars4 = ["a", "c", "d", "f64"]
     out.append(
-        f"Generated rows (decode) at K = {K} named, pooled over the judging texts "
-        "(share of missing picks named / share of named experts picked, %; untrained share of the a-to-d gain):"
+        f"Generated rows (decode) lead: K = {K} named, all judging texts pooled "
+        "(share of missing picks named / share of named cold experts picked, %):"
     )
     out.append("")
-    out.append("| d | " + " | ".join(vars4) + " | untrained recall | untrained precision |")
+    out.append(
+        "| d | " + " | ".join(vars4) + " | untrained recall | untrained precision |"
+    )
     out.append("|---|" + "---|" * (len(vars4) + 2))
     for d in sorted(s["agg"]):
         cells = []
         values = {}
         for v in vars4:
-            tot_cp = tot_f = tot_n = tot_u = 0
-            for kind in kinds:
-                m = pooled(s["agg"], d, v, f"{kind}-gen")
-                if m is None:
-                    continue
-                tot_cp += m["cold_picks"]
-                tot_f += m["found"][0]
-                tot_n += m["named"][0]
-                tot_u += m["used"][0]
-            values[v] = (tot_cp, tot_f, tot_n, tot_u)
-            cells.append(f"{pct(tot_f, tot_cp):.1f}/{pct(tot_u, tot_n):.1f}")
-        def rates(v):
+            values[v] = aggregate_variant(s, d, v, "gen", kinds)
             cp, f, n, u = values[v]
-            return (f / cp if cp else 0.0, u / n if n else 0.0)
+            cells.append(f"{pct(f, cp):.1f}/{pct(u, n):.1f}")
 
         def untrained(metric):
-            a_r, a_p = rates("a")
-            c_r, c_p = rates("c")
-            d_r, d_p = rates("d")
+            a_cp, a_f, a_n, a_u = values["a"]
+            c_cp, c_f, c_n, c_u = values["c"]
+            d_cp, d_f, d_n, d_u = values["d"]
             if metric == "r":
-                gain = d_r - a_r
-                return float("nan") if gain == 0 else 100.0 * (c_r - a_r) / gain
-            gain = d_p - a_p
-            return float("nan") if gain == 0 else 100.0 * (c_p - a_p) / gain
+                a, c, df = a_f / a_cp, c_f / c_cp, d_f / d_cp
+            else:
+                a, c, df = a_u / a_n, c_u / c_n, d_u / d_n
+            gain = df - a
+            return float("nan") if gain == 0 else 100.0 * (c - a) / gain
 
         out.append(
-            f"| {d} | " + " | ".join(cells)
+            f"| {d} | "
+            + " | ".join(cells)
             + f" | {untrained('r'):.0f} % | {untrained('p'):.0f} % |"
         )
     out.append("")
     out.append(
-        f"Prompt rows (a prompt reads an expert once for many rows) at K = {K} named, "
-        "pooled over the judging texts:"
+        f"By kind, retained d, K = {K} named (G named/picked %, then P named/picked %):"
     )
     out.append("")
-    out.append("| d | " + " | ".join(vars4) + " |")
-    out.append("|---|" + "---|" * len(vars4))
+    out.append("| d | " + " | ".join(kinds) + " |")
+    out.append("|---|" + "---|" * len(kinds))
     for d in sorted(s["agg"]):
         cells = []
-        for v in vars4:
-            tot_cp = tot_f = tot_n = tot_u = 0
-            for kind in kinds:
-                m = pooled(s["agg"], d, v, f"{kind}-prompt")
+        for kind in kinds:
+            parts = []
+            for split in ("gen", "prompt"):
+                m = pooled(s["agg"], d, "d", f"{kind}-{split}")
                 if m is None:
-                    continue
-                tot_cp += m["cold_picks"]
-                tot_f += m["found"][0]
-                tot_n += m["named"][0]
-                tot_u += m["used"][0]
-            cells.append(f"{pct(tot_f, tot_cp):.1f}/{pct(tot_u, tot_n):.1f}")
+                    parts.append("--")
+                else:
+                    parts.append(
+                        f"{pct(m['found'][0], m['cold_picks']):.1f}/{pct(m['used'][0], m['named'][0]):.1f}"
+                    )
+            cells.append(f"G {parts[0]}; P {parts[1]}")
         out.append(f"| {d} | " + " | ".join(cells) + " |")
     out.append("")
-    out.append("Margin curve of retained d, generated rows, by target precision on fitting texts; "
-               "judging value is named % / precision % / wasted MB per token over layers with d:")
+    out.append(
+        f"Prompt rows second (a prompt reads an expert once for many rows): K = {K} named, "
+        "all judging texts pooled (share of missing picks named / share of named cold experts picked, %):"
+    )
     out.append("")
-    out.append("| d | " + " | ".join(CURVE_NAMES) + " |")
-    out.append("|---|" + "---|" * len(CURVE_NAMES))
+    out.append(
+        "| d | " + " | ".join(vars4) + " | untrained recall | untrained precision |"
+    )
+    out.append("|---|" + "---|" * (len(vars4) + 2))
+    for d in sorted(s["agg"]):
+        cells = []
+        values = {}
+        for v in vars4:
+            values[v] = aggregate_variant(s, d, v, "prompt", kinds)
+            cp, f, n, u = values[v]
+            cells.append(f"{pct(f, cp):.1f}/{pct(u, n):.1f}")
+
+        def untrained(metric):
+            a_cp, a_f, a_n, a_u = values["a"]
+            c_cp, c_f, c_n, c_u = values["c"]
+            d_cp, d_f, d_n, d_u = values["d"]
+            if metric == "r":
+                a, c, df = a_f / a_cp, c_f / c_cp, d_f / d_cp
+            else:
+                a, c, df = a_u / a_n, c_u / c_n, d_u / d_n
+            gain = df - a
+            return float("nan") if gain == 0 else 100.0 * (c - a) / gain
+
+        out.append(
+            f"| {d} | "
+            + " | ".join(cells)
+            + f" | {untrained('r'):.0f} % | {untrained('p'):.0f} % |"
+        )
+    out.append("")
+    out.append(
+        "Margin curve of retained d: bar from out-of-fold fitting logits, prompt and generated apart; "
+        "cell is G named % / picked % / wasted MB per token; P likewise (target precision 50, 35, 20 %):"
+    )
+    out.append("")
+    out.append("| d | 50% | 35% | 20% |")
+    out.append("|---|---|---|---|")
     for d in sorted(s["agg"]):
         cells = []
         for i in range(len(CURVE_TARGETS)):
-            cp = f = n = u = w = rows = 0
-            for kind in kinds:
-                m = pooled(s["agg"], d, "d", f"{kind}-gen")
-                if m is None:
-                    continue
-                cp += m["curve"]["picks"]
-                f += m["curve"]["found"][i]
-                n += m["curve"]["named"][i]
-                u += m["curve"]["used"][i]
-                w += m["curve"]["waste_bytes"][i]
-                rows += m["curve"]["rows"]
-            # rows summed over kinds equals layers * total gen rows; divide waste
-            # per layer-token as in the old table (pairs * rows per kind)
-            waste = w / max(1, rows) * s["pairs"][str(d)] / 1e6
-            cells.append(f"{pct(f, cp):.1f}/{pct(u, n):.1f}/{waste:.2f}")
+            parts = []
+            for split in ("gen", "prompt"):
+                cp, f, n, u, waste = aggregate_curve(s, d, split, kinds, i)
+                parts.append(
+                    f"{split[0].upper()} {pct(f, cp):.1f}/{pct(u, n):.1f}/{waste:.1f}"
+                )
+            cells.append("; ".join(parts))
         out.append(f"| {d} | " + " | ".join(cells) + " |")
     out.append("")
     kp = s["kept"]
