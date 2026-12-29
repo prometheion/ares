@@ -18,7 +18,9 @@
 //! start with `RES` are measurements.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Once;
 
 use ares_core::BiasOn;
 use ares_cuda::CacheFormat;
@@ -618,6 +620,7 @@ fn every_layer_by_itself_matches_the_reference() {
 }
 
 fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    report_failures_directly();
     let tokens = model.tokens(model.case.cells, 53);
     let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
     let few = [vec![8; 4], vec![4; 4], vec![1; 16]].concat();
@@ -628,6 +631,9 @@ fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placem
             (Experts::Uploaded, Serve::Stream),
             (Experts::Uploaded, Serve::Cpu),
         ] {
+            let name = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
+            let what = format!("{name}, steps of {rows} rows, {experts:?}, {serve:?}");
+            say(&format!("RUN {what}"));
             let run = |session: &mut Session<'_, D::Gpu>| {
                 let off = vec![Vec::new(); model.shape.n_layer()];
                 let mut probe = ByLayer { trace: &trace, rows: 0..0, off };
@@ -635,13 +641,13 @@ fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placem
                     probe.rows = probe.rows.end..probe.rows.end + rows;
                     let tokens = &tokens[probe.rows.clone()];
                     let rows = Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last };
-                    session.step_probed(&[rows], &mut probe).unwrap();
+                    session
+                        .step_probed(&[rows], &mut probe)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
                 }
                 probe.off
             };
             let (off, _) = with_session_of::<D, _>(model, placement, experts, (rows, serve), run);
-            let name = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
-            let what = format!("{name}, steps of {rows} rows, {experts:?}, {serve:?}");
             let within = model.case.layers_within;
             let mut near = 0;
             let mut medians = Vec::new();
@@ -663,6 +669,27 @@ fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placem
             assert!(near * 20 <= all, "{what}: {near} of {all} rows are off");
         }
     }
+}
+
+/// Writes `line` to the real stderr, which the test harness does not capture, and flushes it:
+/// a test that hangs or dies before the harness prints its summary still leaves its last line.
+fn say(line: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// Writes a failed test's panic on the real stderr before it unwinds, so that it says so even
+/// when other threads stand still or a drop cannot finish.
+fn report_failures_directly() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            say(&format!("panicked: {info}"));
+            default(info);
+        }));
+    });
 }
 
 /// A text read on the many-row kernels, in steps of 40 and 16 rows, and written on a token at a
