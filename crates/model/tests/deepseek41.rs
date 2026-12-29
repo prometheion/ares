@@ -234,6 +234,12 @@ fn the_small_header_loads_as_described() {
     let gguf = open("padding", &header());
     assert_eq!(gguf.u64("tokenizer.ggml.padding_token_id"), Some(1));
     assert_eq!(c.engram.as_ref().unwrap().pad_token_id, 2);
+
+    // Token id 0 is a valid DSpark noise token (BOS).
+    let mut e = header();
+    set(&mut e, "deepseek41.dspark.noise_token_id", Val::U32(0));
+    let c = load("noise-zero", &e);
+    assert_eq!(c.dspark.as_ref().expect("DSpark").noise_token_id, 0);
 }
 
 #[test]
@@ -347,7 +353,6 @@ fn a_key_or_value_the_implementation_does_not_know_is_refused_by_name() {
     add("engram.compressed_vocab_size", Val::U64(u32::MAX as u64 + 1), "32-bit token id");
 
     add("dspark.block_size", Val::U32(0), "is 0");
-    add("dspark.noise_token_id", Val::U32(0), "is 0");
     add("dspark.markov_rank", Val::U32(0), "is 0");
     add("dspark.expert_count", Val::U32(0), "is 0");
     add("dspark.expert_used_count", Val::U32(0), "is 0");
@@ -466,6 +471,12 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
             Val::U32(2),
             "not an indexer source layer",
         ),
+        ("deepseek41.attention.indexer.top_k", Val::U32(9), "more than the 8 cells"),
+        (
+            "deepseek41.rope.scaling.yarn_beta_fast",
+            Val::F32(0.5),
+            "below rope.scaling.yarn_beta_slow",
+        ),
         ("deepseek41.expert_used_count", Val::U32(9), "more than expert_count 8"),
         ("deepseek41.ple.layers", Val::U32s(vec![0, 7]), "beyond 5"),
         ("deepseek41.ple.layers", Val::U32s(vec![4, 0]), "strictly increasing"),
@@ -490,6 +501,11 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
             "is 0",
         ),
         (
+            "deepseek41.ple.head_vocab_sizes",
+            Val::U64s(vec![17, 1, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61]),
+            "is 1, it must be at least 2",
+        ),
+        (
             "deepseek41.engram.token_map",
             Val::U32s((0..31).map(|i| i % 16).collect()),
             "entries for a vocabulary of 32",
@@ -508,6 +524,8 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
         ("deepseek41.dspark.noise_token_id", Val::U32(32), "outside the vocabulary of 32"),
         ("deepseek41.dspark.target_layers", Val::U32s(vec![]), "has no entries"),
         ("deepseek41.dspark.target_layers", Val::U32s(vec![2, 5]), "names layer 5, beyond 5"),
+        ("deepseek41.dspark.target_layers", Val::U32s(vec![2, 2]), "must be strictly increasing"),
+        ("deepseek41.dspark.target_layers", Val::U32s(vec![3, 2]), "must be strictly increasing"),
         ("deepseek41.dspark.expert_used_count", Val::U32(3), "more than dspark.expert_count 2"),
     ];
     for (i, (key, val, why)) in cases.into_iter().enumerate() {
@@ -527,17 +545,18 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
     assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
     assert!(err.to_string().contains("candidate mask is shared across one ratio"), "{err}");
 
-    // An Engram table whose row count overflows u64.
+    // An Engram table whose rows pass i32 is refused, naming the head.
     let mut e = header();
-    let mut vocab = vec![1u64; 12];
+    let mut vocab = vec![2u64; 12];
     let mut offsets = vec![0u64; 12];
-    vocab[0] = u64::MAX;
-    offsets[1] = u64::MAX;
+    vocab[0] = i32::MAX as u64;
+    offsets[1] = i32::MAX as u64;
     set(&mut e, "deepseek41.ple.head_vocab_sizes", Val::U64s(vocab));
     set(&mut e, "deepseek41.ple.head_offsets", Val::U64s(offsets));
     let err = refused("relation-engram-overflow", &e);
     assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
-    assert!(err.to_string().contains("overflows at head 1"), "{err}");
+    assert!(err.to_string().contains("head 1 ends at row"), "{err}");
+    assert!(err.to_string().contains("beyond the 32-bit row count"), "{err}");
 }
 
 /// The metadata of the real UD-IQ2_XXS header, without its token list so that
