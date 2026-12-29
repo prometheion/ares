@@ -292,7 +292,7 @@ dense(f)  = ffn_down @ act(ffn_up @ f)                           3072 -> 12288 -
 - **What helps.** What crosses the link for an expert on the CPU is 768 values a row each way, not
   3072. An expert is the size of one of Qwen4-35B-A3B's at Q8_0, 3.19 MiB, so what was measured of
   that model's drive reads carries over.
-- **The gap that costs speed.** The CPU has no written kernel for MXFP4
+- **The gap that costs speed** (closed on 2026-12-29). The CPU has no written kernel for MXFP4
   ([kernels.md](../architecture/kernels.md), "Experts on the CPU"): it decodes each row to f32. B has
   AVX2 and AVX-512 kernels for it, and for the columns of zeros (`src/kernels/cpu/mxfp4_avx2.cpp`). S
   has AVX2 kernels (`engine/src/nemochonk/nc_cpu_mxfp4_avx2.cpp`). Both are MIT.
@@ -457,7 +457,8 @@ The code of the engines in section 1 is under licences Ares can take from.
 - Nothing above UD-Q4_K_XL has better experts: they are the trained bits. A higher file only rounds the
   other 5 GiB less, and UD-Q8_K_XL takes 3.6 GiB more of the card for it.
 - All types have CUDA kernels in Ares. Of the CPU's roles, `up` in IQ2_XXS and IQ3_XXS is written; `up` in
-  MXFP4, IQ2_XS and IQ3_S, and every `down` above, is decoded row by row.
+  MXFP4, IQ2_XS and IQ3_S, and every `down` above, is decoded row by row (MXFP4 has kernels for both since
+  2026-12-29).
 - **Quality** [measured by]: B's MXFP4 pack against R: KLD 0.0060, the same most likely token at 97.3 % of the places
   (`docs/precision/mistral5.md`). S's own packs: 0.0097 at 4.02 bits an expert weight, 0.0418 at 2.92. For
   the GGUF files below Q4 no number was found.
@@ -726,8 +727,9 @@ until somebody asks.
 2. **What does the earlier record save?** Time from a block's record to its experts' start, with and without point 8's
    order, on decode and in a pass.
 3. **Do the next blocks' routers foretell anything here?** Each block reads the streams with weights of its own.
-4. **What does an expert in MXFP4 cost on the CPU** by the decoded path, and with B's kernels? Until then the store's
-   cost model may send every miss over the link.
+4. **What does an expert in MXFP4 cost on the CPU** by the decoded path, and with B's kernels? Answered in
+   [kernel-measurements.md](../experiments/kernel-measurements.md): 2.1 ms on one core by the decoded path, 0.30 with the
+   kernel Ares has now.
 5. **How many hidden values are 0** on real text? It decides whether `down` by columns is worth a second layout.
 6. **Does K and V below q8 hold?** The model was trained with 8 bits. B's int8 rows score no worse than its FP8 rows, 0.0048
    against 0.0053 on 21 conversations (`docs/precision/mistral5.md`, "Tensor mode"). Nobody published fewer bits with a score.

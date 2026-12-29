@@ -52,8 +52,7 @@
 //!   compute, `W x^`, summed in another order and without their exact integer
 //!   sums per 32 values, so the two agree to `f32` rounding as the written
 //!   kernels do. A row is decoded once for all the rows of the step that use
-//!   the expert; the decoding is what such an expert costs (the types with
-//!   kernels above are those of the Flash-Next files a miss was measured on).
+//!   the expert; the decoding is what such an expert costs.
 
 use std::arch::x86_64::*;
 
@@ -858,8 +857,9 @@ impl GateKind {
 
     /// The class of the kind among those a thread measures itself in
     /// (`ThreadSpeed`): its place in [`GateKind::WRITTEN`]. The decoded path
-    /// has none of its own and takes the first: what a team compares is how
-    /// its threads differ, which is their cores and not the type.
+    /// has none of its own and takes the first, and all kinds of [`Block32`]
+    /// share one: what a team compares is how its threads differ, which is
+    /// their cores and not the type.
     pub(super) fn index(self) -> usize {
         match self {
             Self::Iq2S | Self::Other(_) => 0,
@@ -2447,6 +2447,44 @@ mod tests {
         }
     }
 
+    /// Gate and up of 32 values a block at widths that are no multiple of 128, the stride of
+    /// the activations.
+    #[test]
+    fn gates_of_any_whole_width_agree_with_the_reference() {
+        let detected = Features::detect();
+        for ty in [GgmlType::MXFP4, GgmlType::Q4_1, GgmlType::Q8_0] {
+            for features in [detected.without_vnni(), detected] {
+                for n_in in [96, 160, 224] {
+                    let error = check_at(ty, GgmlType::Q8_0, n_in, 128, 5, features);
+                    assert!(
+                        error.is_finite() && error < 2e-3,
+                        "{ty}, {n_in} values, {features:?}: {error:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The largest products a pair of bytes can make stay inside the 16 bits of the AVX2 form:
+    /// -128, a code of Q8_0, times 127 twice.
+    #[test]
+    fn the_largest_products_of_bytes_do_not_saturate() {
+        if !Features::detect().vector {
+            return;
+        }
+        // SAFETY: the CPU has AVX2 and FMA, and `sums` is 32 bytes long.
+        let sums = unsafe {
+            use std::arch::x86_64::*;
+            let codes = _mm256_set1_epi8(-128);
+            let q = _mm256_sign_epi8(_mm256_set1_epi8(127), codes);
+            let mut sums = [0i32; 8];
+            let dot = super::bytes_dot_avx2(_mm256_abs_epi8(codes), q);
+            _mm256_storeu_si256(sums.as_mut_ptr().cast(), dot);
+            sums
+        };
+        assert_eq!(sums, [4 * -128 * 127; 8]);
+    }
+
     /// [`super::Activations`] stores the codes, the sums of 16 and the scales
     /// of 16 where the kernels read them: at `n` in value order and at
     /// `128 p + 32 k + 16 h + i` in plane order.
@@ -2504,7 +2542,7 @@ mod tests {
             return;
         }
         let t = super::super::tables::tables();
-        for e in [0u8, 1, 2, 100, 127, 200, 254] {
+        for e in [0u8, 1, 2, 100, 127, 200, 254, 255] {
             let mut block = [0u8; 17];
             block[0] = e;
             for j in 0..16 {
