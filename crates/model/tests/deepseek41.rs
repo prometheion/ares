@@ -850,7 +850,7 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
     let gguf = open_bytes("tiny", &bytes);
     let c = Config::from_gguf(&gguf).expect("the made-up configuration");
     assert_eq!((c.n_layer, c.n_embd, c.n_vocab, c.n_ctx), (8, 64, 97, 2048));
-    assert_eq!((c.hyper_connection.count, c.wide()), (3, 192));
+    assert_eq!((c.hyper_connection.count, c.wide()), (9, 576));
     assert_eq!(c.hyper_connection.sinkhorn_iterations, shape.sinkhorn_iterations);
     assert_eq!(c.hyper_connection.epsilon, 1e-6);
     assert_eq!(c.rms_eps, 1e-5);
@@ -860,14 +860,14 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
     assert_eq!((a.rope_dim, a.q_lora_rank), (16, 20));
     assert_eq!((a.output_groups, a.output_lora_rank), (4, 14));
     assert_eq!((a.q_dim(), a.group_cols()), (480, 120));
-    assert_eq!(a.sliding_window, 7);
+    assert_eq!(a.sliding_window, 11);
     assert_eq!((a.rope_freq_base, a.compressed_rope_freq_base), (10_000.0, 160_000.0));
     assert_eq!((a.rope_scaling.factor, a.rope_scaling.original_context), (16.0, 512));
     assert_eq!((a.rope_scaling.beta_fast, a.rope_scaling.beta_slow), (32.0, 2.0));
     let ix = &a.indexer;
     assert_eq!((ix.n_head, ix.key_dim, ix.top_k), (10, 24, 23));
     assert_eq!((ix.candidate_source_layer, ix.candidate_top_k_blocks), (5, 6));
-    assert_eq!(ix.candidate_block_size, 2);
+    assert_eq!(ix.candidate_block_size, 17);
 
     assert_eq!((c.experts.count, c.experts.used, c.experts.ff), (31, 13, 18));
     assert_eq!(c.experts.shared, 1);
@@ -892,15 +892,15 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
 
     let e = c.engram.as_ref().expect("Engram");
     assert_eq!(e.layers, [1, 4]);
-    assert_eq!((e.ngram_size, e.heads_per_ngram, e.cols()), (9, 11, 88));
+    assert_eq!((e.ngram_size, e.heads_per_ngram, e.cols()), (3, 7, 14));
     assert_eq!(e.row_dim, 22);
-    assert_eq!(e.multipliers.len(), 2 * 9);
-    assert_eq!(e.head_vocab_sizes.len(), 2 * 88);
-    assert_eq!(e.head_offsets.len(), 2 * 88);
+    assert_eq!(e.multipliers.len(), 2 * 3);
+    assert_eq!(e.head_vocab_sizes.len(), 2 * 14);
+    assert_eq!(e.head_offsets.len(), 2 * 14);
     assert_eq!(e.head_vocab_sizes[0], 100);
     assert_eq!(e.head_offsets[1], 100);
     assert_eq!(e.table_rows, shape.engram_table_rows());
-    assert_eq!(e.table_rows, 33_000);
+    assert_eq!(e.table_rows, 3_178);
     assert_eq!(e.vocab_size, 400);
     assert_eq!(e.compressed_vocab_size, 50);
     assert_eq!(e.pad_token_id, 41);
@@ -916,7 +916,7 @@ fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
     let w = Weights::load(&gguf, &c).expect("the made-up weights");
     assert_eq!(w.layers.len(), 8);
     let table = w.engram_table.as_ref().expect("the Engram table");
-    assert_eq!((table.rows(), table.cols()), (33_000, 22));
+    assert_eq!((table.rows(), table.cols()), (3_178, 22));
     assert!(w.layers[2].compressor.as_ref().is_some_and(|c| c.gate.is_some()));
     assert!(w.layers[5].compressor.as_ref().is_some_and(|c| c.gate.is_none()));
     assert!(w.layers[0].compressor.is_none());
@@ -993,4 +993,94 @@ fn the_made_up_file_refuses_a_missing_wrongly_shaped_or_unknown_tensor() {
             if name == "blk.3.not_a_tensor.weight"),
         "{e}"
     );
+}
+
+/// The GGUF kinds (type id and, for an array, element type id) of every
+/// metadata key the made-up file writes, read from the real part 1 header
+/// (`headers.txt` lines 2-97).
+fn real_key_kinds() -> Vec<(&'static str, u32, Option<u32>)> {
+    vec![
+        ("general.architecture", 8, None),
+        ("general.name", 8, None),
+        ("tokenizer.ggml.model", 8, None),
+        ("tokenizer.ggml.tokens", 9, Some(8)),
+        ("tokenizer.ggml.token_type", 9, Some(5)),
+        ("tokenizer.ggml.merges", 9, Some(8)),
+        ("tokenizer.ggml.padding_token_id", 4, None),
+        ("deepseek41.block_count", 4, None),
+        ("deepseek41.context_length", 4, None),
+        ("deepseek41.embedding_length", 4, None),
+        ("deepseek41.embedding_length_out", 4, None),
+        ("deepseek41.attention.head_count", 4, None),
+        ("deepseek41.attention.head_count_kv", 4, None),
+        ("deepseek41.attention.key_length", 4, None),
+        ("deepseek41.attention.value_length", 4, None),
+        ("deepseek41.rope.dimension_count", 4, None),
+        ("deepseek41.rope.freq_base", 6, None),
+        ("deepseek41.rope.scaling.type", 8, None),
+        ("deepseek41.rope.scaling.factor", 6, None),
+        ("deepseek41.rope.scaling.original_context_length", 4, None),
+        ("deepseek41.rope.scaling.yarn_beta_fast", 6, None),
+        ("deepseek41.rope.scaling.yarn_beta_slow", 6, None),
+        ("deepseek41.attention.layer_norm_rms_epsilon", 6, None),
+        ("deepseek41.attention.sliding_window", 4, None),
+        ("deepseek41.attention.q_lora_rank", 4, None),
+        ("deepseek41.attention.output_group_count", 4, None),
+        ("deepseek41.attention.output_lora_rank", 4, None),
+        ("deepseek41.attention.compress_ratios", 9, Some(5)),
+        ("deepseek41.attention.compress_rope_freq_base", 6, None),
+        ("deepseek41.attention.kv_source_layers", 9, Some(4)),
+        ("deepseek41.attention.indexer.head_count", 4, None),
+        ("deepseek41.attention.indexer.key_length", 4, None),
+        ("deepseek41.attention.indexer.top_k", 4, None),
+        ("deepseek41.attention.indexer.source_layers", 9, Some(4)),
+        ("deepseek41.attention.indexer.candidate_source_layer", 5, None),
+        ("deepseek41.attention.indexer.candidate_top_k_blocks", 4, None),
+        ("deepseek41.attention.indexer.candidate_block_size", 4, None),
+        ("deepseek41.expert_count", 4, None),
+        ("deepseek41.expert_used_count", 4, None),
+        ("deepseek41.expert_feed_forward_length", 4, None),
+        ("deepseek41.expert_shared_count", 4, None),
+        ("deepseek41.expert_weights_scale", 6, None),
+        ("deepseek41.expert_weights_norm", 7, None),
+        ("deepseek41.expert_gating_func", 4, None),
+        ("deepseek41.swiglu_clamp_exp", 9, Some(6)),
+        ("deepseek41.swiglu_clamp_shexp", 9, Some(6)),
+        ("deepseek41.hyper_connection.count", 4, None),
+        ("deepseek41.hyper_connection.sinkhorn_iterations", 4, None),
+        ("deepseek41.hyper_connection.epsilon", 6, None),
+        ("deepseek41.hash_layer_count", 4, None),
+        ("deepseek41.ple.layers", 9, Some(4)),
+        ("deepseek41.ple.ngram_size", 4, None),
+        ("deepseek41.ple.heads_per_ngram", 4, None),
+        ("deepseek41.embedding_length_per_layer_input", 4, None),
+        ("deepseek41.ple.layer_multipliers", 9, Some(10)),
+        ("deepseek41.ple.head_offsets", 9, Some(10)),
+        ("deepseek41.ple.head_vocab_sizes", 9, Some(10)),
+        ("deepseek41.engram.vocab_size", 4, None),
+        ("deepseek41.engram.pad_token_id", 4, None),
+        ("deepseek41.engram.compressed_vocab_size", 4, None),
+        ("deepseek41.engram.token_map", 9, Some(5)),
+        ("deepseek41.dspark.block_size", 4, None),
+        ("deepseek41.dspark.noise_token_id", 4, None),
+        ("deepseek41.dspark.target_layers", 9, Some(4)),
+        ("deepseek41.dspark.markov_rank", 4, None),
+        ("deepseek41.dspark.expert_count", 4, None),
+        ("deepseek41.dspark.expert_used_count", 4, None),
+    ]
+}
+
+#[test]
+fn the_made_up_files_keys_have_the_real_headers_kinds() {
+    use ares_model::deepseek41::synthetic::Synthetic;
+    let gguf = open_bytes("tiny-kinds", &Synthetic::tiny(1).bytes());
+    let mut found = std::collections::BTreeMap::new();
+    for (key, ty, bytes) in gguf.raw_metadata() {
+        let elem = (ty == ares_gguf::ValueType::Array)
+            .then(|| u32::from_le_bytes(bytes[..4].try_into().expect("an array's element type")));
+        found.insert(key.to_owned(), (ty as u32, elem));
+    }
+    let expected: std::collections::BTreeMap<String, (u32, Option<u32>)> =
+        real_key_kinds().into_iter().map(|(key, ty, elem)| (key.to_owned(), (ty, elem))).collect();
+    assert_eq!(found, expected);
 }
