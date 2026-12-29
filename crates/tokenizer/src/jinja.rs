@@ -640,7 +640,7 @@ fn number_text(value: &Value) -> Result<String, Error> {
 /// White space as Python's `str.isspace()` has it, which is what `strip` and `|trim` cut
 /// (llama.cpp since 2026-11, ggml-org/llama.cpp `common/jinja/string.cpp`; before, it cut C's
 /// `isspace` in the C locale, the ASCII white space only).
-fn is_space(c: char) -> bool {
+pub(crate) fn is_space(c: char) -> bool {
     matches!(
         u32::from(c),
         0x09..=0x0D

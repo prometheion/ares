@@ -261,6 +261,30 @@ does not compile ends the load with the file's name and the reason. The thinking
 format are read off it. It travels in `ChatOptions::template` of `ares-tokenizer`, so the models'
 code does not change for it.
 
+## Control tokens from outside the template
+
+In a conversation only the template writes control tokens. Before rendering, every spelling of a
+control token in text from outside (content of system, user, tool and developer messages, names,
+tool names, descriptions and schemas, tool result ids and string values of
+`chat_template_kwargs`) gets a break character: a private-use character that occurs nowhere in the
+request or in the chat template. A request that holds every candidate is refused. A break goes
+before the last character of a spelling and at the edges through which a trimmed core could join
+a token; trimming uses the template's own white space. After rendering the breaks are removed, and
+each place where one stood keeps any control token spanning it plain, including tokens joined
+through trimming, neighbouring strings or template text. The prompt's text is the sent text letter
+for letter; user-defined tokens in it stay tokens as before.
+
+The assistant's own history is broken too, except, in its text and reasoning, the tags of the format
+that a reply keeps (`preserved_tags`; none in a format of channels). A reply writes no other control
+token, so a spelling in history was generated as plain tokens, and reading it so also matches the
+prompt cache; the preserved tags were tokens when the model wrote them. A raw `/v1/completions`
+prompt keeps the old reading, because the client wrote its markers. Images, boundaries,
+`continue_final` and the token counts of `/tokenize` conversations and `input_tokens` use the same
+path.
+
+The rule covers templates that write outside text whole or trimmed. The `tojson` filter writes a
+private-use character as itself, not as a `\uXXXX` escape.
+
 ## A conversation that continues from the cache
 
 The prefix cache continues a conversation at the end of the last reply only if the next prompt,
