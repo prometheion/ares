@@ -943,6 +943,8 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, "UD-IQ1_S");
         assert!(found[0].1.contains("the expert kernels take one type for both"), "{found:?}");
+        // None of Mistral 5 Nano's quants meets a refusal of the load.
+        assert_eq!(refused("mistral-5-nano"), []);
     }
 
     #[test]
