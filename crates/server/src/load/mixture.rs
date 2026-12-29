@@ -577,6 +577,10 @@ impl Asked {
                  their keys and values are on the device that mixes the streams",
             ));
         }
+        if options.split == Some(SplitKind::Tensor) {
+            ares_model::mixture::refuse_unshared(config)
+                .map_err(|error| refuse(error.to_string()))?;
+        }
         // The model's MTP block: in the model file (`--drafters mtp`, a file
         // that carries the `mtp.*` tensors) or a file of its own, which
         // --drafters names by its path or `super::drafters` found. A DFlash
@@ -3526,5 +3530,23 @@ mod tests {
         let wish =
             plan::default_wish(config.n_ctx as u32, config.default_context, named_options.parallel);
         assert_eq!(named_plan.near_longest(wish), 131_072);
+    }
+
+    /// A model whose experts are narrower than its width cannot put every device on every layer:
+    /// `--split tensor` is refused by name before a device is opened or a file is fetched.
+    #[test]
+    fn a_tensor_split_is_refused_for_a_model_no_tensor_split_runs() {
+        use ares_model::nemochonk::synthetic::{Holds, Synthetic};
+        let dir = TempDir::new("nano-tensor-split");
+        let path = dir.file("nano.gguf", &Synthetic::tiny(1).bytes(Holds::Model));
+        let gguf = Gguf::open(&path).unwrap();
+        let options = LoadOptions {
+            split: Some(SplitKind::Tensor),
+            ..LoadOptions::new(path.to_str().unwrap())
+        };
+        let why = "every device on every layer is not built for experts narrower than the model: \
+                   split the model by layers";
+        let refused = check(&gguf, &options, false).unwrap_err().to_string();
+        assert_eq!(refused, why);
     }
 }

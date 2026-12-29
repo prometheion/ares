@@ -70,7 +70,7 @@ pub use part::{
 };
 pub use placement::{
     DeviceMemory, DevicePlan, PartPlan, Placement, TensorChoice, TensorPlan, ram_tier_bytes,
-    read_time,
+    read_time, refuse_unshared,
 };
 pub use prune::{PruneMask, PruneSetup, PruneStats};
 pub use roles::{LayerTrial, RoleMemory, RoleTime, RoleTrial};

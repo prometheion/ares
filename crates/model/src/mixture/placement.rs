@@ -429,11 +429,7 @@ impl Placement {
                  the mixer, the workers' shares one per worker summing to 1"
             )));
         }
-        if let Some(what) = unshared(c) {
-            return Err(invalid(format!(
-                "every device on every layer is not built for {what}: split the model by layers"
-            )));
-        }
+        refuse_unshared(c).map_err(ModelError::from)?;
         let shares = core_shares(c, w, choice, n);
         let head = head_bytes(w, opts.lora.as_ref());
         let all_experts: u64 =
@@ -903,6 +899,17 @@ pub(super) fn unshared(c: &Shape) -> Option<&'static str> {
     }
 }
 
+/// The refusal of a split that puts every device on every layer, where the model's feed-forward
+/// parts keep devices from sharing them ([`unshared`]).
+pub fn refuse_unshared(c: &Shape) -> Result<(), Error> {
+    match unshared(c) {
+        Some(what) => Err(Error::Invalid(format!(
+            "every device on every layer is not built for {what}: split the model by layers"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Whether an adapter of `set` has a pair on a matrix of a stream mixer of `w`.
 fn targets_mixer(w: &Tensors<'_>, set: &LoraSet) -> bool {
     let streams =
@@ -942,6 +949,9 @@ pub(super) fn choose<B: MixtureGpu>(
     opts: &ModelOptions,
 ) -> Result<Chosen<B::PlanConfig>, Error> {
     let (part, bounds) = (&opts.part, opts.bounds.as_deref());
+    if matches!(opts.spread, Spread::Tensor { .. }) && devices.len() >= 2 {
+        refuse_unshared(c)?;
+    }
     let mut memory = Vec::with_capacity(devices.len());
     for device in devices {
         // What the engine may take of the device (`ares_cuda::vram`).
@@ -1267,6 +1277,37 @@ mod tests {
 
     fn tensors(gguf: &Gguf) -> Tensors<'_> {
         (describe(gguf).unwrap().0.tensors)(gguf).unwrap()
+    }
+
+    /// A split that puts every device on every layer is refused by name for a model whose
+    /// feed-forward parts keep devices from sharing the layers (Mistral 5 Nano's narrow experts),
+    /// and is not refused for the 35B.
+    #[test]
+    fn a_tensor_split_is_refused_for_a_model_that_does_not_share_every_layer() {
+        let describe_bytes = |name: &str, bytes: Vec<u8>| {
+            let path = std::env::temp_dir().join(format!("{name}-{}.gguf", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            let (_, shape) = describe(&gguf).unwrap();
+            let _ = std::fs::remove_file(&path);
+            shape
+        };
+        let nano = describe_bytes(
+            "unshared-nano",
+            crate::nemochonk::synthetic::Synthetic::tiny(1)
+                .bytes(crate::nemochonk::synthetic::Holds::Model),
+        );
+        let refused = refuse_unshared(&nano).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "every device on every layer is not built for experts narrower than the model: split \
+             the model by layers"
+        );
+        let qwen = describe_bytes(
+            "unshared-35b",
+            crate::qwen4exp::synthetic::Synthetic::small_kernels(1).bytes(),
+        );
+        assert!(refuse_unshared(&qwen).is_ok(), "the 35B shares every layer");
     }
 
     /// A read's time is the fastest of its rounds: one slow round, as a launch that waited for
