@@ -685,8 +685,10 @@ fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Pla
         // (docs/dev/experiments/expert-kinds.md).
         let coarser = if serve == Serve::Cpu { 2.0 } else { 1.0 };
         assert!(median < 0.1 * coarser, "{what}: the median {median:.2e}");
-        // All-zero logits are 1.0 off relative L2; the worst stays well below that.
-        let within = (2.0 * model.case.logits_within * coarser).min(0.6);
+        // The worst row gets one bound, whatever serves the experts: the worst logged is 0.26
+        // (docs/dev/experiments/expert-kinds.md) and the bound stays below 0.6, well below the
+        // 1.0 that all-zero logits are off relative L2.
+        let within = 2.0 * model.case.logits_within;
         assert!(worst < within, "{what}: the worst {worst:.2e}");
         assert_eq!(wide.missing == 0, experts == Experts::Vram, "{what}: {wide:?}");
         assert_eq!(wide.cpu_experts > 0, serve == Serve::Cpu, "{what}: {wide:?}");
