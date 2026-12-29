@@ -22,6 +22,7 @@ pub use attention::{
     AttentionStages, RowSelections, SequenceState, attention_block, candidate_blocks, pick_cells,
 };
 pub use model::{ChoiceTies, Reference, Window};
+pub use ops::Rounding;
 
 pub use blocks::{
     EngramStages, EngramToken, Mixes, MoeStages, Routed, engram_apply, engram_block, engram_gates,
@@ -44,6 +45,7 @@ pub mod pieces {
 
 use crate::deepseek41::config::Config;
 use crate::deepseek41::weights::Weights;
+use blocks::{engram_project_with, moe_with};
 
 /// The values of a layer's feed-forward half after each stage.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +65,9 @@ pub struct FeedForwardStages {
 /// Runs the feed-forward half of `layer` on the streams `h`. `collapse` is the
 /// pre weight from the attention half's mix, which this half reads the streams
 /// with; the new pending pre for the next layer's attention is this half's
-/// `mixes.pre`. The vision router bias is used inside an image.
+/// `mixes.pre`. The vision router bias is used inside an image. With
+/// `Rounding::AsTrained`, the routed and shared experts round their matrix
+/// inputs with `round8`.
 pub fn feed_forward_half(
     config: &Config,
     weights: &Weights<'_>,
@@ -71,18 +75,21 @@ pub fn feed_forward_half(
     h: &[f32],
     collapse: &[f32],
     image: bool,
+    rounding: Rounding,
 ) -> FeedForwardStages {
     let lw = &weights.layers[layer];
     let mixes = hc_mix(config, &lw.hc_ffn, h);
     let collapsed = final_mix(config, h, collapse);
     let input = norm(config, &collapsed, &lw.ffn_norm);
-    let moe = moe(config, layer, &lw.moe, &input, image);
+    let moe = moe_with(config, layer, &lw.moe, &input, image, rounding);
     let output = hc_write(config, h, &moe.output, &mixes.post, &mixes.comb);
     FeedForwardStages { mixes, collapsed, input, moe, output }
 }
 
 /// Runs the Engram layer `layer` on the streams `h` at `position`, hashing the
 /// token window `tokens` itself and returning the values after every stage.
+/// With `Rounding::AsTrained`, the gathered rows round before the Engram
+/// matrix with `round8`.
 pub fn engram_layer(
     config: &Config,
     weights: &Weights<'_>,
@@ -90,11 +97,16 @@ pub fn engram_layer(
     position: usize,
     tokens: &[EngramToken],
     h: &[f32],
+    rounding: Rounding,
 ) -> EngramStages {
     let e = config.engram.as_ref().expect("the model has an Engram description");
     let w = weights.layers[layer].engram.as_ref().expect("the layer applies Engram");
     let table = weights.engram_table.as_ref().expect("the model file holds the Engram table");
     let rows = engram_hash(e, layer, position, tokens);
     let image = tokens.last().expect("a token window has the current token").image;
-    engram_block(config, e, w, table, h, &rows, image)
+    let gathered = engram_gather(e, table, &rows);
+    let projection = engram_project_with(w, &gathered, rounding);
+    let gates = engram_gates(config, w, h, &projection, image);
+    let output = engram_apply(h, &projection, &gates);
+    EngramStages { rows, gathered, projection, gates, output }
 }

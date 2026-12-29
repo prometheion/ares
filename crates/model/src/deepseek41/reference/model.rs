@@ -7,7 +7,7 @@ use crate::deepseek41::reference::attention::{
     RowSelections, SequenceState, attention_block, layer_freqs,
 };
 use crate::deepseek41::reference::blocks::{EngramToken, norm};
-use crate::deepseek41::reference::ops::{rope_apply, round8};
+use crate::deepseek41::reference::ops::{Rounding, rope_apply, round8};
 use crate::deepseek41::reference::{engram_layer, feed_forward_half, final_mix, hc_mix, hc_write};
 use crate::deepseek41::weights::Weights;
 use crate::qwen4exp::reference::LogitRows;
@@ -90,13 +90,13 @@ pub struct Reference<'a, 'g> {
     config: &'a Config,
     weights: &'a Weights<'g>,
     keep_residual: bool,
-    packed: bool,
+    rounding: Rounding,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
-    /// A reference for `weights`, loaded for `config`.
+    /// A reference for `weights`, loaded for `config`, with no rounding.
     pub fn new(config: &'a Config, weights: &'a Weights<'g>) -> Self {
-        Self { config, weights, keep_residual: true, packed: false }
+        Self { config, weights, keep_residual: true, rounding: Rounding::Plain }
     }
 
     /// Whether windows keep the residual after every layer.
@@ -105,12 +105,11 @@ impl<'a, 'g> Reference<'a, 'g> {
         self
     }
 
-    /// Whether the caches store the packed trained formats (section 3.2 and
-    /// 3.3): the window latent with `round8`, the compressed latent with
-    /// `round4`, the index key with `round4p`. Off by default, the plain
-    /// `f32` cache.
-    pub fn packed(mut self, packed: bool) -> Self {
-        self.packed = packed;
+    /// The maker's roundings the reference applies (sections 3.2 to 3.4):
+    /// plain by default, the packed trained cache formats, or the maker's
+    /// full forward as trained.
+    pub fn rounding(mut self, rounding: Rounding) -> Self {
+        self.rounding = rounding;
         self
     }
 
@@ -216,11 +215,12 @@ impl<'a, 'g> Reference<'a, 'g> {
         }
         let mut pre = vec![0.0f32; hc];
         pre[0] = 1.0;
-        let mut selections = RowSelections::new(c).packed(self.packed);
+        let mut selections = RowSelections::new(c).rounding(self.rounding);
 
         for layer in 0..c.n_layer {
             if c.layers[layer].engram {
-                h = engram_layer(c, self.weights, layer, pos, engram_window, &h).output;
+                h = engram_layer(c, self.weights, layer, pos, engram_window, &h, self.rounding)
+                    .output;
             }
             let (out, next_pre, layer_ties) =
                 self.run_layer(layer, state, pos, h, pre, &mut selections);
@@ -273,7 +273,8 @@ impl<'a, 'g> Reference<'a, 'g> {
         let attn_in = norm(c, &collapsed, &lw.attn_norm);
         let attn = attention_block(c, self.weights, layer, state, pos, &attn_in, selections);
         let h = hc_write(c, &residual, &attn.output, &attn_mix.post, &attn_mix.comb);
-        let ffn = feed_forward_half(c, self.weights, layer, &h, &attn_mix.pre, false);
+        let ffn =
+            feed_forward_half(c, self.weights, layer, &h, &attn_mix.pre, false, self.rounding);
         let ties = LayerTies {
             indexer: attn.indexer_tie,
             candidate: attn.candidate_tie,
@@ -293,14 +294,18 @@ impl<'a, 'g> Reference<'a, 'g> {
         let a = &c.attention;
         let hd = a.head_dim;
         let lw = &self.weights.layers[layer];
-        let mut kv = norm(c, &matmul(1, &lw.kv, m, 1), &lw.kv_a_norm);
+        let mut m_in = m.to_vec();
+        if self.rounding == Rounding::AsTrained {
+            round8(&mut m_in);
+        }
+        let mut kv = norm(c, &matmul(1, &lw.kv, &m_in, 1), &lw.kv_a_norm);
         rope_apply(
             &mut kv[hd - a.rope_dim..],
             &layer_freqs(c, c.layers[layer].compression),
             pos,
             false,
         );
-        if self.packed {
+        if self.rounding != Rounding::Plain {
             round8(&mut kv);
         }
         kv
@@ -359,10 +364,19 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
             let mut pre = vec![0.0f32; hc];
             pre[0] = 1.0;
-            let mut selections = RowSelections::new(c).packed(self.packed);
+            let mut selections = RowSelections::new(c).rounding(self.rounding);
             for layer in 0..=last_source {
                 if c.layers[layer].engram {
-                    h = engram_layer(c, self.weights, layer, pos, &engram_window, &h).output;
+                    h = engram_layer(
+                        c,
+                        self.weights,
+                        layer,
+                        pos,
+                        &engram_window,
+                        &h,
+                        self.rounding,
+                    )
+                    .output;
                 }
                 let (out, next_pre, _) = self.run_layer(layer, state, pos, h, pre, &mut selections);
                 h = out;

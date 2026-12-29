@@ -1,6 +1,22 @@
 //! The rotary positioning and the activation rounding of the `deepseek41`
 //! reference.
 
+/// Which of the maker's roundings the reference applies (sections 3.2 to
+/// 3.4 of the study).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rounding {
+    /// No rounding: `f32` storage and `f64` sums, held to llama.cpp.
+    #[default]
+    Plain,
+    /// The trained cache formats in the state only: `round8` window
+    /// latents, `round4` compressed cells and `round4p` index keys.
+    Packed,
+    /// The maker's forward: the packed cache and the roundings on the way,
+    /// `round8` of the attention's output and of the matrix inputs and
+    /// `round4p` of the indexer's queries.
+    AsTrained,
+}
+
 /// The frequencies `1 / base^(2 i / dim)` of the rotary embedding, with the
 /// YaRN correction when `original_context` is non-zero, as the maker's
 /// `precompute_freqs_cis` makes the `f32` table: `dim / 2` values.

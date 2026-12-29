@@ -4,6 +4,7 @@
 //! with one rounding per result. No rounding of another engine is imitated.
 
 use crate::deepseek41::config::{Config, Engram};
+use crate::deepseek41::reference::ops::{Rounding, round8};
 use crate::deepseek41::weights::{EngramWeights, Matrix, MoeWeights, StreamMixer};
 use crate::reference::{matmul, rms_norm, rms_scale, sigmoid, silu, softplus};
 
@@ -116,7 +117,19 @@ pub fn engram_gather(e: &Engram, table: &Matrix<'_>, rows: &[u64]) -> Vec<f32> {
 /// The projection of the gathered rows to the key of every stream and the
 /// shared value: `engram_kv @ gathered`, `(n_stream + 1) * n_embd` values.
 pub fn engram_project(w: &EngramWeights<'_>, gathered: &[f32]) -> Vec<f32> {
-    matmul(1, &w.kv, gathered, 1)
+    engram_project_with(w, gathered, Rounding::Plain)
+}
+
+pub(crate) fn engram_project_with(
+    w: &EngramWeights<'_>,
+    gathered: &[f32],
+    rounding: Rounding,
+) -> Vec<f32> {
+    let mut input = gathered.to_vec();
+    if rounding == Rounding::AsTrained {
+        round8(&mut input);
+    }
+    matmul(1, &w.kv, &input, 1)
 }
 
 /// The gate of every stream of one Engram row:
@@ -427,10 +440,24 @@ pub fn swiglu_clamped(gate: &[f32], up: &[f32], limit: f32) -> Vec<f32> {
         .collect()
 }
 
-fn ffn(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32], limit: f32) -> Vec<f32> {
-    let g = matmul(1, gate, x, 1);
-    let u = matmul(1, up, x, 1);
-    let act = swiglu_clamped(&g, &u, limit);
+fn ffn(
+    gate: &Matrix<'_>,
+    up: &Matrix<'_>,
+    down: &Matrix<'_>,
+    x: &[f32],
+    limit: f32,
+    rounding: Rounding,
+) -> Vec<f32> {
+    let mut input = x.to_vec();
+    if rounding == Rounding::AsTrained {
+        round8(&mut input);
+    }
+    let g = matmul(1, gate, &input, 1);
+    let u = matmul(1, up, &input, 1);
+    let mut act = swiglu_clamped(&g, &u, limit);
+    if rounding == Rounding::AsTrained {
+        round8(&mut act);
+    }
     matmul(1, down, &act, 1)
 }
 
@@ -443,6 +470,17 @@ pub fn expert_ffn(
     expert: usize,
     x: &[f32],
 ) -> Vec<f32> {
+    expert_ffn_with(config, layer, moe, expert, x, Rounding::Plain)
+}
+
+fn expert_ffn_with(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    expert: usize,
+    x: &[f32],
+    rounding: Rounding,
+) -> Vec<f32> {
     assert!(expert < moe.gate_exps.n_expert(), "expert {expert} is outside the layer");
     ffn(
         &moe.gate_exps.expert(expert),
@@ -450,6 +488,7 @@ pub fn expert_ffn(
         &moe.down_exps.expert(expert),
         x,
         config.layers[layer].clamp_exp,
+        rounding,
     )
 }
 
@@ -457,7 +496,24 @@ pub fn expert_ffn(
 /// (silu(min(gate @ x, clamp_shexp)) * clamp(up @ x, -clamp_shexp,
 /// clamp_shexp))`.
 pub fn shared_expert(config: &Config, layer: usize, moe: &MoeWeights<'_>, x: &[f32]) -> Vec<f32> {
-    ffn(&moe.shared_gate, &moe.shared_up, &moe.shared_down, x, config.layers[layer].clamp_shexp)
+    shared_expert_with(config, layer, moe, x, Rounding::Plain)
+}
+
+fn shared_expert_with(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    x: &[f32],
+    rounding: Rounding,
+) -> Vec<f32> {
+    ffn(
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+        x,
+        config.layers[layer].clamp_shexp,
+        rounding,
+    )
 }
 
 /// The weighted sum of the routed experts, in pick order: `sum_i weight[i] *
@@ -470,11 +526,23 @@ pub fn routed_experts(
     ids: &[u32],
     weights: &[f32],
 ) -> Vec<f32> {
+    routed_experts_with(config, layer, moe, x, ids, weights, Rounding::Plain)
+}
+
+fn routed_experts_with(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    x: &[f32],
+    ids: &[u32],
+    weights: &[f32],
+    rounding: Rounding,
+) -> Vec<f32> {
     assert_eq!(ids.len(), weights.len(), "one weight per picked expert");
     let n = config.n_embd;
     let mut sum = vec![0.0f64; n];
     for (&id, &weight) in ids.iter().zip(weights) {
-        let out = expert_ffn(config, layer, moe, id as usize, x);
+        let out = expert_ffn_with(config, layer, moe, id as usize, x, rounding);
         for (s, &v) in sum.iter_mut().zip(&out) {
             *s += f64::from(weight) * f64::from(v);
         }
@@ -491,9 +559,21 @@ pub fn moe(
     x: &[f32],
     image: bool,
 ) -> MoeStages {
+    moe_with(config, layer, moe, x, image, Rounding::Plain)
+}
+
+pub(crate) fn moe_with(
+    config: &Config,
+    layer: usize,
+    moe: &MoeWeights<'_>,
+    x: &[f32],
+    image: bool,
+    rounding: Rounding,
+) -> MoeStages {
     let routing = router(config, moe, x, image);
-    let routed = routed_experts(config, layer, moe, x, &routing.ids, &routing.weights);
-    let shared = shared_expert(config, layer, moe, x);
+    let routed =
+        routed_experts_with(config, layer, moe, x, &routing.ids, &routing.weights, rounding);
+    let shared = shared_expert_with(config, layer, moe, x, rounding);
     let output =
         routed.iter().zip(&shared).map(|(&r, &s)| (f64::from(r) + f64::from(s)) as f32).collect();
     MoeStages { routing, routed, shared, output }

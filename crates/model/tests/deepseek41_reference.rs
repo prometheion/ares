@@ -5,10 +5,11 @@
 use std::path::PathBuf;
 
 use ares_gguf::Gguf;
+use ares_model::deepseek41::reference::pieces::round8;
 use ares_model::deepseek41::reference::{
-    EngramToken, engram_hash, engram_layer, engram_token, feed_forward_half, final_mix, hc_mix,
-    hc_read, hc_write, moe, norm, output_head, routed_experts, router, router_pick, router_scores,
-    shared_expert, swiglu_clamped,
+    EngramToken, Rounding, engram_hash, engram_layer, engram_token, feed_forward_half, final_mix,
+    hc_mix, hc_read, hc_write, moe, norm, output_head, routed_experts, router, router_pick,
+    router_scores, shared_expert, swiglu_clamped,
 };
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::weights::EngramWeights;
@@ -137,6 +138,7 @@ fn plain_engram(
     pos: usize,
     tokens: &[EngramToken],
     h: &[f32],
+    rounding: Rounding,
 ) -> PlainEngram {
     let e = config.engram.as_ref().unwrap();
     let w: &EngramWeights<'_> = weights.layers[layer].engram.as_ref().unwrap();
@@ -155,6 +157,10 @@ fn plain_engram(
     }
 
     // Projection through the decoded matrix.
+    let mut gathered_in = gathered.clone();
+    if rounding == Rounding::AsTrained {
+        round8(&mut gathered_in);
+    }
     let kv_matrix = w.kv.decode();
     let kv_rows = w.kv.rows();
     let kv_cols = w.kv.cols();
@@ -162,7 +168,7 @@ fn plain_engram(
     for j in 0..kv_rows {
         let mut sum = 0.0f64;
         for i in 0..kv_cols {
-            sum += f64::from(kv_matrix[j * kv_cols + i]) * f64::from(gathered[i]);
+            sum += f64::from(kv_matrix[j * kv_cols + i]) * f64::from(gathered_in[i]);
         }
         projection[j] = sum as f32;
     }
@@ -234,8 +240,8 @@ fn the_engram_layer_matches_a_plain_calculation() {
             ],
         ),
     ] {
-        let stages = engram_layer(&config, &weights, layer, pos, &tokens, &h);
-        let plain = plain_engram(&config, &weights, layer, pos, &tokens, &h);
+        let stages = engram_layer(&config, &weights, layer, pos, &tokens, &h, Rounding::Plain);
+        let plain = plain_engram(&config, &weights, layer, pos, &tokens, &h, Rounding::Plain);
         assert_eq!(stages.rows, plain.rows);
         close(&stages.gathered, &plain.gathered, "gathered");
         close(&stages.projection, &plain.projection, "projection");
@@ -243,6 +249,28 @@ fn the_engram_layer_matches_a_plain_calculation() {
         close(&stages.output, &plain.output, "output");
         assert_eq!(stages.output.len(), h.len());
     }
+}
+
+#[test]
+fn the_engram_layer_as_trained_rounds_the_gathered_rows() {
+    let gguf = open("engram-trained", 1);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let h: Vec<f32> = (0..hc * n).map(|i| (i as f32 * 0.037) - 1.3).collect();
+    let tokens = vec![
+        EngramToken { id: 11, image: false },
+        EngramToken { id: 22, image: false },
+        EngramToken { id: 33, image: false },
+    ];
+    let stages = engram_layer(&config, &weights, 1, 2, &tokens, &h, Rounding::AsTrained);
+    let plain = plain_engram(&config, &weights, 1, 2, &tokens, &h, Rounding::AsTrained);
+    close(&stages.gathered, &plain.gathered, "gathered");
+    close(&stages.projection, &plain.projection, "projection");
+    close(&stages.gates, &plain.gates, "gates");
+    close(&stages.output, &plain.output, "output");
+    let unrounded = engram_layer(&config, &weights, 1, 2, &tokens, &h, Rounding::Plain);
+    assert_ne!(stages.projection, unrounded.projection, "the gathered rows round with round8");
 }
 
 /// The hyper-connection mixes of `mixer` on `h`, written plainly, with
@@ -455,10 +483,18 @@ fn plain_ffn(
     down: &ares_model::deepseek41::weights::Matrix<'_>,
     x: &[f32],
     limit: f32,
+    rounding: Rounding,
 ) -> Vec<f32> {
-    let g = plain_matvec(gate, x);
-    let u = plain_matvec(up, x);
-    let act = plain_swiglu(&g, &u, limit);
+    let mut input = x.to_vec();
+    if rounding == Rounding::AsTrained {
+        round8(&mut input);
+    }
+    let g = plain_matvec(gate, &input);
+    let u = plain_matvec(up, &input);
+    let mut act = plain_swiglu(&g, &u, limit);
+    if rounding == Rounding::AsTrained {
+        round8(&mut act);
+    }
     plain_matvec(down, &act)
 }
 
@@ -579,6 +615,7 @@ fn the_experts_and_shared_expert_clamp_apart_and_match_a_plain_calculation() {
             &moe_w.down_exps.expert(expert),
             &x,
             clamped.layers[layer].clamp_exp,
+            Rounding::Plain,
         );
         close(&got, &want, "expert");
         let unclamped = {
@@ -596,6 +633,7 @@ fn the_experts_and_shared_expert_clamp_apart_and_match_a_plain_calculation() {
         &moe_w.shared_down,
         &x,
         clamped.layers[layer].clamp_shexp,
+        Rounding::Plain,
     );
     close(&shared, &want_shared, "shared");
     let unclamped_shared = {
@@ -640,6 +678,7 @@ fn the_mixture_matches_a_plain_calculation() {
         &moe_w.shared_down,
         &x,
         config.layers[layer].clamp_shexp,
+        Rounding::Plain,
     );
     close(&stages.shared, &plain_shared, "shared");
     let plain_out: Vec<f32> = plain_routed
@@ -697,6 +736,7 @@ fn plain_moe(
     layer: usize,
     moe_w: &ares_model::deepseek41::weights::MoeWeights<'_>,
     x: &[f32],
+    rounding: Rounding,
 ) -> Vec<f32> {
     let scores = plain_scores(&plain_matvec(&moe_w.router, x));
     let mut biased: Vec<(usize, f64)> = scores
@@ -721,6 +761,7 @@ fn plain_moe(
             &moe_w.down_exps.expert(id),
             x,
             config.layers[layer].clamp_exp,
+            rounding,
         );
         for (r, &v) in routed.iter_mut().zip(&out) {
             *r += f64::from(w) * f64::from(v);
@@ -732,6 +773,7 @@ fn plain_moe(
         &moe_w.shared_down,
         x,
         config.layers[layer].clamp_shexp,
+        rounding,
     );
     routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect()
 }
@@ -746,7 +788,7 @@ fn the_feed_forward_half_matches_a_plain_calculation() {
     let pre: Vec<f32> = (0..hc).map(|s| 1.0 / (s as f32 + 1.5)).collect();
     for layer in [0usize, 1, 5] {
         let lw = &weights.layers[layer];
-        let stages = feed_forward_half(&config, &weights, layer, &h, &pre, false);
+        let stages = feed_forward_half(&config, &weights, layer, &h, &pre, false, Rounding::Plain);
         let (pre_out, post, comb) =
             plain_hc_mix(&config, &lw.hc_ffn, &h, config.hyper_connection.sinkhorn_iterations);
         close(&stages.mixes.pre, &pre_out, "mix pre");
@@ -764,7 +806,7 @@ fn the_feed_forward_half_matches_a_plain_calculation() {
         close(&stages.collapsed, &collapsed, "collapsed");
         let normed = plain_norm(&collapsed, &lw.ffn_norm, config.rms_eps);
         close(&stages.input, &normed, "ffn input");
-        let plain_out = plain_moe(&config, layer, &lw.moe, &normed);
+        let plain_out = plain_moe(&config, layer, &lw.moe, &normed, Rounding::Plain);
         close(&stages.moe.output, &plain_out, "moe output");
         let want: Vec<f32> = (0..hc * n)
             .map(|at| {
@@ -782,10 +824,57 @@ fn the_feed_forward_half_matches_a_plain_calculation() {
         // The collapse is the argument from the attention half, not this half's pre.
         let mut other = pre.clone();
         other.rotate_left(1);
-        let changed = feed_forward_half(&config, &weights, layer, &h, &other, false);
+        let changed =
+            feed_forward_half(&config, &weights, layer, &h, &other, false, Rounding::Plain);
         assert_ne!(stages.output, changed.output, "layer {layer}");
         assert_ne!(stages.mixes.pre, pre, "the layer has its own next pre");
     }
+}
+
+#[test]
+fn the_feed_forward_half_as_trained_rounds_the_matrix_inputs() {
+    let gguf = open("ffn-trained", 2);
+    let (config, weights) = load(&gguf);
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let h: Vec<f32> = (0..hc * n).map(|i| ((i * 37 % 61) as f32 - 30.0) * 0.025).collect();
+    let pre: Vec<f32> = (0..hc).map(|s| 1.0 / (s as f32 + 1.5)).collect();
+    let layer = 1;
+    let lw = &weights.layers[layer];
+    let stages = feed_forward_half(&config, &weights, layer, &h, &pre, false, Rounding::AsTrained);
+    let (pre_out, post, comb) =
+        plain_hc_mix(&config, &lw.hc_ffn, &h, config.hyper_connection.sinkhorn_iterations);
+    close(&stages.mixes.pre, &pre_out, "mix pre");
+    close(&stages.mixes.post, &post, "mix post");
+    close(&stages.mixes.comb, &comb, "mix comb");
+    let collapsed: Vec<f32> = (0..n)
+        .map(|d| {
+            let mut sum = 0.0f64;
+            for s in 0..hc {
+                sum += f64::from(pre[s]) * f64::from(h[s * n + d]);
+            }
+            sum as f32
+        })
+        .collect();
+    close(&stages.collapsed, &collapsed, "collapsed");
+    let normed = plain_norm(&collapsed, &lw.ffn_norm, config.rms_eps);
+    close(&stages.input, &normed, "ffn input");
+    let plain_out = plain_moe(&config, layer, &lw.moe, &normed, Rounding::AsTrained);
+    close(&stages.moe.output, &plain_out, "as trained moe output");
+    let want: Vec<f32> = (0..hc * n)
+        .map(|at| {
+            let (t, d) = (at / n, at % n);
+            let mut sum = f64::from(post[t]) * f64::from(plain_out[d]);
+            for s in 0..hc {
+                sum += f64::from(comb[s * hc + t]) * f64::from(h[s * n + d]);
+            }
+            sum as f32
+        })
+        .collect();
+    close(&stages.output, &want, "as trained ffn output");
+    let unrounded = feed_forward_half(&config, &weights, layer, &h, &pre, false, Rounding::Plain);
+    assert_ne!(stages.moe.output, unrounded.moe.output, "the matrix inputs round with round8");
+    assert_ne!(stages.moe.routed, unrounded.moe.routed, "the routed experts round their inputs");
 }
 
 #[test]
@@ -800,7 +889,7 @@ fn an_image_token_gets_a_zero_gate_and_no_contribution() {
         EngramToken { id: 22, image: false },
         EngramToken { id: 33, image: true },
     ];
-    let stages = engram_layer(&config, &weights, 1, 2, &tokens, &h);
+    let stages = engram_layer(&config, &weights, 1, 2, &tokens, &h, Rounding::Plain);
     assert!(stages.gates.iter().all(|&g| g == 0.0), "{:?}", stages.gates);
     assert_eq!(stages.output, h);
     let e = config.engram.as_ref().unwrap();

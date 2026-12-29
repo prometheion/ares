@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 use ares_gguf::Gguf;
+use ares_model::deepseek41::reference::pieces::{round4, round4p, round8};
 use ares_model::deepseek41::reference::{
-    RowSelections, SequenceState, attention_block, candidate_blocks, pick_cells,
+    Rounding, RowSelections, SequenceState, attention_block, candidate_blocks, pick_cells,
 };
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::weights::Matrix;
@@ -159,7 +160,10 @@ fn plain_attention(
     config: &Config,
     weights: &Weights<'_>,
     inputs: &[Vec<Vec<f32>>],
+    rounding: Rounding,
 ) -> (PlainRows, PlainPicks) {
+    let trained = rounding == Rounding::AsTrained;
+    let packed = rounding != Rounding::Plain;
     let a = &config.attention;
     let eps = config.rms_eps;
     let hd = a.head_dim;
@@ -194,14 +198,25 @@ fn plain_attention(
             let ratio = kind.compression;
             let freqs = if ratio > 0 { &freqs_comp } else { &freqs_window };
             let m = &row_inputs[layer];
+            let mut m_in = m.clone();
+            if trained {
+                round8(&mut m_in);
+            }
 
-            let qr = plain_norm(&plain_matvec(&lw.q_a, m), &lw.q_a_norm, eps);
-            let mut q = plain_matvec(&lw.q_b, &qr);
+            let qr = plain_norm(&plain_matvec(&lw.q_a, &m_in), &lw.q_a_norm, eps);
+            let mut qr_in = qr.clone();
+            if trained {
+                round8(&mut qr_in);
+            }
+            let mut q = plain_matvec(&lw.q_b, &qr_in);
             for h in 0..a.n_head {
                 plain_rope(&mut q[h * hd + hd - rd..(h + 1) * hd], freqs, pos, false);
             }
-            let mut kv = plain_norm(&plain_matvec(&lw.kv, m), &lw.kv_a_norm, eps);
+            let mut kv = plain_norm(&plain_matvec(&lw.kv, &m_in), &lw.kv_a_norm, eps);
             plain_rope(&mut kv[hd - rd..], freqs, pos, false);
+            if packed {
+                round8(&mut kv);
+            }
             states[layer].window.push(kv);
 
             if ratio > 0 && kind.kv_source == Some(layer) {
@@ -243,9 +258,15 @@ fn plain_attention(
                     let kd = a.indexer.key_dim;
                     let mut k = plain_norm(&plain_matvec(k_w, &latent), k_norm, eps);
                     plain_rope(&mut k[kd - rd..], &freqs_comp, rot_pos, false);
+                    if packed {
+                        round4p(&mut k);
+                    }
                     states[layer].index_keys.push(k);
                     let mut cell = latent;
                     plain_rope(&mut cell[hd - rd..], &freqs_comp, rot_pos, false);
+                    if packed {
+                        round4(&mut cell);
+                    }
                     states[layer].cells.push(cell);
                 }
             }
@@ -260,7 +281,7 @@ fn plain_attention(
                         let ix = lw.indexer.as_ref().expect("an indexer source has weights");
                         let nh = a.indexer.n_head;
                         let kd = a.indexer.key_dim;
-                        let mut qi = plain_matvec(&ix.q_b, &qr);
+                        let mut qi = plain_matvec(&ix.q_b, &qr_in);
                         for e in 0..nh {
                             plain_rope(
                                 &mut qi[e * kd + kd - rd..(e + 1) * kd],
@@ -268,6 +289,9 @@ fn plain_attention(
                                 pos,
                                 false,
                             );
+                            if trained {
+                                round4p(&mut qi[e * kd..(e + 1) * kd]);
+                            }
                         }
                         let w_raw = plain_matvec(&ix.proj, m);
                         let wscale = 1.0 / ((kd * nh) as f64).sqrt();
@@ -342,6 +366,9 @@ fn plain_attention(
                 }
                 plain_rope(&mut o[h * hd + hd - rd..(h + 1) * hd], freqs, pos, true);
             }
+            if trained {
+                round8(&mut o);
+            }
             let group_cols = a.group_cols();
             let oa = lw.output_a.decode();
             let mut joined = Vec::with_capacity(a.output_groups * a.output_lora_rank);
@@ -355,6 +382,9 @@ fn plain_attention(
                     }
                     joined.push(sum as f32);
                 }
+            }
+            if trained {
+                round8(&mut joined);
             }
             out[pos][layer] = plain_matvec(&lw.output_b, &joined);
         }
@@ -388,7 +418,7 @@ fn the_attention_below_the_indexer_limit_matches_a_plain_calculation() {
     let (config, weights) = load(&gguf);
     let n_tokens = 16;
     let inputs = inputs(&config, n_tokens);
-    let (want, want_selected) = plain_attention(&config, &weights, &inputs);
+    let (want, want_selected) = plain_attention(&config, &weights, &inputs, Rounding::Plain);
     let mut state = SequenceState::new(&config);
     for (pos, row_inputs) in inputs.iter().enumerate() {
         let mut selections = RowSelections::new(&config);
@@ -440,7 +470,7 @@ fn the_attention_with_the_indexer_and_candidates_matches_a_plain_calculation() {
     let (config, weights) = load(&gguf);
     let n_tokens = 104;
     let inputs = inputs(&config, n_tokens);
-    let (want, want_selected) = plain_attention(&config, &weights, &inputs);
+    let (want, want_selected) = plain_attention(&config, &weights, &inputs, Rounding::Plain);
     let mut state = SequenceState::new(&config);
     let mut candidate_seen = false;
     for (pos, row_inputs) in inputs.iter().enumerate() {
@@ -468,4 +498,43 @@ fn the_attention_with_the_indexer_and_candidates_matches_a_plain_calculation() {
         }
     }
     assert!(candidate_seen);
+}
+
+#[test]
+fn the_attention_as_trained_matches_a_plain_calculation() {
+    let gguf = open("as-trained", 2);
+    let (config, weights) = load(&gguf);
+    for n_tokens in [16usize, 104] {
+        let inputs = inputs(&config, n_tokens);
+        let (want, want_selected) =
+            plain_attention(&config, &weights, &inputs, Rounding::AsTrained);
+        let (plain, _) = plain_attention(&config, &weights, &inputs, Rounding::Plain);
+        let mut state = SequenceState::new(&config);
+        let mut different = false;
+        for (pos, row_inputs) in inputs.iter().enumerate() {
+            let mut selections = RowSelections::new(&config).rounding(Rounding::AsTrained);
+            for layer in 0..config.n_layer {
+                let stages = attention_block(
+                    &config,
+                    &weights,
+                    layer,
+                    &mut state,
+                    pos,
+                    &row_inputs[layer],
+                    &mut selections,
+                );
+                close(
+                    &stages.output,
+                    &want[pos][layer],
+                    &format!("as trained pos {pos} layer {layer}"),
+                );
+                assert_eq!(
+                    stages.selected, want_selected[pos][layer],
+                    "as trained pos {pos} layer {layer}"
+                );
+                different |= stages.output != plain[pos][layer];
+            }
+        }
+        assert!(different, "as-trained rounds something ({n_tokens} tokens)");
+    }
 }

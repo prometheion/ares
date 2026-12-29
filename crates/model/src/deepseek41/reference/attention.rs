@@ -5,7 +5,9 @@
 
 use crate::deepseek41::config::Config;
 use crate::deepseek41::reference::blocks::{EngramToken, norm};
-use crate::deepseek41::reference::ops::{rope_apply, rope_frequencies, round4, round4p, round8};
+use crate::deepseek41::reference::ops::{
+    Rounding, rope_apply, rope_frequencies, round4, round4p, round8,
+};
 use crate::deepseek41::weights::Weights;
 use crate::reference::{dot, matmul, widen};
 
@@ -85,24 +87,24 @@ impl SequenceState {
 pub struct RowSelections {
     pub(crate) top_k: Vec<Option<Vec<usize>>>,
     pub(crate) candidate: Option<Vec<bool>>,
-    pub(crate) packed: bool,
+    pub(crate) rounding: Rounding,
     pub(crate) source_complete: bool,
 }
 
 impl RowSelections {
-    /// Empty selections for one row, with plain `f32` caches.
+    /// Empty selections for one row, with no rounding.
     pub fn new(config: &Config) -> Self {
         Self {
             top_k: vec![None; config.n_layer],
             candidate: None,
-            packed: false,
+            rounding: Rounding::Plain,
             source_complete: false,
         }
     }
 
-    /// Whether the attention block stores the packed trained cache formats.
-    pub fn packed(mut self, packed: bool) -> Self {
-        self.packed = packed;
+    /// The roundings of the attention block.
+    pub fn rounding(mut self, rounding: Rounding) -> Self {
+        self.rounding = rounding;
         self
     }
 }
@@ -236,9 +238,11 @@ pub(crate) fn layer_freqs(config: &Config, ratio: usize) -> Vec<f32> {
 /// `pos`, advancing the layer's caches in `state` and returning the values
 /// after each stage. Texts with no more visible compressed cells than the
 /// indexer's `top_k` read every visible cell; longer ones need the indexer.
-/// With `RowSelections::packed`, the stored cache values are rounded as the
-/// trained formats of the study: window latents with `round8`, compressed
-/// cells with `round4`, index keys with `round4p`.
+/// With `RowSelections::rounding` set, the stored cache values are rounded as
+/// the trained formats of the study: window latents with `round8`, compressed
+/// cells with `round4`, index keys with `round4p`. `Rounding::AsTrained` adds
+/// the roundings on the way: `round8` of the attention's output and of the
+/// matrix inputs, and `round4p` of the indexer's queries.
 pub fn attention_block(
     config: &Config,
     weights: &Weights<'_>,
@@ -248,7 +252,9 @@ pub fn attention_block(
     m: &[f32],
     selections: &mut RowSelections,
 ) -> AttentionStages {
-    let packed = selections.packed;
+    let rounding = selections.rounding;
+    let packed = rounding != Rounding::Plain;
+    let trained = rounding == Rounding::AsTrained;
     let a = &config.attention;
     let lw = &weights.layers[layer];
     let kind = &config.layers[layer];
@@ -259,13 +265,21 @@ pub fn attention_block(
     assert_eq!(m.len(), n, "the attention input is one row of n_embd values");
     let freqs = layer_freqs(config, ratio);
 
-    let qr = norm(config, &matmul(1, &lw.q_a, m, 1), &lw.q_a_norm);
-    let mut q = matmul(1, &lw.q_b, &qr, 1);
+    let mut m_in = m.to_vec();
+    if trained {
+        round8(&mut m_in);
+    }
+    let qr = norm(config, &matmul(1, &lw.q_a, &m_in, 1), &lw.q_a_norm);
+    let mut qr_in = qr.clone();
+    if trained {
+        round8(&mut qr_in);
+    }
+    let mut q = matmul(1, &lw.q_b, &qr_in, 1);
     for h in 0..a.n_head {
         rope_apply(&mut q[h * hd + hd - rd..(h + 1) * hd], &freqs, pos, false);
     }
 
-    let kv_raw = norm(config, &matmul(1, &lw.kv, m, 1), &lw.kv_a_norm);
+    let kv_raw = norm(config, &matmul(1, &lw.kv, &m_in, 1), &lw.kv_a_norm);
     let mut kv = kv_raw;
     rope_apply(&mut kv[hd - rd..], &freqs, pos, false);
     if packed {
@@ -367,9 +381,12 @@ pub fn attention_block(
                     let ix = lw.indexer.as_ref().expect("an indexer source has weights");
                     let nh = a.indexer.n_head;
                     let kd = a.indexer.key_dim;
-                    let mut qi = matmul(1, &ix.q_b, &qr, 1);
+                    let mut qi = matmul(1, &ix.q_b, &qr_in, 1);
                     for e in 0..nh {
                         rope_apply(&mut qi[e * kd + kd - rd..(e + 1) * kd], &freqs, pos, false);
+                        if trained {
+                            round4p(&mut qi[e * kd..(e + 1) * kd]);
+                        }
                     }
                     let proj = matmul(1, &ix.proj, m, 1);
                     let wscale = 1.0 / ((kd * nh) as f64).sqrt();
@@ -468,6 +485,9 @@ pub fn attention_block(
         }
         rope_apply(&mut head[hd - rd..], &freqs, pos, true);
     }
+    if trained {
+        round8(&mut heads);
+    }
 
     let group_cols = a.group_cols();
     let mut joined = Vec::with_capacity(a.output_groups * a.output_lora_rank);
@@ -475,6 +495,9 @@ pub fn attention_block(
         let w = lw.output_a.slice(g * a.output_lora_rank..(g + 1) * a.output_lora_rank);
         let part = matmul(1, &w, &heads[g * group_cols..(g + 1) * group_cols], 1);
         joined.extend_from_slice(&part);
+    }
+    if trained {
+        round8(&mut joined);
     }
     let output = matmul(1, &lw.output_b, &joined, 1);
 

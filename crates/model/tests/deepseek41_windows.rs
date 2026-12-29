@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use ares_gguf::Gguf;
 use ares_model::deepseek41::reference::pieces::{round4, round4p, round8};
 use ares_model::deepseek41::reference::{
-    LogitRows, Reference, RowSelections, SequenceState, attention_block,
+    LogitRows, Reference, Rounding, RowSelections, SequenceState, attention_block,
 };
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::{Config, Weights};
@@ -181,7 +181,7 @@ fn the_packed_cache_option_rounds_what_is_stored() {
     let gguf = open("packed", 10);
     let (config, weights) = load(&gguf);
     let plain = Reference::new(&config, &weights);
-    let packed = Reference::new(&config, &weights).packed(true);
+    let packed = Reference::new(&config, &weights).rounding(Rounding::Packed);
     let text = tokens(6, 11);
     let mut plain_state = SequenceState::new(&config);
     plain.forward(&mut plain_state, &text, LogitRows::None);
@@ -208,7 +208,7 @@ fn the_packed_cache_option_rounds_what_is_stored() {
         let m: Vec<f32> =
             (0..n).map(|i| (((pos * 13 + i * 7) % 31) as f32 - 15.0) * 0.04).collect();
         let mut sp = RowSelections::new(&config);
-        let mut sk = RowSelections::new(&config).packed(true);
+        let mut sk = RowSelections::new(&config).rounding(Rounding::Packed);
         attention_block(&config, &weights, 2, &mut plain_attn, pos, &m, &mut sp);
         attention_block(&config, &weights, 2, &mut packed_attn, pos, &m, &mut sk);
     }
@@ -232,6 +232,57 @@ fn the_packed_cache_option_rounds_what_is_stored() {
     let plain_window = plain.forward(&mut SequenceState::new(&config), &more, LogitRows::All);
     let packed_window = packed.forward(&mut SequenceState::new(&config), &more, LogitRows::All);
     assert_ne!(plain_window.logits, packed_window.logits);
+}
+
+#[test]
+fn the_as_trained_option_runs_with_windows_commit_and_shortcut() {
+    let gguf = open("as-trained-whole", 14);
+    let (config, weights) = load(&gguf);
+    let trained = Reference::new(&config, &weights).rounding(Rounding::AsTrained);
+    let text = tokens(30, 15);
+    let mut whole_state = SequenceState::new(&config);
+    let whole = trained.forward(&mut whole_state, &text, LogitRows::All);
+    assert!(whole.logits.iter().all(|v| v.is_finite()));
+
+    for pattern in [&[1usize][..], &[7, 3, 5][..]] {
+        let mut state = SequenceState::new(&config);
+        let mut row = 0;
+        let mut at = 0;
+        while at < text.len() {
+            let take = pattern[at % pattern.len()].min(text.len() - at);
+            let window = trained.forward(&mut state, &text[at..at + take], LogitRows::All);
+            for i in 0..take {
+                assert_eq!(
+                    bits(window.logits_of(i).expect("all rows have logits")),
+                    bits(whole.logits_of(row + i).expect("all rows have logits")),
+                    "pattern {pattern:?} row {}",
+                    row + i
+                );
+            }
+            at += take;
+            row += take;
+        }
+        assert_eq!(state, whole_state, "pattern {pattern:?}");
+    }
+
+    let last = whole.logits_of(text.len() - 1).expect("last row has logits");
+    let mut short_state = SequenceState::new(&config);
+    let got = trained.forward_shortcut(&mut short_state, &text);
+    assert_eq!(bits(&got), bits(last));
+    assert_eq!(short_state, whole_state);
+
+    let plain = Reference::new(&config, &weights).forward(
+        &mut SequenceState::new(&config),
+        &text,
+        LogitRows::All,
+    );
+    let packed = Reference::new(&config, &weights).rounding(Rounding::Packed).forward(
+        &mut SequenceState::new(&config),
+        &text,
+        LogitRows::All,
+    );
+    assert_ne!(whole.logits, plain.logits, "as trained differs from plain");
+    assert_ne!(whole.logits, packed.logits, "as trained rounds more than the packed cache");
 }
 
 #[test]
