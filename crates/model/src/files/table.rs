@@ -72,6 +72,18 @@ impl<'g> Matrix<'g> {
         }
     }
 
+    /// The same stored values as a matrix of `rows` rows of `cols` values: made-up models read a
+    /// file's matrix with other sides.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the values are others in number, or a row is not whole blocks.
+    pub(crate) fn with_sides(&self, rows: usize, cols: usize) -> Self {
+        assert_eq!(rows * cols, self.rows * self.cols, "another number of values");
+        assert!(cols.is_multiple_of(self.ty.block_values() as usize), "rows of broken blocks");
+        Self { rows, cols, name: None, ..*self }
+    }
+
     /// The element type the rows are stored in.
     pub fn ty(&self) -> GgmlType {
         self.ty
@@ -219,6 +231,13 @@ impl<'g> ExpertStack<'g> {
             stride: self.stride,
             len: self.size,
         }
+    }
+
+    /// The experts with their matrices read as `rows` rows of `cols` values
+    /// ([`Matrix::with_sides`]).
+    pub(crate) fn with_sides(&self, rows: usize, cols: usize) -> Self {
+        let matrix = self.expert(0).with_sides(rows, cols);
+        Self { rows: matrix.rows, cols: matrix.cols, ..*self }
     }
 
     /// The matrix of expert `expert`: a view of its bytes in the mapped file.

@@ -2,11 +2,11 @@
 #include "layer_common.glsl"
 #include "layer_f16.glsl"
 
-// SwiGLU as f16 activations for the down projection (CUDA's `ares_swiglu_f16`):
-// y = silu(gate) * up for `n_rows` rows of `n_in` values (a multiple of 32), written as rows of
-// f16 in the form of convert_act_f16.comp (layer_f16.glsl). One workgroup per row. The row's
+// The hidden values of a feed-forward part (hidden4 in layer_common.glsl) as f16 activations for
+// the down projection (CUDA's `ares_hidden_f16`): `n_rows` rows of `n_in` values (a multiple of
+// 32), written as rows of f16 in the form of convert_act_f16.comp (layer_f16.glsl). One workgroup per row. The row's
 // power of two needs its largest magnitude before any value is written, so the values are
-// computed twice, the second time to be written: the same `precise` arithmetic (`swiglu4`)
+// computed twice, the second time to be written: the same `precise` arithmetic (`hidden4`)
 // gives the same values, those the int8 form keeps.
 layout(local_size_x = 256) in;
 
@@ -16,6 +16,8 @@ layout(push_constant, std430) uniform Push {
     uint64_t out_;
     uint n_rows;
     uint n_in;
+    uint act;
+    float clamp_at;
 } pc;
 
 shared float peak[8];
@@ -30,7 +32,8 @@ void main() {
     const uint64_t first = uint64_t(row) * pc.n_in;
     float m = 0.0;
     for (uint c = gl_LocalInvocationID.x; c < chunks; c += 256) {
-        const vec4 a = abs(swiglu4(ldv4(pc.gate + 4 * first + 16 * c), ldv4(pc.up + 4 * first + 16 * c)));
+        const vec4 a = abs(hidden4(pc.gate + 4 * first + 16 * c, pc.up + 4 * first + 16 * c, pc.act,
+                               pc.clamp_at));
         m = max(m, max(max(a.x, a.y), max(a.z, a.w)));
     }
     m = subgroupClusteredMax(m, 32);
@@ -45,7 +48,8 @@ void main() {
     float down, up;
     f16_act_scale(m, down, up);
     for (uint c = gl_LocalInvocationID.x; c < chunks; c += 256) {
-        const vec4 y = swiglu4(ldv4(pc.gate + 4 * first + 16 * c), ldv4(pc.up + 4 * first + 16 * c));
+        const vec4 y = hidden4(pc.gate + 4 * first + 16 * c, pc.up + 4 * first + 16 * c, pc.act,
+                               pc.clamp_at);
         f16_act_store(pc.out_, first + 4 * c, y, down);
     }
     if (gl_LocalInvocationID.x == 0u) {

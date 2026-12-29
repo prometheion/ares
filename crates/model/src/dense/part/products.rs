@@ -4,7 +4,9 @@
 //! the residual stream.
 
 use ares_cuda::{MAX_BATCH, WeightRange};
-use ares_gpu::{ActivationForm, DevicePtr, Gpu, Lent, Precision, PrefillPath, WeightLayout};
+use ares_gpu::{
+    Activation, ActivationForm, DevicePtr, Gpu, Lent, Precision, PrefillPath, WeightLayout,
+};
 use ares_gpu::{Kernels as _, LayerKernels as _, Stream as _};
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -304,18 +306,28 @@ impl<B: Gpu> Part<B> {
     ) -> Result<(), ModelError> {
         let forms = self.forms(&[down], n)?;
         self.prepared_for(forms);
+        let plain = Activation::PLAIN;
         // SAFETY: the scratch holds either form of the widest input for the
         // most rows.
         unsafe {
-            if forms.f16 && inner <= B::LayerKernels::SWIGLU_F16_MAX_WIDTH {
-                self.layers.swiglu_f16(stream, gate, up, self.at(self.s.act_h), n, inner)?;
+            if forms.f16 && inner <= B::LayerKernels::HIDDEN_F16_MAX_WIDTH {
+                self.layers.hidden_f16(
+                    stream,
+                    plain,
+                    Some(gate),
+                    up,
+                    self.at(self.s.act_h),
+                    n,
+                    inner,
+                )?;
                 return Ok(());
             }
             for (first, rows, act) in self.act_ranges(forms.batched, inner, n) {
                 let at = u64::from(first) * u64::from(inner) * 4;
-                self.layers.swiglu_quant(
+                self.layers.hidden_quant(
                     stream,
-                    gate.offset(at),
+                    plain,
+                    Some(gate.offset(at)),
                     up.offset(at),
                     act,
                     rows * inner,
@@ -722,7 +734,7 @@ impl<B: Gpu> Part<B> {
 
     /// `gate = silu(gate) * up` in place, as the f32 activation a LoRA delta on a down
     /// projection reads after the quantized/f16 form was prepared for the base product.
-    pub(crate) unsafe fn silu_mul_f32(
+    pub(crate) unsafe fn hidden_f32(
         &self,
         stream: &B::Stream,
         gate: DevicePtr,
@@ -730,7 +742,7 @@ impl<B: Gpu> Part<B> {
         n: u32,
     ) -> Result<(), ModelError> {
         // SAFETY: the caller's buffers hold `n` f32 values.
-        unsafe { Ok(self.kernels.silu_mul_f32(stream, gate, up, gate, n)?) }
+        unsafe { Ok(self.kernels.hidden_f32(stream, Activation::PLAIN, Some(gate), up, gate, n)?) }
     }
 
     // --- exchange ----------------------------------------------------------------

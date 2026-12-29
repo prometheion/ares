@@ -233,7 +233,7 @@ pub(super) enum Progress {
 
 /// One layer of a wide step on one part, between its first round and the end of its last.
 pub(super) struct Misses<B: MixtureGpu = Cuda> {
-    /// The part and the layer within the part.
+    /// The part and the layer's number among the part's layers with experts.
     part: usize,
     layer: usize,
     /// The store's layer.
@@ -342,7 +342,7 @@ impl<B: MixtureGpu> Misses<B> {
         span: Option<Arc<SpanPicks<B>>>,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
-        let at = feed.layout().store_layer(index, part.layer_range().start + layer);
+        let at = feed.store_layer(index, layer);
         let n_experts = feed.layout().shapes[at].n_experts;
         // An expert the many-row kernels cannot hold is in no round (#76): the record refuses
         // it if the rows picked it.
@@ -520,7 +520,7 @@ impl<B: MixtureGpu> Misses<B> {
                         return Ok(Progress::Waiting);
                     }
                     self.stats.bring_wait += self.since.elapsed();
-                    let model_layer = part.layer_range().start + self.layer;
+                    let model_layer = part.moe_layer(self.layer);
                     let left =
                         self.beyond(feed, env, model_layer, self.arrived.iter().map(|a| a.0));
                     let mut table = vec![0u64; self.resident.len()];
@@ -549,7 +549,7 @@ impl<B: MixtureGpu> Misses<B> {
                         return Ok(Progress::Waiting);
                     }
                     self.stats.bring_wait += self.since.elapsed();
-                    let model_layer = part.layer_range().start + self.layer;
+                    let model_layer = part.moe_layer(self.layer);
                     let left = self.beyond(feed, env, model_layer, batch.iter().copied());
                     let mut table = vec![0u64; self.resident.len()];
                     for expert in batch.iter().filter(|e| !left.contains(e)) {

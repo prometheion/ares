@@ -246,8 +246,9 @@ fn records_file() -> Option<std::fs::File> {
 }
 
 /// Which sequences a check of a model finds wrong, for a test of what a [`SequenceFault`]
-/// does: those whose first rows (computed from cell 0, not replayed) hold a token, in the
-/// `after`-th of their steps after that first one (0: that one).
+/// does: those whose prompt (read from cell 0, not replayed) holds a token, in the `after`-th
+/// of their steps after the one that reads it (0: that one). A prompt may come in several
+/// steps: how many rows one of them has follows from measured times.
 ///
 /// [`SequenceFault`]: crate::SequenceFault
 #[derive(Clone, Debug)]
@@ -261,6 +262,8 @@ pub struct FaultWatch {
     no_memory: bool,
     /// The sequences that hold it, by slot, with the steps of theirs left until the fault.
     left: std::collections::HashMap<u32, u32>,
+    /// The sequences whose prompt has not shown it yet, by slot, with the cell that comes next.
+    reading: std::collections::HashMap<u32, u32>,
 }
 
 impl FaultWatch {
@@ -271,6 +274,7 @@ impl FaultWatch {
             drafted_save: false,
             no_memory: false,
             left: std::collections::HashMap::new(),
+            reading: std::collections::HashMap::new(),
         }
     }
 
@@ -280,7 +284,7 @@ impl FaultWatch {
         Self { no_memory: true, ..self }
     }
 
-    /// Finds the sequences whose first rows hold `token` wrong in the first round after a
+    /// Finds the sequences whose prompt holds `token` wrong in the first round after a
     /// step that only drafted and whose record carried the copy of a checkpoint of them: the
     /// check runs in steps with rows, as the mixture's n-gram feed does, and the checkpoint
     /// copied the state the check finds wrong.
@@ -307,14 +311,27 @@ impl FaultWatch {
                 continue;
             }
             seen.push(segment.slot);
-            // A sequence starts at cell 0: it holds the token when its first rows do. Rows
-            // replayed from cached cells rebuild a state the cache had.
-            let mut rows = segment.row0..segment.row0 + segment.n_rows;
-            if segment.pos0 == 0 && !view.drafts_only() && !view.replay(i) {
-                match rows.any(|row| view.row(row).token == self.token) {
-                    true => self.left.insert(segment.slot, self.after),
-                    false => self.left.remove(&segment.slot),
-                };
+            // A sequence starts at cell 0, and its prompt ends with the first row that is
+            // picked: it holds the token when a row up to there does. Rows replayed from
+            // cached cells rebuild a state the cache had.
+            if !view.drafts_only() && !view.replay(i) {
+                let pos0 = segment.pos0 as u32;
+                if pos0 == 0 {
+                    self.left.remove(&segment.slot);
+                    self.reading.insert(segment.slot, 0);
+                }
+                if self.reading.remove(&segment.slot) == Some(pos0) {
+                    let rows = segment.row0..segment.row0 + segment.n_rows;
+                    let picked = (0..view.runs()).any(|run| {
+                        let (first, count) = view.run(run);
+                        first < rows.end && rows.start < first + count
+                    });
+                    if rows.clone().any(|row| view.row(row).token == self.token) {
+                        self.left.insert(segment.slot, self.after);
+                    } else if !picked {
+                        self.reading.insert(segment.slot, pos0 + segment.n_rows);
+                    }
+                }
             }
             match self.left.get_mut(&segment.slot) {
                 Some(0) => {
@@ -1905,6 +1922,45 @@ mod tests {
 
     fn restore(slot: u32, place: u32) -> StateCopy {
         StateCopy { kind: StateCopyKind::Restore, slot, place }
+    }
+
+    /// The slots `watch` finds wrong in a step of one segment: `tokens` from cell `from`, its
+    /// last row picked when `ends` says that the prompt ends or a reply goes on.
+    fn found(watch: &mut FaultWatch, slot: u32, from: u32, tokens: &[u32], ends: bool) -> Vec<u32> {
+        let mut bytes = vec![0; 1 << 16];
+        let rows = tokens.len() as u32;
+        let mut writer = RecordWriter::new(&mut bytes, 1, 1, rows).unwrap();
+        writer.segment(slot, from, rows, true).unwrap();
+        for (position, &token) in (from..).zip(tokens) {
+            writer.row(Row { slot, position, token, context: 0 }).unwrap();
+        }
+        let last = [(rows - 1, 1)];
+        writer.runs(if ends { &last } else { &[] }).unwrap();
+        let used = writer.finish().unwrap();
+        let mut faults = Vec::new();
+        watch.step(&RecordView::new(&bytes[..used]).unwrap(), &mut faults);
+        faults.iter().map(|fault| fault.slot).collect()
+    }
+
+    /// Until 2026-12-29 the watch looked at the first step of a prompt alone, and a prompt read
+    /// in two pieces with the token in the second was answered as if nothing were wrong.
+    #[test]
+    fn a_fault_watch_finds_its_token_in_every_piece_of_a_prompt_and_not_in_the_reply() {
+        let mut watch = FaultWatch::new(7, 0);
+        assert_eq!(found(&mut watch, 2, 0, &[1, 2], false), [0; 0]);
+        assert_eq!(found(&mut watch, 2, 2, &[3, 7, 4], true), [2]);
+        // Whole, and one of its steps later.
+        assert_eq!(found(&mut watch, 2, 0, &[7, 1], true), [2]);
+        let mut later = FaultWatch::new(7, 1);
+        assert_eq!(found(&mut later, 0, 0, &[1], false), [0; 0]);
+        assert_eq!(found(&mut later, 0, 1, &[7], true), [0; 0]);
+        assert_eq!(found(&mut later, 0, 2, &[5], true), [0]);
+        // A reply may hold the token, and so may a prompt that starts from cached cells in the
+        // slot of one that was given up.
+        assert_eq!(found(&mut watch, 1, 0, &[1, 2], true), [0; 0]);
+        assert_eq!(found(&mut watch, 1, 2, &[7], true), [0; 0]);
+        assert_eq!(found(&mut watch, 1, 0, &[1, 2], false), [0; 0]);
+        assert_eq!(found(&mut watch, 1, 8, &[7], true), [0; 0]);
     }
 
     #[test]

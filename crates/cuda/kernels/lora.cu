@@ -4,6 +4,7 @@
 // threads along the output read it coalesced.
 
 #include "common.cuh"
+#include "expert_act.cuh"
 #include "layer_step.cuh"
 
 // tmp[row][r] = sum_i a[r][i] * x[row][i]. One block per (row, 8 ranks): row on grid.x, the rank
@@ -70,12 +71,12 @@ ARES_KERNEL ares_lora_embed_add(const void* record, const float* a, const float*
     x[static_cast<size_t>(row) * n_embd + j] += scale * sum;
 }
 
-// out[i] = silu(gate[i]) * up[i], as `ares_silu`.
-ARES_KERNEL ares_silu_mul_f32(const float* gate, const float* up, float* out, uint32_t n) {
+// out[i] = silu(gate[i]) * up[i], or the activation `act` and `clamp` name (expert_act.cuh;
+// without a gate `gate` is not read).
+ARES_KERNEL ares_hidden_f32(const float* gate, const float* up, float* out, uint32_t n, uint32_t act, float clamp) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        const float g = gate[i];
-        out[i] = (g / (1.0f + expf(-g))) * up[i];
+        out[i] = ares_act_at(gate, up, i, act, clamp);
     }
 }
 

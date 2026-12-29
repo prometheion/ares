@@ -6,8 +6,12 @@
 //! of it ([`Shape::has_experts`], [`Shape::draft_trees`], [`Shape::splits_by_tensor`]) and not
 //! declared beside it.
 
-use ares_core::GgmlType;
-use ares_gpu::{CacheFormat, ENTRY_CELLS, IndexNorm, IndexerShape, OutputGate};
+use std::ops::Range;
+
+use ares_core::{Activation, GgmlType, RouterForm};
+use ares_gpu::{
+    CacheFormat, ENTRY_CELLS, ExpertForm, ExpertShape, IndexNorm, IndexerShape, OutputGate,
+};
 
 use crate::blocks::rings::{self, RingShape};
 
@@ -191,28 +195,78 @@ pub enum LayerKind {
 }
 
 /// The routed experts of a layer, and the shared expert beside them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Experts {
     /// Routed experts of the layer (qwen4exp: `expert_count`).
     pub count: usize,
     /// Experts a token uses (qwen4exp: `expert_used_count`).
     pub used: usize,
+    /// What a routed expert reads and writes: the model's width, or a narrower one between two
+    /// projections ([`LatentTensors`](super::LatentTensors)).
+    pub width: usize,
     /// The inner width of a routed expert (qwen4exp: `expert_feed_forward_length`).
     pub ff: usize,
     /// The inner width of the shared expert (qwen4exp: `expert_shared_feed_forward_length`).
     pub shared_ff: usize,
+    /// How a row picks its experts and what it weighs them with.
+    pub router: RouterForm,
+    /// What a routed expert makes of its products; [`Activation::has_gate`] says whether it has a
+    /// gate matrix.
+    pub activation: Activation,
+    /// The same of the shared expert.
+    pub shared_activation: Activation,
+}
+
+impl Experts {
+    /// The shape of the routed experts as the kernels and the store take it, in the types `pair`
+    /// and `down` of its matrices ([`ExpertShape::pair_rows`]), behind a router that reads
+    /// `n_embd` values.
+    pub fn shape(&self, n_embd: usize, pair: GgmlType, down: GgmlType) -> ExpertShape {
+        ExpertShape {
+            n_embd: self.width as u32,
+            n_ff: self.ff as u32,
+            n_experts: self.count as u32,
+            top_k: self.used as u32,
+            gate_ty: pair,
+            down_ty: down,
+            form: ExpertForm {
+                router: self.router,
+                activation: self.activation,
+                router_width: (n_embd != self.width).then_some(n_embd as u32),
+            },
+        }
+    }
 }
 
 /// The feed-forward part of a layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FeedForward {
+    /// None: the layer is its mixer alone.
+    None,
     /// A mixture of experts.
     Experts(Experts),
-    /// A dense SwiGLU, `down (silu(gate x) * (up x))`.
+    /// A dense part, `down act(gate x, up x)`.
     Dense {
         /// The inner width.
         ff: usize,
+        /// What it makes of its products.
+        activation: Activation,
     },
+}
+
+impl FeedForward {
+    /// A dense SwiGLU of the inner width `ff`, `down (silu(gate x) * (up x))`.
+    pub fn swiglu(ff: usize) -> Self {
+        Self::Dense { ff, activation: Activation::PLAIN }
+    }
+
+    /// The mixture of experts, where it is one.
+    pub fn experts(&self) -> Option<&Experts> {
+        match self {
+            Self::Experts(experts) => Some(experts),
+            Self::None | Self::Dense { .. } => None,
+        }
+    }
 }
 
 /// The hashed n-gram table of a model and the block of one layer that reads it: a token's rows are
@@ -394,22 +448,41 @@ impl Shape {
     ///
     /// Panics for a dense model: the mixture pipeline, which asks, opens none.
     pub fn experts(&self) -> Experts {
-        let experts = self.ff.iter().find_map(|ff| match ff {
-            FeedForward::Experts(experts) => Some(*experts),
-            FeedForward::Dense { .. } => None,
-        });
-        experts.expect("a dense model has no experts")
+        *self.ff.iter().find_map(FeedForward::experts).expect("a dense model has no experts")
+    }
+
+    /// The layers with experts among `layers`, in the order of the model. What is kept per layer
+    /// of the expert store (its tiers, route records, usage profiles) is numbered by these.
+    pub fn moe_layers(&self, layers: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        layers.filter(|layer| self.ff[*layer].experts().is_some())
+    }
+
+    /// The numbers the layers with experts among `layers` have among all of them.
+    pub fn moe_range(&self, layers: Range<usize>) -> Range<usize> {
+        let first = self.moe_layers(0..layers.start).count();
+        first..first + self.moe_layers(layers).count()
+    }
+
+    /// The number of layers with experts.
+    pub fn n_moe(&self) -> usize {
+        self.moe_layers(0..self.n_layer()).count()
     }
 
     /// Refuses, by its name, what the dense pipeline does not run.
     pub fn check_dense(&self) -> Result<(), NotDense> {
-        let what = match (self.has_experts(), &self.lookup) {
-            (true, _) => "experts",
-            (_, Some(_)) => "the n-gram block (ple.*)",
-            _ => match self.refused_indexer() {
-                Some(what) => what,
-                None => return Ok(()),
-            },
+        let swiglu = |ff: &FeedForward| {
+            matches!(ff, FeedForward::Dense { activation: Activation::PLAIN, .. })
+        };
+        let what = if self.has_experts() {
+            "experts"
+        } else if self.lookup.is_some() {
+            "the n-gram block (ple.*)"
+        } else if !self.ff.iter().all(swiglu) {
+            "a layer without a feed-forward part, or with one that is no plain SwiGLU"
+        } else if let Some(what) = self.refused_indexer() {
+            what
+        } else {
+            return Ok(());
         };
         Err(NotDense { what })
     }
@@ -421,8 +494,8 @@ impl Shape {
         let indexer = self.attention_indexer();
         let what = if !self.has_experts() {
             "a model without experts"
-        } else if self.ff.iter().any(|ff| *ff != FeedForward::Experts(self.experts())) {
-            "layers without experts, or with others than the layers before"
+        } else if self.ff.iter().filter_map(FeedForward::experts).any(|e| *e != self.experts()) {
+            "a layer with other experts than the layers before"
         } else if self.n_stream < 2 {
             "a residual of one stream"
         } else if attention().next().is_none() {
@@ -551,11 +624,11 @@ impl Shape {
         self.attention_indexer().map(|indexer| indexer.dense_limit() as u32)
     }
 
-    /// The width of the dense feed-forward part of layer `layer`; 0 for a layer of experts.
+    /// The width of the dense feed-forward part of layer `layer`; 0 for a layer without one.
     pub fn n_ff(&self, layer: usize) -> usize {
         match self.ff[layer] {
-            FeedForward::Dense { ff } => ff,
-            FeedForward::Experts(_) => 0,
+            FeedForward::Dense { ff, .. } => ff,
+            FeedForward::Experts(_) | FeedForward::None => 0,
         }
     }
 
@@ -652,7 +725,7 @@ mod tests {
             n_embd: 128,
             n_stream: 1,
             mixer_rank: 0,
-            ff: vec![FeedForward::Dense { ff: 128 }; 4],
+            ff: vec![FeedForward::swiglu(128); 4],
             lookup: None,
             n_vocab: 32,
             n_ctx,
@@ -688,7 +761,16 @@ mod tests {
         }
     }
 
-    const EXPERTS: Experts = Experts { count: 64, used: 8, ff: 128, shared_ff: 128 };
+    const EXPERTS: Experts = Experts {
+        count: 64,
+        used: 8,
+        width: 128,
+        ff: 128,
+        shared_ff: 128,
+        router: RouterForm::PLAIN,
+        activation: Activation::PLAIN,
+        shared_activation: Activation::PLAIN,
+    };
 
     fn lookup() -> Lookup {
         Lookup {
@@ -732,17 +814,23 @@ mod tests {
         taken.lookup = Some(lookup());
         assert_eq!(taken.check_mixture(), Ok(()));
         assert_eq!(taken.experts(), EXPERTS);
+        // Layers with a dense part or none are not among those the expert store counts.
+        let mut mixed = taken.clone();
+        (mixed.ff[0], mixed.ff[2]) = (FeedForward::swiglu(64), FeedForward::None);
+        assert_eq!(mixed.check_mixture(), Ok(()));
+        assert_eq!((mixed.moe_layers(0..4).collect::<Vec<_>>(), mixed.n_moe()), (vec![1, 3], 2));
+        assert_eq!((mixed.moe_range(0..1), mixed.moe_range(2..4)), (0..0, 1..2));
+        assert_eq!(taken.moe_range(1..3), 1..3);
         let refused = |change: fn(&mut Shape), named: &str| {
             let mut shape = taken.clone();
             change(&mut shape);
             let error = shape.check_mixture().expect_err(named).to_string();
             assert!(error.contains(named), "{error} does not name {named}");
         };
-        refused(|s| s.ff = vec![FeedForward::Dense { ff: 128 }; 4], "without experts");
-        refused(|s| s.ff[2] = FeedForward::Dense { ff: 128 }, "layers without experts");
+        refused(|s| s.ff = vec![FeedForward::swiglu(128); 4], "without experts");
         refused(
             |s| s.ff[2] = FeedForward::Experts(Experts { count: 32, ..EXPERTS }),
-            "others than the layers before",
+            "other experts than the layers before",
         );
         refused(|s| s.n_stream = 1, "one stream");
         refused(|s| s.layers = vec![LayerKind::Recurrent; 4], "without attention layers");

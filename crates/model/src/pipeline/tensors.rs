@@ -10,11 +10,12 @@
 
 use std::ops::Range;
 
+use ares_core::Activation;
 use ares_gpu::IndexNorm;
 use ares_runtime::expert_store::cpu::ExpertFactors;
 
-use super::shape::{CellScore, Experts, Indexer, QueryNorm, Shape};
-use crate::files::{ExpertStack, Matrix};
+use super::shape::{CellScore, Experts, FeedForward, Indexer, QueryNorm, Shape};
+use crate::files::{ExpertPlace, ExpertStack, Matrix};
 
 /// Every tensor of a model that its pipeline reads. The rows of an n-gram table are none of them
 /// ([`super::shape::Lookup::TABLE`]).
@@ -46,6 +47,32 @@ impl<'g> Tensors<'g> {
     pub fn head(&self) -> &Matrix<'g> {
         self.output.as_ref().unwrap_or(&self.embedding)
     }
+
+    /// Refuses feed-forward parts that are not those `shape` describes: the two halves of a
+    /// description come from one file, and what both of them say has to agree.
+    pub fn check_feed_forward(&self, shape: &Shape) -> Result<(), String> {
+        let layers = self.layers.iter().zip(&shape.ff).enumerate();
+        for (i, (layer, ff)) in layers {
+            let checked = match (&layer.ffn, ff) {
+                (FeedForwardTensors::None, FeedForward::None) => Ok(()),
+                (FeedForwardTensors::Dense(ffn), FeedForward::Dense { ff, activation }) => {
+                    ffn.check(*activation, shape.n_embd, *ff, "the dense part")
+                }
+                (FeedForwardTensors::Experts(moe), FeedForward::Experts(e)) => {
+                    moe.check(e, shape.n_embd)
+                }
+                _ => Err("the tensors are of another kind than the description's".into()),
+            };
+            let streams = layer.streams.as_ref();
+            let read = streams.is_none_or(|s| s.ffn.is_some() != (*ff == FeedForward::None));
+            let checked = match read {
+                true => checked,
+                false => Err("a stream mixer in front of nothing, or none in front of it".into()),
+            };
+            checked.map_err(|what| format!("layer {i}, feed-forward part: {what}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// The tensors of one layer: a mixer and a feed-forward part, each behind a norm of the
@@ -76,8 +103,8 @@ pub struct LayerTensors<'g> {
 pub struct LayerStreams<'g> {
     /// In front of the mixer.
     pub mixer: StreamMixerTensors<'g>,
-    /// In front of the feed-forward part.
-    pub ffn: StreamMixerTensors<'g>,
+    /// In front of the feed-forward part; `None` for a layer without one.
+    pub ffn: Option<StreamMixerTensors<'g>>,
 }
 
 /// A stream mixer of `n_stream` streams of `n_embd` values and rank `mixer_rank`
@@ -250,6 +277,8 @@ impl NormTensors {
 /// The feed-forward part of a layer, by its kind ([`super::shape::FeedForward`]).
 #[derive(Clone, Debug)]
 pub enum FeedForwardTensors<'g> {
+    /// None: the layer is its mixer alone.
+    None,
     /// A dense one.
     Dense(FfnTensors<'g>),
     /// A mixture of experts (boxed: it is much larger than a dense part).
@@ -267,6 +296,7 @@ impl<'g> FeedForwardTensors<'g> {
         match self {
             Self::Dense(dense) => dense,
             Self::Experts(_) => panic!("a layer of experts has no dense feed-forward part"),
+            Self::None => panic!("the layer has no feed-forward part"),
         }
     }
 
@@ -274,56 +304,165 @@ impl<'g> FeedForwardTensors<'g> {
     ///
     /// # Panics
     ///
-    /// Panics for a dense layer: the mixture pipeline, which asks, opens no model with one
-    /// ([`super::Shape::check_mixture`]).
+    /// Panics for a layer without experts.
     pub fn experts(&self) -> &ExpertTensors<'g> {
+        self.routed().expect("the layer has no experts")
+    }
+
+    /// The mixture of experts, where the layer has one.
+    pub fn routed(&self) -> Option<&ExpertTensors<'g>> {
         match self {
-            Self::Experts(experts) => experts,
-            Self::Dense(_) => panic!("a dense layer has no experts"),
+            Self::Experts(experts) => Some(experts),
+            Self::None | Self::Dense(_) => None,
         }
     }
 }
 
-/// The tensors of a mixture of experts: the router, the routed experts, of which every one is a
-/// SwiGLU, and the shared expert beside them.
+/// The tensors of a mixture of experts: the router, the routed experts and the shared expert
+/// beside them.
 #[derive(Clone, Debug)]
 pub struct ExpertTensors<'g> {
     /// The router, `n_embd` to the experts.
     pub router: Matrix<'g>,
-    /// The gates of the routed experts, each `n_embd` to `ff`.
-    pub gate: ExpertStack<'g>,
-    /// Their up projections, each `n_embd` to `ff`.
+    /// What the choice of each expert has added ([`ares_core::BiasOn`] says to what), where the
+    /// router has a bias. It moves the picks and never their weights.
+    pub router_bias: Option<Vec<f32>>,
+    /// The gates of the routed experts, each their width to `ff`; `None` for experts of two
+    /// matrices ([`Experts::activation`]).
+    pub gate: Option<ExpertStack<'g>>,
+    /// Their up projections, each their width to `ff`.
     pub up: ExpertStack<'g>,
-    /// Their down projections, each `ff` to `n_embd`.
+    /// Their down projections, each `ff` to their width.
     pub down: ExpertStack<'g>,
+    /// The projections around experts of a width of their own; `None` where they read the
+    /// model's ([`Experts::width`]).
+    pub latent: Option<LatentTensors<'g>>,
     /// The shared expert.
     pub shared: SharedTensors<'g>,
 }
 
-impl ExpertTensors<'_> {
-    /// The stored bytes of one routed expert.
-    pub fn expert_bytes(&self) -> u64 {
-        [&self.gate, &self.up, &self.down].iter().map(|stack| stack.expert_bytes() as u64).sum()
+/// The way of a row into routed experts that are narrower than the model, and back:
+/// `up (rms(sum over the picks) * norm)`, where the picks read `down x`.
+#[derive(Clone, Debug)]
+pub struct LatentTensors<'g> {
+    /// The experts' input, `n_embd` to their width.
+    pub down: Matrix<'g>,
+    /// The weight of the norm of the experts' weighted sum.
+    pub norm: Vec<f32>,
+    /// The normed sum, the experts' width to `n_embd`.
+    pub up: Matrix<'g>,
+}
+
+impl<'g> ExpertTensors<'g> {
+    /// Routed experts of the layer.
+    pub fn n_expert(&self) -> usize {
+        self.up.n_expert()
     }
 
     /// The factors of the routed experts' matrices as the kernels read them
-    /// ([`ExpertFactors`]): `None` where the file has none.
+    /// ([`ExpertFactors`]), in the places of [`ExpertTensors::places`]: both halves of an up
+    /// matrix have its factor. `None` where the file has none.
     pub fn factors(&self) -> ExpertFactors {
-        let stacks = [&self.gate, &self.up, &self.down];
+        let first = self.gate.as_ref().unwrap_or(&self.up);
+        let stacks = [first, &self.up, &self.down];
         stacks.iter().any(|s| s.has_factors()).then(|| {
-            let of = |e: usize| [self.gate.factor(e), self.up.factor(e), self.down.factor(e), 1.0];
-            (0..self.gate.n_expert()).map(of).collect()
+            let of = |e: usize| [first.factor(e), self.up.factor(e), self.down.factor(e), 1.0];
+            (0..self.n_expert()).map(of).collect()
         })
     }
 
-    /// The numbers of these experts, of which a token uses `used`: a draft block's own, which no
-    /// key of the model's file has to say.
-    pub fn numbers(&self, used: usize) -> Experts {
+    /// The stored bytes of one routed expert.
+    pub fn expert_bytes(&self) -> u64 {
+        self.places().iter().map(|place| place.len as u64).sum()
+    }
+
+    /// Where the three matrices of a routed expert lie in the file, as the store keeps them and
+    /// the kernels read them: the pair and down. The pair is gate and up, or without a gate the
+    /// two halves of up's rows ([`ares_gpu::ExpertShape::pair_rows`]).
+    pub fn places(&self) -> [ExpertPlace; 3] {
+        let up = self.up.place();
+        let [first, second] = match &self.gate {
+            Some(gate) => [gate.place(), up],
+            None => {
+                let len = up.len / 2;
+                [ExpertPlace { len, ..up }, ExpertPlace { base: up.base + len as u64, len, ..up }]
+            }
+        };
+        [first, second, self.down.place()]
+    }
+
+    /// The bytes of the three matrices of routed expert `expert` ([`ExpertTensors::places`]).
+    pub fn matrices(&self, expert: usize) -> [&'g [u8]; 3] {
+        let up = self.up.expert(expert).bytes();
+        let (first, second) = match &self.gate {
+            Some(gate) => (gate.expert(expert).bytes(), up),
+            None => up.split_at(up.len() / 2),
+        };
+        [first, second, self.down.expert(expert).bytes()]
+    }
+
+    /// The numbers of these experts, whose forms are those of the model's experts `model`: a
+    /// draft block's own, which no key of the model's file has to say.
+    pub fn numbers(&self, model: &Experts) -> Experts {
         Experts {
-            count: self.gate.n_expert(),
-            used,
-            ff: self.gate.expert(0).rows(),
-            shared_ff: self.shared.ffn.gate.rows(),
+            count: self.n_expert(),
+            width: self.up.expert(0).cols(),
+            ff: self.up.expert(0).rows(),
+            shared_ff: self.shared.ffn.up.rows(),
+            ..*model
+        }
+    }
+
+    /// Refuses tensors that are not those of `experts` in a model of `n_embd` values: a matrix
+    /// that its activation does not name or misses, the number of all stacks and the router's
+    /// sides, the shared expert's matrices and activation, and projections around experts of the
+    /// model's own width, or none around narrower ones.
+    fn check(&self, experts: &Experts, n_embd: usize) -> Result<(), String> {
+        let gate = |what: &str, activation: Activation, has: bool| match activation.has_gate() {
+            wants if wants == has => Ok(()),
+            true => Err(format!("{what} has no gate matrix for {activation:?}")),
+            false => Err(format!("{what} has a gate matrix, which {activation:?} does not read")),
+        };
+        gate("a routed expert", experts.activation, self.gate.is_some())?;
+        let count = experts.count;
+        if self.gate.as_ref().is_some_and(|gate| gate.n_expert() != count)
+            || self.up.n_expert() != count
+            || self.down.n_expert() != count
+        {
+            return Err(format!("the routed experts are not {count} in number"));
+        }
+        if self.router.cols() != n_embd || self.router.rows() != count {
+            return Err(format!("the router is not {count} values of {n_embd}"));
+        }
+        let (up, down) = (self.up.expert(0), self.down.expert(0));
+        let sizes = |m: &Matrix<'_>| (m.cols(), m.rows());
+        let (width, ff) = (experts.width, experts.ff);
+        let pair = self.gate.as_ref().map_or(sizes(&up), |gate| sizes(&gate.expert(0)));
+        if sizes(&up) != (width, ff) || pair != (width, ff) || sizes(&down) != (ff, width) {
+            return Err(format!("the routed experts are not {ff} values of {width}"));
+        }
+        if self.router_bias.as_ref().is_some_and(|bias| bias.len() != count) {
+            return Err(format!("the router's bias has not {count} values"));
+        }
+        self.shared.ffn.check(
+            experts.shared_activation,
+            n_embd,
+            experts.shared_ff,
+            "the shared expert",
+        )?;
+        match &self.latent {
+            None if width != n_embd => {
+                Err(format!("experts of {width} values in a model of {n_embd} lack projections"))
+            }
+            Some(_) if width == n_embd => Err("projections around experts of any width".into()),
+            Some(latent)
+                if sizes(&latent.down) != (n_embd, width)
+                    || sizes(&latent.up) != (width, n_embd)
+                    || latent.norm.len() != width =>
+            {
+                Err(format!("the experts' projections are not between {n_embd} and {width}"))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -331,8 +470,8 @@ impl ExpertTensors<'_> {
 /// The tensors of the shared expert, which every token takes.
 #[derive(Clone, Debug)]
 pub struct SharedTensors<'g> {
-    /// The weights of its scalar gate, `n_embd` values.
-    pub scale: Vec<f32>,
+    /// The weights of its scalar gate, `n_embd` values; `None` for one that is added as it is.
+    pub scale: Option<Vec<f32>>,
     /// The expert, of the inner width `shared_ff`.
     pub ffn: FfnTensors<'g>,
 }
@@ -356,15 +495,67 @@ pub struct LookupTensors<'g> {
     pub conv: Vec<f32>,
 }
 
-/// The tensors of a feed-forward part (SwiGLU).
+/// The tensors of a feed-forward part: a SwiGLU's, or those of a part without a gate.
 #[derive(Clone, Debug)]
 pub struct FfnTensors<'g> {
-    /// The gate, `n_embd` to `n_ff`.
-    pub gate: Matrix<'g>,
+    /// The gate, `n_embd` to `n_ff`; `None` for an activation that reads none
+    /// ([`Activation::has_gate`]).
+    pub gate: Option<Matrix<'g>>,
     /// The up projection, `n_embd` to `n_ff`.
     pub up: Matrix<'g>,
     /// The down projection, `n_ff` to `n_embd`.
     pub down: Matrix<'g>,
+}
+
+impl<'g> FfnTensors<'g> {
+    /// Refuses matrices that are not those of `activation` over `ff` values of `n_embd`: the
+    /// gate where the activation reads one, up, and down, and an activation whose numbers are
+    /// not valid.
+    fn check(
+        &self,
+        activation: Activation,
+        n_embd: usize,
+        ff: usize,
+        what: &str,
+    ) -> Result<(), String> {
+        if let Some(problem) = activation.problem() {
+            return Err(format!("{what}: {problem}"));
+        }
+        let wants_gate = activation.has_gate();
+        if wants_gate != self.gate.is_some() {
+            return Err(if wants_gate {
+                format!("{what} has no gate matrix for {activation:?}")
+            } else {
+                format!("{what} has a gate matrix, which {activation:?} does not read")
+            });
+        }
+        let sizes = |m: &Matrix<'_>| (m.cols(), m.rows());
+        if self.gate.as_ref().is_some_and(|gate| sizes(gate) != (n_embd, ff))
+            || sizes(&self.up) != (n_embd, ff)
+            || sizes(&self.down) != (ff, n_embd)
+        {
+            return Err(format!(
+                "{what}: the matrices are not those of {activation:?} over {ff} values of \
+                 {n_embd}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The gate of a SwiGLU.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a part without one: the dense pipeline, which asks, opens no model with one
+    /// ([`super::Shape::check_dense`]).
+    pub fn swiglu_gate(&self) -> &Matrix<'g> {
+        self.gate.as_ref().expect("a SwiGLU has a gate")
+    }
+
+    /// Its matrices: the gate where it has one, up and down.
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix<'g>> {
+        self.gate.iter().chain([&self.up, &self.down])
+    }
 }
 
 /// The MTP layer: an attention layer that reads the normed embedding of the next token and
@@ -457,4 +648,159 @@ pub struct InboundTensors<'g> {
 pub struct Columns<'g> {
     pub matrix: Matrix<'g>,
     pub columns: Range<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ares_core::GgmlType;
+    use ares_gguf::Gguf;
+
+    use super::*;
+    use crate::qwen4exp::synthetic::Synthetic;
+    use crate::synthetic::made_up;
+
+    /// The made-up model whose name contains `name`, with `n_expert` experts where given.
+    fn fixture(name: &str, n_expert: Option<usize>) -> (Shape, Tensors<'static>) {
+        let mut case = made_up("qwen4exp")
+            .into_iter()
+            .find(|case| case.name.contains(name))
+            .expect("a made-up qwen4exp model of that name");
+        if let Some(n_expert) = n_expert {
+            let mut synthetic = Synthetic::small_kernels(5);
+            synthetic.shape.n_expert = n_expert;
+            case.file = if name.contains("narrow") {
+                (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (128, 128);
+                synthetic.bytes_with_experts(GgmlType::Q8_0, GgmlType::Q8_0)
+            } else if name.contains("root of softplus") {
+                synthetic.bytes_with_experts(GgmlType::BF16, GgmlType::Q4_0)
+            } else {
+                synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)
+            };
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ares-tensors-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, &case.file).unwrap();
+        let gguf: &'static Gguf = Box::leak(Box::new(Gguf::open(&path).unwrap()));
+        let _ = std::fs::remove_file(&path);
+        case.describe(gguf)
+    }
+
+    /// A dense part's width, up and down matrices and activation are refused by name where they
+    /// disagree with its description.
+    #[test]
+    fn a_dense_part_is_checked_with_its_width_matrices_and_activation() {
+        let (shape, tensors) = fixture("narrow", None);
+        let layer = 0;
+        let mut bad = shape.clone();
+        if let FeedForward::Dense { ff, .. } = &mut bad.ff[layer] {
+            *ff = 64;
+        }
+        let err = tensors.check_feed_forward(&bad).unwrap_err();
+        assert!(err.contains("dense part"), "{err}");
+
+        let mut bad_tensors = tensors.clone();
+        if let FeedForwardTensors::Dense(ffn) = &mut bad_tensors.layers[layer].ffn {
+            ffn.down = Matrix::new(GgmlType::F32, 128, 128, &[]);
+        }
+        let err = bad_tensors.check_feed_forward(&shape).unwrap_err();
+        assert!(err.contains("dense part"), "{err}");
+
+        let mut bad_tensors = tensors.clone();
+        if let FeedForwardTensors::Dense(ffn) = &mut bad_tensors.layers[layer].ffn {
+            ffn.up = Matrix::new(GgmlType::F32, 128, 128, &[]);
+        }
+        let err = bad_tensors.check_feed_forward(&shape).unwrap_err();
+        assert!(err.contains("dense part"), "{err}");
+
+        let mut bad = shape.clone();
+        if let FeedForward::Dense { activation, .. } = &mut bad.ff[layer] {
+            *activation = Activation::SquaredRelu { bound: 0.0 };
+        }
+        let err = tensors.check_feed_forward(&bad).unwrap_err();
+        assert!(err.contains("dense part") && err.contains("bound of 0"), "{err}");
+    }
+
+    /// The shared expert's width, matrices and activation are refused by name where they
+    /// disagree with the description.
+    #[test]
+    fn the_shared_expert_is_checked_with_its_width_matrices_and_activation() {
+        let (shape, tensors) = fixture("root of softplus", None);
+        let layer = 0;
+        let mut bad = shape.clone();
+        if let FeedForward::Experts(e) = &mut bad.ff[layer] {
+            e.shared_ff = 32;
+        }
+        let err = tensors.check_feed_forward(&bad).unwrap_err();
+        assert!(err.contains("shared expert"), "{err}");
+
+        for matrix in 0..3 {
+            let mut bad_tensors = tensors.clone();
+            if let FeedForwardTensors::Experts(moe) = &mut bad_tensors.layers[layer].ffn {
+                match matrix {
+                    0 => moe.shared.ffn.gate = Some(Matrix::new(GgmlType::F32, 32, 256, &[])),
+                    1 => moe.shared.ffn.up = Matrix::new(GgmlType::F32, 64, 128, &[]),
+                    _ => moe.shared.ffn.down = Matrix::new(GgmlType::F32, 128, 64, &[]),
+                }
+            }
+            let err = bad_tensors.check_feed_forward(&shape).unwrap_err();
+            assert!(err.contains("shared expert"), "{matrix}: {err}");
+        }
+
+        let mut bad = shape.clone();
+        if let FeedForward::Experts(e) = &mut bad.ff[layer] {
+            e.shared_activation = Activation::SwiGlu { clamp: Some(0.0) };
+        }
+        let err = tensors.check_feed_forward(&bad).unwrap_err();
+        assert!(err.contains("shared expert") && err.contains("clamp of 0"), "{err}");
+    }
+
+    /// The number of experts is compared with every routed stack and the router's sides, and the
+    /// router's sides with the count and the model's width.
+    #[test]
+    fn the_routed_experts_and_router_are_checked_with_the_count() {
+        let (shape, tensors) = fixture("streams, experts", None);
+        let (_, wrong) = fixture("streams, experts", Some(95));
+        let layer = 0;
+        let wrong_moe = wrong.layers[layer].ffn.experts();
+        let (wrong_gate, wrong_up, wrong_down) =
+            (wrong_moe.gate.expect("gate"), wrong_moe.up, wrong_moe.down);
+
+        let mut bad = shape.clone();
+        if let FeedForward::Experts(e) = &mut bad.ff[layer] {
+            e.count = 48;
+        }
+        let err = tensors.check_feed_forward(&bad).unwrap_err();
+        assert!(err.contains("routed experts") && err.contains("48"), "{err}");
+
+        for stack in 0..3 {
+            let mut bad_tensors = tensors.clone();
+            if let FeedForwardTensors::Experts(moe) = &mut bad_tensors.layers[layer].ffn {
+                match stack {
+                    0 => moe.gate = Some(wrong_gate),
+                    1 => moe.up = wrong_up,
+                    _ => moe.down = wrong_down,
+                }
+            }
+            let err = bad_tensors.check_feed_forward(&shape).unwrap_err();
+            assert!(err.contains("routed experts") && err.contains("96"), "{stack}: {err}");
+        }
+
+        for router in 0..2 {
+            let mut bad_tensors = tensors.clone();
+            if let FeedForwardTensors::Experts(moe) = &mut bad_tensors.layers[layer].ffn {
+                moe.router = match router {
+                    0 => Matrix::new(GgmlType::F32, 96, 255, &[]),
+                    _ => Matrix::new(GgmlType::F32, 95, 256, &[]),
+                };
+            }
+            let err = bad_tensors.check_feed_forward(&shape).unwrap_err();
+            assert!(err.contains("router"), "{router}: {err}");
+        }
+    }
 }

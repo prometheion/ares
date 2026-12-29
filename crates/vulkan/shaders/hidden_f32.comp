@@ -1,0 +1,38 @@
+#version 450
+#include "common.glsl"
+#include "expert_act.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    FloatRefRO gate;
+    FloatRefRO up;
+    FloatRef y;
+    uint n;
+    uint act;
+    float clamp_at;
+} pc;
+
+float silu(float x) {
+    precise float d = 1.0 + exp(-x);
+    return div_rn(x, d);
+}
+
+// out[i] = silu(gate[i]) * up[i], or the activation `act` and `clamp_at` name (expert_act.glsl;
+// without a gate `gate` is not read). out may be gate or up.
+void main() {
+    const uint64_t g = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (g < pc.n) {
+        const uint i = uint(g);
+        float u = pc.up.v[i];
+        if (pc.act != ACT_SWIGLU) {
+            pc.y.v[i] = act_squared_relu(u, pc.clamp_at);
+            return;
+        }
+        float x = pc.gate.v[i];
+        x = x > pc.clamp_at ? pc.clamp_at : x;
+        u = u > pc.clamp_at ? pc.clamp_at : u;
+        u = u < -pc.clamp_at ? -pc.clamp_at : u;
+        pc.y.v[i] = silu(x) * u;
+    }
+}

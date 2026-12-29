@@ -1,8 +1,8 @@
 //! The layer kernels of `ares_cuda::LayerKernels`: what a model computes between its products.
 
 use crate::{
-    AttentionShape, CommitSet, DevicePtr, EmbedRows, Gpu, MergeNorm, NormKind, OutputGate,
-    PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims, Wire,
+    Activation, AttentionShape, CommitSet, DevicePtr, EmbedRows, Gpu, MergeNorm, NormKind,
+    OutputGate, PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims, Wire,
 };
 
 /// The layer kernels of a device (`ares_cuda::LayerKernels`, `ares_vulkan::LayerKernels`), with
@@ -16,8 +16,8 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// The most heads [`LayerKernels::gated_norm_f16`] takes; above it a model runs the int8
     /// kernel and converts.
     const GATED_NORM_F16_MAX_HEADS: u32;
-    /// The widest rows [`LayerKernels::swiglu_f16`] takes.
-    const SWIGLU_F16_MAX_WIDTH: u32;
+    /// The widest rows [`LayerKernels::hidden_f16`] takes.
+    const HIDDEN_F16_MAX_WIDTH: u32;
     /// The layer kernels on the device of `kernels` (whose codebooks the gather reads).
     fn load(kernels: &B::Kernels) -> Result<Self>;
     fn device(&self) -> &B::Device;
@@ -169,10 +169,11 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
         f32_out: Option<DevicePtr>,
     ) -> Result<()>;
-    unsafe fn swiglu_quant(
+    unsafe fn hidden_quant(
         &self,
         stream: &B::Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_values: u32,
@@ -191,10 +192,11 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
         f32_out: Option<DevicePtr>,
     ) -> Result<()>;
-    unsafe fn swiglu_f16(
+    unsafe fn hidden_f16(
         &self,
         stream: &B::Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_rows: u32,

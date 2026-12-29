@@ -47,8 +47,8 @@ use crate::lora::LoraSet;
 use crate::pipeline::Shape;
 use crate::pipeline::shape::QueryNorm;
 use crate::pipeline::tensors::{
-    AttentionTensors, Columns, DraftBlock, FfnTensors, GateTensors, InboundTensors, MixerTensors,
-    MtpTensors, StreamMixerTensors, Tensors,
+    AttentionTensors, Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors,
+    StreamMixerTensors, Tensors,
 };
 use crate::pipeline::weights::{self, Arena, Item, LoraEmbed, LoraGroup};
 
@@ -653,9 +653,9 @@ fn tables<'g, B: Gpu>(
                     "layer {layer} of several streams has no stream mixers"
                 ))
             })?;
-            streams
-                .blocks
-                .push([stream_mixer(layout, &mixers.mixer), stream_mixer(layout, &mixers.ffn)]);
+            // The dense pipeline opens no model with a layer that lacks its feed-forward part.
+            let ffn = mixers.ffn.as_ref().unwrap_or(&mixers.mixer);
+            streams.blocks.push([&mixers.mixer, ffn].map(|mixer| stream_mixer(layout, mixer)));
         }
     }
     // A draft block of the model's kind reads its final mix for the model's head, which it holds
@@ -858,7 +858,7 @@ fn mtp<'g, B: Gpu>(
         normal_rope: false,
         indexer: None,
     };
-    let (gate, up) = (&n.ffn.gate, &n.ffn.up);
+    let (gate, up) = (n.ffn.swiglu_gate(), &n.ffn.up);
     let inner = layout.choose(
         &[rows_shape(gate, &whole(gate)), rows_shape(up, &whole(up))],
         chain,
@@ -1054,7 +1054,8 @@ fn block<'g, B: Gpu>(
     let ffn = if rows.is_empty() {
         None
     } else {
-        let FfnTensors { gate, up, down } = l.ffn.dense();
+        let ffn = l.ffn.dense();
+        let (gate, up, down) = (ffn.swiglu_gate(), &ffn.up, &ffn.down);
         let rows = one(rows);
         // Gate and up read the norm of the residual stream; down reads what
         // SwiGLU writes for it.

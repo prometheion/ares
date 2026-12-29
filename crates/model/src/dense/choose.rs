@@ -105,8 +105,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use ares_core::GgmlType;
 use ares_core::timing::Least;
+use ares_core::{Activation, GgmlType};
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{
     ActivationForm, Cuda, DevicePtr, GANG_MIN_ROWS, GangAsk, GangChoice, Gangs, Gpu, LayoutSummary,
@@ -1076,11 +1076,26 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                         }
                     }
                     (Prep::Swiglu, as_f16) => {
-                        let fused = n_in <= B::LayerKernels::SWIGLU_F16_MAX_WIDTH;
+                        let fused = n_in <= B::LayerKernels::HIDDEN_F16_MAX_WIDTH;
                         if as_f16 && fused {
-                            layers.swiglu_f16(stream, x, x, act_h, n, n_in)?;
+                            layers.hidden_f16(
+                                stream,
+                                Activation::PLAIN,
+                                Some(x),
+                                x,
+                                act_h,
+                                n,
+                                n_in,
+                            )?;
                         } else {
-                            layers.swiglu_quant(stream, x, x, act_q, n * n_in)?;
+                            layers.hidden_quant(
+                                stream,
+                                Activation::PLAIN,
+                                Some(x),
+                                x,
+                                act_q,
+                                n * n_in,
+                            )?;
                         }
                         if as_f16 && !fused {
                             kernels.prepare_activations(stream, f16, copy, act_h, n_in, n)?;

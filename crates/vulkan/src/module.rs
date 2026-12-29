@@ -8,6 +8,7 @@
 use std::ffi::CString;
 use std::sync::Arc;
 
+use ares_core::Activation;
 use ash::vk;
 
 use crate::device::Device;
@@ -282,7 +283,7 @@ pub(crate) fn warped(
 
 /// The kernel of a shader that has the narrow form alone, in warps of the widest of the device's
 /// narrow widths at which it spills no register, or the fewest.
-fn narrowed(device: &Device, image: &[u8]) -> Result<Function> {
+fn narrowed(device: &Device, image: &[u8], constants: &[(u32, u32)]) -> Result<Function> {
     let physical = device.physical();
     let module = Module::load(device, image)?;
     let widths = match physical.forced_warp {
@@ -291,7 +292,7 @@ fn narrowed(device: &Device, image: &[u8]) -> Result<Function> {
     };
     let mut best: Option<(Function, u64)> = None;
     for lanes in widths {
-        let (function, spills) = module.pipeline("main", &[], Warp::Narrow(lanes))?;
+        let (function, spills) = module.pipeline("main", constants, Warp::Narrow(lanes))?;
         let spills = spills.unwrap_or(0);
         if best.as_ref().is_none_or(|(_, least)| spills < *least) {
             best = Some((function, spills));
@@ -705,6 +706,8 @@ pub(crate) struct Lazy {
     device: Device,
     forms: Forms,
     lanes: Lanes,
+    /// The values of specialization constants ([`Lazy::specialized`]).
+    constants: &'static [(u32, u32)],
     /// The kernel whose warps this one takes ([`Lazy::family`]).
     like: Option<std::sync::Arc<Lazy>>,
     cell: std::sync::OnceLock<Function>,
@@ -741,6 +744,7 @@ impl Lazy {
                 device: device.clone(),
                 forms,
                 lanes: Lanes::Device,
+                constants: &[],
                 like,
                 cell: std::sync::OnceLock::new(),
             }));
@@ -758,6 +762,7 @@ impl Lazy {
             device: first.device.clone(),
             forms: Forms { wide: image, narrow: Some(image) },
             lanes: Lanes::Device,
+            constants: &[],
             like: Some(first.clone()),
             cell: std::sync::OnceLock::new(),
         })
@@ -766,6 +771,26 @@ impl Lazy {
     /// A kernel that has the narrow form alone ([`narrowed`]).
     pub(crate) fn new_narrow(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
         Self::with(device, Forms { wide: image, narrow: None }, Lanes::Narrow)
+    }
+
+    /// The kernels `all`, one [`Lazy::family`] or each by itself, with values for their
+    /// specialization constants: pipelines of their own. A family's first chooses its warps anew.
+    pub(crate) fn specialized(
+        all: &[std::sync::Arc<Self>],
+        constants: &'static [(u32, u32)],
+    ) -> Vec<std::sync::Arc<Self>> {
+        let mut made: Vec<std::sync::Arc<Self>> = Vec::new();
+        for lazy in all {
+            made.push(std::sync::Arc::new(Self {
+                device: lazy.device.clone(),
+                forms: lazy.forms,
+                lanes: lazy.lanes,
+                constants,
+                like: lazy.like.as_ref().and_then(|_| made.first().cloned()),
+                cell: std::sync::OnceLock::new(),
+            }));
+        }
+        made
     }
 
     /// A kernel in the form that suits the device ([`warped`]), whose launches are the same in both.
@@ -795,6 +820,7 @@ impl Lazy {
             device: device.clone(),
             forms,
             lanes,
+            constants: &[],
             like: None,
             cell: std::sync::OnceLock::new(),
         })
@@ -812,12 +838,37 @@ impl Lazy {
                     true => None,
                     false => self.like.as_ref().map(|first| first.get()).transpose()?,
                 };
-                warped(&self.device, self.forms, &[], like)?
+                warped(&self.device, self.forms, self.constants, like)?
             }
-            Lanes::Narrow => narrowed(&self.device, self.forms.wide)?,
-            lanes => Module::load_with(&self.device, self.forms.wide, lanes)?.function("main")?,
+            Lanes::Narrow => narrowed(&self.device, self.forms.wide, self.constants)?,
+            lanes => Module::load_with(&self.device, self.forms.wide, lanes)?
+                .function_with("main", self.constants)?,
         };
         Ok(self.cell.get_or_init(|| made))
+    }
+}
+
+/// The value of `PLAIN` in `shaders/expert_act.glsl` for an activation that is not SwiGLU without a
+/// clamp.
+const NOT_PLAIN: &[(u32, u32)] = &[(101, 0)];
+
+/// Kernels that make hidden values: for a SwiGLU without a clamp, whose pipelines know that they
+/// have no other, and for every other activation, made where a model has one.
+#[derive(Debug, Clone)]
+pub(crate) struct ByActivation {
+    plain: Vec<std::sync::Arc<Lazy>>,
+    other: Vec<std::sync::Arc<Lazy>>,
+}
+
+impl ByActivation {
+    pub(crate) fn new(plain: Vec<std::sync::Arc<Lazy>>) -> Self {
+        let other = Lazy::specialized(&plain, NOT_PLAIN);
+        Self { plain, other }
+    }
+
+    /// The kernels for `activation`, in the order they were given.
+    pub(crate) fn of(&self, activation: Activation) -> &[std::sync::Arc<Lazy>] {
+        if activation == Activation::PLAIN { &self.plain } else { &self.other }
     }
 }
 

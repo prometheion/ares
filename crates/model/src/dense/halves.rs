@@ -231,7 +231,7 @@ pub(crate) fn ffn<B: Gpu>(
         part.mark(stream, Phase::Weights)?;
         part.swiglu(stream, gate, up, inner, n, &f.down)?;
         if down_lora {
-            part.silu_mul_f32(stream, gate, up, n * inner)?;
+            part.hidden_f32(stream, gate, up, n * inner)?;
         }
         part.mark(stream, Phase::Layers)?;
         // `gate` now holds the f32 activation the down projection's LoRA delta reads.

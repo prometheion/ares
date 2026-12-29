@@ -8,7 +8,9 @@ pub(crate) mod vram;
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
 
-use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+use crate::{
+    Activation, ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result,
+};
 use crate::{
     AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
     NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
@@ -470,17 +472,26 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         }?)
     }
 
-    unsafe fn silu_mul_f32(
+    unsafe fn hidden_f32(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         out: DevicePtr,
         n: u32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::Kernels::silu_mul_f32(self, stream, vk(gate), vk(up), vk(out), n)
+            ares_vulkan::Kernels::hidden_f32(
+                self,
+                stream,
+                activation,
+                gate.map(vk),
+                vk(up),
+                vk(out),
+                n,
+            )
         }?)
     }
 
@@ -1079,7 +1090,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     /// they take any number of heads and any width (their widths and multiples are checked at
     /// the launch).
     const GATED_NORM_F16_MAX_HEADS: u32 = u32::MAX;
-    const SWIGLU_F16_MAX_WIDTH: u32 = u32::MAX;
+    const HIDDEN_F16_MAX_WIDTH: u32 = u32::MAX;
 
     fn load(kernels: &ares_vulkan::Kernels) -> Result<Self> {
         Ok(ares_vulkan::LayerKernels::load(kernels)?)
@@ -1434,20 +1445,22 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         }?)
     }
 
-    unsafe fn swiglu_quant(
+    unsafe fn hidden_quant(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_values: u32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::LayerKernels::swiglu_quant(
+            ares_vulkan::LayerKernels::hidden_quant(
                 self,
                 stream,
-                vk(gate),
+                activation,
+                gate.map(vk),
                 vk(up),
                 vk(act),
                 n_values,
@@ -1488,10 +1501,11 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         }?)
     }
 
-    unsafe fn swiglu_f16(
+    unsafe fn hidden_f16(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_rows: u32,
@@ -1499,10 +1513,11 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::LayerKernels::swiglu_f16(
+            ares_vulkan::LayerKernels::hidden_f16(
                 self,
                 stream,
-                vk(gate),
+                activation,
+                gate.map(vk),
                 vk(up),
                 vk(act),
                 n_rows,

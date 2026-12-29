@@ -7,8 +7,6 @@
 const uint HIDDEN_BLOCK = 16;  // hidden values that share an exponent
 const int LEAST_EXPONENT = -100;  // of a block, and the one of a block of zeros
 
-float er_silu(float x) { return x / (1.0 + exp(-x)); }
-
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer OutVec4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer OutByte { int8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Addresses { uint64_t v[]; };
@@ -252,21 +250,10 @@ void epilogue(uint weight_tile, PlanAt l) {
 
 #else
 
-void epilogue(uint weight_tile, PlanAt l) {
-    // A pair and a block of 16 hidden values an invocation: gate at rows 32 h .., up 16 behind.
-    const uint n = tid >> 1;
-    const uint h = tid & 1u;
-    if (n >= item_count) {
-        return;
-    }
-    const float scale = ldf1(pc.scales + 4 * uint64_t(pair_row[n]));
-    const float scale_g = scale * expert_factor(0), scale_u = scale * expert_factor(1);
-    float v[HIDDEN_BLOCK];
+// Stores the block `block` of the hidden values of the pair at sorted position `pos`.
+void store_block(uint pos, uint block, float v[HIDDEN_BLOCK]) {
     float m = 0.0;
     [[unroll]] for (uint j = 0; j < HIDDEN_BLOCK; j++) {
-        const float g = staged_sum(n, 32 * h + j) * scale_g;
-        const float u = staged_sum(n, 32 * h + 16 + j) * scale_u;
-        v[j] = er_silu(g) * u;
         m = max(m, abs(v[j]));
     }
     // The down kernel brings the blocks of a pair to its largest exponent: a block of zeros must
@@ -284,12 +271,37 @@ void epilogue(uint weight_tile, PlanAt l) {
         packed[j >> 2][j & 3u] =
             packFloat2x16(f16vec2(float16_t(v[2 * j] * inv), float16_t(v[2 * j + 1] * inv)));
     }
-    const uint pos = item_first + n;
-    const uint block = 2 * weight_tile + h;
     const uint64_t at = pc.output_ + 2 * (uint64_t(pos) * pc.n_out + block * HIDDEN_BLOCK);
     OutVec4(at).v[0] = packed[0];
     OutVec4(at + 16).v[0] = packed[1];
     OutByte(pc.beside + uint64_t(pos) * (pc.n_out / HIDDEN_BLOCK) + block).v[0] = int8_t(e);
+}
+
+void epilogue(uint weight_tile, PlanAt l) {
+    // A pair and a block of 16 rows an invocation: gate at rows 32 h .., up 16 behind. Without a
+    // gate these are the two halves of up's rows, a block of hidden values each.
+    const uint n = tid >> 1;
+    const uint h = tid & 1u;
+    if (n >= item_count) {
+        return;
+    }
+    const float scale = ldf1(pc.scales + 4 * uint64_t(pair_row[n]));
+    const float scale_a = scale * expert_factor(0), scale_b = scale * expert_factor(1);
+    const bool gated = ACT_GATED;
+    float v[HIDDEN_BLOCK];
+    [[unroll]] for (uint j = 0; j < HIDDEN_BLOCK; j++) {
+        const float a = staged_sum(n, 32 * h + j) * scale_a;
+        const float b = staged_sum(n, 32 * h + 16 + j) * scale_b;
+        v[j] = gated ? ACT_OF_PAIR(a, b) : act_squared_relu(a, pc.clamp_at);
+    }
+    const uint block = 2 * weight_tile + h;
+    store_block(item_first + n, block, v);
+    if (!gated) {
+        [[unroll]] for (uint j = 0; j < HIDDEN_BLOCK; j++) {
+            v[j] = act_squared_relu(staged_sum(n, 32 * h + 16 + j) * scale_b, pc.clamp_at);
+        }
+        store_block(item_first + n, block + pc.n_out / (2 * HIDDEN_BLOCK), v);
+    }
 }
 
 #endif
@@ -300,7 +312,12 @@ void main() {
     const uint group = uint(ares_group());
     const uint item = group % max_items;
     const uint weight_tile = group / max_items;
-    const uint weight_tiles = ER_DOWN != 0 ? pc.n_out / MT : pc.n_out / (MT / 2);
+#if ER_DOWN
+    const uint weight_tiles = pc.n_out / MT;
+#else
+    // 32 rows of the pair a workgroup; an up without a gate has half of its rows in each.
+    const uint weight_tiles = pc.n_out / (ACT_GATED ? MT / 2 : MT);
+#endif
     if (weight_tile >= weight_tiles || item >= plan_word(pc.plan, 0)) {
         return;
     }

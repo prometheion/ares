@@ -4,11 +4,13 @@
 // Intel's integrated GPUs). build.rs makes a source per quantized type and role of
 // mmvq_common.glsl, the type's file and this one.
 //
-//   gate_up (ER_DOWN 0)   hidden[pair] = silu(gate_e x) * (up_e x), quantized to int8
+//   gate_up (ER_DOWN 0)   hidden[pair] = silu(gate_e x) * (up_e x), or squared_relu(up_e x) of
+//                         experts without a gate (expert_act.glsl), quantized to int8
 //   down    (ER_DOWN 1)   sum[row] += weight * (down_e hidden[pair]), in fixed point
 //
 // A workgroup takes a run of up to ER_RUN pairs of an item and 32 hidden values or 32 rows of
-// down. The weights of an output row are decoded once for the run.
+// down. The weights of an output row are decoded once for the run. An expert without a gate is the
+// two halves of up's rows in the places of gate and up: two tiles of 32 hidden values.
 //
 // - The activations are int8 rows with their (scale, sum) pairs (expert_runs_act.comp).
 // - The hidden values of a pair are codes at its sorted position, `n_ff` bytes, with a pair per 32
@@ -20,6 +22,7 @@
 
 #include "expert_rows_plan.glsl"
 #include "warp.glsl"
+#include "expert_act.glsl"
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #if ER_DOWN
@@ -43,6 +46,10 @@ layout(push_constant, std430) uniform Push {
     uint n_pairs;
     uint tile;           // the pairs of an item of the plan
     uint64_t factors;    // of the experts' matrices, four an expert; 0 where the file has none
+#if !ER_DOWN
+    uint act;            // the activation and its clamp or bound (expert_act.glsl)
+    float clamp_at;
+#endif
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Addresses { uint64_t v[]; };
@@ -94,22 +101,75 @@ void dots(uint64_t wrow[NR], uint count, uint lane, inout float acc[NR][NB]) {
 }
 
 #if !ER_DOWN
-shared float hidden[NB][TILE];
+// The tile's hidden values, and without a gate those of the second half of up's rows.
+shared float hidden[PLAIN ? 1 : 2][NB][TILE];
 // Of the NB / 4 rows an invocation quantizes one after the other: each warp's maximum and sum.
 const uint TURNS = NB * TILE / (ARES_MMVQ_WARPS * 32);
 shared float parts[TURNS][ARES_MMVQ_WARPS * 4];
 
-float expert_silu(float x) {
-    precise float denominator = 1.0 + exp(-x);
-    precise float y = x / denominator;
-    return y;
+// Quantizes the 32 values of every row of the run in `hidden[half_]` into the tile `out_tile` of
+// its pairs: 32 invocations a row, as quantize_act.comp a group. All invocations of the workgroup
+// call it together.
+void store_hidden(uint half_, uint out_tile, uint first, uint count, uint warp, uint lane) {
+    const uint tid = warp * WARP + lane;
+    const uint value = tid & 31u;
+    const uint warps = 32u / WARP;
+    const uint first_warp = warp & ~(warps - 1u);
+    float v[TURNS];
+    float d[TURNS];
+    float code[TURNS];
+    [[unroll]] for (uint i = 0; i < TURNS; i++) {
+        const uint b = (tid >> 5) + i * ARES_MMVQ_WARPS;
+        v[i] = b < count ? hidden[half_][b][value] : 0.0;
+        const float most = warp_max(abs(v[i]));
+        if (lane == 0) {
+            parts[i][warp] = most;
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < TURNS; i++) {
+        float amax = 0.0;
+        for (uint w = 0; w < warps; w++) {
+            amax = max(amax, parts[i][first_warp + w]);
+        }
+        d[i] = div_rn(amax, 127.0);
+        code[i] = (amax != 0.0 && !isnan(amax)) ? round_away(div_rn(v[i], d[i])) : 0.0;
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < TURNS; i++) {
+        const float sum = warp_add(code[i]);
+        if (lane == 0) {
+            parts[i][warp] = sum;
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < TURNS; i++) {
+        const uint b = (tid >> 5) + i * ARES_MMVQ_WARPS;
+        if (b < count) {
+            const uint64_t pos = first + b;
+            ByteOut(pc.output_ + pos * pc.n_out + out_tile * TILE + value).v[0] = uint8_t(int(code[i]));
+            if (value == 0) {
+                float sum = 0.0;
+                for (uint w = 0; w < warps; w++) {
+                    sum += parts[i][first_warp + w];
+                }
+                precise float s = d[i] * sum;
+                PairOut(pc.beside + 8 * (pos * (pc.n_out >> 5) + out_tile)).v[0] = vec2(d[i], s);
+            }
+        }
+    }
 }
 #endif
 
 void main() {
     const PlanAt l = plan_at(pc.plan, pc.n_experts, pc.n_pairs, pc.tile);
     const uint max_items = plan_max_items(pc.n_experts, pc.n_pairs, pc.tile);
+#if ER_DOWN
     const uint weight_tiles = pc.n_out / TILE;
+#else
+    // 32 rows of the pair a workgroup; an up without a gate has half of its rows in each.
+    const uint weight_tiles = pc.n_out / (ACT_GATED ? TILE : 2 * TILE);
+#endif
     const uint group = uint(ares_group());
     const uint item = group % max_items;
     const uint weight_tile = group / max_items % weight_tiles;
@@ -185,8 +245,14 @@ void main() {
                         sum_add(at, ldexp(s0 * weight, shift));
                         sum_add(at + 8, ldexp(s1 * weight, shift));
 #else
-                        precise float h = expert_silu(s0 * expert_factor(expert, 0)) * (s1 * expert_factor(expert, 1));
-                        hidden[b][unit] = h;
+                        const float a = s0 * expert_factor(expert, 0);
+                        const float u = s1 * expert_factor(expert, 1);
+                        if (ACT_GATED) {
+                            hidden[0][b][unit] = ACT_OF_PAIR(a, u);
+                        } else {
+                            hidden[0][b][unit] = act_squared_relu(a, pc.clamp_at);
+                            hidden[1][b][unit] = act_squared_relu(u, pc.clamp_at);
+                        }
 #endif
                     }
                 }
@@ -194,53 +260,11 @@ void main() {
         }
     }
 #if !ER_DOWN
-    // 32 invocations quantize the tile's 32 values of a row, as quantize_act.comp a group.
     barrier();
-    const uint value = tid & 31u;
-    const uint warps = 32u / WARP;
-    const uint first_warp = warp & ~(warps - 1u);
-    float v[TURNS];
-    float d[TURNS];
-    float code[TURNS];
-    [[unroll]] for (uint i = 0; i < TURNS; i++) {
-        const uint b = (tid >> 5) + i * ARES_MMVQ_WARPS;
-        v[i] = b < count ? hidden[b][value] : 0.0;
-        const float most = warp_max(abs(v[i]));
-        if (lane == 0) {
-            parts[i][warp] = most;
-        }
-    }
-    barrier();
-    [[unroll]] for (uint i = 0; i < TURNS; i++) {
-        float amax = 0.0;
-        for (uint w = 0; w < warps; w++) {
-            amax = max(amax, parts[i][first_warp + w]);
-        }
-        d[i] = div_rn(amax, 127.0);
-        code[i] = (amax != 0.0 && !isnan(amax)) ? round_away(div_rn(v[i], d[i])) : 0.0;
-    }
-    barrier();
-    [[unroll]] for (uint i = 0; i < TURNS; i++) {
-        const float sum = warp_add(code[i]);
-        if (lane == 0) {
-            parts[i][warp] = sum;
-        }
-    }
-    barrier();
-    [[unroll]] for (uint i = 0; i < TURNS; i++) {
-        const uint b = (tid >> 5) + i * ARES_MMVQ_WARPS;
-        if (b < count) {
-            const uint64_t pos = first + b;
-            ByteOut(pc.output_ + pos * pc.n_out + weight_tile * TILE + value).v[0] = uint8_t(int(code[i]));
-            if (value == 0) {
-                float sum = 0.0;
-                for (uint w = 0; w < warps; w++) {
-                    sum += parts[i][first_warp + w];
-                }
-                precise float s = d[i] * sum;
-                PairOut(pc.beside + 8 * (pos * (pc.n_out >> 5) + weight_tile)).v[0] = vec2(d[i], s);
-            }
-        }
+    store_hidden(0u, weight_tile, first, count, warp, lane);
+    if (!ACT_GATED) {
+        barrier();
+        store_hidden(1u, weight_tile + (pc.n_out >> 6), first, count, warp, lane);
     }
 #endif
 }

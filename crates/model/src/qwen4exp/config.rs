@@ -6,7 +6,7 @@
 //! could change the computation and would be ignored silently otherwise), and
 //! the values must describe a model that the reference can run.
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType, RouterForm};
 use ares_gguf::{Gguf, TensorInfo};
 use ares_gpu::IndexNorm;
 
@@ -508,6 +508,10 @@ impl Config {
                 used: keys.uint("expert_used_count")?,
                 ff: keys.uint("expert_feed_forward_length")?,
                 shared_ff: keys.uint("expert_shared_feed_forward_length")?,
+                width: config.n_embd,
+                router: RouterForm::PLAIN,
+                activation: Activation::PLAIN,
+                shared_activation: Activation::PLAIN,
             });
             config.feed_forward = vec![experts; n_layer];
             config.block_feed_forward = Some(experts);
@@ -535,7 +539,7 @@ impl Config {
             let problem = format!("gives block {at} no width");
             return Err(keys.bad("feed_forward_length", problem).into());
         }
-        let dense = |ff: u64| FeedForward::Dense { ff: ff as usize };
+        let dense = |ff: u64| FeedForward::swiglu(ff as usize);
         config.feed_forward = widths[..n_layer].iter().map(|&ff| dense(ff)).collect();
         // The block's entry of the array, or the one value of all blocks.
         config.block_feed_forward = match (config.n_nextn, one) {
@@ -665,10 +669,7 @@ impl Config {
     ///
     /// Panics for a dense model.
     pub fn experts(&self) -> &Experts {
-        let experts = self.feed_forward.iter().find_map(|part| match part {
-            FeedForward::Experts(experts) => Some(experts),
-            FeedForward::Dense { .. } => None,
-        });
+        let experts = self.feed_forward.iter().find_map(FeedForward::experts);
         experts.expect("a dense qwen4exp model has no experts")
     }
 

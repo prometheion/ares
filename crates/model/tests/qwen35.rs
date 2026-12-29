@@ -114,7 +114,7 @@ fn the_tensors_by_role_are_the_files_tensors() {
                 assert_eq!(role.mixer_norm, file.block.attn_norm);
                 assert_eq!(role.ffn_norm, file.block.post_attention_norm);
                 let ffn = role.ffn.dense();
-                assert!(same(&ffn.gate, &file.block.ffn_gate));
+                assert!(same(ffn.gate.as_ref().unwrap(), &file.block.ffn_gate));
                 assert!(same(&ffn.up, &file.block.ffn_up));
                 assert!(same(&ffn.down, &file.block.ffn_down));
                 match (&role.mixer, &file.mixer) {

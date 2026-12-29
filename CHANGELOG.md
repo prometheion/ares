@@ -127,6 +127,7 @@ the release's notes.
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 - A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
+- A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
 
 ### Other
 

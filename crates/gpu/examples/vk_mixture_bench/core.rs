@@ -1,7 +1,7 @@
 // What the two backends run, written once (`include!` in a module per backend, which names the
 // backend's types).
 
-use ares_core::GgmlType;
+use ares_core::{ExpertForm, GgmlType};
 use std::time::Instant;
 
 const WARM: usize = 20;
@@ -65,6 +65,7 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
         top_k: 10,
         gate_ty: GgmlType::IQ2_XXS,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let router = buffer(&device, &floats(&mut seed, 512 * 2560, 0.05))?;
     let slots = 80u32;
@@ -91,7 +92,7 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
         unsafe {
             kernels.quantize_activations(&stream, x.ptr(), act.ptr(), 2560, rows)?;
             let route = || {
-                experts.route(&stream, &shape, router.ptr(), act.ptr(), logits.ptr(), table.ptr(), record.ptr(), rows, 1)
+                experts.route(&stream, &shape, router.ptr(), None, act.ptr(), logits.ptr(), table.ptr(), record.ptr(), rows, 1)
             };
             out.push((format!("router and top-10 of 512, {rows} rows"), time(&stream, route)?));
             route()?;

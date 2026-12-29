@@ -13,10 +13,12 @@
 //! field here too, so that nothing behind the configuration knows the
 //! architecture's name.
 
+use ares_core::{Activation, BiasOn, RouterForm, Score};
 use ares_gguf::Gguf;
 
 use crate::files::{Keys, MAX_BLOCKS, vocabulary};
 use crate::nemochonk::error::{Error, Result};
+use crate::pipeline::shape as pipeline;
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "nemochonk";
@@ -299,6 +301,34 @@ impl Config {
     /// The width of a row of the residual: all streams, `D`.
     pub fn wide(&self) -> usize {
         self.n_stream * self.n_embd
+    }
+
+    /// The second half of `layer` in the terms the pipelines read
+    /// ([`Layer::feed_forward`](crate::nemochonk::weights::Layer::feed_forward) gives its tensors).
+    pub fn feed_forward(&self, layer: usize) -> pipeline::FeedForward {
+        let activation = Activation::SquaredRelu { bound: self.clamp };
+        match &self.layers[layer].ffn {
+            FeedForward::None => pipeline::FeedForward::None,
+            FeedForward::Dense { ff } => pipeline::FeedForward::Dense { ff: *ff, activation },
+            FeedForward::Experts(e) => pipeline::FeedForward::Experts(pipeline::Experts {
+                count: e.count,
+                used: e.used,
+                width: e.latent,
+                ff: e.ff,
+                shared_ff: e.ff,
+                router: RouterForm {
+                    score: Score::Sigmoid,
+                    bias_on: BiasOn::Score,
+                    scale: e.scale,
+                    // The weights are shares of the picks' scores whatever these add up to. A
+                    // sigmoid falls below this number for logits under about -46, below the
+                    // measured range of -16 to 7.7.
+                    floor: 1e-20,
+                },
+                activation,
+                shared_activation: activation,
+            }),
+        }
     }
 
     /// Whether `layer` is an attention layer (otherwise recurrent).

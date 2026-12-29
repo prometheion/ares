@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
-use ares_cuda::ExpertShape;
+use ares_cuda::{ExpertForm, ExpertShape};
 use ares_runtime::expert_store::cpu::{
     CpuExpert, CpuPool, Features, LayerJob, MAX_ROWS, Placement, Topology, quantize_activations,
 };
@@ -72,7 +72,7 @@ fn time_layer(
     n_experts: usize,
     rows: usize,
 ) -> Result<(f64, f64), String> {
-    let gate_bytes = shape.gate_bytes().ok_or("gate size")? as usize;
+    let gate_bytes = shape.pair_bytes().ok_or("gate size")? as usize;
     let down_bytes = shape.down_bytes().ok_or("down size")? as usize;
     let experts: Vec<[Vec<u8>; 3]> = (0..(2 * n_experts).max(48))
         .map(|e| {
@@ -151,7 +151,15 @@ fn layers(pool: &CpuPool) -> Result<(), String> {
 }
 
 fn shape(n_ff: u32, gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
-    ExpertShape { n_embd: 2560, n_ff, n_experts: 64, top_k: 8, gate_ty, down_ty }
+    ExpertShape {
+        n_embd: 2560,
+        n_ff,
+        n_experts: 64,
+        top_k: 8,
+        gate_ty,
+        down_ty,
+        form: ExpertForm::PLAIN,
+    }
 }
 
 /// Every weight type as gate and up and as down, on the pool.
@@ -200,7 +208,7 @@ fn file_pairs(pool: &CpuPool) -> Result<(), String> {
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (gate_ty, down_ty) in pairs {
         let shape = shape(640, gate_ty, down_ty);
-        let gate = shape.gate_bytes().ok_or("gate size")?;
+        let gate = shape.pair_bytes().ok_or("gate size")?;
         let bytes = (2 * gate + shape.down_bytes().ok_or("down size")?) as f64;
         let mut line = format!("| {gate_ty} / {down_ty} |");
         for rows in [1, 2, 4, 8] {
@@ -231,7 +239,7 @@ fn alone() -> Result<(), String> {
         (Q2_0, Q2_0),
     ] {
         let shape = shape(640, gate_ty, down_ty);
-        let gate = shape.gate_bytes().ok_or("gate size")?;
+        let gate = shape.pair_bytes().ok_or("gate size")?;
         let bytes = (2 * gate + shape.down_bytes().ok_or("down size")?) as f64;
         let (one, gate_up) = time_layer(Runner::Alone, &shape, 1, 1)?;
         let (four, _) = time_layer(Runner::Alone, &shape, 1, 4)?;

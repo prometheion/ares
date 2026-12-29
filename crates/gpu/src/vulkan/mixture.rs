@@ -28,6 +28,7 @@ pub(super) fn vk_expert_shape(s: &ExpertShape) -> ares_vulkan::ExpertShape {
         top_k: s.top_k,
         gate_ty: s.gate_ty,
         down_ty: s.down_ty,
+        form: s.form,
     }
 }
 
@@ -121,6 +122,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -136,6 +138,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
                 stream,
                 &vk_expert_shape(shape),
                 vk(router),
+                bias.map(vk),
                 vk(act),
                 vk(logits),
                 vk(slot_table),
@@ -151,6 +154,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -167,6 +171,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
                 stream,
                 &vk_expert_shape(shape),
                 vk(router),
+                bias.map(vk),
                 vk(act),
                 vk(logits),
                 vk(slot_table),
@@ -207,6 +212,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         slot_table: DevicePtr,
         record: DevicePtr,
         n_rows: u32,
@@ -219,6 +225,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
                 stream,
                 &vk_expert_shape(shape),
                 vk(logits),
+                bias.map(vk),
                 vk(slot_table),
                 vk(record),
                 n_rows,
@@ -231,7 +238,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         &self,
         stream: &Stream,
         shape: &ExpertShape,
-        routers: &[DevicePtr],
+        routers: &[(DevicePtr, Option<DevicePtr>)],
         act: DevicePtr,
         logits: DevicePtr,
         lists: DevicePtr,
@@ -239,7 +246,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         n_rows: u32,
         token: u32,
     ) -> Result<()> {
-        let routers: Vec<ares_vulkan::DevicePtr> = routers.iter().map(|r| vk(*r)).collect();
+        let routers: Vec<_> = routers.iter().map(|(r, bias)| (vk(*r), bias.map(vk))).collect();
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::ExpertKernels::predict(
@@ -325,6 +332,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
     ) -> Result<()> {
@@ -335,6 +343,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
                 stream,
                 &vk_expert_shape(shape),
                 vk(logits),
+                bias.map(vk),
                 vk(record),
                 n_rows,
             )
@@ -346,6 +355,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
         row0: u32,
@@ -358,6 +368,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
                 stream,
                 &vk_expert_shape(shape),
                 vk(logits),
+                bias.map(vk),
                 vk(record),
                 n_rows,
                 row0,

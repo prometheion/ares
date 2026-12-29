@@ -6,8 +6,8 @@
 //! module is the computing half:
 //!
 //! - the kernels (`kernels.rs`): gate and up of an expert on the same
-//!   input, `silu(gate) * up`, down, for the rows of a step that picked the
-//!   expert, straight on the file's quantized bytes (kernels written for
+//!   input, `silu(gate) * up` (or the expert's other activation), down, for the
+//!   rows of a step that picked the expert, straight on the file's quantized bytes (kernels written for
 //!   IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K and Q2_0 gate and up and for Q2_0,
 //!   Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL down, and every other weight
 //!   type through the reference decoder). The arithmetic is the device's: the
@@ -36,11 +36,11 @@ mod test_rig;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_cuda::ExpertShape;
 use ares_quant::act;
 
-use kernels::{DownExpert, DownKind, GateKind, Hidden, Order, Planes, RowIn};
+use kernels::{DownExpert, DownKind, GateKind, Hidden, Order, Planes, RowIn, Values};
 pub use pool::{CpuPool, Placement, Topology};
 use tables::Lanes16;
 
@@ -48,7 +48,7 @@ use tables::Lanes16;
 /// a decode step of the device kernels.
 pub const MAX_ROWS: usize = 8;
 
-/// Hidden values per gate and up task, and output values per down task.
+/// Rows of the pair of matrices per gate and up task, and output values per down task.
 const TILE: usize = 32;
 const DOWN_ROWS: usize = 64;
 
@@ -240,6 +240,7 @@ pub(crate) fn thread_speed(vector: bool) -> ThreadSpeed {
                         n_in,
                         0,
                         &[row],
+                        Values { activation: Activation::PLAIN, n_ff: 128 },
                         &[hidden],
                         Order::Values,
                     );
@@ -312,7 +313,8 @@ pub struct RowsExpert {
 /// A task of a job.
 #[derive(Clone, Copy, Debug)]
 enum Task {
-    /// Hidden values `32 tile ..` of expert `expert` for the rows that use it.
+    /// The products of rows `32 tile ..` of gate and up, or of the two halves of an up without a
+    /// gate, and the hidden values they make, for the rows that use expert `expert`.
     GateUp { expert: u32, tile: u32 },
     /// Output values `64 chunk ..` of expert `expert`'s down product for the
     /// rows that use it, added to the job's sums after those of the experts
@@ -326,7 +328,7 @@ enum Task {
 /// the weights it only points at. Its work is a list of tasks that threads
 /// claim one by one, so however many take part, each task runs once and the
 /// result does not depend on who ran it: the gate and up product of every
-/// expert in pieces of 32 hidden values, and its down product in pieces of 64
+/// expert in pieces of 32 rows of the pair, and its down product in pieces of 64
 /// output values, which start when the expert's hidden values are complete.
 /// The down products of an expert come after the gate and up pieces of the
 /// next one: so the reads of down, which the memory bounds, run beside the
@@ -337,7 +339,9 @@ pub struct LayerJob {
     down: DownKind,
     features: Features,
     n_in: usize,
-    n_ff: usize,
+    values: Values,
+    /// Gate and up tasks of an expert: a tile is 32 rows of its pair of matrices.
+    tiles: usize,
     n_out: usize,
     n_rows: usize,
     experts: Vec<JobExpert>,
@@ -565,7 +569,7 @@ impl LayerJob {
             pairs += expert.row.len();
         }
         let hidden_stride = n_ff.next_multiple_of(128);
-        let (tiles, chunks) = (n_ff / TILE, n_in.div_ceil(DOWN_ROWS));
+        let (tiles, chunks) = (shape.pair_rows() as usize / TILE, n_in.div_ceil(DOWN_ROWS));
         let gate_up_tasks_of =
             |e: usize| (0..tiles).map(move |t| Task::GateUp { expert: e as u32, tile: t as u32 });
         let down_tasks_of =
@@ -607,7 +611,8 @@ impl LayerJob {
             down,
             features,
             n_in,
-            n_ff,
+            values: Values { activation: shape.form.activation, n_ff },
+            tiles,
             n_out: n_in,
             n_rows,
             experts: list,
@@ -677,7 +682,7 @@ impl LayerJob {
         }
     }
 
-    /// Hidden values `32 tile ..` of `expert` for the rows that use it.
+    /// The task [`Task::GateUp`].
     fn gate_up(&self, tables: &tables::Tables, e: usize, tile: usize, speed: &ThreadSpeed) {
         {
             let gather = match self.features.decode {
@@ -723,6 +728,7 @@ impl LayerJob {
                         self.n_in,
                         tile,
                         &rows[..n],
+                        self.values,
                         &hidden[..n],
                         order,
                     ),
@@ -736,6 +742,7 @@ impl LayerJob {
                         self.n_in,
                         tile,
                         &rows[..n],
+                        self.values,
                         &hidden[..n],
                         order,
                     ),
@@ -763,7 +770,7 @@ impl LayerJob {
         };
         // The sums are kept by the pairs' places among the expert's pairs.
         let mut sums = [0.0f32; MAX_ROWS * DOWN_ROWS];
-        let (n_ff, n_rows, out) = (self.n_ff, expert.place.len(), sums.as_mut_ptr());
+        let (n_ff, n_rows, out) = (self.values.n_ff, expert.place.len(), sums.as_mut_ptr());
         // SAFETY: as for the gate and up tasks; the expert's hidden values are
         // complete (the caller waited for its gate and up tasks), and the
         // sums are this task's own, `DOWN_ROWS` per row.
@@ -842,7 +849,7 @@ impl LayerJob {
                 break;
             }
             let last_tiles =
-                seen < self.last_gate_up_end && self.last_gate_up_end - seen <= self.n_ff / TILE;
+                seen < self.last_gate_up_end && self.last_gate_up_end - seen <= self.tiles;
             if let (true, Some(team)) = (slow && last_tiles, team) {
                 let left = (self.last_gate_up_end - seen) as u64;
                 let by_the_fast =
@@ -943,6 +950,8 @@ pub fn quantize_activations(x: &[f32], n_in: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use ares_cuda::ExpertForm;
+
     use super::*;
 
     use super::test_rig::*;
@@ -959,6 +968,7 @@ mod tests {
             top_k: 2,
             gate_ty,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let matrices: Vec<[Vec<u8>; 3]> = (0..n_experts)
             .map(|_| {
@@ -1017,9 +1027,10 @@ mod tests {
                     decoded(GgmlType::Q2_0, &m[2]),
                 );
                 let w = f64::from(expert.weight[b]);
-                let part = reference(&g, &u, &d, &xq[b * n_in..(b + 1) * n_in], n_ff, true);
+                let part =
+                    reference(&g, &u, &d, &xq[b * n_in..(b + 1) * n_in], Activation::PLAIN, true);
                 same.iter_mut().zip(&part).for_each(|(s, p)| *s += w * p);
-                let part = reference(&g, &u, &d, &unrounded, n_ff, false);
+                let part = reference(&g, &u, &d, &unrounded, Activation::PLAIN, false);
                 exact.iter_mut().zip(&part).for_each(|(s, p)| *s += w * p);
             }
             let got: Vec<f64> =
@@ -1065,6 +1076,7 @@ mod tests {
             top_k: 2,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let m = [
             random_matrix(&mut rng, GgmlType::IQ2_S, n_ff * n_in),
@@ -1118,6 +1130,7 @@ mod tests {
             top_k: 2,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let experts: Vec<[Vec<u8>; 3]> = (0..3)
             .map(|_| {

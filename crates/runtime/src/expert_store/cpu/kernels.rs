@@ -3,7 +3,8 @@
 //! The arithmetic is that of the device kernels (`kernels/expert_ffn.cuh`):
 //! the activations are the int8 codes with a scale per 32 values that
 //! `ares_quantize_act` made, a product is an exact integer sum per 32 values
-//! times the two scales, and the hidden values `silu(gate) * up` are
+//! times the two scales, and the hidden values (`silu(gate) * up`, or what the
+//! expert's activation makes: [`Sums::store`]) are
 //! quantized the same way before the down product. What differs is the order
 //! of the float additions, so the results agree to rounding, not to the bit.
 //!
@@ -50,7 +51,7 @@
 
 use std::arch::x86_64::*;
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 
 use super::tables::{Lanes16, Tables};
 
@@ -1079,6 +1080,7 @@ pub(super) unsafe fn gate_up_tile_decoded(
     n_in: usize,
     tile: usize,
     rows: &[RowIn],
+    values: Values,
     hidden: &[Hidden],
     order: Order,
 ) {
@@ -1095,7 +1097,7 @@ pub(super) unsafe fn gate_up_tile_decoded(
     }
     let mut weights = vec![0.0f32; 2 * n_in];
     let (wg, wu) = weights.split_at_mut(n_in);
-    let mut h = [[0.0f32; 32]; 8];
+    let mut sums = Sums::ZERO;
     for (v, j) in (32 * tile..32 * tile + 32).enumerate() {
         // SAFETY: row j of both matrices is inside them; the vectors are
         // `n_in` values long.
@@ -1103,16 +1105,13 @@ pub(super) unsafe fn gate_up_tile_decoded(
             decode_row(ty, gate, j, wg);
             decode_row(ty, up, j, wu);
             for (r, x) in x.chunks_exact(n_in).enumerate() {
-                let g = dot(vector, wg.as_ptr(), x.as_ptr(), n_in) * factors[0];
-                let u = dot(vector, wu.as_ptr(), x.as_ptr(), n_in) * factors[1];
-                h[r][v] = silu(g) * u;
+                sums.gate[r][v] = dot(vector, wg.as_ptr(), x.as_ptr(), n_in) * factors[0];
+                sums.up[r][v] = dot(vector, wu.as_ptr(), x.as_ptr(), n_in) * factors[1];
             }
         }
     }
-    for (values, hidden) in h.iter().zip(hidden) {
-        // SAFETY: the caller's guarantee for `hidden`.
-        unsafe { store_hidden(values, tile, hidden, order) };
-    }
+    // SAFETY: the caller's guarantee for `hidden`.
+    unsafe { sums.store(values, tile, hidden, order) };
 }
 
 /// The hidden values of a pair in the order of the matrix, as the down
@@ -1178,21 +1177,57 @@ pub(super) unsafe fn down_rows_decoded(
     }
 }
 
-/// `x / (1 + e^-x)`, as the device computes it.
-#[inline]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+/// What the products of a pair of matrices become: the expert's activation, and its inner width.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Values {
+    pub(super) activation: Activation,
+    pub(super) n_ff: usize,
 }
 
-/// Hidden values `32 tile ..` of one expert for the rows that use it:
-/// `silu(gate x) * (up x)`, quantized per row to int8 with one scale and
-/// stored for the down product ([`store_hidden`]).
+/// The products of 32 rows of a pair of matrices with each of up to 8 rows of activations. The
+/// matrices are gate and up, or without a gate the two halves of up's rows
+/// ([`ExpertShape::pair_rows`](ares_cuda::ExpertShape::pair_rows)), the first in `gate`.
+struct Sums {
+    gate: [[f32; 32]; 8],
+    up: [[f32; 32]; 8],
+}
+
+impl Sums {
+    const ZERO: Self = Self { gate: [[0.0; 32]; 8], up: [[0.0; 32]; 8] };
+
+    /// Makes the hidden values of the rows and stores them ([`store_hidden`]): the tile `tile`
+    /// of each pair, and without a gate the one half the inner width behind it too.
+    ///
+    /// # Safety
+    ///
+    /// As [`store_hidden`], for both tiles.
+    unsafe fn store(&self, values: Values, tile: usize, hidden: &[Hidden], order: Order) {
+        let clamp = values.activation.code().1;
+        for ((gate, up), hidden) in self.gate.iter().zip(&self.up).zip(hidden) {
+            // SAFETY: the caller's guarantee.
+            unsafe {
+                if values.activation.has_gate() {
+                    let h = std::array::from_fn(|v| Activation::of_pair(gate[v], up[v], clamp));
+                    store_hidden(&h, tile, hidden, order);
+                } else {
+                    let of = |up: &[f32; 32]| up.map(|u| Activation::squared_relu(u, clamp));
+                    store_hidden(&of(gate), tile, hidden, order);
+                    store_hidden(&of(up), values.n_ff / 64 + tile, hidden, order);
+                }
+            }
+        }
+    }
+}
+
+/// Hidden values `32 tile ..` of one expert for the rows that use it, and without a gate those
+/// `n_ff / 2` behind them: what `values` makes of the products, quantized per row to int8 with
+/// one scale per 32 and stored for the down product ([`Sums::store`]).
 ///
 /// # Safety
 ///
 /// The CPU must have AVX2, FMA, F16C and BMI2. `gate` and `up` must address
-/// matrices of `n_ff` rows of `n_in` values of `kind` with `32 tile + 32 <=
-/// n_ff`; `rows` (1 to 8) and `hidden` are as long as each other, each row as
+/// matrices of the pair's rows of `n_in` values of `kind` (`n_ff`, or half of it without a gate),
+/// `32 tile + 32` of them or more; `rows` (1 to 8) and `hidden` are as long as each other, each row as
 /// [`RowIn`] says for `n_in` values, each hidden as [`Hidden`] says for
 /// `n_ff` values and written by nobody else in this tile's range. The codes
 /// are stored in `order`.
@@ -1209,22 +1244,27 @@ pub(super) unsafe fn gate_up_tile(
     n_in: usize,
     tile: usize,
     rows: &[RowIn],
+    values: Values,
     hidden: &[Hidden],
     order: Order,
 ) {
     if let GateKind::Other(ty) = kind {
         // SAFETY: the caller's guarantees are the function's.
         return unsafe {
-            gate_up_tile_decoded(true, ty, gate, up, [1.0; 2], n_in, tile, rows, hidden, order)
+            gate_up_tile_decoded(
+                true, ty, gate, up, [1.0; 2], n_in, tile, rows, values, hidden, order,
+            )
         };
     }
     if kind == GateKind::Q2_0 {
         // SAFETY: the caller's guarantees are the function's.
-        return unsafe { gate_up_tile_q2_0(vnni, gate, up, n_in, tile, rows, hidden, order) };
+        return unsafe {
+            gate_up_tile_q2_0(vnni, gate, up, n_in, tile, rows, values, hidden, order)
+        };
     }
     let blocks = n_in / 256;
     let row_bytes = blocks * kind.block_bytes();
-    let mut h = [[0.0f32; 32]; 8];
+    let mut sums = Sums::ZERO;
     for (v, j) in (32 * tile..32 * tile + 32).enumerate() {
         // SAFETY: row j of both matrices is inside them (the caller's
         // guarantee), as are the rows' activations.
@@ -1281,7 +1321,8 @@ pub(super) unsafe fn gate_up_tile(
                         }
                     }
                     for (r, [gate, up]) in out.into_iter().enumerate() {
-                        h[at + r][v] = silu(gate) * up;
+                        sums.gate[at + r][v] = gate;
+                        sums.up[at + r][v] = up;
                     }
                 }};
             }
@@ -1294,10 +1335,8 @@ pub(super) unsafe fn gate_up_tile(
             at += n;
         }
     }
-    for (values, hidden) in h.iter().zip(hidden) {
-        // SAFETY: the caller's guarantee for `hidden`.
-        unsafe { store_hidden(values, tile, hidden, order) };
-    }
+    // SAFETY: the caller's guarantee for `hidden`.
+    unsafe { sums.store(values, tile, hidden, order) };
 }
 
 /// [`gate_up_tile`] for Q2_0: each row of gate and up through the down
@@ -1316,12 +1355,13 @@ unsafe fn gate_up_tile_q2_0(
     n_in: usize,
     tile: usize,
     rows: &[RowIn],
+    values: Values,
     hidden: &[Hidden],
     order: Order,
 ) {
     let blocks = n_in / 64;
     let row_bytes = blocks * 18;
-    let mut h = [[0.0f32; 32]; 8];
+    let mut sums = Sums::ZERO;
     for (v, j) in (32 * tile..32 * tile + 32).enumerate() {
         // SAFETY: row j of both matrices is inside them.
         let (g, u) = unsafe { (gate.add(j * row_bytes), up.add(j * row_bytes)) };
@@ -1346,7 +1386,8 @@ unsafe fn gate_up_tile_q2_0(
                         }
                     }
                     for r in 0..$n {
-                        h[at + r][v] = silu(dg[r]) * du[r];
+                        sums.gate[at + r][v] = dg[r];
+                        sums.up[at + r][v] = du[r];
                     }
                 }};
             }
@@ -1359,10 +1400,8 @@ unsafe fn gate_up_tile_q2_0(
             at += n;
         }
     }
-    for (values, hidden) in h.iter().zip(hidden) {
-        // SAFETY: the caller's guarantee for `hidden`.
-        unsafe { store_hidden(values, tile, hidden, order) };
-    }
+    // SAFETY: the caller's guarantee for `hidden`.
+    unsafe { sums.store(values, tile, hidden, order) };
 }
 
 /// Quantizes 32 hidden values as `ares_expert_gate_up` does (int8 codes
@@ -1865,8 +1904,8 @@ mod tests {
     //! decoded weights: the decoded path for gate and up and for down, next to the
     //! written kernels (whose own tests are in the parent module).
 
-    use ares_core::GgmlType;
-    use ares_cuda::ExpertShape;
+    use ares_core::{Activation, GgmlType};
+    use ares_cuda::{ExpertForm, ExpertShape};
 
     use super::super::{CpuExpert, Features, LayerJob, MAX_ROWS, quantize_activations};
 
@@ -1880,10 +1919,23 @@ mod tests {
         check_at(gate_ty, down_ty, 256, n_ff, n_rows, features)
     }
 
-    /// [`check`] at widths of `n_in` and `n_ff` and with `features`.
+    /// [`check_with`] for SwiGLU experts.
     fn check_at(
         gate_ty: GgmlType,
         down_ty: GgmlType,
+        n_in: usize,
+        n_ff: usize,
+        n_rows: usize,
+        features: Features,
+    ) -> f64 {
+        check_with(gate_ty, down_ty, Activation::PLAIN, n_in, n_ff, n_rows, features)
+    }
+
+    /// [`check`] of experts of `activation`, at widths of `n_in` and `n_ff` and with `features`.
+    fn check_with(
+        gate_ty: GgmlType,
+        down_ty: GgmlType,
+        activation: Activation,
         n_in: usize,
         n_ff: usize,
         n_rows: usize,
@@ -1897,12 +1949,14 @@ mod tests {
             top_k: 2,
             gate_ty,
             down_ty,
+            form: ExpertForm { activation, ..ExpertForm::PLAIN },
         };
+        let pair = shape.pair_rows() as usize * n_in;
         let matrices: Vec<[Vec<u8>; 3]> = (0..3)
             .map(|_| {
                 [
-                    random_matrix(&mut rng, gate_ty, n_ff * n_in),
-                    random_matrix(&mut rng, gate_ty, n_ff * n_in),
+                    random_matrix(&mut rng, gate_ty, pair),
+                    random_matrix(&mut rng, gate_ty, pair),
                     random_matrix(&mut rng, down_ty, n_in * n_ff),
                 ]
             })
@@ -1948,7 +2002,7 @@ mod tests {
                     &decoded(gate_ty, &m[1]),
                     &decoded(down_ty, &m[2]),
                     &rounded[b * n_in..(b + 1) * n_in],
-                    n_ff,
+                    activation,
                     true,
                 );
                 let w = f64::from(expert.weight[b]);
@@ -1990,6 +2044,42 @@ mod tests {
     /// and a down type among them, in every form the CPU has (a gather or loads for the
     /// codebooks, with and without AVX-VNNI), at widths of several blocks and at the real
     /// widths of Flash-Next.
+    /// Every activation, with every weight type through the path a job takes for it and through
+    /// the portable one, and both orders of the hidden values (planes for Q2_0).
+    #[test]
+    fn experts_of_every_activation_agree_with_the_reference() {
+        let detected = Features::detect();
+        let forms = [detected.portable(), detected];
+        let activations = [
+            Activation::SwiGlu { clamp: Some(10.0) },
+            Activation::SwiGlu { clamp: Some(0.5) },
+            Activation::SquaredRelu { bound: 16.0 },
+            Activation::SquaredRelu { bound: 1.0 },
+        ];
+        let types = ExpertShape::types();
+        for ty in types {
+            for activation in activations {
+                for (gate_ty, down_ty) in
+                    [(ty, GgmlType::Q2_0), (ty, GgmlType::Q8_0), (GgmlType::Q4_K, ty)]
+                {
+                    let n_ff = (2 * down_ty.block_values()).max(384) as usize;
+                    for features in forms {
+                        for n_rows in [1, 5] {
+                            let error = check_with(
+                                gate_ty, down_ty, activation, 512, n_ff, n_rows, features,
+                            );
+                            assert!(
+                                error < 5e-3,
+                                "{gate_ty} and {down_ty}, {activation:?}, {n_rows} rows, \
+                                 {features:?}: {error:e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn written_kernels_agree_with_the_reference() {
         use super::super::Decode;
@@ -2159,6 +2249,7 @@ mod tests {
             top_k: 2,
             gate_ty,
             down_ty,
+            form: ExpertForm::PLAIN,
         };
         // SAFETY: the matrices are whole and outlive the job.
         let mut job =

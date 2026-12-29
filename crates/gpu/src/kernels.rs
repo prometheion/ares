@@ -5,8 +5,8 @@ use ares_core::GgmlType;
 
 use crate::WeightLayout;
 use crate::{
-    ActivationForm, DevicePtr, Error, GangAsk, GangChoice, Gpu, Lent, MatvecTwo, Precision,
-    PrefillChoice, PrefillFamily, PrefillPath, Result, WeightPtr,
+    Activation, ActivationForm, DevicePtr, Error, GangAsk, GangChoice, Gpu, Lent, MatvecTwo,
+    Precision, PrefillChoice, PrefillFamily, PrefillPath, Result, WeightPtr,
 };
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
@@ -106,15 +106,17 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         scale_stride: u32,
     ) -> Result<()>;
 
-    /// `out[i] = silu(gate[i]) * up[i]` for `n` f32 values; `out` may be `gate`.
+    /// `out[i]` is what `activation` makes of `gate[i]` and `up[i]`, for `n` f32 values; `out`
+    /// may be `gate` or `up`.
     ///
     /// # Safety
     ///
-    /// As `ares_cuda::Kernels::silu_mul_f32`.
-    unsafe fn silu_mul_f32(
+    /// As `ares_cuda::Kernels::hidden_f32`.
+    unsafe fn hidden_f32(
         &self,
         stream: &B::Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         out: DevicePtr,
         n: u32,

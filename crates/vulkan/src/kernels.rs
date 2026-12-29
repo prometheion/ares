@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -40,7 +40,7 @@ static LORA_RANK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora_rank.sp
 static LORA_ADD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora_add.spv"));
 static LORA_ADD_PICKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora_add_picked.spv"));
 static LORA_EMBED_ADD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora_embed_add.spv"));
-static SILU_MUL_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/silu_mul_f32.spv"));
+static HIDDEN_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hidden_f32.spv"));
 
 /// The most activation rows one launch of a weight kernel handles
 /// (`ARES_MAX_BATCH` in `shaders/common.glsl`).
@@ -81,7 +81,7 @@ struct Set {
     lora_add: Function,
     lora_add_picked: Function,
     lora_embed_add: Function,
-    silu_mul_f32: Function,
+    hidden_f32: Function,
 }
 
 /// The kernels of the engine on one device.
@@ -195,7 +195,7 @@ impl Kernels {
             lora_add: main(LORA_ADD)?,
             lora_add_picked: main(LORA_ADD_PICKED)?,
             lora_embed_add: main(LORA_EMBED_ADD)?,
-            silu_mul_f32: main(SILU_MUL_F32)?,
+            hidden_f32: main(HIDDEN_F32)?,
         })))
     }
 
@@ -767,25 +767,30 @@ impl Kernels {
         unsafe { self.0.lora_embed_add.launch(stream, grid, args) }
     }
 
-    /// `out[i] = silu(gate[i]) * up[i]` for `n` f32 values; `out` may be `gate`.
+    /// `out[i]` is what `activation` makes of `gate[i]` and `up[i]` (`silu(gate[i]) * up[i]`), for
+    /// `n` f32 values; `out` may be `gate` or `up`.
     ///
     /// # Safety
     ///
-    /// `gate`, `up` and `out` must address `n` f32 values on the stream's device.
-    pub unsafe fn silu_mul_f32(
+    /// `gate` (where the activation has one), `up` and `out` must address `n` f32 values on the
+    /// stream's device.
+    pub unsafe fn hidden_f32(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         out: DevicePtr,
         n: u32,
     ) -> Result<()> {
+        let gate = crate::layers::gate_of(activation, gate)?;
         if n == 0 {
             return Ok(());
         }
-        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n);
-        // SAFETY: the argument list matches silu_mul_f32.comp.
-        unsafe { self.0.silu_mul_f32.launch(stream, self.grid(n.div_ceil(256)), args) }
+        let (act_form, clamp) = activation.code();
+        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n).u32(act_form).f32(clamp);
+        // SAFETY: the argument list matches hidden_f32.comp.
+        unsafe { self.0.hidden_f32.launch(stream, self.grid(n.div_ceil(256)), args) }
     }
 
     /// `y[i] += x[i]` for `n` f32 values.

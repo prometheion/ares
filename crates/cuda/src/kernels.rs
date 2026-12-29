@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result, check_align, invalid};
@@ -401,7 +401,7 @@ pub struct Kernels {
     lora_add: Function,
     lora_add_picked: Function,
     lora_embed_add: Function,
-    silu_mul_f32: Function,
+    hidden_f32: Function,
 }
 
 impl Prefill {
@@ -574,7 +574,7 @@ impl Kernels {
             lora_add: lora_module.function("ares_lora_add")?,
             lora_add_picked: lora_module.function("ares_lora_add_picked")?,
             lora_embed_add: lora_module.function("ares_lora_embed_add")?,
-            silu_mul_f32: lora_module.function("ares_silu_mul_f32")?,
+            hidden_f32: lora_module.function("ares_hidden_f32")?,
         })
     }
 
@@ -740,25 +740,30 @@ impl Kernels {
         unsafe { self.lora_embed_add.launch(stream, grid, [256, 1, 1], 0, args) }
     }
 
-    /// `out[i] = silu(gate[i]) * up[i]` for `n` f32 values; `out` may be `gate`.
+    /// `out[i]` is what `activation` makes of `gate[i]` and `up[i]` (`silu(gate[i]) * up[i]`), for
+    /// `n` f32 values; `out` may be `gate` or `up`.
     ///
     /// # Safety
     ///
-    /// `gate`, `up` and `out` must address `n` f32 values on the stream's device.
-    pub unsafe fn silu_mul_f32(
+    /// `gate` (where the activation has one), `up` and `out` must address `n` f32 values on the
+    /// stream's device.
+    pub unsafe fn hidden_f32(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         out: DevicePtr,
         n: u32,
     ) -> Result<()> {
+        let gate = crate::layers::gate_of(activation, gate)?;
         if n == 0 {
             return Ok(());
         }
-        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n);
-        // SAFETY: the argument list matches ares_silu_mul_f32; the ranges are the caller's.
-        unsafe { self.silu_mul_f32.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
+        let (act_form, clamp) = activation.code();
+        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n).u32(act_form).f32(clamp);
+        // SAFETY: the argument list matches ares_hidden_f32; the ranges are the caller's.
+        unsafe { self.hidden_f32.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
     }
 
     /// `y[i] += x[i]` for `n` f32 values.

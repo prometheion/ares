@@ -30,10 +30,13 @@ use crate::mixture::backend::prelude::*;
 /// host, and the predictions behind the router.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Behind {
-    pub(super) layer: usize,
+    /// The layer's number among the part's layers with experts.
+    pub(super) moe: usize,
     pub(super) record: DevicePtr,
     pub(super) record_bytes: usize,
+    /// The rows the router read, and those the experts read.
     pub(super) rows_at: DevicePtr,
+    pub(super) input: DevicePtr,
     pub(super) rows: u32,
     pub(super) token: u32,
 }
@@ -126,31 +129,31 @@ impl<B: MixtureGpu> Part<B> {
         if let Some(stream) = on {
             // The record goes to the host first: it may be waited for.
             self.copy_record(&b, stream, COPIED_IN_THE_STEP)?;
-            return self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token, on);
+            return self.enqueue_prediction(b.moe, b.rows_at, b.rows, b.token, on);
         }
         if self.role != Role::Worker {
-            self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token, None)?;
+            self.enqueue_prediction(b.moe, b.rows_at, b.rows, b.token, None)?;
         }
-        self.side.wait_event(&self.routed[b.layer])?;
+        self.side.wait_event(&self.routed[b.moe])?;
         self.copy_record(&b, &self.side, usize::MAX)
     }
 
     /// The copies of a layer's route record and rows to the host on `stream`, in pieces of at most
     /// `most` bytes, and their event.
     fn copy_record(&self, b: &Behind, stream: &B::Stream, most: usize) -> Result<(), ModelError> {
-        // SAFETY: the record and the rows are this part's buffers of layer `b.layer`, written
+        // SAFETY: the record and the rows are this part's buffers of layer `b.moe`, written
         // by its router before the event and not again before the next step; the board's
         // places hold a record and the rows of a decode step.
         unsafe {
-            stream.copy_to_host(self.board.record_dst(b.layer), b.record, b.record_bytes)?;
+            stream.copy_to_host(self.board.record_dst(b.moe), b.record, b.record_bytes)?;
             // The rows as the kernels read them, behind the record: what the CPU needs if it
             // computes an expert the layer misses.
-            let to = self.board.rows_dst(b.layer);
+            let to = self.board.rows_dst(b.moe);
             for (at, len) in pieces_of(rows_bytes(self, b), most) {
-                stream.copy_to_host(to.add(at), b.rows_at.offset(at as u64), len)?;
+                stream.copy_to_host(to.add(at), b.input.offset(at as u64), len)?;
             }
         }
-        self.board.copies_enqueued(b.layer, stream)
+        self.board.copies_enqueued(b.moe, stream)
     }
 
     /// How the part ran pieces of its steps as CUDA graphs so far.
@@ -166,7 +169,7 @@ impl<B: MixtureGpu> Part<B> {
 }
 
 fn rows_bytes<B: MixtureGpu>(part: &Part<B>, b: &Behind) -> usize {
-    super::cpu_act_bytes(part.n as usize, b.rows as usize)
+    super::cpu_act_bytes(part.width as usize, b.rows as usize)
 }
 
 #[cfg(test)]

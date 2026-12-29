@@ -97,23 +97,34 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
             let src = self.act_f32(m, self.n, rows);
-            self.product_two(stream, &shared.gate, sg, &shared.up, su, side, m, src, rows)?;
+            match &shared.gate {
+                Some(gate) => {
+                    self.product_two(stream, gate, sg, &shared.up, su, side, m, src, rows)?;
+                }
+                None => {
+                    if let Some((scale, y)) = side {
+                        self.product(stream, scale, m, src, y, rows)?;
+                    }
+                    self.product(stream, &shared.up, m, src, su, rows)?;
+                }
+            }
+            let (activation, sg) = (shared.activation, shared.gate.map(|_| sg));
             // The forms the product reads: both where the types differ.
             if self.wide_f16(rows) {
                 let out = self.at(s.out_f16);
-                self.layers.swiglu_f16(stream, sg, su, out, rows, shared.gate.n_out)?;
+                self.layers.hidden_f16(stream, activation, sg, su, out, rows, shared.up.n_out)?;
             }
-            if self.wide_int8(rows) {
-                let n = rows * shared.gate.n_out;
-                self.layers.swiglu_quant(stream, sg, su, self.at(s.act), n)?;
+            if self.reads_int8(rows, &shared.down) {
+                let n = rows * shared.up.n_out;
+                self.layers.hidden_quant(stream, activation, sg, su, self.at(s.act), n)?;
             }
         }
         Ok(())
     }
 
-    /// The shared expert of a layer for the rows at `m`, scaled by its scalar gate, into the
-    /// layer's output `out`: what the routed experts add their weighted outputs to. In a
-    /// decode step on a backend with [`Kernels::matvec_two`] the scalar gate is computed
+    /// The shared expert of a layer for the rows at `m`, scaled by its scalar gate where it has
+    /// one, into the layer's output `out`: what the routed experts add their weighted outputs to.
+    /// In a decode step on a backend with [`Kernels::matvec_two`] the scalar gate is computed
     /// beside the gate and up, and the down product writes its outputs scaled.
     ///
     /// # Safety
@@ -133,12 +144,15 @@ impl<B: MixtureGpu> Part<B> {
             && self.lora_group_active(shared.down.lora);
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
+            let Some(inp) = &shared.inp else {
+                return self.shared(stream, shared, m, out, rows);
+            };
             if Self::is_wide(rows) || !self.kernels.has_matvec_two() || down_lora {
-                self.product(stream, &shared.inp, m, src, gate, rows)?;
-                self.shared(stream, shared, m, rows)?;
+                self.product(stream, inp, m, src, gate, rows)?;
+                self.shared(stream, shared, m, ysh, rows)?;
                 return Ok(self.q4.mixer.gate_scale(stream, ysh, gate, out, rows, self.n)?);
             }
-            self.shared_up(stream, shared, m, rows, Some((&shared.inp, gate)))?;
+            self.shared_up(stream, shared, m, rows, Some((inp, gate)))?;
             let down = &shared.down;
             let two = MatvecTwo {
                 ty: down.ty,

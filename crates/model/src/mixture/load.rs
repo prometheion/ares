@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ares_core::{GgmlType, Ledger};
+use ares_core::{Activation, GgmlType, Ledger};
 use ares_gpu::{Arena as DeviceArena, Cuda};
 use ares_gpu::{
     DevicePtr, ExpertShape, ExpertTable, RecurrentShape, WeightLayout, WeightPtr, WeightRange,
@@ -33,9 +33,11 @@ use crate::files::Matrix;
 use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::Shape;
+use crate::pipeline::shape::{Experts, FeedForward};
 use crate::pipeline::tensors::{
-    Columns, ExpertTensors, FfnTensors, GateTensors, InboundTensors, LayerStreams, LayerTensors,
-    MixerTensors, RecurrentTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
+    Columns, ExpertTensors, FeedForwardTensors, FfnTensors, GateTensors, InboundTensors,
+    LayerStreams, LayerTensors, MixerTensors, RecurrentTensors, StreamMixerTensors,
+    StreamsBlockTensors, Tensors,
 };
 use crate::pipeline::weights::{Arena, LoraEmbed, LoraGroup, NO_LORA};
 
@@ -98,11 +100,22 @@ pub(crate) struct NgramW {
 /// The shared expert of a layer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedW {
-    /// The scalar gate as a matrix of one row (F32).
-    pub inp: Mat,
-    pub gate: Mat,
+    /// The scalar gate as a matrix of one row (F32); `None` for an expert that is added as it is.
+    pub inp: Option<Mat>,
+    /// What it makes of its products, and its gate matrix where that has one.
+    pub activation: Activation,
+    pub gate: Option<Mat>,
     pub up: Mat,
     pub down: Mat,
+}
+
+/// The projections around experts of a width of their own, and the norm of their sum.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LatentW {
+    pub down: Mat,
+    /// The norm's weights, an offset of f32 values.
+    pub norm: u64,
+    pub up: Mat,
 }
 
 /// The dense part of a layer's mixture of experts: the router and the shared
@@ -111,14 +124,39 @@ pub(crate) struct SharedW {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MoeW {
     pub shape: ExpertShape,
-    /// The router matrix (F32, `n_experts` rows of `n_embd`): not on a worker.
+    /// The router matrix (F32, a row an expert of the values it reads): not on a worker.
     pub router: Option<u64>,
     /// The range of the router's weights, as [`Mat::range`].
     pub router_range: WeightRange,
+    /// The bias of the router's choice (`n_experts` f32), where the router has one.
+    pub router_bias: Option<u64>,
+    /// What stands around experts narrower than the model (`part/latent.rs`).
+    pub latent: Option<LatentW>,
     pub shared: Option<SharedW>,
     /// The factors of the routed experts' matrices, a table of an entry an expert
     /// ([`ares_gpu::ExpertTable`]), where the file has them.
     pub factors: Option<u64>,
+}
+
+/// The feed-forward part of a layer on a device.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FfnW {
+    /// None: the layer is its mixer alone.
+    None,
+    /// A dense part: the matrices of a shared expert, without experts beside it.
+    Dense(SharedW),
+    /// The mixture of experts.
+    Experts(MoeW),
+}
+
+impl FfnW {
+    /// The mixture of experts, where the layer has one.
+    pub fn moe(&self) -> Option<&MoeW> {
+        match self {
+            Self::Experts(moe) => Some(moe),
+            Self::None | Self::Dense(_) => None,
+        }
+    }
 }
 
 /// One layer of the model on a device.
@@ -126,11 +164,19 @@ pub(crate) struct MoeW {
 pub(crate) struct LayerW {
     /// The layer's number in the model.
     pub layer: usize,
-    /// The mixers in front of the two halves: not on a worker.
-    pub mixers: Option<(StreamMixerW, StreamMixerW)>,
+    /// The mixers in front of the two halves: not on a worker, and none in front of a half that
+    /// the layer has not.
+    pub mixers: Option<(StreamMixerW, Option<StreamMixerW>)>,
     pub core: MixerW,
-    pub moe: MoeW,
+    pub ffn: FfnW,
     pub ngram: Option<NgramW>,
+}
+
+impl LayerW {
+    /// The mixers in front of the layer's halves.
+    pub fn stream_mixers(&self) -> impl Iterator<Item = StreamMixerW> {
+        self.mixers.into_iter().flat_map(|(mixer, ffn)| [Some(mixer), ffn]).flatten()
+    }
 }
 
 /// The mixer in front of the output head and the head.
@@ -172,18 +218,11 @@ pub(crate) fn key_head_unit(c: &Shape, r: &RecurrentTensors<'_>) -> usize {
     unit
 }
 
-/// The shape of the routed experts `moe`, of which a token uses `used`: the number and the sizes are
-/// those of the matrices, as `mtp::block_shape` says them of a draft block.
-pub(super) fn expert_shape(moe: &ExpertTensors<'_>, used: usize) -> ExpertShape {
-    let gate = moe.gate.expert(0);
-    ExpertShape {
-        n_embd: gate.cols() as u32,
-        n_ff: gate.rows() as u32,
-        n_experts: moe.gate.n_expert() as u32,
-        top_k: used as u32,
-        gate_ty: moe.gate.ty(),
-        down_ty: moe.down.ty(),
-    }
+/// The shape of the routed experts `moe`, whose forms and picks are those of `experts`, the
+/// model's: the number and the sizes are those of the matrices, as `mtp::block_shape` says them of
+/// a draft block.
+pub(super) fn expert_shape(moe: &ExpertTensors<'_>, experts: &Experts) -> ExpertShape {
+    moe.numbers(experts).shape(moe.router.cols(), moe.up.ty(), moe.down.ty())
 }
 
 /// The stream mixers of a layer of a mixture, whose residual has several streams
@@ -300,7 +339,7 @@ impl<'g> Layout<'g> {
         let streams = role != Role::Worker;
         let mixers = if streams {
             let LayerStreams { mixer, ffn } = streams_of(w);
-            Some((self.mixer(mixer), self.mixer(ffn)))
+            Some((self.mixer(mixer), ffn.as_ref().map(|ffn| self.mixer(ffn))))
         } else {
             None
         };
@@ -373,16 +412,60 @@ impl<'g> Layout<'g> {
                 })
             }
         };
-        let moe = w.ffn.experts();
-        if moe.gate.ty() != moe.up.ty() {
+        let ffn = match &w.ffn {
+            FeedForwardTensors::None => FfnW::None,
+            FeedForwardTensors::Dense(ffn) => {
+                let FeedForward::Dense { activation, .. } = c.ff[layer] else {
+                    return Err(invalid(format!("{}: no dense part is described", name("ffn_up"))));
+                };
+                FfnW::Dense(self.part(ffn, activation, None))
+            }
+            FeedForwardTensors::Experts(moe) => {
+                FfnW::Experts(self.moe(c, &name("ffn_*_exps"), moe, streams, share.shared)?)
+            }
+        };
+        let ngram = w.lookup.as_ref().filter(|_| streams).map(|g| NgramW {
+            key: self.exact_matrix(&g.key),
+            value: self.exact_matrix(&g.value),
+            norm_key: self.floats(&g.norm_key),
+            norm_query: self.floats(&g.norm_query),
+            norm_conv: self.floats(&g.norm_conv),
+            taps: self.floats(&g.conv),
+        });
+        Ok(LayerW { layer, mixers, core, ffn, ngram })
+    }
+
+    /// A shared expert or a dense part, whose scalar gate is `inp`.
+    fn part(&mut self, ffn: &FfnTensors<'g>, activation: Activation, inp: Option<Mat>) -> SharedW {
+        SharedW {
+            inp,
+            activation,
+            gate: ffn.gate.as_ref().map(|gate| self.matrix(gate)),
+            up: self.matrix(&ffn.up),
+            down: self.matrix(&ffn.down),
+        }
+    }
+
+    /// The mixture of experts `moe` of a layer, whose experts are named `experts` in an error: on
+    /// a part with the `streams` its router and what stands around narrow experts, with `shared`
+    /// the shared expert.
+    fn moe(
+        &mut self,
+        c: &Shape,
+        experts: &str,
+        moe: &ExpertTensors<'g>,
+        streams: bool,
+        shared: bool,
+    ) -> Result<MoeW, ModelError> {
+        if let Some(gate) = moe.gate.as_ref().filter(|gate| gate.ty() != moe.up.ty()) {
             return Err(invalid(format!(
                 "{}: gate is {} and up is {}; the expert kernels take one type for both",
-                name("ffn_*_exps"),
-                moe.gate.ty(),
+                experts,
+                gate.ty(),
                 moe.up.ty()
             )));
         }
-        let shape = expert_shape(moe, c.experts().used);
+        let shape = expert_shape(moe, &c.experts());
         shape.check()?;
         let mut router_range =
             if streams { self.arena.range(&moe.router) } else { WeightRange::Any };
@@ -407,37 +490,34 @@ impl<'g> Layout<'g> {
                 Some(self.floats(&values))
             }
         };
-        let largest = moe.shared.scale.iter().fold(0.0f32, |m, v| {
-            // A value that is not a number counts as beyond every range.
-            if v.is_nan() { f32::INFINITY } else { m.max(v.abs()) }
+        let shared = shared.then(|| {
+            let inp = moe.shared.scale.as_ref().map(|scale| {
+                let largest = scale.iter().fold(0.0f32, |m, v| {
+                    // A value that is not a number counts as beyond every range.
+                    if v.is_nan() { f32::INFINITY } else { m.max(v.abs()) }
+                });
+                Mat {
+                    ty: GgmlType::F32,
+                    n_in: c.n_embd as u32,
+                    n_out: 1,
+                    at: self.floats(scale),
+                    layout: WeightLayout::File,
+                    range: WeightRange::of_largest(largest),
+                    factor: 1.0,
+                    lora: NO_LORA,
+                }
+            });
+            self.part(&moe.shared.ffn, c.experts().shared_activation, inp)
         });
-        let FfnTensors { gate, up, down } = &moe.shared.ffn;
-        let shared = share.shared.then(|| SharedW {
-            inp: Mat {
-                ty: GgmlType::F32,
-                n_in: c.n_embd as u32,
-                n_out: 1,
-                at: self.floats(&moe.shared.scale),
-                layout: WeightLayout::File,
-                range: WeightRange::of_largest(largest),
-                factor: 1.0,
-                lora: NO_LORA,
-            },
-            gate: self.matrix(gate),
-            up: self.matrix(up),
-            down: self.matrix(down),
+        let bias = moe.router_bias.as_ref().filter(|_| streams);
+        let router_bias = bias.map(|bias| self.floats(bias));
+        let latent = moe.latent.as_ref().map(|latent| LatentW {
+            down: self.matrix(&latent.down),
+            norm: self.floats(&latent.norm),
+            up: self.matrix(&latent.up),
         });
         let factors = moe.factors().map(|table| self.floats(table.as_flattened()));
-        let moe = MoeW { shape, router, router_range, shared, factors };
-        let ngram = w.lookup.as_ref().filter(|_| streams).map(|g| NgramW {
-            key: self.exact_matrix(&g.key),
-            value: self.exact_matrix(&g.value),
-            norm_key: self.floats(&g.norm_key),
-            norm_query: self.floats(&g.norm_query),
-            norm_conv: self.floats(&g.norm_conv),
-            taps: self.floats(&g.conv),
-        });
-        Ok(LayerW { layer, mixers, core, moe, ngram })
+        Ok(MoeW { shape, router, router_range, router_bias, latent, shared, factors })
     }
 
     /// The final mixer and the head, its rows in the order of a head view
@@ -534,6 +614,11 @@ pub(crate) struct DeviceWeights<B: MixtureGpu = Cuda> {
 }
 
 impl<B: MixtureGpu> DeviceWeights<B> {
+    /// The mixtures of experts of the layers that have one, in their order.
+    pub fn moes(&self) -> impl Iterator<Item = &MoeW> {
+        self.layers.iter().filter_map(|layer| layer.ffn.moe())
+    }
+
     /// The address of offset `at` of the arena.
     pub fn at(&self, at: u64) -> DevicePtr {
         self.arena.ptr(at)

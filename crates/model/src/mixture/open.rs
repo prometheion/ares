@@ -124,13 +124,15 @@ pub(super) fn open_feed<B: MixtureGpu>(
     opts: &ModelOptions,
     device: &B::Device,
 ) -> Result<FeedAndMask<B>, ModelError> {
-    let firsts = (0..placement.n_devices()).map(|d| placement.part(c, d).first).collect();
+    let firsts = (0..placement.n_devices())
+        .map(|d| c.moe_range(0..placement.part(c, d).first).end)
+        .collect();
     let mut feed =
         Feed::new(store, boards, firsts, layout.clone(), c.experts().used as u32, opts.part.trees);
     feed.set_read_ahead(opts.read_ahead);
     let mask = match opts.part.prune {
         Some(_) => {
-            let mask = Arc::new(PruneMask::new(device, c.n_layer(), c.experts().count)?);
+            let mask = Arc::new(PruneMask::new(device, c.n_moe(), c.experts().count)?);
             feed.set_prune(mask.clone(), prune::owners(placement, c), c.experts().count);
             Some(mask)
         }

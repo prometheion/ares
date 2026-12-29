@@ -155,6 +155,38 @@ fn describe_arena(arena: &Arena<'_>, tables: &str, base: usize) -> String {
     format!("{} tensors, {} bytes, {}", arena.items.len(), arena.len, hex(hash))
 }
 
+/// `tables` as they were written when the plans were pinned: without the forms of routers and
+/// experts and the optional roles that came later, each of which must have its plain value in
+/// these files. So the pinned lines say that nothing else in an arena moved.
+fn as_pinned(mut tables: String) -> String {
+    let form = format!(", form: {:?}", ares_gpu::ExpertForm::PLAIN);
+    let activation = format!(" activation: {:?},", ares_gpu::Activation::PLAIN);
+    for plain in [&form, &activation, ", router_bias: None", ", latent: None"] {
+        tables = tables.replace(plain, "");
+    }
+    // The scalar gate and the gate matrix of a shared expert, and the mixer in front of the second
+    // half, were no options, and every layer had experts.
+    let options = [
+        ("inp: Some(", "inp: "),
+        (", gate: Some(", ", gate: "),
+        ("}, Some(StreamMixerW", "}, StreamMixerW"),
+        ("ffn: Experts(", "moe: "),
+    ];
+    for (role, before) in options {
+        while let Some(at) = tables.find(role) {
+            let open = at + role.find('(').expect("a bracket") + 1;
+            let mut depth = 1;
+            let end = tables[open..].find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            tables.remove(open + end.expect("a closing bracket"));
+            tables.replace_range(at..at + role.len(), before);
+        }
+    }
+    tables
+}
+
 /// The start of the mapping the tensors of `gguf` lie in.
 fn base_of(gguf: &Gguf) -> usize {
     gguf.tensors().iter().map(|t| gguf.data(t).as_ptr() as usize).min().unwrap()
@@ -207,7 +239,7 @@ fn lines_of(file: &File) -> Vec<String> {
         let mixer = layout.mixer(&block.output_mixer);
         let input = layout.mtp_in(&block.inbound).unwrap();
         let tables = format!("{layer:?} {mixer:?} {input:?}");
-        let arena = describe_arena(&layout.arena, &tables, base_of(mtp));
+        let arena = describe_arena(&layout.arena, &as_pinned(tables), base_of(mtp));
         lines.push(format!("arena of the block: {arena}"));
     }
     lines
@@ -301,7 +333,7 @@ fn placements<C: PlanConfig>(
             if part.head {
                 tables += &format!("{:?}", arena.head(w, None));
             }
-            let arena = describe_arena(&arena.arena, &tables, base_of(&file.model));
+            let arena = describe_arena(&arena.arena, &as_pinned(tables), base_of(&file.model));
             lines.push(format!("{at}, arena {d}: {arena}"));
         }
     }

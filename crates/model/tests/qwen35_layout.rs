@@ -20,8 +20,8 @@ use ares_api::{
     Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling,
 };
 use ares_cuda::{
-    ActivationForm, Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, OutputGate, Precision,
-    Segment, Stream, Wait, Wire, device_count, partial_wire_bytes,
+    Activation, ActivationForm, Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, OutputGate,
+    Precision, Segment, Stream, Wait, Wire, device_count, partial_wire_bytes,
 };
 use ares_gguf::Gguf;
 use ares_model::dense::{Dense, Harness, Layouts, Options, Spread};
@@ -141,24 +141,35 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
         }
     }
 
-    // SwiGLU: rows up to the width of a large feed-forward part.
+    // The hidden values of a feed-forward part: rows up to the width of a large one.
     for (case, &(n, n_in)) in [(1u32, 3584u32), (4, 17408), (7, 32), (2, 10880)].iter().enumerate()
     {
         let values = u64::from(n) * u64::from(n_in);
         let gate = upload(device, &noise(41 + case as u64, values as usize, 5.0));
         let up = upload(device, &noise(53 + case as u64, values as usize, 3.0));
         let act = DeviceBuffer::new(device, act::Layout::of(values).bytes).unwrap();
-        let got = DeviceBuffer::new(device, f16_bytes(n_in, n)).unwrap();
-        // SAFETY: the buffers hold `n` rows of `n_in` values and their
-        // activations in either form.
-        unsafe {
-            layers.swiglu_quant(&stream, gate.ptr(), up.ptr(), act.ptr(), n * n_in).unwrap();
-            layers.swiglu_f16(&stream, gate.ptr(), up.ptr(), got.ptr(), n, n_in).unwrap();
+        let buffer = DeviceBuffer::new(device, f16_bytes(n_in, n)).unwrap();
+        for activation in [
+            Activation::PLAIN,
+            Activation::SwiGlu { clamp: Some(2.0) },
+            Activation::SquaredRelu { bound: 4.0 },
+        ] {
+            let gate = activation.has_gate().then(|| gate.ptr());
+            // SAFETY: the buffers hold `n` rows of `n_in` values and their
+            // activations in either form.
+            unsafe {
+                layers
+                    .hidden_quant(&stream, activation, gate, up.ptr(), act.ptr(), n * n_in)
+                    .unwrap();
+                layers
+                    .hidden_f16(&stream, activation, gate, up.ptr(), buffer.ptr(), n, n_in)
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let want = convert(act.ptr().offset(copy_at(values)), n_in, n);
+            let got = f16_rows(&download(&buffer, f16_bytes(n_in, n)), n_in, n);
+            assert!(got == want, "{activation:?}, {n} rows of {n_in}");
         }
-        stream.synchronize().unwrap();
-        let want = convert(act.ptr().offset(copy_at(values)), n_in, n);
-        let got = f16_rows(&download(&got, f16_bytes(n_in, n)), n_in, n);
-        assert!(got == want, "swiglu, {n} rows of {n_in}");
     }
 
     // The merge, with this device's partial alone: every norm leaves the same
@@ -552,12 +563,27 @@ fn the_fused_kernels_by_form() {
                     }),
                     time(&|| {
                         layers
-                            .swiglu_quant(&stream, gate.ptr(), up.ptr(), act.ptr(), n * inner)
+                            .hidden_quant(
+                                &stream,
+                                Activation::PLAIN,
+                                Some(gate.ptr()),
+                                up.ptr(),
+                                act.ptr(),
+                                n * inner,
+                            )
                             .unwrap()
                     }),
                     time(&|| {
                         layers
-                            .swiglu_f16(&stream, gate.ptr(), up.ptr(), act.ptr(), n, inner)
+                            .hidden_f16(
+                                &stream,
+                                Activation::PLAIN,
+                                Some(gate.ptr()),
+                                up.ptr(),
+                                act.ptr(),
+                                n,
+                                inner,
+                            )
                             .unwrap()
                     }),
                 ]

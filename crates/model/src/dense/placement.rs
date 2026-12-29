@@ -205,13 +205,11 @@ pub(super) fn block_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
 pub(super) fn layer_parts(l: &crate::pipeline::LayerTensors<'_>) -> (u64, u64) {
     // A residual of several streams reads and writes each half through a stream mixer of its
     // own, which goes with the half.
-    let (mixer_streams, ffn_streams) = l
-        .streams
-        .as_ref()
-        .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
+    let (mixer_streams, ffn_streams) = l.streams.as_ref().map_or((0, 0), |s| {
+        (stream_mixer_bytes(&s.mixer), s.ffn.as_ref().map_or(0, stream_mixer_bytes))
+    });
     let ffn = l.ffn.dense();
-    let ffn =
-        matrix_bytes(&ffn.gate) + matrix_bytes(&ffn.up) + matrix_bytes(&ffn.down) + ffn_streams;
+    let ffn = ffn.matrices().map(matrix_bytes).sum::<u64>() + ffn_streams;
     let mixer = mixer_streams
         + match &l.mixer {
             MixerTensors::Recurrent(r) => {
@@ -243,10 +241,9 @@ fn indexer_bytes(ix: &IndexerTensors<'_>) -> u64 {
 /// mixer. Part of [`block_parts`]'s.
 pub(super) fn block_whole_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
     let l = &w.layers[layer];
-    let (mixer_streams, ffn_streams) = l
-        .streams
-        .as_ref()
-        .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
+    let (mixer_streams, ffn_streams) = l.streams.as_ref().map_or((0, 0), |s| {
+        (stream_mixer_bytes(&s.mixer), s.ffn.as_ref().map_or(0, stream_mixer_bytes))
+    });
     let indexer = match &l.mixer {
         MixerTensors::Attention(a) => a.indexer.as_deref().map_or(0, indexer_bytes),
         MixerTensors::Recurrent(_) => 0,
@@ -596,7 +593,7 @@ mod tests {
             n_embd: 5120,
             n_stream: 1,
             mixer_rank: 0,
-            ff: vec![FeedForward::Dense { ff: 17408 }; 64],
+            ff: vec![FeedForward::swiglu(17408); 64],
             lookup: None,
             n_vocab: 248_320,
             n_ctx: 262_144,

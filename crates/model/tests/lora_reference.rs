@@ -9,6 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ares_core::GgmlType;
 use ares_cuda::Precision;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::dense::{
@@ -20,8 +21,10 @@ use ares_model::mixture::{
     InRam, ModelOptions, Options as MixOptions, Rows as MixRows, Session as MixSession,
     SessionOptions, Spread as MixSpread, Wanted as MixWanted,
 };
+use ares_model::pipeline::FeedForwardTensors;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Reference, SequenceState, Weights};
+use ares_model::synthetic::made_up;
 use common::gpu::TestDevice;
 use common::helpers::{is_near_best, rel_max};
 use common::model::byte_tokenizer;
@@ -449,6 +452,109 @@ fn mixture_lora(merged_tensors: bool, precision: Precision) {
         "RES mixture LoRA (merged tensors {merged_tensors}, {precision:?}): logits within \
          {worst:.2e} rel RMS of merged weights"
     );
+}
+
+/// A strong adapter on the projections around narrow experts (`latent.up`) in wide steps, whose
+/// quantized dense types take f16 rows under exact precision: the delta of `latent.up` reads
+/// the rows the norm wrote, not what the shared expert left in the scratch, and matches the
+/// merged weights.
+#[test]
+fn mixture_lora_on_narrow_experts_wide_steps_matches_its_merged_weights() {
+    if !common::gpu::enabled() {
+        eprintln!("skipped on CUDA: set ARES_TEST_CUDA=1");
+        return;
+    }
+    let dir = temp_dir("mixture-latent-up");
+    let mut case = made_up("qwen4exp")
+        .into_iter()
+        .find(|case| case.name.contains("narrow experts"))
+        .expect("the made-up model narrowing its experts");
+    let mut synthetic = Synthetic::small_kernels(13);
+    (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (128, 128);
+    synthetic.shape.n_expert = 96;
+    synthetic.types = Types::Weights(GgmlType::Q8_0);
+    case.file = synthetic.bytes_with_experts(GgmlType::Q8_0, GgmlType::Q8_0);
+    let base_path = dir.join("base.gguf");
+    std::fs::write(&base_path, &case.file).unwrap();
+    let base = Gguf::open(&base_path).unwrap();
+    let (shape, _) = case.describe(&base);
+    let targets: Vec<String> = shape
+        .moe_layers(0..shape.n_layer())
+        .map(|layer| format!("blk.{layer}.ffn_down_shexp.weight"))
+        .collect();
+    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+    assert_eq!(targets.len(), 4, "{targets:?}");
+    assert!(targets.iter().all(|name| base.tensor(name).is_some()), "{targets:?}");
+    let adapter_path = dir.join("adapter.gguf");
+    write_adapter(&base, "qwen4exp", &targets, &adapter_path);
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, STRONG)]).unwrap());
+    let merged_path = dir.join("merged.gguf");
+    merged_gguf(&base, &set, &[STRONG], &merged_path);
+    let merged = Gguf::open(&merged_path).unwrap();
+
+    let steps = [40usize, 24, 9, 12];
+    let vocab = shape.n_vocab as u32;
+    let prompt: Vec<u32> =
+        (0..steps.iter().sum::<usize>() as u32).map(|i| (i * 5 + 1) % vocab).collect();
+    let run = |gguf: &Gguf, lora: Option<Arc<LoraSet>>| -> Vec<Vec<f32>> {
+        let config = Config::from_gguf(gguf).unwrap();
+        let (shape, mut tensors) = case.describe(gguf);
+        for layer in &mut tensors.layers {
+            if let FeedForwardTensors::Experts(moe) = &mut layer.ffn {
+                moe.latent.as_mut().expect("narrow experts").up = moe.shared.ffn.down;
+            }
+        }
+        let opts = ModelOptions {
+            part: MixOptions {
+                precision: Precision::Exact,
+                max_rows: 64,
+                logit_rows: 8,
+                window_rows: 0,
+                max_slots: 1,
+                cells: 512,
+                pool_pages: 0,
+                lora,
+                ..MixOptions::default()
+            },
+            spread: MixSpread::Layers,
+            in_ram: InRam::Never,
+            reserve: Some(0),
+            cpu_workers: Some(2),
+            ..ModelOptions::default()
+        };
+        let session_opts =
+            SessionOptions { model: opts, ram_tier: Some(64 << 20), ..SessionOptions::default() };
+        let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
+        let mut session =
+            MixSession::open(gguf, &shape, &tensors, vec![device], session_opts).unwrap();
+        let n_expert = config.experts().count as u32;
+        session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+        let mut logits = Vec::new();
+        let mut at = 0;
+        for rows in steps {
+            let tokens = &prompt[at..at + rows];
+            at += rows;
+            let (wanted, given) =
+                if rows > 8 { (MixWanted::Last, 1) } else { (MixWanted::All, rows) };
+            let _ = session.step(&[MixRows { slot: 0, tokens, direct: true, wanted }]).unwrap();
+            logits.extend((0..given).map(|r| session.logits(r).unwrap().to_vec()));
+        }
+        logits
+    };
+    let want = run(&merged, None);
+    let got = run(&base, Some(set));
+    let plain = run(&base, None);
+    let mut worst = 0.0f64;
+    let mut without = f64::INFINITY;
+    for (r, (g, w)) in got.iter().zip(&want).enumerate() {
+        check_logits(&format!("narrow latent.up, logits {r}"), g, w, &mut worst);
+        without = without.min(rel_rms(&plain[r], w));
+    }
+    eprintln!(
+        "RES mixture LoRA on narrow experts' latent.up in wide steps: logits within {worst:.2e} \
+         rel RMS of merged weights, without the adapter at least {without:.2e}"
+    );
+    assert!(without > 0.05, "the adapter changes too little to be seen: {without:.2e}");
 }
 
 /// A strong adapter on every stream mixer alone, over prompts read in wide steps, whose mixers run

@@ -187,7 +187,7 @@ impl Config {
             n_embd: self.n_embd,
             n_stream: 1,
             mixer_rank: 0,
-            ff: vec![FeedForward::Dense { ff: self.n_ff }; self.n_layer],
+            ff: vec![FeedForward::swiglu(self.n_ff); self.n_layer],
             lookup: None,
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,

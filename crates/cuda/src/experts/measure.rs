@@ -191,8 +191,8 @@ impl ExpertKernels {
             pattern.len() as u64
         } else {
             let parts = [
-                (0, shape.gate_bytes()),
-                (shape.up_offset().unwrap_or(0), shape.gate_bytes()),
+                (0, shape.pair_bytes()),
+                (shape.up_offset().unwrap_or(0), shape.pair_bytes()),
                 (shape.down_offset().unwrap_or(0), shape.down_bytes()),
             ];
             let n = samples.len().min(n_slots as usize);

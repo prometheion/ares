@@ -5,9 +5,12 @@
 // `kernels/expert_router.cuh` and `expert_predict.cuh`, with the same record (`src/experts.rs`)
 // and the same rule:
 //
-//   prob  = softmax(logit)                      over all E
-//   ids   = the K experts with the largest prob; equal values: lower index first
-//   wt[j] = prob[ids[j]] / max(sum_j prob[ids[j]], 2^-14)
+//   prob   = softmax(logit) over all E, or the logit's sigmoid, or the root of its softplus
+//   choice = prob, or prob + bias, or logit + bias
+//   ids    = the K experts with the largest choice; equal values: lower index first
+//   wt[j]  = prob[ids[j]] / max(sum_j prob[ids[j]], floor) * scale
+//
+// Which of them a router computes are push constants (RouterForm in ares-core).
 //
 // One workgroup of 1024 invocations, an invocation per expert (ARES_EXPERT_MAX_EXPERTS). The
 // maximum and the sum are trees in shared memory over all 1024 invocations, so they need no
@@ -23,7 +26,8 @@
 //   2  group    the groups and the header from what `pick` left (ares_expert_group)
 //   3  predict  a workgroup per router: the experts some row would pick, by their best rank,
 //               then by number (ares_expert_predict_pick); `record` is the lists,
-//               `record_rows` their stride in words
+//               `record_rows` their stride in words, `bias` the first router's bias and
+//               `near` the second's
 // `rule` 0 picks what the router says; 1, 2 and 3 prune (modes 0 and 1), as CUDA's
 // `ares_expert_pick_row_pruned`: skip, the router's stand-in, a similar expert's.
 
@@ -44,6 +48,8 @@ layout(push_constant, std430) uniform Push {
     uint64_t record;
     uint64_t cached;
     uint64_t near;
+    // n_experts f32, or 0 for none.
+    uint64_t bias;
     uint mode;
     uint n_experts;
     uint k;
@@ -57,12 +63,22 @@ layout(push_constant, std430) uniform Push {
     float below_weight;
     uint min_closeness;
     uint near_count;
+    uint score;
+    // The bias goes to the logit (1) or to the score (0).
+    uint bias_on_logit;
+    float scale;
+    float least_sum;
 } pc;
+
+#define SCORE_SOFTMAX 0u
+#define SCORE_SIGMOID 1u
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintRef { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ByteRef { uint8_t v[]; };
 
+// The trees of the maximum and the sum; behind them, every expert's score.
 shared float red[MAX_EXPERTS];
+// What every expert ranks by.
 shared float value_of[MAX_EXPERTS];
 shared float top[MAX_K];
 // The picked experts of the groups, in any order, and their rows.
@@ -122,6 +138,49 @@ uint rank_of(float v, uint e) {
     return rank;
 }
 
+// ln(1 + t) for t from 0 to 1, without a logarithm: `log` may be off by 2^-21 there, which is
+// all of a small t. 2 atanh(z), z = t / (2 + t), at most 1/3.
+float log1p_unit(float t) {
+    const float z = t / (2.0 + t);
+    const float q = z * z;
+    float p = 1.0 / 15.0;
+    p = p * q + 1.0 / 13.0;
+    p = p * q + 1.0 / 11.0;
+    p = p * q + 1.0 / 9.0;
+    p = p * q + 1.0 / 7.0;
+    p = p * q + 1.0 / 5.0;
+    p = p * q + 1.0 / 3.0;
+    p = p * q + 1.0;
+    return 2.0 * z * p;
+}
+
+// What this invocation's expert is weighed with. One past the experts (`live` false) has the
+// logit -infinity and gets 0.
+float score_of(float logit, bool live) {
+    if (pc.score == SCORE_SOFTMAX) {
+        const float largest = block_max(logit);
+        const float scaled = live ? exp(logit - largest) : 0.0;
+        const float total = block_sum(scaled);
+        return scaled / total;
+    }
+    if (!live) {
+        return 0.0;
+    }
+    if (pc.score == SCORE_SIGMOID) {
+        return 1.0 / (1.0 + exp(-logit));
+    }
+    // ln(1 + e^x) without an e^x that overflows.
+    return sqrt(max(logit, 0.0) + log1p_unit(exp(-abs(logit))));
+}
+
+// What this invocation's expert ranks by, with the bias at `bias` (0: none).
+float choice_of(float logit, float prob, bool live, uint64_t bias) {
+    if (bias == 0 || !live) {
+        return prob;
+    }
+    return (pc.bias_on_logit != 0 ? logit : prob) + FloatRef(bias).v[gl_LocalInvocationID.x];
+}
+
 uint cached_byte(uint e) {
     return uint(ByteRef(pc.cached + e).v[0]);
 }
@@ -132,16 +191,15 @@ float pick_row(uint64_t row, uint64_t ids, uint64_t wts) {
     const uint e = gl_LocalInvocationID.x;
     const bool live = e < pc.n_experts;
     const float logit = live ? FloatRef(row).v[e] : -1.0 / 0.0;
-    const float largest = block_max(logit);
-    const float scaled = live ? exp(logit - largest) : 0.0;
-    const float total = block_sum(scaled);
-    const float prob = scaled / total;
-    value_of[e] = live ? prob : -1.0;
+    const float prob = score_of(logit, live);
+    const float choice = choice_of(logit, prob, live, pc.bias);
+    value_of[e] = live ? choice : -1.0 / 0.0;
+    red[e] = prob;
     if (e == 0) {
         any_touched = 0;
     }
     barrier();
-    const uint rank = live ? rank_of(prob, e) : pc.k;
+    const uint rank = live ? rank_of(choice, e) : pc.k;
     const bool picked = live && rank < pc.k;
     if (picked) {
         top[rank] = prob;
@@ -155,11 +213,13 @@ float pick_row(uint64_t row, uint64_t ids, uint64_t wts) {
         for (uint j = 0; j < pc.k; j++) {
             sum += top[j];
         }
-        w = prob / max(sum, 6.103515625e-5);
+        // The dial speaks of the pick's share of the row, whatever the router's scale.
+        const float share = prob / max(sum, pc.least_sum);
+        w = share * pc.scale;
         UintRef(ids).v[rank] = e;
         FloatRef(wts).v[rank] = w;
         if (pc.rule != 0) {
-            is_touched = cached_byte(e) == 0 && rank >= pc.from_rank && w < pc.below_weight;
+            is_touched = cached_byte(e) == 0 && rank >= pc.from_rank && share < pc.below_weight;
             pick_id[rank] = e;
             pick_w[rank] = w;
             touched[rank] = is_touched ? 1 : 0;
@@ -176,13 +236,13 @@ float pick_row(uint64_t row, uint64_t ids, uint64_t wts) {
     }
 
     if (pc.rule == 2) {
-        // The candidates: in a tier and not picked, ranked among themselves by probability.
+        // The candidates: in a tier and not picked, ranked among themselves by the choice.
         const bool candidate = live && !picked && cached_byte(e) != 0;
         barrier();
-        value_of[e] = candidate ? prob : -1.0;
+        value_of[e] = candidate ? choice : -1.0 / 0.0;
         barrier();
         if (candidate) {
-            const uint cand_rank = rank_of(prob, e);
+            const uint cand_rank = rank_of(choice, e);
             // The cand_rank-th touched pick in rank order takes this expert.
             uint seen = 0;
             for (uint j = 0; j < pc.k; j++) {
@@ -237,9 +297,8 @@ float pick_row(uint64_t row, uint64_t ids, uint64_t wts) {
             if (touched[j] != 0) {
                 if (stand[j] >= 0) {
                     id = uint(stand[j]);
-                    // The stand-in's own probability: with the router's rule `value_of`
-                    // holds the candidates' only, which the stand-ins are.
-                    p = value_of[id];
+                    // The stand-in's own score.
+                    p = red[id];
                     kept = pc.weights == 2 ? kept * stand_scale[j] : kept;
                 } else {
                     id = NO_EXPERT;
@@ -251,7 +310,7 @@ float pick_row(uint64_t row, uint64_t ids, uint64_t wts) {
         }
         if (pc.weights == 1) {
             for (uint j = 0; j < pc.k; j++) {
-                comp_w[j] = comp_w[j] / max(sum, 6.103515625e-5);
+                comp_w[j] = comp_w[j] / max(sum, pc.least_sum) * pc.scale;
             }
         }
     }
@@ -352,9 +411,14 @@ void main() {
         // Predict: the best rank of each expert over the rows of this router's logits.
         const bool live = e < pc.n_experts;
         const uint64_t mine = pc.logits + 4 * uint64_t(gl_WorkGroupID.x) * pc.n_rows * pc.n_experts;
+        const uint64_t bias = gl_WorkGroupID.x == 0 ? pc.bias : pc.near;
         uint best = 0xFFFFFFFFu;
         for (uint b = 0; b < pc.n_rows; b++) {
-            const float v = live ? FloatRef(mine).v[b * pc.n_experts + e] : -1.0 / 0.0;
+            float v = live ? FloatRef(mine).v[b * pc.n_experts + e] : -1.0 / 0.0;
+            // Every score keeps the order of the logits; a bias may not.
+            if (bias != 0) {
+                v = choice_of(v, score_of(v, live), live, bias);
+            }
             value_of[e] = v;
             barrier();
             if (live) {

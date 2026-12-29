@@ -39,8 +39,8 @@ use crate::pipeline::{ExpertTensors, Shape, StreamsBlockTensors, Tensors};
 use ares_gpu::Cuda;
 
 /// Where the experts of the model of `w` are in its files, for a store with `per_layer` entries for
-/// each layer. With `mtp`, the experts of the model's MTP block are the store's layer 0, in a file
-/// of their own that the reader opens behind the model's parts ([`reader`]).
+/// each layer that has some. With `mtp`, the experts of the model's MTP block are the store's layer
+/// 0, in a file of their own that the reader opens behind the model's parts ([`reader`]).
 pub(super) fn expert_map(
     gguf: &Gguf,
     w: &Tensors<'_>,
@@ -48,15 +48,14 @@ pub(super) fn expert_map(
     mtp: Option<&MtpExperts<'_>>,
 ) -> ExpertMap {
     let spans = |experts: &ExpertTensors<'_>, parts_before: usize| {
-        let stacks = [&experts.gate, &experts.up, &experts.down].map(|stack| {
-            let place = stack.place();
+        let spans = experts.places().map(|place| {
             let file = FileId(parts_before as u16 + place.part);
             ExpertSpan { file, base: place.base, stride: place.stride, len: place.len }
         });
-        (experts.gate.n_expert(), stacks.to_vec())
+        (experts.n_expert(), spans.to_vec())
     };
     let block = mtp.map(|mtp| spans(mtp.block.layer.ffn.experts(), gguf.n_parts()));
-    let layers = w.layers.iter().map(|layer| spans(layer.ffn.experts(), 0));
+    let layers = w.layers.iter().filter_map(|layer| Some(spans(layer.ffn.routed()?, 0)));
     let layers = layers.flat_map(|layer| std::iter::repeat_n(layer, per_layer));
     ExpertMap::of_spans(block.into_iter().chain(layers))
 }
@@ -124,7 +123,8 @@ pub(super) struct MtpExperts<'a> {
 }
 
 /// How the experts of a model are laid out for the store: where each layer's
-/// matrices are in the file and in a slot, and which device runs which layer.
+/// matrices are in the file and in a slot, and which device runs which layer. The store counts the
+/// layers with experts ([`Shape::moe_layers`]): `layer` here is a layer's number among them.
 #[derive(Clone, Debug)]
 pub(super) struct Layout {
     /// One entry per layer of the store: a layer once per device that owns
@@ -145,6 +145,9 @@ pub(super) struct Layout {
     /// The device of the MTP block and the bytes of all its experts, a layer
     /// of the tiers there.
     pub mtp: Option<(usize, u64)>,
+    /// The model's layers with experts, in the order of the model: the model layer of each
+    /// of the store's model layers, without the MTP block's.
+    pub model_layers: Vec<usize>,
 }
 
 impl Layout {
@@ -158,14 +161,16 @@ impl Layout {
         mtp: Option<&MtpExperts<'_>>,
     ) -> Result<(Self, ExpertMap), Error> {
         let per_layer = if placement.tensor.is_some() { placement.devices.len() } else { 1 };
-        let store_layers = c.n_layer() * per_layer;
+        let moes: Vec<usize> = c.moe_layers(0..c.n_layer()).collect();
+        let store_layers = moes.len() * per_layer;
+        w.check_feed_forward(c).map_err(Error::invalid)?;
         let map = expert_map(gguf, w, per_layer, mtp);
         let base = usize::from(mtp.is_some());
         let mut specs = Vec::with_capacity(base + store_layers);
         let mut shapes = Vec::with_capacity(base + store_layers);
         let mut factors: Vec<ExpertFactors> = Vec::with_capacity(base + store_layers);
         let mut expert_bytes = 0u64;
-        let used = c.experts().used;
+        let experts = c.experts();
         let spec_of = |shape: &ExpertShape, device: usize, what: &str, drafter: bool| {
             let geometry = || Error::invalid(format!("{what}: the experts do not fit a slot"));
             Ok::<_, Error>(LayerSpec {
@@ -184,7 +189,7 @@ impl Layout {
             // The MTP block's experts are a layer of the tiers like the model's, by their
             // heat; a link leaves out what VRAM does not hold (a link that waited for an
             // expert would cost what a token costs).
-            let shape = expert_shape(mtp.block.layer.ffn.experts(), used);
+            let shape = expert_shape(mtp.block.layer.ffn.experts(), &experts);
             let spec = spec_of(&shape, mtp.device, "the mtp block", true)?;
             mtp_bytes = Some((mtp.device, spec.slot_bytes * u64::from(shape.n_experts)));
             factors.push(mtp.block.layer.ffn.experts().factors());
@@ -192,8 +197,8 @@ impl Layout {
             shapes.push(shape);
         }
         for at in 0..store_layers {
-            let layer = at / per_layer;
-            let shape = expert_shape(w.layers[layer].ffn.experts(), used);
+            let layer = moes[at / per_layer];
+            let shape = expert_shape(w.layers[layer].ffn.experts(), &experts);
             let device = if per_layer > 1 {
                 at % per_layer
             } else {
@@ -211,7 +216,24 @@ impl Layout {
             specs.push(spec);
             shapes.push(shape);
         }
-        Ok((Self { specs, shapes, factors, per_layer, expert_bytes, base, mtp: mtp_bytes }, map))
+        Ok((
+            Self {
+                specs,
+                shapes,
+                factors,
+                per_layer,
+                expert_bytes,
+                base,
+                mtp: mtp_bytes,
+                model_layers: moes,
+            },
+            map,
+        ))
+    }
+
+    /// The model layer of the model's `at`-th layer with experts.
+    pub(super) fn moe_layer(&self, at: usize) -> Option<usize> {
+        self.model_layers.get(at).copied()
     }
 
     /// The bytes of the MTP block's experts on `device`: all of them on the
@@ -363,7 +385,7 @@ fn checked_float(ty: GgmlType) -> bool {
 /// blocks of `block` bytes ([`ram_matrix_bytes`]).
 fn ram_slot(shape: &ExpertShape, block: u64) -> u64 {
     let block = block.max(1) as usize;
-    let gate = shape.gate_bytes().unwrap_or(0) as usize;
+    let gate = shape.pair_bytes().unwrap_or(0) as usize;
     let down = shape.down_bytes().unwrap_or(0) as usize;
     (2 * ram_matrix_bytes(gate, block) + ram_matrix_bytes(down, block)) as u64
 }
@@ -591,7 +613,7 @@ fn ahead_experts(
 pub(super) struct Feed<B: MixtureGpu = Cuda> {
     pub store: ExpertStore<Slots<B>>,
     boards: Vec<Arc<Board<B>>>,
-    /// The first layer of every part.
+    /// The first layer of every part, by its number among the layers with experts.
     firsts: Vec<usize>,
     layout: Layout,
     used: u32,
@@ -839,6 +861,11 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(())
     }
 
+    /// The layer of the store that the `layer`-th layer with experts of part `index` is.
+    pub(super) fn store_layer(&self, index: usize, layer: usize) -> usize {
+        self.layout.store_layer(index, self.firsts[index] + layer)
+    }
+
     /// The board of part `index`.
     pub(super) fn board(&self, index: usize) -> Arc<Board<B>> {
         self.boards[index].clone()
@@ -848,7 +875,7 @@ impl<B: MixtureGpu> Feed<B> {
         &self.layout
     }
 
-    /// The layers of the model that part `index` runs, when each part holds a range of
+    /// The layers with experts that part `index` runs, when each part holds a range of
     /// layers.
     pub(super) fn part_layers(&self, index: usize) -> std::ops::Range<usize> {
         let end = self
@@ -1156,7 +1183,7 @@ impl<B: MixtureGpu> Feed<B> {
                 }
                 let record = RouteRecord::parse(board.record(i), self.used, self.rows)
                     .ok_or_else(|| Error::invalid("a route record that is none"))?;
-                let at = self.layout.store_layer(index, self.firsts[index] + i);
+                let at = self.store_layer(index, i);
                 self.groups.clear();
                 self.groups.extend(record.groups());
                 self.remember_routes(at);
@@ -1301,7 +1328,7 @@ impl<B: MixtureGpu> Feed<B> {
         i: usize,
         stream: &B::Stream,
     ) -> Result<bool, Error> {
-        let at = self.layout.store_layer(index, self.firsts[index] + i);
+        let at = self.store_layer(index, i);
         if !self.store.misses_handed(at) {
             return Ok(false);
         }
@@ -1319,9 +1346,7 @@ impl<B: MixtureGpu> Feed<B> {
         layers: usize,
         stream: &B::Stream,
     ) -> Result<Vec<bool>, Error> {
-        let first = self.firsts[index];
-        let at: Vec<usize> =
-            (0..layers).map(|i| self.layout.store_layer(index, first + i)).collect();
+        let at: Vec<usize> = (0..layers).map(|i| self.store_layer(index, i)).collect();
         let ahead: Vec<bool> = at.iter().map(|layer| self.store.run_ahead(*layer)).collect();
         if let Some(i) = ahead.iter().position(|ahead| *ahead) {
             let (device, _) = self.store.place(at[i]);
@@ -1340,7 +1365,7 @@ impl<B: MixtureGpu> Feed<B> {
     ) -> Result<(), Error> {
         self.followed[index] = followed;
         self.wide.add(stats);
-        let at = self.layout.store_layer(index, self.firsts[index] + followed - 1);
+        let at = self.store_layer(index, followed - 1);
         if self.has_transit(at) {
             // What a layer takes when it waits for no expert is what a guessed read can
             // hide behind.
@@ -1680,6 +1705,7 @@ mod tests {
             top_k: 8,
             gate_ty: ty,
             down_ty: ty,
+            form: ares_cuda::ExpertForm::PLAIN,
         };
         let spec = |device, shape: &ExpertShape, drafter| LayerSpec {
             device,
@@ -1703,7 +1729,19 @@ mod tests {
             expert_bytes: 40 * 256 * slot,
             base: 1,
             mtp: Some((0, 256 * mtp.slot_bytes().unwrap())),
+            model_layers: (0..40).collect(),
         }
+    }
+
+    /// The model layer of a pass's layer with experts maps through the layers with experts,
+    /// with a gap where the model has none.
+    #[test]
+    fn a_layer_with_experts_maps_to_its_model_layer() {
+        let layout = Layout { model_layers: vec![1, 2, 4], ..layout_35b_on_two_devices() };
+        assert_eq!(
+            (layout.moe_layer(0), layout.moe_layer(2), layout.moe_layer(3)),
+            (Some(1), Some(4), None)
+        );
     }
 
     /// A tester's two RTX 3060 under a tensor split of the 35B could not load (2026-12-09):
@@ -1783,7 +1821,7 @@ mod tests {
         let vram = layout.slot_vram(&placement, &[GIB, GIB]);
         assert!(layout.vram_held(&placement, &vram) >= layout.expert_bytes, "VRAM holds all");
         let slot = layout.ram_slots(block)[layout.base];
-        let experts = (c.n_layer() * c.experts().count) as u64;
+        let experts = (c.n_moe() * c.experts().count) as u64;
         let want = layout.ram_wanted(&placement, &vram, block);
         let staging = layout.ram_staging(block);
         assert!(want >= experts * slot + staging, "{want} for {experts} slots of {slot}");

@@ -118,7 +118,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
         env: &StepEnv<'_, B>,
         x: DevicePtr,
         n_in: u32,
-        _mats: &[&Mat],
+        mats: &[&Mat],
     ) -> Result<(), ModelError> {
         let (stream, rows, s) = (env.stream, env.record.dims().n_rows, self.f.s);
         // SAFETY: `x` holds the step's rows of `n_in` values (the caller's); the forms go to
@@ -138,7 +138,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 let to = self.at(s.out_f16);
                 self.kernels.prepare_activations(stream, ActivationForm::F16, x, to, n_in, rows)?;
             }
-            if self.wide_int8(rows) {
+            if mats.iter().any(|m| self.reads_int8(rows, m)) {
                 let to = self.at(s.act);
                 self.kernels.prepare_activations(
                     stream,
@@ -237,7 +237,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                     f32_out,
                 )?;
             }
-            if self.wide_int8(rows) {
+            if self.reads_int8(rows, &r.out) {
                 self.layers.gated_norm_quant(
                     stream,
                     self.gate,

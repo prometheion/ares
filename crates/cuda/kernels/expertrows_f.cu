@@ -5,6 +5,23 @@
 #include "common.cuh"
 #include "expertrows_mm.cuh"
 
+// Measured with the activation as an argument (docs/dev/experiments/expert-kinds.md).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmMXFP4>, 2, 2)
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ10>, 2, 3)
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmF32>, 8, 2)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmNVFP4>, 2, 3)
+#else
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmNVFP4>, 2, 4)
+#endif
+#endif
+
+// No bound keeps these as fast with the activation as an argument: SwiGLU without a clamp has them
+// to itself (the same page).
+ARES_ER_GATE_UP_TWO(mxfp4, ErOfMm<EngMmMXFP4>, 4, 3)
+ARES_ER_GATE_UP_TWO(mxfp4, ErOfMm<EngMmMXFP4>, 8, 2)
+
 ARES_ER_MM_TYPE(mxfp4, EngMmMXFP4)
 ARES_ER_MM_TYPE(nvfp4, EngMmNVFP4)
 ARES_ER_MM_TYPE(q1_0, EngMmQ10)

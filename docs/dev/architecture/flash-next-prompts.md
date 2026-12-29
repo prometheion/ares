@@ -21,8 +21,8 @@ newest token of every generating sequence riding along), runs every layer at tha
   written for the 27B's prompts).
   - Dense products go through the tile kernels (`Kernels::product`) in the activation form the
     device and type ask for: the int8 rows the fused kernels already leave (`mix_quant`,
-    `gated_norm_quant`, `swiglu_quant`), or f16 rows (`prepare_mixed`, `gated_norm_f16`,
-    `swiglu_f16`) for a type whose measured path is f16, and for every type with exact products
+    `gated_norm_quant`, `hidden_quant`), or f16 rows (`prepare_mixed`, `gated_norm_f16`,
+    `hidden_f16`) for a type whose measured path is f16, and for every type with exact products
     (`Options::precision` `Exact`, a test tool).
   - Each quantized type takes its own form, by its path measured on the device (capped or not),
     as the 27B's chooser does per matrix. Where a part's dense matrices differ (a type with no int8

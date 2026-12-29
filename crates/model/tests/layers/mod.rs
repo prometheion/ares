@@ -6,7 +6,7 @@
 //! [`Chain`], a residual add, how its delta rule rounds an f16 state) is in the
 //! including file.
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_gguf::Gguf;
 use ares_model::qwen35::reference::pieces::{conv_silu, delta_step, l2_norm, sigmoid, softplus};
 use ares_model::qwen35::weights::{Matrix, Mixer};
@@ -763,7 +763,14 @@ fn run_block(
     let fused = gpu.empty(act::Layout::of((n * c.n_ff) as u64).bytes);
     unsafe {
         gpu.layers
-            .swiglu_quant(stream, gate.ptr(), up.ptr(), fused.ptr(), (n * c.n_ff) as u32)
+            .hidden_quant(
+                stream,
+                Activation::PLAIN,
+                Some(gate.ptr()),
+                up.ptr(),
+                fused.ptr(),
+                (n * c.n_ff) as u32,
+            )
             .unwrap();
     }
     let act = chain.adopt_fused(fused, c.n_ff as u32, n32);

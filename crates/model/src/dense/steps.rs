@@ -101,7 +101,7 @@ fn matrices(estimate: &Estimate<'_>) -> Vec<MatrixShape> {
     let mut all = Vec::new();
     for layer in &estimate.tensors().layers {
         let ffn = layer.ffn.dense();
-        let mut of = vec![&ffn.gate, &ffn.up, &ffn.down];
+        let mut of: Vec<_> = ffn.gate.iter().chain([&ffn.up, &ffn.down]).collect();
         match &layer.mixer {
             MixerTensors::Recurrent(r) => of.extend([&r.qkv, &r.gate, &r.beta, &r.alpha, &r.out]),
             MixerTensors::Attention(a) => {

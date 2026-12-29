@@ -562,7 +562,9 @@ impl<'g> MtpWeights<'g> {
         let names =
             ["gate_proj", "up_proj", "down_proj"].map(|m| layer(&format!("mlp.{m}.weight")));
         let ffn = match block_feed_forward(gguf, c, &names[0])? {
-            FeedForward::Dense { ff } => FeedForwardWeights::Dense(dense_ffn(t, &names, n, ff)?),
+            FeedForward::Dense { ff, .. } => {
+                FeedForwardWeights::Dense(dense_ffn(t, &names, n, ff)?)
+            }
             FeedForward::Experts(e) => {
                 let fused = layer("mlp.experts.gate_up_proj");
                 let [gate, up] = t.fused_experts(&fused, n, e.ff, e.count)?;
@@ -591,6 +593,7 @@ impl<'g> MtpWeights<'g> {
                 };
                 FeedForwardWeights::Experts(Box::new(moe))
             }
+            FeedForward::None => unreachable!("every layer of a qwen4exp model has the part"),
         };
         let whole = |matrix: Matrix<'g>| Projection { columns: 0..matrix.cols(), matrix };
         let weights = Self {
@@ -731,10 +734,11 @@ fn feed_forward<'g>(
 ) -> Result<FeedForwardWeights<'g>> {
     Ok(match kind {
         FeedForward::Experts(e) => FeedForwardWeights::Experts(Box::new(moe(t, c, layer, e)?)),
-        FeedForward::Dense { ff } => {
+        FeedForward::Dense { ff, .. } => {
             let names = ["gate", "up", "down"].map(|m| format!("blk.{layer}.ffn_{m}.weight"));
             FeedForwardWeights::Dense(dense_ffn(t, &names, c.n_embd, ff)?)
         }
+        FeedForward::None => unreachable!("every layer of a qwen4exp model has the part"),
     })
 }
 
@@ -761,7 +765,7 @@ fn block_feed_forward(gguf: &Gguf, c: &Config, gate: &str) -> Result<FeedForward
         return Ok(kind);
     }
     let info = gguf.tensor(gate).ok_or_else(|| FileError::MissingTensor { name: gate.into() })?;
-    Ok(FeedForward::Dense { ff: info.dims.get(1) as usize })
+    Ok(FeedForward::swiglu(info.dims.get(1) as usize))
 }
 
 fn moe<'g>(t: &mut Table<'g>, c: &Config, layer: usize, e: Experts) -> Result<Moe<'g>> {
@@ -897,17 +901,22 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
         };
         let ffn = match l.ffn {
             FeedForwardWeights::Dense(DenseFfn { gate, up, down }) => {
-                FeedForwardTensors::Dense(FfnTensors { gate, up, down })
+                FeedForwardTensors::Dense(FfnTensors { gate: Some(gate), up, down })
             }
             FeedForwardWeights::Experts(moe) => {
-                let shared =
-                    FfnTensors { gate: moe.shared_gate, up: moe.shared_up, down: moe.shared_down };
+                let shared = FfnTensors {
+                    gate: Some(moe.shared_gate),
+                    up: moe.shared_up,
+                    down: moe.shared_down,
+                };
                 FeedForwardTensors::Experts(Box::new(ExpertTensors {
                     router: moe.router,
-                    gate: moe.gate,
+                    router_bias: None,
+                    gate: Some(moe.gate),
                     up: moe.up,
                     down: moe.down,
-                    shared: SharedTensors { scale: moe.shared_gate_inp, ffn: shared },
+                    latent: None,
+                    shared: SharedTensors { scale: Some(moe.shared_gate_inp), ffn: shared },
                 }))
             }
         };
@@ -922,7 +931,10 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             post_ffn_norm: None,
             mixer,
             ffn,
-            streams: Some(LayerStreams { mixer: l.attn_mixer.into(), ffn: l.ffn_mixer.into() }),
+            streams: Some(LayerStreams {
+                mixer: l.attn_mixer.into(),
+                ffn: Some(l.ffn_mixer.into()),
+            }),
             lookup,
         }
     }

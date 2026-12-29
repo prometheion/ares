@@ -155,7 +155,7 @@ impl<B: Gpu> Part<B> {
         if c.n_stream < 2 {
             return Err(invalid("a draft block of the model's kind reads several streams"));
         }
-        let shape = c.draft_block(FeedForward::Dense { ff: block.layer.ffn.dense().gate.rows() });
+        let shape = c.draft_block(FeedForward::swiglu(block.layer.ffn.dense().up.rows()));
         let tensors = Tensors {
             embedding: *embedding,
             output_norm: Vec::new(),

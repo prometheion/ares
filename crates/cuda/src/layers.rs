@@ -51,7 +51,7 @@
 //!
 //! All launches are `unsafe`: the device trusts the addresses it is given.
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result, check_align, invalid};
@@ -741,9 +741,9 @@ pub struct LayerKernels {
     rope_table: Function,
     attn_prep: Function,
     gated_norm_quant: Function,
-    swiglu_quant: Function,
+    hidden_quant: Function,
     gated_norm_f16: Function,
-    swiglu_f16: Function,
+    hidden_f16: Function,
     place_rows: Function,
     partial_to_wire: Function,
     merge_wire: Function,
@@ -799,9 +799,9 @@ impl LayerKernels {
             rope_table: module.function("ares_rope_table")?,
             attn_prep: module.function("ares_attn_prep")?,
             gated_norm_quant: module.function("ares_gated_norm_quant")?,
-            swiglu_quant: module.function("ares_swiglu_quant")?,
+            hidden_quant: module.function("ares_hidden_quant")?,
             gated_norm_f16: module.function("ares_gated_norm_f16")?,
-            swiglu_f16: module.function("ares_swiglu_f16")?,
+            hidden_f16: module.function("ares_hidden_f16")?,
             place_rows: module.function("ares_place_rows")?,
             partial_to_wire: module.function("ares_partial_to_wire")?,
             merge_wire: module.function("ares_merge_wire")?,
@@ -1623,54 +1623,67 @@ impl LayerKernels {
         }
     }
 
-    /// `silu(gate) * up` quantized for the down projection, over `n_values`
-    /// values (a multiple of 32): `act` gets the layout of
-    /// `Kernels::quantize_activations`.
+    /// The hidden values of a feed-forward part (what `activation` makes of the products `gate` and
+    /// `up`) quantized for the down projection, over `n_values` values (a multiple of 32): `act`
+    /// gets the layout of `Kernels::quantize_activations`.
     ///
     /// # Safety
     ///
-    /// `gate` and `up` must address `n_values` f32 values (16-byte aligned),
-    /// `act` the bytes [`ares_quant::act::Layout`] gives for them.
-    pub unsafe fn swiglu_quant(
+    /// `gate` (where the activation has one) and `up` must address `n_values` f32 values (16-byte
+    /// aligned), `act` the bytes [`ares_quant::act::Layout`] gives for them.
+    pub unsafe fn hidden_quant(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_values: u32,
     ) -> Result<()> {
         if n_values == 0 || !n_values.is_multiple_of(32) {
-            return Err(invalid("swiglu", format!("{n_values} values (a multiple of 32)")));
+            return Err(invalid("hidden values", format!("{n_values} values (a multiple of 32)")));
         }
+        let gate = gate_of(activation, gate)?;
         for p in [gate, up, act] {
-            check_align("swiglu", p, 16)?;
+            check_align("hidden values", p, 16)?;
         }
-        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_values);
+        let (act_form, clamp) = activation.code();
+        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_values).u32(act_form).f32(clamp);
         let threads = n_values / 4;
-        // SAFETY: the argument list matches ares_swiglu_quant.
+        // SAFETY: the argument list matches ares_hidden_quant.
         unsafe {
-            self.swiglu_quant.launch(stream, [threads.div_ceil(256), 1, 1], [256, 1, 1], 0, args)
+            self.hidden_quant.launch(stream, [threads.div_ceil(256), 1, 1], [256, 1, 1], 0, args)
         }
     }
 }
 
-/// float4 chunks a thread of `ares_swiglu_f16` keeps in registers
-/// (`ARES_SWIGLU_F16_RESIDENT`), and heads a warp of `ares_gated_norm_f16`
+/// Where the product with the gate matrix lies, as a kernel of `activation` takes it: null for an
+/// activation without a gate. A gate that is missing, or that nothing would read, is refused.
+pub(crate) fn gate_of(activation: Activation, gate: Option<DevicePtr>) -> Result<DevicePtr> {
+    match (activation.has_gate(), gate) {
+        (true, Some(gate)) => Ok(gate),
+        (false, None) => Ok(DevicePtr::NULL),
+        _ => Err(invalid("hidden values", format!("a gate for {activation:?}: {gate:?}"))),
+    }
+}
+
+/// float4 chunks a thread of `ares_hidden_f16` keeps in registers
+/// (`ARES_HIDDEN_F16_RESIDENT`), and heads a warp of `ares_gated_norm_f16`
 /// keeps (`ARES_GATED_NORM_F16_HEADS`).
-const SWIGLU_F16_RESIDENT: u32 = 6;
+const HIDDEN_F16_RESIDENT: u32 = 6;
 const GATED_NORM_F16_HEADS: u32 = 2;
 
 /// The fused kernels that write f16 activations: what
-/// [`LayerKernels::gated_norm_quant`] and [`LayerKernels::swiglu_quant`] are
+/// [`LayerKernels::gated_norm_quant`] and [`LayerKernels::hidden_quant`] are
 /// for a product that reads 8-bit activations, for one that reads f16 (a
 /// matrix in its device layout). They write what a conversion of the same
 /// values would (`Kernels::prepare_activations` for `ActivationForm::F16`,
 /// `Kernels::activation_bytes` bytes: `kernels/layer_act_f16.cuh`), in the
 /// launch that computes them.
 impl LayerKernels {
-    /// The widest row [`LayerKernels::swiglu_f16`] takes: a block of 1024
+    /// The widest row [`LayerKernels::hidden_f16`] takes: a block of 1024
     /// threads keeps the row in registers.
-    pub const SWIGLU_F16_MAX_WIDTH: u32 = 4 * SWIGLU_F16_RESIDENT * 1024;
+    pub const HIDDEN_F16_MAX_WIDTH: u32 = 4 * HIDDEN_F16_RESIDENT * 1024;
 
     /// The most heads of a row [`LayerKernels::gated_norm_f16`] takes: the 32
     /// warps of a block keep the row in registers.
@@ -1740,45 +1753,51 @@ impl LayerKernels {
         unsafe { self.gated_norm_f16.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 
-    /// `silu(gate) * up` as f16 activations for the down projection: `n_rows`
+    /// The hidden values of a feed-forward part (what `activation` makes of the products `gate`
+    /// and `up`) as f16 activations for the down projection: `n_rows`
     /// rows of `n_in` values (a multiple of 32, at most
-    /// [`LayerKernels::SWIGLU_F16_MAX_WIDTH`]).
+    /// [`LayerKernels::HIDDEN_F16_MAX_WIDTH`]).
     ///
     /// # Safety
     ///
-    /// `gate` and `up` must address `n_rows * n_in` f32 values and `act` the
-    /// f16 activations of `n_rows` rows of `n_in` values, all 16-byte aligned,
-    /// on the stream's device.
-    pub unsafe fn swiglu_f16(
+    /// `gate` (where the activation has one) and `up` must address `n_rows * n_in` f32 values and
+    /// `act` the f16 activations of `n_rows` rows of `n_in` values, all 16-byte aligned, on the
+    /// stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hidden_f16(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_rows: u32,
         n_in: u32,
     ) -> Result<()> {
-        if n_in == 0 || !n_in.is_multiple_of(32) || n_in > Self::SWIGLU_F16_MAX_WIDTH {
+        if n_in == 0 || !n_in.is_multiple_of(32) || n_in > Self::HIDDEN_F16_MAX_WIDTH {
             return Err(invalid(
-                "swiglu",
+                "hidden values",
                 format!(
                     "rows of {n_in} values (a multiple of 32 up to {})",
-                    Self::SWIGLU_F16_MAX_WIDTH
+                    Self::HIDDEN_F16_MAX_WIDTH
                 ),
             ));
         }
+        let gate = gate_of(activation, gate)?;
         for p in [gate, up, act] {
-            check_align("swiglu", p, 16)?;
+            check_align("hidden values", p, 16)?;
         }
         if n_rows == 0 {
             return Ok(());
         }
-        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_rows).u32(n_in);
+        let (act_form, clamp) = activation.code();
+        let args =
+            Args::new().ptr(gate).ptr(up).ptr(act).u32(n_rows).u32(n_in).u32(act_form).f32(clamp);
         // A thread per four values, up to the 1024 of a block, before a
         // thread takes more: it waits for each of its loads.
         let threads = (n_in / 4).next_multiple_of(32).min(1024);
-        // SAFETY: the argument list matches ares_swiglu_f16.
-        unsafe { self.swiglu_f16.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
+        // SAFETY: the argument list matches ares_hidden_f16.
+        unsafe { self.hidden_f16.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 
     /// Puts `n_rows` rows of `width` f32 values at `src` into rows of

@@ -46,10 +46,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::GgmlType;
+use ares_core::{Activation, ExpertForm, GgmlType};
 
 use crate::device::Device;
-use crate::error::{Result, check_align, invalid};
+use crate::error::{Error, Result, check_align, invalid};
 use crate::kernels::types::{self, TYPES, TypeInfo};
 use crate::kernels::{MAX_BATCH, MMVQ_ROWS_PER_BLOCK, MMVQ_THREADS};
 use crate::memory::{DevicePtr, ExpertTable};
@@ -241,9 +241,10 @@ const GATE_UP_VALUES: u32 = 32;
 
 /// The routed experts of one layer: sizes, types, and how an expert lies in
 /// its slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExpertShape {
-    /// Width of the model: the columns of gate and up, the rows of down.
+    /// What an expert reads and writes (the width of the model, or a narrower one): the columns
+    /// of gate and up, the rows of down.
     pub n_embd: u32,
     /// Inner width of an expert.
     pub n_ff: u32,
@@ -255,13 +256,27 @@ pub struct ExpertShape {
     pub gate_ty: GgmlType,
     /// The type of down.
     pub down_ty: GgmlType,
+    /// What the router and the experts compute with these.
+    pub form: ExpertForm,
 }
 
 impl ExpertShape {
-    /// Bytes of one expert's gate matrix, and of its up matrix: `n_ff` rows of
-    /// `n_embd` values. `None` when `n_embd` is not whole blocks of the type.
-    pub fn gate_bytes(&self) -> Option<u64> {
-        Some(self.gate_ty.bytes_for(u64::from(self.n_embd))? * u64::from(self.n_ff))
+    /// Rows of each of the two matrices the kernels read side by side, the **pair**: gate and up.
+    /// An expert without a gate is stored as the two halves of up's rows, one behind the other,
+    /// so its pair has half as many rows.
+    pub fn pair_rows(&self) -> u32 {
+        if self.form.activation.has_gate() { self.n_ff } else { self.n_ff / 2 }
+    }
+
+    /// Bytes of one matrix of the pair: [`ExpertShape::pair_rows`] rows of `n_embd` values.
+    /// `None` when `n_embd` is not whole blocks of the type.
+    pub fn pair_bytes(&self) -> Option<u64> {
+        Some(self.gate_ty.bytes_for(u64::from(self.n_embd))? * u64::from(self.pair_rows()))
+    }
+
+    /// The width of the rows the router reads.
+    pub fn router_width(&self) -> u32 {
+        self.form.router_width.unwrap_or(self.n_embd)
     }
 
     /// Bytes of one expert's down matrix: `n_embd` rows of `n_ff` values.
@@ -269,20 +284,20 @@ impl ExpertShape {
         Some(self.down_ty.bytes_for(u64::from(self.n_ff))? * u64::from(self.n_embd))
     }
 
-    /// Bytes of one expert in the file: gate, up and down.
+    /// Bytes of one expert in the file: the pair and down.
     pub fn expert_bytes(&self) -> Option<u64> {
-        Some(2 * self.gate_bytes()? + self.down_bytes()?)
+        Some(2 * self.pair_bytes()? + self.down_bytes()?)
     }
 
-    /// Where the up matrix starts in a slot. The gate matrix starts at 0;
-    /// each matrix starts on a multiple of 16 bytes.
+    /// Where the second matrix of the pair (up, or the second half of an up without a gate)
+    /// starts in a slot. The first starts at 0; each matrix starts on a multiple of 16 bytes.
     pub fn up_offset(&self) -> Option<u64> {
-        Some(self.gate_bytes()?.next_multiple_of(16))
+        Some(self.pair_bytes()?.next_multiple_of(16))
     }
 
     /// Where the down matrix starts in a slot.
     pub fn down_offset(&self) -> Option<u64> {
-        Some((self.up_offset()? + self.gate_bytes()?).next_multiple_of(16))
+        Some((self.up_offset()? + self.pair_bytes()?).next_multiple_of(16))
     }
 
     /// Bytes of a slot: the distance from one slot of a pool to the next.
@@ -290,9 +305,10 @@ impl ExpertShape {
         Some((self.down_offset()? + self.down_bytes()?).next_multiple_of(16))
     }
 
-    /// Bytes of the layer's router matrix (F32, `n_experts` rows of `n_embd`).
+    /// Bytes of the layer's router matrix (F32, `n_experts` rows of
+    /// [`ExpertShape::router_width`]).
     pub fn router_bytes(&self) -> u64 {
-        4 * u64::from(self.n_experts) * u64::from(self.n_embd)
+        4 * u64::from(self.n_experts) * u64::from(self.router_width())
     }
 
     /// Bytes of a route record for a step of `n_rows` rows.
@@ -389,6 +405,26 @@ impl ExpertShape {
                     "{} experts per row; the router picks 1 to {EXPERT_MAX_K}, at most all {}",
                     self.top_k, self.n_experts
                 ),
+            ));
+        }
+        // Each matrix of a pair of halves is whole groups of 32 hidden values.
+        if !self.form.activation.has_gate() && !self.n_ff.is_multiple_of(2 * GATE_UP_VALUES) {
+            return Err(invalid(
+                what,
+                format!(
+                    "inner width {} without a gate is not whole groups of {}",
+                    self.n_ff,
+                    2 * GATE_UP_VALUES
+                ),
+            ));
+        }
+        if let Some(problem) = self.form.problem() {
+            return Err(invalid(what, problem));
+        }
+        if self.router_width() == 0 || !self.router_width().is_multiple_of(ACT_GROUP) {
+            return Err(invalid(
+                what,
+                format!("a router's width of {} is not groups of {ACT_GROUP}", self.router_width()),
             ));
         }
         Ok(())
@@ -791,6 +827,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -801,7 +838,7 @@ impl ExpertKernels {
         // SAFETY: the caller's guarantees are those of the two functions.
         unsafe {
             self.logits(stream, shape, router, act, logits, n_rows)?;
-            self.select(stream, shape, logits, slot_table, record, n_rows, token)
+            self.select(stream, shape, logits, bias, slot_table, record, n_rows, token)
         }
     }
 
@@ -823,6 +860,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -856,6 +894,8 @@ impl ExpertKernels {
             PruneWeights::Renormalise => 1,
             PruneWeights::Scaled => 2,
         };
+        let (bias, router_form) = (bias.unwrap_or(DevicePtr::NULL), &shape.form.router);
+        check_align("router bias", bias, 4)?;
         let below = if prune.below_weight.is_finite() { prune.below_weight } else { f32::MAX };
         let tail = |args: Args| {
             args.ptr(layer.cached)
@@ -866,6 +906,11 @@ impl ExpertKernels {
                 .f32(below)
                 .u32(u32::from(closeness_code(prune.min_closeness)))
                 .u32(layer.near_count)
+                .ptr(bias)
+                .u32(router_form.score_code())
+                .u32(router_form.bias_on_logit())
+                .f32(router_form.scale)
+                .f32(router_form.floor)
         };
         // SAFETY: the caller's guarantees.
         unsafe { self.logits(stream, shape, router, act, logits, n_rows)? };
@@ -909,9 +954,10 @@ impl ExpertKernels {
     /// # Safety
     ///
     /// On the stream's device and alive until the launch has run: `router`
-    /// must address the router matrix (F32, `n_experts` rows of `n_embd`,
+    /// must address the router matrix (F32, `n_experts` rows of
+    /// [`ExpertShape::router_width`],
     /// 4-byte aligned); `act` the rows' activations as
-    /// `Kernels::quantize_activations` writes them for `n_embd` and `n_rows`
+    /// `Kernels::quantize_activations` writes them for that width and `n_rows`
     /// (16-byte aligned); `logits` [`ExpertShape::logits_bytes`] bytes that
     /// overlap neither.
     pub unsafe fn logits(
@@ -932,7 +978,7 @@ impl ExpertKernels {
             .ptr(router)
             .ptr(act)
             .ptr(logits)
-            .u32(shape.n_embd)
+            .u32(shape.router_width())
             .u32(shape.n_experts)
             .u32(n_rows);
         let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
@@ -942,15 +988,15 @@ impl ExpertKernels {
     }
 
     /// Picks the experts of `n_rows` rows from their logits: each row's
-    /// `top_k` experts with the largest probability (equal values: the lower
-    /// index first), their renormalised weights, and the distinct experts
+    /// `top_k` experts with the largest choice (`RouterForm`; equal values: the
+    /// lower index first), their weights, and the distinct experts
     /// with the rows that picked each and the slot the table has for them.
     /// A step of several rows overwrites `logits`.
     ///
     /// # Safety
     ///
     /// On the stream's device and alive until the launches have run:
-    /// `logits` must address `n_rows` rows of `n_experts` f32; `slot_table`
+    /// `logits` must address `n_rows` rows of `n_experts` f32; `bias`, if given, `n_experts` f32; `slot_table`
     /// `n_experts` i32; `record` [`ExpertShape::record_bytes`] bytes, 4-byte
     /// aligned, overlapping neither.
     #[allow(clippy::too_many_arguments)]
@@ -959,6 +1005,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         slot_table: DevicePtr,
         record: DevicePtr,
         n_rows: u32,
@@ -969,6 +1016,8 @@ impl ExpertKernels {
         check_align("router logits", logits, 4)?;
         check_align("slot table", slot_table, 4)?;
         check_align("route record", record, 4)?;
+        let (bias, router) = (bias.unwrap_or(DevicePtr::NULL), &shape.form.router);
+        check_align("router bias", bias, 4)?;
         let threads = shape.n_experts.next_multiple_of(32);
         if n_rows == 1 {
             let args = Args::new()
@@ -977,7 +1026,12 @@ impl ExpertKernels {
                 .ptr(record)
                 .u32(shape.n_experts)
                 .u32(shape.top_k)
-                .u32(token);
+                .u32(token)
+                .ptr(bias)
+                .u32(router.score_code())
+                .u32(router.bias_on_logit())
+                .f32(router.scale)
+                .f32(router.floor);
             // SAFETY: the argument list matches ares_expert_select.
             return unsafe { self.select.launch(stream, [1, 1, 1], [threads, 1, 1], 0, args) };
         }
@@ -989,7 +1043,12 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(n_rows)
             .u32(0)
-            .u32(n_rows);
+            .u32(n_rows)
+            .ptr(bias)
+            .u32(router.score_code())
+            .u32(router.bias_on_logit())
+            .f32(router.scale)
+            .f32(router.floor);
         // SAFETY: the argument list matches ares_expert_pick.
         unsafe { self.pick.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args)? };
         let args = Args::new()
@@ -1007,7 +1066,7 @@ impl ExpertKernels {
     /// Predicts what the routers `routers` of later layers (one or two, F32 like a layer's
     /// own, of the layers of `shape`) will pick for the `n_rows` rows of `act`, the rows a
     /// router of this step read (Pre-gated MoE, FATE): per router the experts that some row
-    /// would pick among its `top_k` (ranked by logit, which is the router's own order),
+    /// would pick among its `top_k` (ranked by logit, or by the choice with a bias),
     /// by their best rank over the rows, then by number. A list per router is written at
     /// `lists`, `list_bytes` apart ([`ExpertShape::predict_list_bytes`], read with
     /// [`PredictedList`]), headed by `token`. Two launches whatever the number of routers.
@@ -1015,7 +1074,7 @@ impl ExpertKernels {
     /// # Safety
     ///
     /// On the stream's device and alive until the launches have run: `routers` as the router
-    /// of [`ExpertKernels::logits`]; `act` the activations of `n_rows` rows as
+    /// of [`ExpertKernels::logits`], each with its bias (`n_experts` f32) where it has one; `act` the activations of `n_rows` rows as
     /// `Kernels::quantize_activations` writes them; `logits` `routers.len()` times
     /// [`ExpertShape::logits_bytes`] bytes; `lists` `routers.len() * list_bytes` bytes, 4-byte
     /// aligned. The outputs overlap neither each other nor the inputs.
@@ -1024,7 +1083,7 @@ impl ExpertKernels {
         &self,
         stream: &Stream,
         shape: &ExpertShape,
-        routers: &[DevicePtr],
+        routers: &[(DevicePtr, Option<DevicePtr>)],
         act: DevicePtr,
         logits: DevicePtr,
         lists: DevicePtr,
@@ -1035,8 +1094,8 @@ impl ExpertKernels {
         shape.check()?;
         check_rows(n_rows)?;
         let (first, second) = match routers {
-            [one] => (*one, *one),
-            [one, two] => (*one, *two),
+            [one] => (one, one),
+            [one, two] => (one, two),
             _ => {
                 return Err(invalid(
                     "expert prediction",
@@ -1050,19 +1109,20 @@ impl ExpertKernels {
                 format!("lists of {list_bytes} bytes for {n_rows} rows"),
             ));
         }
-        for router in routers {
+        for (router, bias) in routers {
             check_align("router matrix", *router, 4)?;
+            check_align("router bias", bias.unwrap_or(DevicePtr::NULL), 4)?;
         }
         check_align("activations", act, 16)?;
         check_align("router logits", logits, 4)?;
         check_align("predicted experts", lists, 4)?;
         let n = routers.len() as u32;
         let args = Args::new()
-            .ptr(first)
-            .ptr(second)
+            .ptr(first.0)
+            .ptr(second.0)
             .ptr(act)
             .ptr(logits)
-            .u32(shape.n_embd)
+            .u32(shape.router_width())
             .u32(shape.n_experts)
             .u32(n_rows);
         let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
@@ -1085,7 +1145,11 @@ impl ExpertKernels {
             .u32(shape.n_experts)
             .u32(shape.top_k)
             .u32(n_rows)
-            .u32(token);
+            .u32(token)
+            .ptr(first.1.unwrap_or(DevicePtr::NULL))
+            .ptr(second.1.unwrap_or(DevicePtr::NULL))
+            .u32(shape.form.router.score_code())
+            .u32(shape.form.router.bias_on_logit());
         // SAFETY: the argument list matches ares_expert_predict_pick.
         unsafe { self.predict_pick.launch(stream, [n, 1, 1], [threads, 1, 1], 0, args) }
     }
@@ -1160,15 +1224,15 @@ impl ExpertKernels {
         n_rows: u32,
     ) -> Result<()> {
         shape.check()?;
-        let row_bytes = 4 * u64::from(shape.n_embd);
-        if n_rows == 0 || u64::from(n_rows) * u64::from(shape.n_embd) >= 1 << 32 {
+        let row_bytes = 4 * u64::from(shape.router_width());
+        if n_rows == 0 || u64::from(n_rows) * u64::from(shape.router_width()) >= 1 << 32 {
             return Err(invalid(
                 "expert kernels",
-                format!("{n_rows} rows of {} values", shape.n_embd),
+                format!("{n_rows} rows of {} values", shape.router_width()),
             ));
         }
         let f32_at = |rows: u32| {
-            crate::Kernels::quantized_activation_bytes(shape.n_embd, rows)
+            crate::Kernels::quantized_activation_bytes(shape.router_width(), rows)
                 - row_bytes * u64::from(rows)
         };
         let mut first = 0;
@@ -1195,7 +1259,7 @@ impl ExpertKernels {
     ///
     /// # Safety
     ///
-    /// `logits` must address `n_rows` rows of `n_experts` f32 and `record`
+    /// `logits` must address `n_rows` rows of `n_experts` f32, `bias`, if given, `n_experts` f32 and `record`
     /// `16 + 8 * n_rows * top_k` bytes, 4-byte aligned, on the stream's device, overlapping
     /// neither, alive until the launch has run.
     pub unsafe fn pick_rows(
@@ -1203,11 +1267,12 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee, for a record of the step's rows.
-        unsafe { self.pick_rows_into(stream, shape, logits, record, n_rows, 0, n_rows) }
+        unsafe { self.pick_rows_into(stream, shape, logits, bias, record, n_rows, 0, n_rows) }
     }
 
     /// [`ExpertKernels::pick_rows`] into a record of `record_rows` rows, of which the
@@ -1217,7 +1282,7 @@ impl ExpertKernels {
     ///
     /// # Safety
     ///
-    /// `logits` must address `n_rows` rows of `n_experts` f32 and `record`
+    /// `logits` must address `n_rows` rows of `n_experts` f32, `bias`, if given, `n_experts` f32 and `record`
     /// `16 + 8 * record_rows * top_k` bytes, 4-byte aligned, on the stream's device,
     /// overlapping neither, alive until the launch has run.
     #[allow(clippy::too_many_arguments)]
@@ -1226,6 +1291,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
         row0: u32,
@@ -1243,6 +1309,8 @@ impl ExpertKernels {
         }
         check_align("router logits", logits, 4)?;
         check_align("route record", record, 4)?;
+        let (bias, router) = (bias.unwrap_or(DevicePtr::NULL), &shape.form.router);
+        check_align("router bias", bias, 4)?;
         let args = Args::new()
             .ptr(logits)
             .ptr(record)
@@ -1250,7 +1318,12 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(n_rows)
             .u32(row0)
-            .u32(record_rows);
+            .u32(record_rows)
+            .ptr(bias)
+            .u32(router.score_code())
+            .u32(router.bias_on_logit())
+            .f32(router.scale)
+            .f32(router.floor);
         let threads = shape.n_experts.next_multiple_of(32);
         // SAFETY: the argument list matches ares_expert_pick.
         unsafe { self.pick.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
@@ -1386,6 +1459,7 @@ impl ExpertKernels {
         }
         let hidden_scales = hidden.offset(shape.hidden_scales_offset(n_rows));
         let order = self.hidden_order(shape);
+        let (act_form, clamp) = shape.form.activation.code();
 
         let args = Args::new()
             .ptr(pool)
@@ -1403,8 +1477,10 @@ impl ExpertKernels {
             .u32(n_rows)
             .u32(shape.top_k)
             .u32(order)
-            .ptr(slot_table.factors);
-        let tiles = shape.n_ff / GATE_UP_VALUES;
+            .ptr(slot_table.factors)
+            .u32(act_form)
+            .f32(clamp);
+        let tiles = shape.pair_rows() / GATE_UP_VALUES;
         let (gate_up, threads) = match gate_up_w4 {
             Some(w4) => (w4, GATE_UP_W4_THREADS),
             None => (gate_up, GATE_UP_THREADS),
@@ -1481,6 +1557,9 @@ static ROWS_IMAGES: [Image; 5] = [
 /// fewer tensor-core columns on an expert with few pairs; larger ones read the
 /// expert's weights once for more of them.
 pub const ROWS_TILES: [u32; 4] = [8, 16, 32, 64];
+
+/// What the names of the kernels for them end with.
+const ROWS_SUFFIXES: [&str; 4] = ["n1", "n2", "n4", "n8"];
 
 /// Pairs a block of the plan sorts (`ARES_ER_PLAN_THREADS`).
 const ROWS_PLAN_BLOCK: u32 = 1024;
@@ -1682,18 +1761,20 @@ impl<'a> RowsPlan<'a> {
 impl ExpertShape {
     /// Whether the many-row kernels ([`ExpertRowKernels`]) can compute a layer of this shape:
     /// what [`ExpertShape::check`] asks, and widths in whole steps of those kernels (128
-    /// values of the model's width, 64 of the inner one).
+    /// values of the model's width, 64 of the rows of a pair).
     pub fn check_rows(&self) -> Result<()> {
         self.check()?;
         if !self.n_embd.is_multiple_of(ROWS_GATE_CHUNK)
-            || !self.n_ff.is_multiple_of(ROWS_DOWN_BLOCK)
+            || !self.pair_rows().is_multiple_of(ROWS_DOWN_BLOCK)
         {
             return Err(invalid(
                 "expert shape",
                 format!(
                     "the many-row kernels take widths in steps of {ROWS_GATE_CHUNK} and inner \
-                     widths in steps of {ROWS_DOWN_BLOCK}, not {} and {}",
-                    self.n_embd, self.n_ff
+                     widths in steps of {}, not {} and {}",
+                    ROWS_DOWN_BLOCK * (self.n_ff / self.pair_rows()),
+                    self.n_embd,
+                    self.n_ff
                 ),
             ));
         }
@@ -1830,6 +1911,10 @@ pub struct ExpertRowKernels {
     /// tile, for gate and up and for down.
     gate_up: Vec<(u64, [Function; 4])>,
     down: Vec<(u64, [Function; 4])>,
+    /// Per type and tile the gate and up kernel of the activations that are not SwiGLU without a
+    /// clamp, where that of `gate_up` computes nothing else (`ARES_ER_GATE_UP_TWO` in
+    /// `kernels/expertrows_gate_up.cuh`).
+    gate_up_any: Vec<[Option<Function>; 4]>,
     /// Whether these are the kernels for AMD's cards, which stage less in shared memory.
     amd: bool,
     sum_add: Function,
@@ -1844,7 +1929,7 @@ impl ExpertRowKernels {
         // The kernels of one type by tile, each allowed the shared memory `shared` gives.
         let tiled = |module: &Module, name: &str, shared: &dyn Fn(u32) -> u64| {
             let mut functions = Vec::with_capacity(ROWS_TILES.len());
-            for (tile, suffix) in ROWS_TILES.into_iter().zip(["n1", "n2", "n4", "n8"]) {
+            for (tile, suffix) in ROWS_TILES.into_iter().zip(ROWS_SUFFIXES) {
                 let function = module.function(&format!("{name}_{suffix}"))?;
                 let bytes = shared(tile);
                 if bytes > limit {
@@ -1867,18 +1952,37 @@ impl ExpertRowKernels {
             .map(|image| Module::built(device, image))
             .collect::<Result<Vec<_>>>()?;
         // The module that holds the kernels named `name`.
-        let holder = |name: &str| {
-            modules.iter().find(|m| m.function(&format!("{name}_n1")).is_ok()).ok_or_else(|| {
-                invalid("many-row experts", format!("no module has the kernels {name}"))
-            })
+        let holder = |name: &str| -> Result<&Module> {
+            for module in &modules {
+                match module.function(&format!("{name}_n1")) {
+                    Ok(_) => return Ok(module),
+                    Err(Error::NoSuchKernel(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(invalid("many-row experts", format!("no module has the kernels {name}")))
         };
         let mut gate_up = Vec::with_capacity(TYPES.len());
+        let mut gate_up_any = Vec::with_capacity(TYPES.len());
         let mut down = Vec::with_capacity(TYPES.len());
         for t in &TYPES {
             let (gate_up_table, down_table) = rows_table_bytes(t);
             let name = format!("ares_er_gate_up_{}", t.ty);
             let shared = |tile| rows_gate_up_shared(gate_up_table, tile, amd);
-            gate_up.push((gate_up_table, tiled(holder(&name)?, &name, &shared)?));
+            let module = holder(&name)?;
+            gate_up.push((gate_up_table, tiled(module, &name, &shared)?));
+            let mut any = [None, None, None, None];
+            for ((any, tile), suffix) in any.iter_mut().zip(ROWS_TILES).zip(ROWS_SUFFIXES) {
+                match module.function(&format!("{name}_any_{suffix}")) {
+                    Ok(function) => {
+                        function.allow_dynamic_shared(shared(tile) as u32)?;
+                        *any = Some(function);
+                    }
+                    Err(Error::NoSuchKernel(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            gate_up_any.push(any);
             let name = format!("ares_er_down_{}", t.ty);
             let shared = |tile| rows_down_shared(down_table, tile, amd);
             down.push((down_table, tiled(holder(&name)?, &name, &shared)?));
@@ -1892,6 +1996,7 @@ impl ExpertRowKernels {
             plan_scatter: module.function("ares_er_plan_scatter")?,
             gate_up,
             down,
+            gate_up_any,
             amd,
             sum_add: module.function("ares_er_sum_add")?,
             sum_fold: module.function("ares_er_sum_fold")?,
@@ -1986,8 +2091,9 @@ impl ExpertRowKernels {
         unsafe { self.plan_scatter.launch(stream, [blocks, 1, 1], block, 0, args) }
     }
 
-    /// Computes the hidden values `silu(gate x) * (up x)` of every pair of the plan
-    /// whose expert has an address, for the activations `act` of `n_rows` rows.
+    /// Computes the hidden values (`silu(gate x) * (up x)`, or what the shape's activation makes)
+    /// of every pair of the plan whose expert has an address, for the activations `act` of
+    /// `n_rows` rows.
     ///
     /// `act` is the f16 form of [`Kernels::prepare_prefill_activations`](
     /// crate::Kernels::prepare_prefill_activations) for `n_embd` values per row
@@ -2024,13 +2130,19 @@ impl ExpertRowKernels {
         check_align("plan", plan, 16)?;
         check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
-        let Some((table, kernels)) = types::index(shape.gate_ty).map(|i| &self.gate_up[i]) else {
+        let Some(ty) = types::index(shape.gate_ty) else {
             return Err(invalid("expert shape", "no many-row kernel for the types".into()));
+        };
+        let (table, kernels) = &self.gate_up[ty];
+        let kernel = match &self.gate_up_any[ty][index] {
+            Some(any) if shape.form.activation != Activation::PLAIN => any,
+            _ => &kernels[index],
         };
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
         let layout = RowsPlanLayout::new(shape.n_experts, pairs, tile);
+        let (act_form, clamp) = shape.form.activation.code();
         let args = Args::new()
             .ptr(addresses.at)
             .u32(up_offset)
@@ -2043,12 +2155,14 @@ impl ExpertRowKernels {
             .u32(shape.n_ff)
             .u32(shape.n_experts)
             .u32(pairs)
-            .ptr(addresses.factors);
-        let grid = [layout.max_items(), shape.n_ff / ROWS_WEIGHT_ROWS, 1];
+            .ptr(addresses.factors)
+            .u32(act_form)
+            .f32(clamp);
+        let grid = [layout.max_items(), shape.pair_rows() / ROWS_WEIGHT_ROWS, 1];
         let shared = rows_gate_up_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
         // are the caller's guarantee.
-        unsafe { kernels[index].launch(stream, grid, [ROWS_THREADS, 1, 1], shared, args) }
+        unsafe { kernel.launch(stream, grid, [ROWS_THREADS, 1, 1], shared, args) }
     }
 
     /// Multiplies the hidden values of every pair of the plan whose expert has an
@@ -2282,6 +2396,8 @@ fn check_rows(n_rows: u32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use ares_core::{Activation, RouterForm, Score};
+
     use super::*;
 
     fn flash_next(gate_ty: GgmlType) -> ExpertShape {
@@ -2292,13 +2408,14 @@ mod tests {
             top_k: 10,
             gate_ty,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         }
     }
 
     #[test]
     fn slot_layout_matches_the_file_sizes() {
         let shape = flash_next(GgmlType::IQ2_S);
-        assert_eq!(shape.gate_bytes(), Some(524_800));
+        assert_eq!(shape.pair_bytes(), Some(524_800));
         assert_eq!(shape.down_bytes(), Some(460_800));
         assert_eq!(shape.expert_bytes(), Some(1_510_400));
         assert_eq!(shape.up_offset(), Some(524_800));
@@ -2310,6 +2427,38 @@ mod tests {
         assert_eq!(HostShare::SUM_OFFSET, 528);
         assert_eq!(shape.host_share_bytes(2), 528 + 2 * 2560 * 4);
         assert_eq!(HostShare::mark(0), 1);
+    }
+
+    #[test]
+    fn an_expert_without_a_gate_is_a_pair_of_halves() {
+        // Mistral 5 Nano: 768 values in, 4096 inside, two matrices in MXFP4.
+        let form = ExpertForm {
+            router: RouterForm { score: Score::Sigmoid, scale: 3.16, ..RouterForm::PLAIN },
+            activation: Activation::SquaredRelu { bound: 16.0 },
+            router_width: Some(3072),
+        };
+        let ty = GgmlType::MXFP4;
+        let shape = ExpertShape {
+            n_embd: 768,
+            n_ff: 4096,
+            n_experts: 512,
+            top_k: 10,
+            gate_ty: ty,
+            down_ty: ty,
+            form,
+        };
+        let up = ty.bytes_for(768).unwrap() * 4096;
+        assert_eq!(shape.pair_rows(), 2048);
+        assert_eq!(shape.pair_bytes(), Some(up / 2));
+        assert_eq!(shape.up_offset(), Some(up / 2));
+        assert_eq!(shape.expert_bytes(), Some(up + ty.bytes_for(4096).unwrap() * 768));
+        assert_eq!(shape.router_bytes(), 4 * 512 * 3072);
+        // With a gate the same widths are three matrices.
+        let gated = ExpertShape { form: ExpertForm::PLAIN, ..shape };
+        assert_eq!(gated.pair_bytes(), Some(up));
+        assert_eq!(gated.router_bytes(), 4 * 512 * 768);
+        let odd = ExpertShape { n_ff: 4096 + 32, ..shape };
+        assert!(odd.check().is_err_and(|e| e.to_string().contains("without a gate")));
     }
 
     #[test]

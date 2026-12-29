@@ -36,6 +36,7 @@
 
 use std::ops::Range;
 
+use ares_core::GgmlType;
 use ares_gpu::{DevicePtr, ExpertShape};
 use ares_runtime::ModelError;
 
@@ -44,19 +45,17 @@ use crate::mixture::backend::prelude::*;
 use crate::pipeline::Shape;
 use ares_gpu::Cuda;
 
-/// The most rows of a chunk: what the hidden values of the experts of one chunk are sized
-/// for (12.6 KiB a row on Flash-Next), and how many times a round reads its experts' weights
-/// in a long pass (once per chunk).
+/// The most rows of a chunk: how many times a round reads its experts' weights in a long pass
+/// (once per chunk).
 pub const CHUNK_ROWS: u32 = 8192;
+
+/// The most bytes of the hidden values of the experts of one chunk, which the chunks share: a
+/// chunk of a model with wide experts has fewer rows. Flash-Next's take 12.9 KiB a row, so its
+/// chunks have [`CHUNK_ROWS`]; ten picks of 4096 values take 82.5 KiB, 1290 rows a chunk.
+const CHUNK_HIDDEN: u64 = 104 << 20;
 
 /// The most micro-batches of a chunk.
 const CHUNK_MICRO: u32 = 16;
-
-/// The most rows of a chunk of a pass in micro-batches of up to `own` rows: [`CHUNK_ROWS`],
-/// or sixteen micro-batches where those are fewer rows.
-pub fn chunk_rows(own: u32) -> u32 {
-    CHUNK_ROWS.min(CHUNK_MICRO * own.max(1))
-}
 
 /// Page-locked buffers the inbox of a micro-batch is sent from, in turn: the host sends this
 /// many micro-batches of a layer ahead of the device.
@@ -224,6 +223,8 @@ pub struct PassSizes {
 /// Where the routed experts' sums of a chunk's rows lie ([`Part::pass_sums`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChunkSums {
+    /// The chunk's first row in the span of the pass.
+    pub span: u32,
     /// The chunk's first row among the running group's, and its rows.
     pub first: u32,
     pub rows: u32,
@@ -244,14 +245,7 @@ impl PassSizes {
             wide: c.wide() as u64,
             n: c.n_embd as u64,
             hc: c.n_stream as u64,
-            shape: ExpertShape {
-                n_embd: c.n_embd as u32,
-                n_ff: c.experts().ff as u32,
-                n_experts: c.experts().count as u32,
-                top_k: c.experts().used as u32,
-                gate_ty: ares_core::GgmlType::IQ2_S,
-                down_ty: ares_core::GgmlType::Q2_0,
-            },
+            shape: c.experts().shape(c.n_embd, GgmlType::IQ2_S, GgmlType::Q2_0),
             far_entry: 0,
         }
     }
@@ -278,6 +272,14 @@ impl PassSizes {
             wide::plan_bytes(&self.shape, rows),
             self.shape.rows_sum_bytes(rows),
         ]
+    }
+
+    /// The most rows of a chunk of a pass in micro-batches of up to `own` rows: [`CHUNK_ROWS`],
+    /// or the rows whose hidden values take [`CHUNK_HIDDEN`] bytes, or sixteen micro-batches,
+    /// where those are fewer rows.
+    pub fn chunk_rows(&self, own: u32) -> u32 {
+        let held = CHUNK_HIDDEN / self.hidden(1).max(1);
+        CHUNK_ROWS.min(CHUNK_MICRO * own.max(1)).min(held.max(1) as u32)
     }
 
     /// The bytes of the hidden values of the experts of a chunk of `rows` rows.
@@ -1000,11 +1002,12 @@ impl<B: MixtureGpu> Part<B> {
         }
         let group_first = state.at.chunks[state.group.start].first;
         let sums = state.at.chunks[state.group.clone()].iter().map(|c| ChunkSums {
+            span: c.first,
             first: c.first - group_first,
             rows: c.rows,
             sum: c.sum,
             out: c.out,
-            factors: c.xf16.offset(B::Kernels::f16_activation_sections(self.n, c.rows).1),
+            factors: c.xf16.offset(B::Kernels::f16_activation_sections(self.width, c.rows).1),
         });
         Some(sums.collect())
     }
@@ -1014,7 +1017,7 @@ impl<B: MixtureGpu> Part<B> {
     ///
     /// # Safety
     ///
-    /// `prepared` must hold the f16 form of `rows` rows of `n_embd` values, written by what
+    /// `prepared` must hold the f16 form of `rows` rows of the experts' width, written by what
     /// is enqueued on `stream`.
     pub(super) unsafe fn pass_keep_input(
         &self,
@@ -1026,8 +1029,8 @@ impl<B: MixtureGpu> Part<B> {
         let m = state.running.ok_or_else(|| invalid("no micro-batch runs"))?;
         let (chunk, row0, _) = state.micro[m];
         let c = state.at.chunks[chunk];
-        let (pitch, scales) = B::Kernels::f16_activation_sections(self.n, rows);
-        let (_, chunk_scales) = B::Kernels::f16_activation_sections(self.n, c.rows);
+        let (pitch, scales) = B::Kernels::f16_activation_sections(self.width, rows);
+        let (_, chunk_scales) = B::Kernels::f16_activation_sections(self.width, c.rows);
         // SAFETY: the chunk's input holds its rows in the same form, the caller the rest.
         unsafe {
             let values = (pitch * u64::from(rows)) as usize;
@@ -1055,8 +1058,8 @@ impl<B: MixtureGpu> Part<B> {
         token: u32,
         record: Option<&[u8]>,
     ) -> Result<(), ModelError> {
-        let shape = self.w.layers[i].moe.shape;
-        let table = self.w.experts(&self.w.layers[i].moe, table);
+        let shape = self.moe_at(i).shape;
+        let table = self.w.experts(self.moe_at(i), table);
         let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {
@@ -1128,10 +1131,10 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// In a pass: copies the picks of every chunk of layer `i` (behind what is enqueued on
-    /// `stream`) to `host`, as the record of all rows of the span reads to the host: a header
-    /// of 16 bytes, then the ids of the rows in order, then their weights. Records `copied`
-    /// behind the copies.
+    /// In a pass: copies the picks of every chunk of the part's `i`-th layer with experts (behind
+    /// what is enqueued on `stream`) to `host`, as the record of all rows of the span reads to the
+    /// host: a header of 16 bytes, then the ids of the rows in order, then their weights. Records
+    /// `copied` behind the copies.
     ///
     /// # Safety
     ///
@@ -1147,7 +1150,7 @@ impl<B: MixtureGpu> Part<B> {
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {
             return Err(invalid("a pass has no group of chunks to copy"));
         }
-        let k = self.w.layers[i].moe.shape.top_k as u64;
+        let k = self.moe_at(i).shape.top_k as u64;
         let group_first = state.at.chunks[state.group.start].first;
         let rows: u64 =
             state.at.chunks[state.group.clone()].iter().map(|c| u64::from(c.rows)).sum();
@@ -1174,8 +1177,8 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// Records that layer `i`'s routers have run for every micro-batch enqueued so far (the
-    /// event the copy of its picks waits for).
+    /// Records that the routers of the part's `i`-th layer with experts have run for every
+    /// micro-batch enqueued so far (the event the copy of its picks waits for).
     pub(crate) fn pass_routed(&self, stream: &B::Stream, i: usize) -> Result<(), ModelError> {
         Ok(self.routed[i].record(stream)?)
     }
@@ -1184,6 +1187,31 @@ impl<B: MixtureGpu> Part<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chunk is bound by the bytes of its hidden values and not by the rows alone: both files of
+    /// Qwen4 keep the chunks they had, and wide experts get shorter ones.
+    #[test]
+    fn a_chunk_holds_the_rows_its_hidden_values_have_room_for() {
+        let sizes = |ff, used, width| {
+            let shape = ExpertShape {
+                n_embd: width,
+                n_ff: ff,
+                n_experts: 512,
+                top_k: used,
+                gate_ty: GgmlType::IQ2_S,
+                down_ty: GgmlType::Q2_0,
+                form: ares_gpu::ExpertForm::PLAIN,
+            };
+            PassSizes { streams: true, wide: 7680, n: 2560, hc: 3, shape, far_entry: 0 }
+        };
+        let (qwen35b, flash) = (sizes(512, 8, 2048), sizes(640, 10, 2560));
+        for (own, rows) in [(1024, 8192), (512, 8192), (256, 4096)] {
+            assert_eq!([qwen35b.chunk_rows(own), flash.chunk_rows(own)], [rows, rows]);
+        }
+        let mistral = sizes(4096, 10, 768);
+        assert_eq!((mistral.chunk_rows(512), mistral.chunk_rows(64)), (1290, 1024));
+        assert!(mistral.hidden(1290) <= CHUNK_HIDDEN);
+    }
 
     #[test]
     fn micro_batches_cover_the_rows_and_none_is_too_narrow() {
@@ -1309,6 +1337,7 @@ mod tests {
                 top_k: 8,
                 gate_ty: ares_core::GgmlType::IQ2_S,
                 down_ty: ares_core::GgmlType::Q2_0,
+                form: ares_gpu::ExpertForm::PLAIN,
             },
             far_entry: 0,
         };

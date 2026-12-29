@@ -1383,7 +1383,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         (held, heat): (f64, Option<&ExpertProfile>),
     ) -> NearPlan {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
-        let expert = experts / (config.n_layer() * config.experts().count).max(1) as u64;
+        let expert = experts / (config.n_moe() * config.experts().count).max(1) as u64;
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
@@ -2180,7 +2180,7 @@ pub(super) fn outlook(
     };
     let placement = place(&opts)?;
     let experts: u64 = placement.devices.iter().map(|device| device.experts).sum();
-    let expert = experts / (config.n_layer() * config.experts().count).max(1) as u64;
+    let expert = experts / (config.n_moe() * config.experts().count).max(1) as u64;
     // What a step uploads its misses through is taken out of the slots, as the store plans it
     // (`plan_transit` in `ares-model`): half of the experts of a layer that have no slot, at least
     // two rows' picks, at most an eighth of the slots.
@@ -2579,7 +2579,7 @@ fn log_taken<B: MixtureGpu>(
         );
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
-        let all = config.n_layer() * config.experts().count;
+        let all = config.n_moe() * config.experts().count;
         tracing::info!(
             "experts: {all} in the file; {vram} slots in VRAM ({:.1} %), {ram_slots} in the RAM \
              tier of {} now ({:.1} %); the slots fill from what the routers pick",

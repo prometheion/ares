@@ -878,7 +878,7 @@ CUDA's arguments and is held to the same references.
 | Dense products (`Kernels`) | `quantize_activations`, `prepare_activations`, `prepare_prefill_activations`, `matvec`, `matmul`, `product` | attention, recurrent and shared-expert matrices | has |
 | Exact products (`Kernels`) | `matvec_exact`; `prefill_choice` for the log | the stream mixers' down, up and inject, the n-gram block's key and value; f32 activations, a decoder per type | has, every type; the path is chosen at load, never measured |
 | Pointwise (`Kernels`) | `add_f32`, `rms_norm_f32`, `layer_norm_f32` | the wide part's residual adds, the MTP block's norm, the norm in front of an image tower's blocks and of an indexer's queries | has |
-| Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant`, `gated_norm_f16`, `swiglu_f16` | recurrent layers and what lies between products | has |
+| Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `hidden_quant`, `gated_norm_f16`, `hidden_f16` | recurrent layers and what lies between products | has |
 | Step record (`StepRecord`) | `new`, `set_accepted`, `accepted_offset`, `mark_replay`, `tokens_offset` | a step's rows by sequence; a replay segment writes no cells | has |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | sparse attention over the indexer's picks | has, with the far pool (below) |
 | Router and top-k (`ExpertKernels`) | `logits`, `select`, `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | logits, softmax, top-k, the route record and its groups, pruning, the prediction of later layers' picks | has |
@@ -1072,6 +1072,10 @@ its plan byte for byte (`RowsPlan` reads both backends').
   signed byte) lies behind the values: CUDA keeps an f32 per 64, in as many bytes. The down kernel
   brings a pair's blocks to its largest exponent as it loads them, since a cooperative matrix takes
   no factor per column. A block of zeros has the least exponent, so that it never sets the pair's.
+- **The activation** and its clamp are push constants ([expert-kinds.md](expert-kinds.md)). Beside
+  them a specialization constant says that it is SwiGLU without a clamp, and the pipelines of the
+  models that have that one know no other (`ByActivation` in `src/module.rs`; the decode kernels and
+  a shared expert's have it too).
 - **The sum into a row** is fixed point in 64-bit integers, in CUDA's units (`expert_rows_sum.glsl`,
   `expert_rows_sum.comp`; [kernels.md](kernels.md)), added atomically: the same bits in any order.
   It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.

@@ -311,7 +311,7 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
 
 /// The norms in front of the two halves of a block, and its feed-forward part.
 fn block_roles(b: Block<'_>) -> (Vec<f32>, Vec<f32>, FfnTensors<'_>) {
-    let ffn = FfnTensors { gate: b.ffn_gate, up: b.ffn_up, down: b.ffn_down };
+    let ffn = FfnTensors { gate: Some(b.ffn_gate), up: b.ffn_up, down: b.ffn_down };
     (b.attn_norm, b.post_attention_norm, ffn)
 }
 

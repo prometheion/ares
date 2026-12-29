@@ -27,8 +27,8 @@
 use std::time::Instant;
 
 use ares_cuda::{
-    Device, DeviceBuffer, Event, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape, Kernels,
-    PinnedBuffer, Result, RouteRecord, Stream, Wait, devices,
+    Device, DeviceBuffer, Event, ExpertChoice, ExpertForm, ExpertKernels, ExpertSample,
+    ExpertShape, Kernels, PinnedBuffer, Result, RouteRecord, Stream, Wait, devices,
 };
 use ares_gguf::Gguf;
 
@@ -88,6 +88,7 @@ impl Bench<'_> {
                 self.stream,
                 &self.shape,
                 self.router.ptr(),
+                None,
                 self.act.ptr(),
                 self.logits.ptr(),
                 self.table(layer),
@@ -184,13 +185,14 @@ fn main() -> Result<()> {
                 top_k: 10,
                 gate_ty: gate.ty,
                 down_ty: down.ty,
+                form: ExpertForm::PLAIN,
             };
             shape.check()?;
             let name = format!("blk.{index} {}/{}", gate.ty, down.ty);
             // The kernels a model's load chooses for the shape on this device, measured on the
             // layer's first experts as a load does.
             let (gate_bytes, down_bytes) = (
-                shape.gate_bytes().unwrap_or(0) as usize,
+                shape.pair_bytes().unwrap_or(0) as usize,
                 shape.down_bytes().unwrap_or(0) as usize,
             );
             let up = tensor("ffn_up_exps");
@@ -382,7 +384,7 @@ fn prepare<'a>(
 
     bench.pool = DeviceBuffer::new(device, u64::from(bench.copies) * copy_bytes)?;
     let (gate_bytes, down_bytes) =
-        (shape.gate_bytes().unwrap_or(0) as usize, shape.down_bytes().unwrap_or(0) as usize);
+        (shape.pair_bytes().unwrap_or(0) as usize, shape.down_bytes().unwrap_or(0) as usize);
     let parts = [
         (tensor("ffn_gate_exps"), gate_bytes, 0),
         (tensor("ffn_up_exps"), gate_bytes, shape.up_offset().unwrap_or(0)),

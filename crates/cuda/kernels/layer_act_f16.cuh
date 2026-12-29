@@ -20,6 +20,7 @@
 
 #include "act_f16.cuh"
 #include "common.cuh"
+#include "expert_act.cuh"
 #include "layer_math.cuh"
 #include "quantize_act.cuh"
 
@@ -129,35 +130,35 @@ extern "C" __global__ void __launch_bounds__(1024) ares_gated_norm_f16(const flo
     }
 }
 
-// float4 chunks a thread of ares_swiglu_f16 keeps in registers.
-#define ARES_SWIGLU_F16_RESIDENT 6
+// float4 chunks a thread of ares_hidden_f16 keeps in registers.
+#define ARES_HIDDEN_F16_RESIDENT 6
 
 // ---------------------------------------------------------------------------
-// SwiGLU as f16 activations for the down projection: y = silu(gate) * up for
-// `n_rows` rows of `n_in` values (a multiple of 4), written as rows of f16. One
+// The hidden values of a feed-forward part as f16 activations for the down
+// projection: silu(gate) * up, or the activation `act` and `clamp` name
+// (expert_act.cuh; without a gate `gate` is not read), for `n_rows` rows of
+// `n_in` values (a multiple of 4), written as rows of f16. One
 // block per row, which keeps the row in registers between its largest
-// magnitude and the write: `n_in <= 16 * ARES_SWIGLU_F16_RESIDENT * blockDim.x / 4`.
+// magnitude and the write: `n_in <= 16 * ARES_HIDDEN_F16_RESIDENT * blockDim.x / 4`.
 // A thread waits for each of its loads, so the host gives a row as many
 // threads as a block has before it gives a thread a second chunk.
-extern "C" __global__ void __launch_bounds__(1024) ares_swiglu_f16(const float* gate, const float* up_in,
-                                                                   __half* out, uint32_t n_rows, uint32_t n_in) {
+extern "C" __global__ void __launch_bounds__(1024) ares_hidden_f16(const float* gate, const float* up_in,
+                                                                   __half* out, uint32_t n_rows, uint32_t n_in,
+                                                                   uint32_t act, float clamp) {
     __shared__ float partial[32];
     const uint32_t row = blockIdx.x;
     const uint32_t chunks = n_in >> 2;
     const float4* g = reinterpret_cast<const float4*>(gate + static_cast<size_t>(row) * n_in);
     const float4* u = reinterpret_cast<const float4*>(up_in + static_cast<size_t>(row) * n_in);
 
-    float4 y[ARES_SWIGLU_F16_RESIDENT];
+    float4 y[ARES_HIDDEN_F16_RESIDENT];
     float m = 0.0f;
 #pragma unroll
-    for (int k = 0; k < ARES_SWIGLU_F16_RESIDENT; k++) {
+    for (int k = 0; k < ARES_HIDDEN_F16_RESIDENT; k++) {
         const uint32_t c = threadIdx.x + k * blockDim.x;
         y[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (c < chunks) {
-            const float4 gg = g[c];
-            const float4 uu = u[c];
-            y[k] = make_float4(ares_silu(gg.x) * uu.x, ares_silu(gg.y) * uu.y, ares_silu(gg.z) * uu.z,
-                               ares_silu(gg.w) * uu.w);
+            y[k] = ares_act_at(g, u, c, act, clamp);
         }
         m = fmaxf(m, ares_f16_act_max4(y[k]));
     }
@@ -167,7 +168,7 @@ extern "C" __global__ void __launch_bounds__(1024) ares_swiglu_f16(const float* 
 
     __half* dst = out + static_cast<size_t>(row) * ares_f16_act_pitch(n_in);
 #pragma unroll
-    for (int k = 0; k < ARES_SWIGLU_F16_RESIDENT; k++) {
+    for (int k = 0; k < ARES_HIDDEN_F16_RESIDENT; k++) {
         const uint32_t c = threadIdx.x + k * blockDim.x;
         if (c < chunks) {
             ares_f16_act_store(dst, c, y[k], down);
