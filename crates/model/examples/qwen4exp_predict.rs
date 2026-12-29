@@ -7,7 +7,8 @@
 //! qwen4exp_predict analyze --model FIRST_PART.gguf --in DIR/german.q4hid,DIR/code.q4hid
 //!     [--threads 12] [--rows 400]
 //! qwen4exp_predict export --model FIRST_PART.gguf --in DIR/a.q4hid,DIR/b.q4hid
-//!     --out DIR [--layer T] [--threads 12]
+//!     --out DIR [--layer T] [--threads N]
+//!     (--in lists the fitting recordings first, then the judging ones)
 //! qwen4exp_predict drive --model FIRST_PART.gguf [--experts 160] [--class demand|prefetch]
 //! ```
 //!
@@ -30,6 +31,9 @@
 //!   `d = 1..=4`, it writes in plain little-endian files with `meta.json` the
 //!   inputs of the three guesses, the real router logits of `T`, the recorded
 //!   picks and the tiers, for the Python fit (`tools/prefetch/router_fit.py`).
+//!   It uses every thread by default, but the reference's scalar f64 arithmetic
+//!   makes it slow: about 15 s (35B) and 48 s (Flash-Next) per text and layer
+//!   on the development host, so a full run takes hours.
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read as _, Write as _};
@@ -673,28 +677,28 @@ fn parse_f32s(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
-fn write_f32s(out: &mut impl std::io::Write, values: &[f32]) -> std::io::Result<()> {
-    let mut bytes = Vec::with_capacity(values.len().min(1 << 16) * 4);
+fn write_le<T: Copy, const N: usize>(
+    out: &mut impl std::io::Write,
+    values: &[T],
+    bytes_of: impl Fn(T) -> [u8; N],
+) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(values.len().min(1 << 16) * N);
     for chunk in values.chunks(1 << 16) {
         bytes.clear();
-        for v in chunk {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        for &v in chunk {
+            bytes.extend_from_slice(&bytes_of(v));
         }
         out.write_all(&bytes)?;
     }
     Ok(())
 }
 
+fn write_f32s(out: &mut impl std::io::Write, values: &[f32]) -> std::io::Result<()> {
+    write_le(out, values, f32::to_le_bytes)
+}
+
 fn write_u32s(out: &mut impl std::io::Write, values: &[u32]) -> std::io::Result<()> {
-    let mut bytes = Vec::with_capacity(values.len().min(1 << 16) * 4);
-    for chunk in values.chunks(1 << 16) {
-        bytes.clear();
-        for v in chunk {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        out.write_all(&bytes)?;
-    }
-    Ok(())
+    write_le(out, values, u32::to_le_bytes)
 }
 
 fn json_escape(text: &str) -> String {
@@ -1001,7 +1005,10 @@ fn export(args: &HashMap<String, String>) -> Result<(), AnyError> {
     let model = args.get("--model").ok_or("--model FILE is needed")?;
     let inputs = args.get("--in").ok_or("--in A.q4hid,B.q4hid is needed")?;
     let out = args.get("--out").ok_or("--out DIR is needed")?;
-    let threads: usize = args.get("--threads").map_or(Ok(12), |v| v.parse())?;
+    let threads: usize = match args.get("--threads") {
+        Some(v) => v.parse()?,
+        None => std::thread::available_parallelism().map_or(12, |n| n.get()),
+    };
     let gguf = Gguf::open(model)?;
     let c = Config::from_gguf(&gguf)?;
     c.shape().check_mixture()?;
@@ -1178,5 +1185,93 @@ fn main() {
     if let Err(error) = result {
         eprintln!("qwen4exp_predict: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ares_model::qwen4exp::synthetic::Synthetic;
+    use ares_model::qwen4exp::{LogitRows, Recorder, SequenceState};
+
+    #[test]
+    fn export_writes_a_layer_for_a_made_up_model() {
+        let model = Synthetic::small(7);
+        let dir = std::env::temp_dir().join(format!("ares-q4export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let model_path = dir.join("model.gguf");
+        std::fs::write(&model_path, model.bytes()).expect("model");
+        let gguf = Gguf::open(model_path.to_str().expect("utf8")).expect("open");
+        let c = Config::from_gguf(&gguf).expect("config");
+        let w = Weights::load(&gguf, &c).expect("weights");
+        let reference = Reference::new(&c, &w);
+        let toks = model.shape.tokens(9, 7);
+        let mut rec = Recorder::default();
+        let window = reference
+            .window_observed(&SequenceState::new(&c), &toks, LogitRows::None, &mut rec)
+            .expect("window");
+        let dims = Dims {
+            n_layer: c.n_layer,
+            wide: c.wide(),
+            n_embd: c.n_embd,
+            used: c.experts().used,
+            n_experts: c.experts().count,
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        for v in [dims.n_layer, dims.wide, dims.n_embd, dims.used, dims.n_experts] {
+            bytes.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        let n = toks.len();
+        let k = dims.used;
+        for row in 0..n {
+            bytes.push(if row >= 6 { 1 } else { 0 });
+            bytes.extend_from_slice(&toks[row].to_le_bytes());
+            bytes.extend(vec![0u8; dims.n_layer * dims.n_experts]);
+            for routing in &window.routing {
+                for j in 0..k {
+                    bytes.extend_from_slice(&routing.ids[row * k + j].to_le_bytes());
+                }
+            }
+            for residual in &window.residual {
+                let r = &residual[row * dims.wide..(row + 1) * dims.wide];
+                for v in r {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            for layer in 0..dims.n_layer {
+                let core = &rec.tensor_of(Some(layer), "attn_out").expect("core")
+                    [row * dims.n_embd..(row + 1) * dims.n_embd];
+                for v in core {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let rec_path = dir.join("fit-prose-a.q4hid");
+        std::fs::write(&rec_path, &bytes).expect("recording");
+        let out = dir.join("export");
+        let mut args = HashMap::new();
+        args.insert("--model".into(), model_path.to_string_lossy().into_owned());
+        args.insert("--in".into(), rec_path.to_string_lossy().into_owned());
+        args.insert("--out".into(), out.to_string_lossy().into_owned());
+        args.insert("--layer".into(), "4".into());
+        args.insert("--threads".into(), "2".into());
+        export(&args).expect("export");
+        let layer = out.join("layer-04");
+        let meta = std::fs::read_to_string(layer.join("meta.json")).expect("meta");
+        assert!(meta.contains("\"layer\": 4"), "{meta}");
+        assert!(meta.contains(&format!("\"rows\": {n}")), "{meta}");
+        assert!(meta.contains("\"real_logits_pick_mismatch_rows\": 0"), "{meta}");
+        assert_eq!(
+            std::fs::metadata(layer.join("real.f32")).expect("real").len(),
+            (n * dims.n_experts * 4) as u64
+        );
+        assert_eq!(
+            std::fs::metadata(layer.join("d1_a.f32")).expect("d1_a").len(),
+            (n * dims.n_embd * 4) as u64
+        );
+        assert!(layer.join("d3_c.f32").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
