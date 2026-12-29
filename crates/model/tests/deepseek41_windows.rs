@@ -6,9 +6,10 @@
 use std::path::PathBuf;
 
 use ares_gguf::Gguf;
-use ares_model::deepseek41::reference::pieces::{round4, round4p, round8};
+use ares_model::deepseek41::reference::pieces::{matmul, round4, round4p, round8};
 use ares_model::deepseek41::reference::{
-    LogitRows, Reference, Rounding, RowSelections, SequenceState, attention_block,
+    EngramToken, LogitRows, Reference, Rounding, RowSelections, SequenceState, attention_block,
+    engram_layer, feed_forward_half, final_mix, hc_mix, hc_write, norm,
 };
 use ares_model::deepseek41::synthetic::Synthetic;
 use ares_model::deepseek41::{Config, Weights};
@@ -283,6 +284,109 @@ fn the_as_trained_option_runs_with_windows_commit_and_shortcut() {
     );
     assert_ne!(whole.logits, plain.logits, "as trained differs from plain");
     assert_ne!(whole.logits, packed.logits, "as trained rounds more than the packed cache");
+}
+
+/// The final norms and logits of `rows` written plainly from the reference's
+/// public parts, with each row's image flag passed to Engram and the experts.
+fn plain_rows(
+    config: &Config,
+    weights: &Weights<'_>,
+    rows: &[EngramToken],
+) -> (Vec<f32>, Vec<f32>) {
+    let n = config.n_embd;
+    let hc = config.hyper_connection.count;
+    let mut state = SequenceState::new(config);
+    let mut history: Vec<EngramToken> = Vec::new();
+    let mut final_norm = Vec::new();
+    let mut logits = Vec::new();
+    for (pos, &row) in rows.iter().enumerate() {
+        let mut emb = vec![0.0f32; n];
+        weights.token_embd.decode_row(row.id as usize, &mut emb);
+        let mut h = vec![0.0f32; hc * n];
+        for stream in 0..hc {
+            h[stream * n..(stream + 1) * n].copy_from_slice(&emb);
+        }
+        let mut pre = vec![0.0f32; hc];
+        pre[0] = 1.0;
+        let mut selections = RowSelections::new(config);
+        let mut window = history.clone();
+        window.push(row);
+        for layer in 0..config.n_layer {
+            let lw = &weights.layers[layer];
+            if config.layers[layer].engram {
+                h = engram_layer(config, weights, layer, pos, &window, &h, Rounding::Plain).output;
+            }
+            let residual = h.clone();
+            let attn_mix = hc_mix(config, &lw.hc_attn, &h);
+            let collapsed = final_mix(config, &h, &pre);
+            let attn_in = norm(config, &collapsed, &lw.attn_norm);
+            let attn =
+                attention_block(config, weights, layer, &mut state, pos, &attn_in, &mut selections);
+            let written = hc_write(config, &residual, &attn.output, &attn_mix.post, &attn_mix.comb);
+            let ffn = feed_forward_half(
+                config,
+                weights,
+                layer,
+                &written,
+                &attn_mix.pre,
+                row.image,
+                Rounding::Plain,
+            );
+            h = ffn.output;
+            pre = ffn.mixes.pre;
+        }
+        let mixed = final_mix(config, &h, &pre);
+        let normed = norm(config, &mixed, &weights.output_norm);
+        final_norm.extend_from_slice(&normed);
+        logits.extend(matmul(1, &weights.output, &normed, 1));
+        if let Some(e) = &config.engram {
+            history.push(row);
+            let keep = e.ngram_size - 1;
+            if history.len() > keep {
+                let drop = history.len() - keep;
+                history.drain(0..drop);
+            }
+        }
+    }
+    (final_norm, logits)
+}
+
+#[test]
+fn an_image_row_cuts_the_hash_and_uses_the_vision_bias() {
+    let gguf = open("image-rows", 16);
+    let (config, weights) = load(&gguf);
+    let reference = Reference::new(&config, &weights);
+    let ids = tokens(7, 17);
+    let image_at = 3usize;
+    let rows: Vec<EngramToken> =
+        ids.iter().enumerate().map(|(i, &id)| EngramToken { id, image: i == image_at }).collect();
+    let mut state = SequenceState::new(&config);
+    let window = reference.forward_rows(&mut state, &rows, LogitRows::All);
+    assert_eq!(window.image_rows, (0..ids.len()).map(|i| i == image_at).collect::<Vec<_>>());
+    let (want_final, want_logits) = plain_rows(&config, &weights, &rows);
+    assert_eq!(bits(&window.final_norm), bits(&want_final));
+    assert_eq!(bits(&window.logits), bits(&want_logits));
+
+    let text_window = reference.forward(&mut SequenceState::new(&config), &ids, LogitRows::All);
+    assert_ne!(bits(&window.logits), bits(&text_window.logits));
+    assert_ne!(bits(&window.final_norm), bits(&text_window.final_norm));
+
+    // A window marks its image rows and a commit replays them.
+    let mut base = SequenceState::new(&config);
+    reference.forward_rows(&mut base, &rows[..2], LogitRows::None);
+    let before = base.clone();
+    let preview = reference.window_rows(&base, &rows[2..], LogitRows::All);
+    assert_eq!(base, before, "the window changed its state");
+    let want_flags: Vec<bool> = (0..rows.len() - 2).map(|i| i + 2 == image_at).collect();
+    assert_eq!(preview.image_rows, want_flags);
+    let accepted = 2;
+    let mut committed = base.clone();
+    reference.commit(&mut committed, &preview, accepted);
+    let mut expected = base.clone();
+    reference.forward_rows(&mut expected, &rows[2..2 + accepted], LogitRows::None);
+    assert_eq!(committed, expected);
+    reference.forward_rows(&mut committed, &rows[2 + accepted..], LogitRows::None);
+    assert_eq!(committed, state);
 }
 
 #[test]

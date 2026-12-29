@@ -37,11 +37,20 @@ struct RowTies<'a> {
     ties: &'a mut ChoiceTies,
 }
 
+/// Where a row sits and whether it is an image row.
+#[derive(Clone, Copy)]
+struct RowContext {
+    position: usize,
+    image: bool,
+}
+
 /// The result of a sequence's rows from a committed state.
 #[derive(Clone, Debug)]
 pub struct Window {
     /// The tokens of the rows.
     pub tokens: Vec<u32>,
+    /// Whether each row is an image row.
+    pub image_rows: Vec<bool>,
     /// The cell of row 0.
     pub start: usize,
     /// The residual streams after every layer, when kept: `residual[layer]`
@@ -115,8 +124,20 @@ impl<'a, 'g> Reference<'a, 'g> {
 
     /// Runs `tokens` from `state` without changing it, returning the window.
     pub fn window(&self, state: &SequenceState, tokens: &[u32], logits: LogitRows) -> Window {
+        self.window_rows(state, &text_rows(tokens), logits)
+    }
+
+    /// Runs `rows` from `state` without changing it, returning the window. A
+    /// row with `image` set is an image row: the Engram n-gram cuts there,
+    /// its Engram gate is zero and the router uses the vision bias.
+    pub fn window_rows(
+        &self,
+        state: &SequenceState,
+        rows: &[EngramToken],
+        logits: LogitRows,
+    ) -> Window {
         let mut run = state.clone();
-        self.run_in_place(&mut run, tokens, logits, state.position)
+        self.run_in_place(&mut run, rows, logits, state.position)
     }
 
     /// Commits the first `accepted` rows of `window` to `state`; the rows
@@ -124,44 +145,64 @@ impl<'a, 'g> Reference<'a, 'g> {
     pub fn commit(&self, state: &mut SequenceState, window: &Window, accepted: usize) {
         assert_eq!(window.start, state.position, "the window was run from another cell");
         assert!(accepted <= window.rows(), "only {} rows of the window exist", window.rows());
+        assert_eq!(
+            window.image_rows.len(),
+            window.tokens.len(),
+            "one image flag per row of the window"
+        );
         if accepted > 0 {
-            let _ =
-                self.run_in_place(state, &window.tokens[..accepted], LogitRows::None, window.start);
+            let rows: Vec<EngramToken> = window.tokens[..accepted]
+                .iter()
+                .zip(&window.image_rows[..accepted])
+                .map(|(&id, &image)| EngramToken { id, image })
+                .collect();
+            let _ = self.run_in_place(state, &rows, LogitRows::None, window.start);
         }
     }
 
     /// Runs `tokens` from `state` and commits all of them.
     pub fn forward(&self, state: &mut SequenceState, tokens: &[u32], logits: LogitRows) -> Window {
+        self.forward_rows(state, &text_rows(tokens), logits)
+    }
+
+    /// Runs `rows` from `state` and commits all of them. A row with `image`
+    /// set is an image row, as in [`Reference::window_rows`].
+    pub fn forward_rows(
+        &self,
+        state: &mut SequenceState,
+        rows: &[EngramToken],
+        logits: LogitRows,
+    ) -> Window {
         let start = state.position;
-        self.run_in_place(state, tokens, logits, start)
+        self.run_in_place(state, rows, logits, start)
     }
 
     fn run_in_place(
         &self,
         state: &mut SequenceState,
-        tokens: &[u32],
+        rows: &[EngramToken],
         logits: LogitRows,
         start: usize,
     ) -> Window {
-        assert!(!tokens.is_empty(), "a window needs at least one row");
+        assert!(!rows.is_empty(), "a window needs at least one row");
         let c = self.config;
         assert!(
-            tokens.iter().all(|&t| (t as usize) < c.n_vocab),
+            rows.iter().all(|row| (row.id as usize) < c.n_vocab),
             "a token is outside the vocabulary of {}",
             c.n_vocab
         );
-        assert!(start + tokens.len() <= c.n_ctx, "the rows pass the context of {} tokens", c.n_ctx);
+        assert!(start + rows.len() <= c.n_ctx, "the rows pass the context of {} tokens", c.n_ctx);
         assert_eq!(state.position, start, "the state is not at the window's cell");
         let mut residual =
             if self.keep_residual { vec![Vec::new(); c.n_layer] } else { Vec::new() };
-        let mut final_norm = Vec::with_capacity(tokens.len() * c.n_embd);
+        let mut final_norm = Vec::with_capacity(rows.len() * c.n_embd);
         let mut logit_rows = Vec::new();
         let mut logits_out = Vec::new();
         let mut ties = ChoiceTies::default();
-        for (row, &token) in tokens.iter().enumerate() {
+        for (row, &token) in rows.iter().enumerate() {
             let pos = state.position;
             let mut window = state.history.clone();
-            window.push(EngramToken { id: token, image: false });
+            window.push(token);
             let normed = self.step_token(
                 state,
                 token,
@@ -173,7 +214,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             final_norm.extend_from_slice(&normed);
             let want = match logits {
                 LogitRows::None => false,
-                LogitRows::Last => row + 1 == tokens.len(),
+                LogitRows::Last => row + 1 == rows.len(),
                 LogitRows::All => true,
             };
             if want {
@@ -182,7 +223,8 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
         }
         Window {
-            tokens: tokens.to_vec(),
+            tokens: rows.iter().map(|row| row.id).collect(),
+            image_rows: rows.iter().map(|row| row.image).collect(),
             start,
             residual,
             final_norm,
@@ -198,7 +240,7 @@ impl<'a, 'g> Reference<'a, 'g> {
     fn step_token(
         &self,
         state: &mut SequenceState,
-        token: u32,
+        row: EngramToken,
         pos: usize,
         engram_window: &[EngramToken],
         residuals: &mut [Vec<f32>],
@@ -208,7 +250,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         let n = c.n_embd;
         let hc = c.hyper_connection.count;
         let mut emb = vec![0.0f32; n];
-        self.weights.token_embd.decode_row(token as usize, &mut emb);
+        self.weights.token_embd.decode_row(row.id as usize, &mut emb);
         let mut h = vec![0.0f32; hc * n];
         for stream in 0..hc {
             h[stream * n..(stream + 1) * n].copy_from_slice(&emb);
@@ -222,8 +264,14 @@ impl<'a, 'g> Reference<'a, 'g> {
                 h = engram_layer(c, self.weights, layer, pos, engram_window, &h, self.rounding)
                     .output;
             }
-            let (out, next_pre, layer_ties) =
-                self.run_layer(layer, state, pos, h, pre, &mut selections);
+            let (out, next_pre, layer_ties) = self.run_layer(
+                layer,
+                state,
+                h,
+                pre,
+                &mut selections,
+                RowContext { position: pos, image: row.image },
+            );
             h = out;
             pre = next_pre;
             if layer_ties.indexer {
@@ -260,10 +308,10 @@ impl<'a, 'g> Reference<'a, 'g> {
         &self,
         layer: usize,
         state: &mut SequenceState,
-        pos: usize,
         h: Vec<f32>,
         pre: Vec<f32>,
         selections: &mut RowSelections,
+        row: RowContext,
     ) -> (Vec<f32>, Vec<f32>, LayerTies) {
         let c = self.config;
         let lw = &self.weights.layers[layer];
@@ -271,10 +319,11 @@ impl<'a, 'g> Reference<'a, 'g> {
         let attn_mix = hc_mix(c, &lw.hc_attn, &h);
         let collapsed = final_mix(c, &h, &pre);
         let attn_in = norm(c, &collapsed, &lw.attn_norm);
-        let attn = attention_block(c, self.weights, layer, state, pos, &attn_in, selections);
+        let attn =
+            attention_block(c, self.weights, layer, state, row.position, &attn_in, selections);
         let h = hc_write(c, &residual, &attn.output, &attn_mix.post, &attn_mix.comb);
         let ffn =
-            feed_forward_half(c, self.weights, layer, &h, &attn_mix.pre, false, self.rounding);
+            feed_forward_half(c, self.weights, layer, &h, &attn_mix.pre, row.image, self.rounding);
         let ties = LayerTies {
             indexer: attn.indexer_tie,
             candidate: attn.candidate_tie,
@@ -378,7 +427,14 @@ impl<'a, 'g> Reference<'a, 'g> {
                     )
                     .output;
                 }
-                let (out, next_pre, _) = self.run_layer(layer, state, pos, h, pre, &mut selections);
+                let (out, next_pre, _) = self.run_layer(
+                    layer,
+                    state,
+                    h,
+                    pre,
+                    &mut selections,
+                    RowContext { position: pos, image: false },
+                );
                 h = out;
                 pre = next_pre;
             }
@@ -418,10 +474,10 @@ impl<'a, 'g> Reference<'a, 'g> {
                 let (out, next_pre, _) = self.run_layer(
                     layer,
                     state,
-                    start_pos + q,
                     prev_outputs[q].clone(),
                     prev_pres[q].clone(),
                     &mut row_selections[q],
+                    RowContext { position: start_pos + q, image: false },
                 );
                 new_outputs[q] = out;
                 new_pres[q] = next_pre;
@@ -437,4 +493,8 @@ impl<'a, 'g> Reference<'a, 'g> {
         state.position = start_pos + rows;
         logits
     }
+}
+
+fn text_rows(tokens: &[u32]) -> Vec<EngramToken> {
+    tokens.iter().map(|&id| EngramToken { id, image: false }).collect()
 }
