@@ -14,11 +14,14 @@
 
 mod attention;
 mod blocks;
+mod model;
 mod ops;
 
+pub use crate::qwen4exp::reference::LogitRows;
 pub use attention::{
     AttentionStages, RowSelections, SequenceState, attention_block, candidate_blocks, pick_cells,
 };
+pub use model::{Reference, Window};
 
 pub use blocks::{
     EngramStages, EngramToken, Mixes, MoeStages, Routed, engram_apply, engram_block, engram_gates,

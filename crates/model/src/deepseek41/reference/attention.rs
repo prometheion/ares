@@ -4,7 +4,7 @@
 //! sections 3.2 and 3.3).
 
 use crate::deepseek41::config::Config;
-use crate::deepseek41::reference::blocks::norm;
+use crate::deepseek41::reference::blocks::{EngramToken, norm};
 use crate::deepseek41::reference::ops::{rope_apply, rope_frequencies};
 use crate::deepseek41::weights::Weights;
 use crate::reference::{dot, matmul, widen};
@@ -38,12 +38,18 @@ impl LayerState {
 pub struct SequenceState {
     pub(crate) position: usize,
     pub(crate) layers: Vec<LayerState>,
+    /// The newest tokens for the Engram hash, oldest first.
+    pub(crate) history: Vec<EngramToken>,
 }
 
 impl SequenceState {
     /// The state of a sequence that has not seen a token.
     pub fn new(config: &Config) -> Self {
-        Self { position: 0, layers: (0..config.n_layer).map(|_| LayerState::new()).collect() }
+        Self {
+            position: 0,
+            layers: (0..config.n_layer).map(|_| LayerState::new()).collect(),
+            history: Vec::new(),
+        }
     }
 
     /// The cell of the next token.
@@ -64,6 +70,11 @@ impl SequenceState {
     /// The indexer keys of a K/V source layer.
     pub fn index_keys(&self, layer: usize) -> &[f32] {
         &self.layers[layer].index_keys
+    }
+
+    /// The attention inputs of an open compressor group of a source layer.
+    pub fn pending_inputs(&self, layer: usize) -> &[f32] {
+        &self.layers[layer].pending
     }
 }
 
@@ -340,7 +351,9 @@ pub fn attention_block(
                 picked
             } else {
                 let picker = kind.indexer_source.expect("a compressed layer has an indexer source");
-                selections.top_k[picker].clone().expect("the indexer source layer ran in this row")
+                selections.top_k[picker].clone().unwrap_or_else(|| {
+                    panic!("the indexer source layer {picker} has not run before layer {layer}")
+                })
             }
         }
         None => Vec::new(),
