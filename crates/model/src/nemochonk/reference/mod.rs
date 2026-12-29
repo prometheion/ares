@@ -247,6 +247,8 @@ pub struct Reference<'a, 'g> {
     threads: usize,
     keep_residual: bool,
     rounded: bool,
+    /// The cells the links of the MTP block read ([`Reference::block_window`]).
+    window: Option<usize>,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -255,7 +257,15 @@ impl<'a, 'g> Reference<'a, 'g> {
     /// layer.
     pub fn new(config: &'a Config, weights: &'a Weights<'g>) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self { config, weights, threads, keep_residual: true, rounded: false }
+        Self { config, weights, threads, keep_residual: true, rounded: false, window: None }
+    }
+
+    /// The rows of the MTP block read the newest `cells` cells they see, or all of them while they
+    /// see no more, without the indexer's selection: its links over a window of the newest cells
+    /// (#327).
+    pub fn block_window(mut self, cells: usize) -> Self {
+        self.window = Some(cells);
+        self
     }
 
     /// Uses `threads` threads for the large multiplications, the heads and the
@@ -695,7 +705,12 @@ impl<'a, 'g> Reference<'a, 'g> {
         let mut picked: Vec<Vec<u32>> = Vec::with_capacity(n);
         for t in 0..n {
             let visible = start + t + 1;
+            let window = self.window.filter(|_| layer == self.config.n_layer());
             let (cells, scores) = match &scoring {
+                _ if window.is_some() => {
+                    let first = visible.saturating_sub(window.unwrap_or(visible));
+                    ((first as u32..visible as u32).collect(), Vec::new())
+                }
                 Some((u, weights)) if visible > ix.top_k => {
                     let u = &u[t * ix.n_head * id..(t + 1) * ix.n_head * id];
                     let weights = &weights[t * ix.n_head..(t + 1) * ix.n_head];
