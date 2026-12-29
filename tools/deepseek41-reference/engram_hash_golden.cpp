@@ -94,6 +94,11 @@ static std::string row_string(const std::vector<int32_t> & ids) {
 }
 
 int main() {
+    printf("# Golden Engram hash rows of the made-up deepseek41 model (Shape::tiny).\n");
+    printf("# Made with llama.cpp's engram_hash (commit 2ce91a907516f72be176f3bd9eb39a578b033060,\n");
+    printf("# src/models/deepseek41.cpp:242-279), copied into tools/deepseek41-reference/engram_hash_golden.cpp.\n");
+    printf("# command: g++ -O2 -std=c++17 -o engram_hash_golden tools/deepseek41-reference/engram_hash_golden.cpp && ./engram_hash_golden > crates/model/tests/golden/deepseek41-engram.txt\n");
+    printf("# format: case <layer> <position>; tokens <id> <image> ... (oldest first); rows <table row> ...\n");
     // Shape::tiny() of crates/model/src/deepseek41/synthetic.rs.
     const int64_t n_layer = 8;
     const int64_t n_vocab = 97;

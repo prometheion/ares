@@ -1024,9 +1024,11 @@ or server path runs the drafter yet.
 The sources disagreed in five places. R and llama.cpp cut the Engram n-gram at an image token, an id outside
 the token map and the start of the text, replacing that token and all older ones with the pad token; the
 contributor's hash had no cut for an image or an out-of-range id, and this reference follows R and llama.cpp.
-R's `Gate.forward` and llama.cpp normalise the picked weights only when more than one expert is picked; the
-contributor divided even for one pick, which the real model (six picks) never reaches; this reference follows
-R and llama.cpp. The contributor's oracle imitates R's bfloat16 and FP8/FP4 activation rounding, which
+R's `Gate.forward` and llama.cpp's main graph normalise the picked weights only when more than one expert is
+picked, while llama.cpp's DSpark graph normalises even a single pick with a 6.1e-5 clamp on the sum; this
+reference follows R and the main graph for every mixture, so a single pick is not divided; the contributor
+divided even for one pick, which the real model (six picks) never reaches. The contributor's oracle
+imitates R's bfloat16 and FP8/FP4 activation rounding, which
 llama.cpp and the other Ares references do not; the plain reference keeps `f32` storage with `f64` sums and
 matches llama.cpp, the packed-cache option follows the study's stored-cache formats, and the as-trained
 option adds the roundings on the way. R and the contributor multiply an unnormalised vector by the

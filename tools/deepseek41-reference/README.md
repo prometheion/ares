@@ -54,7 +54,8 @@ g++ -O2 -std=c++17 -fopenmp -I $L/include -I $L/ggml/include -o $W/dspark-run \
 | `load-ds41.cpp` | loads a made-up model file and prints its layer, width and vocabulary counts | none |
 | `dspark-run.cpp` | runs a made-up main model and DSpark drafter through llama.cpp's CPU path on a list of windows and prints the taps, tokens, confidences and logits | `crates/model/tests/golden/deepseek41-dspark.txt` |
 
-The Engram golden file:
+The Engram golden file (the program prints its comment header first, so the
+command writes the whole file):
 
 ```sh
 $W/engram_hash_golden > crates/model/tests/golden/deepseek41-engram.txt
@@ -86,4 +87,5 @@ $W/dspark-run "$CARGO_TARGET_TMPDIR/deepseek41-dspark-<variant>-main.gguf" \
 ```
 
 The golden file records the cases, the single-pick exception and the format in
-its head.
+its head. `mutate-dspark.py` applies each mutation of the DSpark reference in
+turn and runs `deepseek41_dspark`, to check that the tests catch them.
