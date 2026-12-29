@@ -30,7 +30,8 @@ pub struct Architecture {
     /// Its MTP block in a file of the block alone, where it has one that a pipeline runs.
     pub block: Option<Block>,
     /// Whether its models have an MTP block that no pipeline runs yet: a load leaves the block of
-    /// a model file where it lies, and one that asks for it is refused ([`Architecture::described_block`]).
+    /// a model file where it lies, and one that asks for it is refused
+    /// ([`Architecture::described_block`]).
     pub unbuilt_block: bool,
     /// The shape of a model of it. The keys are read strictly: one that is unknown or missing is
     /// refused by its name.

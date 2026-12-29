@@ -14,6 +14,7 @@
 //!     cargo test --release -p ares-server --test real_nemochonk -- --test-threads=1 --nocapture
 //! ```
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::model_file;
@@ -115,18 +116,8 @@ fn says(message: &Value, words: &[&str]) {
     assert!(!text.contains("[think]"), "the thinking is handed apart: {message}");
 }
 
-#[test]
-fn mistral_5_nano_answers_on_one_device_and_split_by_layers() {
-    let Some(model) = model_file("ARES_TEST_MISTRAL5_NANO", "the first part of Mistral 5 Nano")
-    else {
-        return;
-    };
-    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
-    let ram = std::env::var("ARES_TEST_MISTRAL5_RAM").unwrap_or_else(|_| "12G".to_owned());
-    let mut placements = vec![devices.split(',').next().unwrap_or("0").to_owned()];
-    if devices.contains(',') {
-        placements.push(devices);
-    }
+/// Serves the model on `devices`, port `offset` of the suite's, and asks it everything.
+fn answers(model: &Path, devices: &str, offset: u16) {
     let entries: String = (1..=260)
         .map(|n| {
             format!("Entry {n}: {} crates of rope went to Farrow; the carter noted fog.\n", n % 89)
@@ -138,38 +129,59 @@ fn mistral_5_nano_answers_on_one_device_and_split_by_layers() {
          to the north warehouse is kept under the blue lantern.\n{after}\nWhere is the key to the \
          north warehouse kept? Answer in one sentence."
     );
-    for (offset, devices) in placements.iter().enumerate() {
-        let port = common::process::port(18720, offset as u16);
-        let flags = ["--devices", devices.as_str(), "--ram", ram.as_str()];
-        let server = serve_model(&model, port, &flags, SLOW);
-        first_tokens(&server, &format!("devices {devices}"));
+    let ram = std::env::var("ARES_TEST_MISTRAL5_RAM").unwrap_or_else(|_| "12G".to_owned());
+    let port = common::process::port(18720, offset);
+    let server = serve_model(model, port, &["--devices", devices, "--ram", &ram], SLOW);
+    first_tokens(&server, &format!("devices {devices}"));
 
-        let (sky, _) =
-            ask(&server, "Why is the sky blue at noon? Answer in two sentences.", json!({}));
-        says(&sky, &["scatter", "blue"]);
-        let (german, _) =
-            ask(&server, "Erkl\u{e4}re in zwei S\u{e4}tzen, warum der Himmel blau ist.", json!({}));
-        says(&german, &["licht", "blau"]);
-        let code =
-            "Write a Python function that returns the longest common prefix of a list of strings.";
-        says(&ask(&server, code, json!({})).0, &["def ", "return", "prefix"]);
+    let (sky, _) = ask(&server, "Why is the sky blue at noon? Answer in two sentences.", json!({}));
+    says(&sky, &["scatter", "blue"]);
+    let (german, _) =
+        ask(&server, "Erkl\u{e4}re in zwei S\u{e4}tzen, warum der Himmel blau ist.", json!({}));
+    says(&german, &["licht", "blau"]);
+    let code =
+        "Write a Python function that returns the longest common prefix of a list of strings.";
+    says(&ask(&server, code, json!({})).0, &["def ", "return", "prefix"]);
 
-        let weather = json!([{ "type": "function", "function": {
-            "name": "get_weather", "description": "The weather of a city now",
-            "parameters": { "type": "object", "required": ["city"],
-                            "properties": { "city": { "type": "string" } } } } }]);
-        let (call, _) =
-            ask(&server, "What is the weather in Hamburg?", json!({ "tools": weather }));
-        let call = &call["tool_calls"][0]["function"];
-        assert_eq!(call["name"], "get_weather", "{call}");
-        assert!(call["arguments"].as_str().is_some_and(|a| a.contains("Hamburg")), "{call}");
+    let weather = json!([{ "type": "function", "function": {
+        "name": "get_weather", "description": "The weather of a city now",
+        "parameters": { "type": "object", "required": ["city"],
+                        "properties": { "city": { "type": "string" } } } } }]);
+    let (call, _) = ask(&server, "What is the weather in Hamburg?", json!({ "tools": weather }));
+    let call = &call["tool_calls"][0]["function"];
+    assert_eq!(call["name"], "get_weather", "{call}");
+    assert!(call["arguments"].as_str().is_some_and(|a| a.contains("Hamburg")), "{call}");
 
-        // The fact is some 200 tokens behind the start of about 6000.
-        for again in [false, true] {
-            let (found, cached) = ask(&server, &log_book, json!({}));
-            says(&found, &["under the blue lantern"]);
-            assert_eq!(cached > 5000, again, "{cached} tokens of the prompt from the cache");
-        }
-        server.stop();
+    // The fact is some 200 tokens behind the start of about 6000.
+    for again in [false, true] {
+        let (found, cached) = ask(&server, &log_book, json!({}));
+        says(&found, &["under the blue lantern"]);
+        assert_eq!(cached > 5000, again, "{cached} tokens of the prompt from the cache");
     }
+    server.stop();
+}
+
+fn model() -> Option<PathBuf> {
+    model_file("ARES_TEST_MISTRAL5_NANO", "the first part of Mistral 5 Nano")
+}
+
+fn devices() -> String {
+    std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned())
+}
+
+#[test]
+fn mistral_5_nano_answers_on_one_device() {
+    let Some(model) = model() else { return };
+    answers(&model, devices().split(',').next().unwrap_or("0"), 0);
+}
+
+#[test]
+fn mistral_5_nano_answers_split_by_layers() {
+    let Some(model) = model() else { return };
+    let devices = devices();
+    if !devices.contains(',') {
+        eprintln!("skipped: ARES_TEST_DEVICES names one device");
+        return;
+    }
+    answers(&model, &devices, 1);
 }

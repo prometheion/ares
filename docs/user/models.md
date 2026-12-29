@@ -475,6 +475,7 @@ date given, not general claims.
 | Qwen3.8 Flash-Next UD-Q4_K_XL, 104 GiB | the same RTX 4060 Ti 16 GB, 62 GiB of RAM | `--ram 40G` | 2026-11-22 | the file is larger than RAM: the experts that VRAM and RAM do not hold are read from the SSD while it runs |
 | Qwen4 35B-A3B UD-Q4_K_XL, 33.8 GiB | RTX 4070 + RTX 3060, 12 GiB each, with peer access, 31 GiB of RAM | `--ram 8G`, the model's context of 1048576 tokens, no drafter | 2026-12-06 | ready in 19 to 21 s (weights 3.1 s); 88 % of the experts in VRAM, 3.3 GiB of RAM tier; a prompt of 9637 tokens at 1471 to 1578 tokens/s, decode 75 to 78 tokens/s (tensor split; by layers 1515 and 62) |
 | Qwen4 35B-A3B UD-Q4_K_XL | the RTX 4070 alone, 31 GiB of RAM | `--ram 8G`, no drafter | 2026-12-06 | ready in 16 s; 32 % of the experts in VRAM, 7.9 GiB of RAM tier; prompt 1359 tokens/s, decode 39 tokens/s (with its MTP block 28.5: the block's experts take slots) |
+| Mistral 5 Nano UD-Q4_K_XL, 49.7 GiB | one RTX 5060 Ti 16 GB, 62 GiB of RAM | `--ram 44G`, `--context 262144` | 2026-12-29 | ready in 52 to 54 s, of which 38 s fill the tiers; 18 % of the experts in VRAM, the rest in RAM; prompt 829 to 892 tokens/s, decode 34 to 39 tokens/s, without drafts |
 
 ## Recommended settings
 

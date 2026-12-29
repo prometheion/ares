@@ -420,9 +420,9 @@ pub const OPTIONS: &[Opt] = &[
         "<PATH or NAME>",
         "The model to load and serve: a GGUF file (any part of a split model), or a model by \
          name, qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer or mistral-5-nano, \
-         which is fetched from Hugging Face (unsloth's files at the revision this version of Ares names, sha256 \
-         checked) if it is not in the models directory yet. Nothing else is fetched, and nothing \
-         is sent",
+         which is fetched from Hugging Face (unsloth's files at the revision this version of Ares \
+         names, sha256 checked) if it is not in the models directory yet. Nothing else is fetched, \
+         and nothing is sent",
     ),
     Opt::model(
         "--quant",

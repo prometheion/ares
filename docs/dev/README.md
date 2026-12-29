@@ -87,6 +87,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
 | [`expert-kinds.md`](experiments/expert-kinds.md) | what other kinds of router and expert cost the kernels' registers, Mistral 5 Nano's router and hidden values |
 | [`recurrent-kinds.md`](experiments/recurrent-kinds.md) | the delta product and the streams of Mistral 5 Nano: accuracy, registers, VRAM, time per kernel, and that Qwen's models did not move |
+| [`mistral-5-nano.md`](experiments/mistral-5-nano.md) | Mistral 5 Nano in the server: its tokens against llama.cpp's, what a load books, the first speeds on an RTX 5060 Ti and on an RTX 4070 with an RTX 3060, where a decode step's time goes |
 | [`hip-decode.md`](experiments/hip-decode.md) | why the 35B decoded slower through HIP than through Vulkan on the first AMD card, from its logs, and what was built for it |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 | [`release-0-1-0.md`](experiments/release-0-1-0.md) | The runs behind the results of 0.1.0: Ares against Strata and llama.cpp, one request and four agents |

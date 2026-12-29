@@ -99,7 +99,7 @@ much as one that finished. The whole list of what to run, and what to send back,
 | Model | On Vulkan |
 | --- | --- |
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
+| Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano (text; run on one NVIDIA card) | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
 **Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
 235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
@@ -370,7 +370,7 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 | Part | What it holds |
 | --- | --- |
 | What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights, the checkpoint places that are always kept, and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
-| The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
+| The tier of experts | Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. A conversation also takes the room of experts where its next turn is spared more time than reading them from the SSD costs, by what the engine measures while it runs: most conversations of the last minutes without `--cache`, few with it, since they come back from the SSD. |
 
 The checkpoint places that are always kept are one for each request that can run at once
@@ -382,6 +382,7 @@ lower `--parallel` gives it back.
 | --- | ---: | ---: | ---: |
 | Flash-Next | 113 MiB | 676 MiB | 338 MiB |
 | Qwen4 35B-A3B | 63 MiB | 379 MiB | 189 MiB |
+| Mistral 5 Nano | 30 MiB | 181 MiB | 91 MiB |
 | Qwen3.8-27B | 150 MiB | 900 MiB | 450 MiB |
 
 Below the limit, the engine holds what the machine has available less a small headroom. When
@@ -434,7 +435,7 @@ What UD-Q4_K_XL held on one and on two 12 GiB cards is in
 | --- | --- |
 | Model weights | read with io_uring, with direct I/O where the file system allows it (else through the page cache) |
 | Experts of a mixture | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
-| Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next and 20 to 105 GiB for Qwen4 35B-A3B; the free space is checked before a download, with 1 GiB to spare |
+| Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next, 20 to 105 GiB for Qwen4 35B-A3B and 25 to 54 GiB for Mistral 5 Nano; the free space is checked before a download, with 1 GiB to spare |
 | The n-gram table of Flash-Next and Qwen4 35B-A3B | read row by row from the model file as tokens need them, through a cache of 16 MiB; it never takes VRAM, and RAM only as the system's page cache keeps it |
 | Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart; segments are preallocated, on btrfs without copy on write, and `--cache-write-budget` caps what it writes in a day |
 

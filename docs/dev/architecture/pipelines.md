@@ -177,17 +177,17 @@ and lent VRAM are the pipeline's. Flash-Next and Qwen4-35B-A3B are two files of 
 4. `tests/mixture_pipeline.rs` runs the made-up models without a line for them.
 
 What the pipeline still takes for granted, beside the lines of `check_mixture`, and where the parts
-of the two mixtures that come next go (their own parts are in
-[studies/deepseek-v41-flash.md](../studies/deepseek-v41-flash.md) and
-[studies/mistral-5-nano.md](../studies/mistral-5-nano.md)):
+of the mixture that comes next go (its own parts are in
+[studies/deepseek-v41-flash.md](../studies/deepseek-v41-flash.md)). Mistral 5 Nano's are there
+([`recurrent-kinds.md`](recurrent-kinds.md)), but for its MTP block:
 
 | Part | Needed by | In the description | What assumes Qwen4's today |
 | --- | --- | --- | --- |
-| Another stream mixer | both | A kind beside `Shape::mixer_rank`; `StreamMixerTensors` becomes an enum | `LayerW::mixers`, `Part::read`, the write per stream (`take_write`), the read time that names the mixer of two devices |
+| Another stream mixer | DeepSeek | A kind beside those of `Shape::stream_mix` and of `StreamMixerTensors` | `LayerW::mixers`, `Part::read`, the write per stream (`take_write`), the read time that names the mixer of two devices |
 | Sliding windows beside an indexer | DeepSeek | `Shape::windows`, `Indexer`: there | The mixture's K/V group keeps no rings, and a ring refuses an indexer |
 | One stored vector for K and V, layers that read another layer's, a low-rank query, sinks, a grouped output | DeepSeek | The store of an attention layer, new in `LayerKind::Attention`: its source and ratio; a second form of `AttentionTensors` | Each attention layer owns its K, V and keys (`Layers::of` in `part/frame.rs`) |
 | Several n-gram layers with a token map, without a convolution | DeepSeek | `Lookup::layer` becomes a list, the map an `Option`; a second form of `LookupTensors` | One gather a step (`mixture/ngram.rs`), one layer's history in the frame |
-| Delta product | Mistral | New fields of `Recurrent`, roles for q, k and v apart | `RecurrentW`, `blocks/recurrent.rs` |
+| An MTP block of one plain residual | Mistral | A kind beside those of `DraftBlock`; `unbuilt_block` of its row goes | `mixture/mtp.rs`, `part/mtp.rs` read the streams of the model |
 | DSpark | DeepSeek | A drafter of its own kind, its layers in the description's terms | The store's layers have one number of experts, the block's too; the picks a token takes are the model's (`mtp::block_shape`) |
 
 The other kinds of routers and experts, a narrower width of the experts, shared experts without a
