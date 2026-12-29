@@ -6,6 +6,8 @@
 //!     [--text-file german.txt,code.txt] [--prompt 256] [--generate 128] [--ram-gib 9]
 //! qwen4exp_predict analyze --model FIRST_PART.gguf --in DIR/german.q4hid,DIR/code.q4hid
 //!     [--threads 12] [--rows 400]
+//! qwen4exp_predict export --model FIRST_PART.gguf --in DIR/a.q4hid,DIR/b.q4hid
+//!     --out DIR [--layer T] [--threads 12]
 //! qwen4exp_predict drive --model FIRST_PART.gguf [--experts 160] [--class demand|prefetch]
 //! ```
 //!
@@ -24,9 +26,15 @@
 //!   an earlier point (through the mixer of `T`), the router of `T` on the
 //!   input an earlier layer's own router read, the picks of the row before,
 //!   the picks the same token had the last time, and the most used experts.
+//! - `export` needs no GPU. For one target layer `T` and every distance
+//!   `d = 1..=4`, it writes in plain little-endian files with `meta.json` the
+//!   inputs of the three guesses, the real router logits of `T`, the recorded
+//!   picks and the tiers, for the Python fit (`tools/prefetch/router_fit.py`).
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read as _, Write as _};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -305,7 +313,7 @@ const DEPTH: usize = 48;
 /// The numbers of named experts the tables show.
 const WIDTHS: [usize; 5] = [10, 16, 24, 32, 48];
 /// The farthest distance, in layers.
-const FAR: usize = 3;
+const FAR: usize = 4;
 
 /// What a candidate named for one row and layer, most likely first.
 type Named = Vec<u32>;
@@ -657,6 +665,387 @@ fn analyze(args: &HashMap<String, String>) -> Result<(), AnyError> {
     Ok(())
 }
 
+fn parse_u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+}
+
+fn parse_f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+fn write_f32s(out: &mut impl std::io::Write, values: &[f32]) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(values.len().min(1 << 16) * 4);
+    for chunk in values.chunks(1 << 16) {
+        bytes.clear();
+        for v in chunk {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        out.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn write_u32s(out: &mut impl std::io::Write, values: &[u32]) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(values.len().min(1 << 16) * 4);
+    for chunk in values.chunks(1 << 16) {
+        bytes.clear();
+        for v in chunk {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        out.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn json_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// A recording `record` wrote, read row by row without loading it whole.
+struct Recording {
+    name: String,
+    file: std::fs::File,
+    rows: usize,
+    /// The first generated row; `record` writes the prompt rows first.
+    prompt_rows: usize,
+    tier_at: usize,
+    picks_at: usize,
+    residual_at: usize,
+    core_at: usize,
+    row_bytes: usize,
+}
+
+impl Recording {
+    fn open(path: &str, model: Dims) -> Result<Self, AnyError> {
+        let mut file = std::fs::File::open(path)?;
+        let name =
+            Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("text").to_owned();
+        let mut head = [0u8; 24];
+        file.read_exact(&mut head)?;
+        if &head[..4] != MAGIC {
+            return Err(format!("{path} is not a recording").into());
+        }
+        let head = parse_u32s(&head[4..]);
+        let dims = Dims {
+            n_layer: head[0] as usize,
+            wide: head[1] as usize,
+            n_embd: head[2] as usize,
+            used: head[3] as usize,
+            n_experts: head[4] as usize,
+        };
+        if dims.n_layer != model.n_layer
+            || dims.wide != model.wide
+            || dims.n_embd != model.n_embd
+            || dims.used != model.used
+            || dims.n_experts != model.n_experts
+        {
+            return Err(format!("{path} has other dimensions than the model").into());
+        }
+        let tier_at = 5;
+        let picks_at = tier_at + dims.n_layer * dims.n_experts;
+        let residual_at = picks_at + dims.n_layer * dims.used * 4;
+        let core_at = residual_at + dims.n_layer * dims.wide * 4;
+        let row_bytes = core_at + dims.n_layer * dims.n_embd * 4;
+        let len = file.metadata()?.len();
+        if len < 24 || !((len - 24) as usize).is_multiple_of(row_bytes) {
+            return Err(format!("{path} has a broken length").into());
+        }
+        let rows = ((len - 24) as usize) / row_bytes;
+        let mut generated = vec![0u8; rows];
+        for (row, kind) in generated.iter_mut().enumerate() {
+            file.read_exact_at(std::slice::from_mut(kind), 24 + (row * row_bytes) as u64)?;
+        }
+        let prompt_rows = generated.iter().position(|&kind| kind != 0).unwrap_or(rows);
+        if generated[..prompt_rows].iter().any(|&kind| kind != 0)
+            || generated[prompt_rows..].contains(&0)
+        {
+            return Err(format!("{path} has generated rows among prompt rows").into());
+        }
+        Ok(Self {
+            name,
+            file,
+            rows,
+            prompt_rows,
+            tier_at,
+            picks_at,
+            residual_at,
+            core_at,
+            row_bytes,
+        })
+    }
+
+    fn bytes(&self, row: usize, at: usize, len: usize) -> Result<Vec<u8>, AnyError> {
+        let mut out = vec![0u8; len];
+        self.file.read_exact_at(&mut out, 24 + (row * self.row_bytes + at) as u64)?;
+        Ok(out)
+    }
+}
+
+/// One writer for each guess input of a distance: (a), (b) and (c).
+struct DistanceWriters {
+    a: BufWriter<std::fs::File>,
+    b: BufWriter<std::fs::File>,
+    c: BufWriter<std::fs::File>,
+}
+
+fn create_writer(dir: &Path, name: &str) -> Result<BufWriter<std::fs::File>, AnyError> {
+    Ok(BufWriter::with_capacity(8 << 20, std::fs::File::create(dir.join(name))?))
+}
+
+/// Rows of one recording read for one target layer.
+const EXPORT_ROWS: usize = 64;
+
+fn export_layer(
+    reference: &Reference<'_, '_>,
+    c: &Config,
+    w: &Weights<'_>,
+    recordings: &[Recording],
+    out: &Path,
+    layer: usize,
+    model: &str,
+) -> Result<(), AnyError> {
+    let (wide, n_embd) = (c.wide(), c.n_embd);
+    let e = c.experts().count;
+    let used = c.experts().used;
+    let max_d = FAR.min(layer - 1);
+    let distances: Vec<usize> = (1..=max_d).collect();
+    let dir = out.join(format!("layer-{layer:02}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let router = w.layers[layer].moe().router.decode();
+    let mut router_out = create_writer(&dir, "router.f32")?;
+    write_f32s(&mut router_out, &router)?;
+    router_out.flush()?;
+    let moe = w.layers[layer].moe();
+    let expert_bytes = moe.gate.expert_bytes() + moe.up.expert_bytes() + moe.down.expert_bytes();
+    let mut distance_writers: Vec<DistanceWriters> = distances
+        .iter()
+        .map(|d| -> Result<DistanceWriters, AnyError> {
+            Ok(DistanceWriters {
+                a: create_writer(&dir, &format!("d{d}_a.f32"))?,
+                b: create_writer(&dir, &format!("d{d}_b.f32"))?,
+                c: create_writer(&dir, &format!("d{d}_c.f32"))?,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut real_out = create_writer(&dir, "real.f32")?;
+    let mut picks_out = create_writer(&dir, "picks.u32")?;
+    let mut tier_out = create_writer(&dir, "tier.u8")?;
+
+    let lo = layer.saturating_sub(FAR).max(1);
+    let source_n = layer - lo + 1;
+    let mut total_rows = 0usize;
+    let mut mismatch = 0usize;
+    let mut starts = Vec::with_capacity(recordings.len());
+    for recording in recordings {
+        starts.push(total_rows);
+        let mut at = 0usize;
+        while at < recording.rows {
+            let count = EXPORT_ROWS.min(recording.rows - at);
+            let mut residuals = vec![vec![0.0f32; count * wide]; source_n];
+            let mut cores = vec![vec![0.0f32; count * n_embd]; source_n];
+            let mut tiers = vec![0u8; count * e];
+            let mut picks = vec![0u32; count * used];
+            for row in 0..count {
+                let r = at + row;
+                let bytes = recording.bytes(
+                    r,
+                    recording.residual_at + (lo - 1) * wide * 4,
+                    source_n * wide * 4,
+                )?;
+                let values = parse_f32s(&bytes);
+                for (li, residual) in residuals.iter_mut().enumerate() {
+                    residual[row * wide..(row + 1) * wide]
+                        .copy_from_slice(&values[li * wide..(li + 1) * wide]);
+                }
+                let bytes = recording.bytes(
+                    r,
+                    recording.core_at + lo * n_embd * 4,
+                    source_n * n_embd * 4,
+                )?;
+                let values = parse_f32s(&bytes);
+                for (li, core) in cores.iter_mut().enumerate() {
+                    core[row * n_embd..(row + 1) * n_embd]
+                        .copy_from_slice(&values[li * n_embd..(li + 1) * n_embd]);
+                }
+                let bytes = recording.bytes(r, recording.tier_at + layer * e, e)?;
+                tiers[row * e..(row + 1) * e].copy_from_slice(&bytes);
+                let bytes = recording.bytes(r, recording.picks_at + layer * used * 4, used * 4)?;
+                picks[row * used..(row + 1) * used].copy_from_slice(&parse_u32s(&bytes));
+            }
+            let mut mids = Vec::with_capacity(source_n);
+            let mut inputs = Vec::with_capacity(source_n);
+            let mut shareds = Vec::with_capacity(source_n);
+            for (li, source) in (lo..=layer).enumerate() {
+                let mid = reference.after_core(source, &residuals[li], &cores[li], count);
+                let input = reference.expert_input(source, &mid, count);
+                let shared = if source < layer {
+                    Some(reference.after_shared(source, &mid, count))
+                } else {
+                    None
+                };
+                mids.push(mid);
+                inputs.push(input);
+                shareds.push(shared);
+            }
+            let stacked_rows = count * distances.len();
+            let mut mid_stack = Vec::with_capacity(stacked_rows * wide);
+            let mut shared_stack = Vec::with_capacity(stacked_rows * wide);
+            for d in &distances {
+                let li = layer - d - lo;
+                mid_stack.extend_from_slice(&mids[li]);
+                shared_stack.extend_from_slice(shareds[li].as_ref().expect("a source layer"));
+            }
+            let m_b = reference.expert_input(layer, &mid_stack, stacked_rows);
+            let m_c = reference.expert_input(layer, &shared_stack, stacked_rows);
+            for (di, d) in distances.iter().enumerate() {
+                let li = layer - d - lo;
+                let writers = &mut distance_writers[di];
+                write_f32s(&mut writers.a, &inputs[li])?;
+                write_f32s(&mut writers.b, &m_b[di * count * n_embd..(di + 1) * count * n_embd])?;
+                write_f32s(&mut writers.c, &m_c[di * count * n_embd..(di + 1) * count * n_embd])?;
+            }
+            let real = reference.router_logits(layer, &inputs[source_n - 1], count);
+            write_f32s(&mut real_out, &real)?;
+            write_u32s(&mut picks_out, &picks)?;
+            tier_out.write_all(&tiers)?;
+            for row in 0..count {
+                let mut got = top(&real[row * e..(row + 1) * e], used);
+                got.sort_unstable();
+                let mut want = picks[row * used..(row + 1) * used].to_vec();
+                want.sort_unstable();
+                if got != want {
+                    mismatch += 1;
+                }
+            }
+            at += count;
+        }
+        total_rows += recording.rows;
+    }
+    for writers in &mut distance_writers {
+        writers.a.flush()?;
+        writers.b.flush()?;
+        writers.c.flush()?;
+    }
+    real_out.flush()?;
+    picks_out.flush()?;
+    tier_out.flush()?;
+    let percent = 100.0 * mismatch as f64 / total_rows.max(1) as f64;
+    println!(
+        "layer {layer}: real logits' first {used} differ from the recorded picks in {mismatch} of \
+         {total_rows} rows ({percent:.3} %)"
+    );
+    let mut files: Vec<(String, &'static str, Vec<usize>)> = vec![
+        ("router.f32".into(), "f32", vec![e, n_embd]),
+        ("real.f32".into(), "f32", vec![total_rows, e]),
+        ("picks.u32".into(), "u32", vec![total_rows, used]),
+        ("tier.u8".into(), "u8", vec![total_rows, e]),
+    ];
+    for d in &distances {
+        for suffix in ["a", "b", "c"] {
+            files.push((format!("d{d}_{suffix}.f32"), "f32", vec![total_rows, n_embd]));
+        }
+    }
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str(&format!("  \"model\": \"{}\",\n", json_escape(model)));
+    json.push_str(&format!("  \"layer\": {layer},\n"));
+    json.push_str(&format!("  \"n_layer\": {},\n", c.n_layer));
+    json.push_str(&format!("  \"n_embd\": {n_embd},\n"));
+    json.push_str(&format!("  \"wide\": {wide},\n"));
+    json.push_str(&format!("  \"experts\": {e},\n"));
+    json.push_str(&format!("  \"used\": {used},\n"));
+    json.push_str(&format!("  \"expert_bytes\": {expert_bytes},\n"));
+    json.push_str(&format!("  \"rows\": {total_rows},\n"));
+    json.push_str(&format!("  \"real_logits_pick_mismatch_rows\": {mismatch},\n"));
+    json.push_str("  \"distances\": [");
+    for (i, d) in distances.iter().enumerate() {
+        if i > 0 {
+            json.push_str(", ");
+        }
+        json.push_str(&d.to_string());
+    }
+    json.push_str("],\n  \"recordings\": [\n");
+    for (i, recording) in recordings.iter().enumerate() {
+        json.push_str(&format!(
+            "    {{\"name\": \"{}\", \"start\": {}, \"rows\": {}, \"prompt_rows\": {}}}{}\n",
+            json_escape(&recording.name),
+            starts[i],
+            recording.rows,
+            recording.prompt_rows,
+            if i + 1 < recordings.len() { "," } else { "" }
+        ));
+    }
+    json.push_str("  ],\n  \"files\": {\n");
+    for (i, (name, dtype, shape)) in files.iter().enumerate() {
+        let shape: Vec<String> = shape.iter().map(usize::to_string).collect();
+        json.push_str(&format!(
+            "    \"{name}\": {{\"dtype\": \"{dtype}\", \"shape\": [{}]}}{}\n",
+            shape.join(", "),
+            if i + 1 < files.len() { "," } else { "" }
+        ));
+    }
+    json.push_str("  }\n}\n");
+    std::fs::write(dir.join("meta.json"), json)?;
+    if total_rows > 0 && mismatch * 100 > total_rows {
+        return Err(format!(
+            "layer {layer}: the real logits' picks differ from the recorded picks in {mismatch} \
+             of {total_rows} rows, more than 1 %"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn export(args: &HashMap<String, String>) -> Result<(), AnyError> {
+    let model = args.get("--model").ok_or("--model FILE is needed")?;
+    let inputs = args.get("--in").ok_or("--in A.q4hid,B.q4hid is needed")?;
+    let out = args.get("--out").ok_or("--out DIR is needed")?;
+    let threads: usize = args.get("--threads").map_or(Ok(12), |v| v.parse())?;
+    let gguf = Gguf::open(model)?;
+    let c = Config::from_gguf(&gguf)?;
+    c.shape().check_mixture()?;
+    let w = Weights::load(&gguf, &c)?;
+    let dims = Dims {
+        n_layer: c.n_layer,
+        wide: c.wide(),
+        n_embd: c.n_embd,
+        used: c.experts().used,
+        n_experts: c.experts().count,
+    };
+    println!(
+        "{} layers, {} experts of which {} are picked, mixer rank {}, {} streams of {}",
+        c.n_layer,
+        c.experts().count,
+        c.experts().used,
+        c.mixer_rank,
+        c.n_stream,
+        c.n_embd
+    );
+    let recordings: Vec<Recording> =
+        inputs.split(',').map(|path| Recording::open(path, dims)).collect::<Result<_, _>>()?;
+    if recordings.is_empty() {
+        return Err("--in names no recording".into());
+    }
+    let out = Path::new(out);
+    std::fs::create_dir_all(out)?;
+    let layers: Vec<usize> = match args.get("--layer") {
+        Some(value) => {
+            let layer: usize = value.parse()?;
+            if layer < 2 || layer >= c.n_layer {
+                return Err(format!("--layer must be between 2 and {}", c.n_layer - 1).into());
+            }
+            vec![layer]
+        }
+        None => (2..c.n_layer).collect(),
+    };
+    let reference = Reference::new(&c, &w).threads(threads);
+    for layer in layers {
+        export_layer(&reference, &c, &w, &recordings, out, layer, model)?;
+    }
+    Ok(())
+}
+
 /// Reads experts of the file with `k` of them in flight, for several `k`: how long one
 /// takes from its three reads being queued to the last coming back, and what the drive
 /// delivers. The experts are spread over the file by a fixed sequence, read directly.
@@ -782,8 +1171,9 @@ fn main() {
     let result = arg_map().and_then(|(mode, args)| match mode.as_str() {
         "record" => record(&args),
         "analyze" => analyze(&args),
+        "export" => export(&args),
         "drive" => drive(&args),
-        other => Err(format!("{other}: record or analyze").into()),
+        other => Err(format!("{other}: record, analyze, export or drive").into()),
     });
     if let Err(error) = result {
         eprintln!("qwen4exp_predict: {error}");
