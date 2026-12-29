@@ -639,7 +639,7 @@ fn chunks_take(shape: &RecurrentShape) -> bool {
 /// The lanes a row and the rows a block of the row walks, of the gated delta rule and of the delta
 /// product (`ARES_DELTA_KERNELS` in `kernels/layers.cu`).
 const DELTA_RULE_SHAPE: [u32; 2] = [2, 64];
-const DELTA_PRODUCT_SHAPE: [u32; 2] = [2, 64];
+const DELTA_PRODUCT_SHAPE: [u32; 2] = [4, 32];
 
 /// Rows of a chunk of the chunked delta rule (`ARES_DELTA_CHUNK_ROWS`).
 pub const DELTA_CHUNK_ROWS: u32 = 16;
@@ -1122,13 +1122,6 @@ impl LayerKernels {
         unsafe { self.attn_prep.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
     }
 
-    /// Where three products leave a row's queries, keys and values for
-    /// [`LayerKernels::conv_window`], from `qkv` on, each with room for `apart` rows.
-    pub fn projected(shape: RecurrentShape, qkv: DevicePtr, apart: u32) -> [DevicePtr; 3] {
-        let at = |channel: u32| qkv.offset(u64::from(channel) * u64::from(apart) * 4);
-        [at(0), at(shape.key_dim()), at(shape.norm_dim())]
-    }
-
     /// The causal convolution with SiLU over the rows of the step, from the
     /// committed windows of the sequences' slots (never written here), with the
     /// split into `q_out` (`[rows][key_dim]`) and `kv_out`
@@ -1137,7 +1130,7 @@ impl LayerKernels {
     ///
     /// `qkv` has the raw projections: the rows of one product, `conv_dim` values each
     /// (`apart` is `None`), or those of three, the queries, the keys and the values, one behind
-    /// the other with room for `apart` rows each ([`LayerKernels::projected`]).
+    /// the other with room for `apart` rows each.
     ///
     /// `taps` is `ssm_conv1d.weight` (`[conv_dim][K]` f32), `conv_state` the
     /// windows (`[slot][channel][K-1]`, `conv_slot_stride` f32 values per slot).
