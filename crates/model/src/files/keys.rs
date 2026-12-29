@@ -113,6 +113,9 @@ impl<'g> Keys<'g> {
     }
 
     /// An array of floating point numbers, `None` when the key is absent.
+    ///
+    /// From the contributor's `crates/model/src/files/keys.rs` (ghasty3, #555,
+    /// commit b0ad555b).
     pub(crate) fn floats(&self, suffix: &str) -> Result<Option<Vec<f32>>, FileError> {
         self.array(suffix, "a number", |item| item.as_f64().map(|x| x as f32))
     }

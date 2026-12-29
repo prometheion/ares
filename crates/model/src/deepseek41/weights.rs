@@ -2,7 +2,7 @@
 //! and where their bytes are (`docs/dev/studies/deepseek-v41-flash.md`, section 3).
 //!
 //! From the contributor's `crates/model/src/deepseek41/weights.rs` (ghasty3,
-//! #555), fitted to Ares's weight table: borrowed matrices and experts, every
+//! #555, commit b0ad555b), fitted to Ares's weight table: borrowed matrices and experts, every
 //! tensor checked by name and shape, and a tensor nobody reads refused.
 //!
 //! Nothing large is read when the table is built. Matrices stay as the stored

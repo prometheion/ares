@@ -2,7 +2,7 @@
 //! GGUF file (`docs/dev/studies/deepseek-v41-flash.md`, sections 2 and 3).
 //!
 //! From the contributor's `crates/model/src/deepseek41/config.rs` (ghasty3,
-//! #555), fitted to Ares's description: every layer carries its compression,
+//! #555, commit b0ad555b), fitted to Ares's description: every layer carries its compression,
 //! its source layers and whether it applies Engram; the clamps, the Engram
 //! table and the DSpark block are described as the file gives them.
 
@@ -216,9 +216,11 @@ pub struct Layer {
     pub indexer_source: Option<usize>,
     /// Whether the layer applies the Engram block (`ple.layers`).
     pub engram: bool,
-    /// Clamp of the routed experts' gate, from above (`swiglu_clamp_exp`).
+    /// Clamp of the routed experts' SwiGLU: the gate from above and `up` on
+    /// both sides (`swiglu_clamp_exp`).
     pub clamp_exp: f32,
-    /// Clamp of the shared expert's gate (`swiglu_clamp_shexp`).
+    /// Clamp of the shared expert's SwiGLU, its gate from above and `up` on
+    /// both sides (`swiglu_clamp_shexp`).
     pub clamp_shexp: f32,
 }
 

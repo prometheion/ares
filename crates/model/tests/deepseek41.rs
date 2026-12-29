@@ -642,6 +642,8 @@ fn real_header() -> Entries {
     );
     set(&mut e, "deepseek41.engram.vocab_size", Val::U32(16_000_000));
     set(&mut e, "deepseek41.engram.compressed_vocab_size", Val::U32(99_092));
+    // The golden test needs only the real token map's length (129 280); its
+    // values are made up.
     set(
         &mut e,
         "deepseek41.engram.token_map",
@@ -1102,4 +1104,31 @@ fn the_made_up_files_keys_have_the_real_headers_kinds() {
     let expected: std::collections::BTreeMap<String, (u32, Option<u32>)> =
         real_key_kinds().into_iter().map(|(key, ty, elem)| (key.to_owned(), (ty, elem))).collect();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn the_matrices_load_in_other_types_on_the_golden_shapes() {
+    let base = golden_tensors();
+    for (name, ty) in [
+        ("f16", GgmlType::F16),
+        ("q8_0", GgmlType::Q8_0),
+        ("q4_k", GgmlType::Q4_K),
+        ("f8_e4m3", GgmlType::F8_E4M3),
+    ] {
+        let mut tensors = base.clone();
+        for tensor in &mut tensors {
+            if tensor.dims.len() >= 2 {
+                assert!(
+                    tensor.dims[0].is_multiple_of(u64::from(ty.block_values())),
+                    "{} has {} values a row, not a whole {ty:?} block",
+                    tensor.name,
+                    tensor.dims[0]
+                );
+                tensor.ty = ty;
+            }
+        }
+        let gguf = hollow(&real_header(), &tensors);
+        let config = Config::from_gguf(&gguf).unwrap_or_else(|e| panic!("{name}: {e}"));
+        Weights::load(&gguf, &config).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }

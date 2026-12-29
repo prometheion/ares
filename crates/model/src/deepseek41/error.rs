@@ -1,5 +1,5 @@
-//! From the contributor's `crates/model/src/deepseek41/error.rs` (ghasty3, #555), kept
-//! to what the description needs.
+//! From the contributor's `crates/model/src/deepseek41/error.rs` (ghasty3, #555, commit
+//! b0ad555b), kept to what the description needs.
 
 use crate::files::FileError;
 
