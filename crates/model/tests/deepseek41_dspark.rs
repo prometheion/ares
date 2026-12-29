@@ -10,7 +10,7 @@ use ares_model::deepseek41::dspark::{
     Config, DraftTies, Reference, State, Synthetic, Weights, pick_experts, pick_token,
 };
 use ares_model::deepseek41::reference::{
-    LogitRows, Reference as MainReference, Rounding, SequenceState,
+    EngramToken, LogitRows, Reference as MainReference, Rounding, SequenceState, engram_layer,
 };
 use ares_model::deepseek41::synthetic::{Kind, Shape as MainShape, Synthetic as MainSynthetic};
 use ares_model::deepseek41::weights::{Matrix, MoeWeights, StreamMixer, Weights as MainWeights};
@@ -361,26 +361,9 @@ fn the_dspark_drafter_matches_llama_cpp() {
         let main_reference = MainReference::new(&main, &mw);
         let mut main_state = SequenceState::new(&main);
         let window = main_reference.forward(&mut main_state, &case.text, LogitRows::None);
-        let hc = main.hyper_connection.count;
-        let positions = case.text.len();
-        let mut our_taps = Vec::with_capacity(positions);
-        for pos in 0..positions {
-            let mut tap = Vec::new();
-            for &layer in &c.target_layers {
-                let layer = layer as usize;
-                assert!(!main.layers[layer].engram, "the golden taps are not at Engram layers");
-                let r = window.residual_row(layer - 1, pos).expect("a residual row");
-                for d in 0..c.n_embd {
-                    let mut sum = 0.0f32;
-                    for stream in 0..hc {
-                        sum += r[stream * c.n_embd + d];
-                    }
-                    tap.push(sum / hc as f32);
-                }
-            }
-            our_taps.push(tap);
-        }
-        assert_eq!(case.taps.len(), positions);
+        let layers: Vec<usize> = c.target_layers.iter().map(|&l| l as usize).collect();
+        let our_taps = window.taps(&layers);
+        assert_eq!(case.taps.len(), case.text.len());
 
         for (label, taps, bound) in
             [("llama taps", &case.taps, BOUND_LLAMA_TAPS), ("our taps", &our_taps, BOUND_OWN_TAPS)]
@@ -971,6 +954,70 @@ fn the_seed_matches_a_plain_calculation() {
             let got = state.ring(layer, pos).expect("the seeded ring cell");
             close(got, &want, &format!("ring {rounding:?} layer {layer}"));
         }
+    }
+}
+
+#[test]
+fn the_seed_refuses_rows_that_do_not_follow_the_last_cell() {
+    let drafter = Synthetic::tiny(1);
+    let gguf = open("seed-guard", drafter.bytes());
+    let config = Config::from_gguf(&gguf).expect("the description");
+    let weights = Weights::load(&gguf, &config).expect("the tensors");
+    let reference = Reference::new(&config, &weights);
+    let width = config.target_layers.len() * config.n_embd;
+    let tap: Vec<f32> = (0..width).map(|i| (i as f32 - 10.0) * 0.01).collect();
+    let mut state = State::new(&config);
+    reference.seed(&mut state, 0, std::slice::from_ref(&tap));
+    assert_eq!(state.last_position(), Some(0));
+    reference.seed(&mut state, 1, std::slice::from_ref(&tap));
+    assert_eq!(state.last_position(), Some(1));
+    for bad in [3u32, 1, 0] {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reference.seed(&mut state, bad, std::slice::from_ref(&tap));
+        }))
+        .expect_err("a row that does not follow the last cell must be refused");
+        let text = if let Some(s) = caught.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = caught.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else {
+            String::new()
+        };
+        assert!(text.contains("does not follow"), "{text}");
+        assert_eq!(state.last_position(), Some(1));
+    }
+    reference.seed(&mut state, 2, std::slice::from_ref(&tap));
+    assert_eq!(state.last_position(), Some(2));
+}
+
+#[test]
+fn the_taps_come_from_the_main_window_at_an_engram_layer() {
+    let main_gguf = open("taps-main", MainSynthetic::tiny(1).bytes());
+    let main = MainConfig::from_gguf(&main_gguf).expect("the main description");
+    let main_weights = MainWeights::load(&main_gguf, &main).expect("the main weights");
+    let text = vec![5u32, 7, 11, 3, 9, 12];
+    let reference = MainReference::new(&main, &main_weights);
+    let mut state = SequenceState::new(&main);
+    let window = reference.forward(&mut state, &text, LogitRows::None);
+    assert!(main.layers[1].engram, "the made-up model has Engram at layer 1");
+    let taps = window.taps(&[1]);
+    assert_eq!(taps.len(), text.len());
+    let rows: Vec<EngramToken> = text.iter().map(|&id| EngramToken { id, image: false }).collect();
+    let hc = main.hyper_connection.count;
+    let n = main.n_embd;
+    for pos in 0..text.len() {
+        let h = window.residual_row(0, pos).expect("the residual after layer 0");
+        let after =
+            engram_layer(&main, &main_weights, 1, pos, &rows[..=pos], h, Rounding::Plain).output;
+        let mut want = Vec::with_capacity(n);
+        for d in 0..n {
+            let mut sum = 0.0f64;
+            for stream in 0..hc {
+                sum += f64::from(after[stream * n + d]);
+            }
+            want.push((sum / hc as f64) as f32);
+        }
+        close(&taps[pos], &want, &format!("layer 1 tap {pos}"));
     }
 }
 

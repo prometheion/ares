@@ -31,10 +31,12 @@ struct LayerTies {
     router: bool,
 }
 
-/// The row's tie log while one token runs through the layers.
+/// The row's tie log and kept rows while one token runs through the layers.
 struct RowTies<'a> {
     row: usize,
     ties: &'a mut ChoiceTies,
+    residuals: &'a mut [Vec<f32>],
+    layer_inputs: &'a mut [Vec<f32>],
 }
 
 /// Where a row sits and whether it is an image row.
@@ -56,6 +58,10 @@ pub struct Window {
     /// The residual streams after every layer, when kept: `residual[layer]`
     /// holds `rows * wide` values, one row after another.
     pub residual: Vec<Vec<f32>>,
+    /// The residual streams entering every layer, after the layer's Engram
+    /// block and before its attention, when kept: `layer_inputs[layer]` holds
+    /// `rows * wide` values, one row after another.
+    pub layer_inputs: Vec<Vec<f32>>,
     /// The output of the final RMS norm in front of the head, `rows * n_embd`.
     pub final_norm: Vec<f32>,
     /// The rows that have logits, in order.
@@ -79,6 +85,40 @@ impl Window {
     pub fn residual_row(&self, layer: usize, row: usize) -> Option<&[f32]> {
         let r = self.residual.get(layer)?;
         Some(&r[row * self.wide..(row + 1) * self.wide])
+    }
+
+    /// The streams of `row` entering layer `layer`, after its Engram block
+    /// (`wide` values), when kept.
+    pub fn layer_input_row(&self, layer: usize, row: usize) -> Option<&[f32]> {
+        let r = self.layer_inputs.get(layer)?;
+        Some(&r[row * self.wide..(row + 1) * self.wide])
+    }
+
+    /// The drafter's taps of `layers` over this window: one row per window
+    /// row of `layers.len() * n_embd` values, the mean of the residual
+    /// streams entering each layer after that layer's Engram block.
+    pub fn taps(&self, layers: &[usize]) -> Vec<Vec<f32>> {
+        assert!(self.n_embd > 0, "a window has a positive width");
+        let hc = self.wide / self.n_embd;
+        assert!(hc > 0, "a window has at least one stream");
+        let rows = self.rows();
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut tap = Vec::with_capacity(layers.len() * self.n_embd);
+            for &layer in layers {
+                let input =
+                    self.layer_input_row(layer, row).expect("the window keeps layer inputs");
+                for d in 0..self.n_embd {
+                    let mut sum = 0.0f64;
+                    for stream in 0..hc {
+                        sum += f64::from(input[stream * self.n_embd + d]);
+                    }
+                    tap.push((sum / hc as f64) as f32);
+                }
+            }
+            out.push(tap);
+        }
+        out
     }
 
     /// The final normed hidden state of `row` (`n_embd` values).
@@ -195,6 +235,8 @@ impl<'a, 'g> Reference<'a, 'g> {
         assert_eq!(state.position, start, "the state is not at the window's cell");
         let mut residual =
             if self.keep_residual { vec![Vec::new(); c.n_layer] } else { Vec::new() };
+        let mut layer_inputs =
+            if self.keep_residual { vec![Vec::new(); c.n_layer] } else { Vec::new() };
         let mut final_norm = Vec::with_capacity(rows.len() * c.n_embd);
         let mut logit_rows = Vec::new();
         let mut logits_out = Vec::new();
@@ -208,8 +250,12 @@ impl<'a, 'g> Reference<'a, 'g> {
                 token,
                 pos,
                 &window,
-                &mut residual,
-                RowTies { row, ties: &mut ties },
+                RowTies {
+                    row,
+                    ties: &mut ties,
+                    residuals: &mut residual,
+                    layer_inputs: &mut layer_inputs,
+                },
             );
             final_norm.extend_from_slice(&normed);
             let want = match logits {
@@ -227,6 +273,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             image_rows: rows.iter().map(|row| row.image).collect(),
             start,
             residual,
+            layer_inputs,
             final_norm,
             logit_rows,
             logits: logits_out,
@@ -243,7 +290,6 @@ impl<'a, 'g> Reference<'a, 'g> {
         row: EngramToken,
         pos: usize,
         engram_window: &[EngramToken],
-        residuals: &mut [Vec<f32>],
         row_ties: RowTies<'_>,
     ) -> Vec<f32> {
         let c = self.config;
@@ -264,6 +310,9 @@ impl<'a, 'g> Reference<'a, 'g> {
                 h = engram_layer(c, self.weights, layer, pos, engram_window, &h, self.rounding)
                     .output;
             }
+            if layer < row_ties.layer_inputs.len() {
+                row_ties.layer_inputs[layer].extend_from_slice(&h);
+            }
             let (out, next_pre, layer_ties) = self.run_layer(
                 layer,
                 state,
@@ -283,8 +332,8 @@ impl<'a, 'g> Reference<'a, 'g> {
             if layer_ties.router {
                 row_ties.ties.router.push((row_ties.row, layer));
             }
-            if layer < residuals.len() {
-                residuals[layer].extend_from_slice(&h);
+            if layer < row_ties.residuals.len() {
+                row_ties.residuals[layer].extend_from_slice(&h);
             }
         }
 

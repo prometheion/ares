@@ -18,6 +18,7 @@ type Ring = Vec<RingSlot>;
 pub struct State {
     window: usize,
     rings: Vec<Ring>,
+    last: Option<u32>,
 }
 
 impl State {
@@ -26,12 +27,18 @@ impl State {
         Self {
             window: config.window,
             rings: (0..config.n_layer).map(|_| vec![None; config.window]).collect(),
+            last: None,
         }
     }
 
     /// The ring width in positions.
     pub fn window(&self) -> usize {
         self.window
+    }
+
+    /// The position of the last accepted row written to the rings.
+    pub fn last_position(&self) -> Option<u32> {
+        self.last
     }
 
     /// The positions held in `layer`'s ring, oldest first.
@@ -190,6 +197,16 @@ impl<'a, 'g> Reference<'a, 'g> {
         let c = self.config;
         assert_eq!(state.window, c.window, "the state belongs to another drafter");
         assert_eq!(state.rings.len(), c.n_layer, "the state has another block count");
+        if let Some(last) = state.last {
+            let next = last.checked_add(1).expect("a ring position fits in 32 bits");
+            assert_eq!(
+                start_pos, next,
+                "seed starts at {start_pos}, which does not follow the ring's last accepted cell {last}"
+            );
+        }
+        if taps.is_empty() {
+            return;
+        }
         let width = c.target_layers.len() * c.n_embd;
         let trained = self.rounding == Rounding::AsTrained;
         for (i, tap) in taps.iter().enumerate() {
@@ -216,6 +233,8 @@ impl<'a, 'g> Reference<'a, 'g> {
                 state.set(layer, pos, kv);
             }
         }
+        let last = start_pos + (taps.len() - 1) as u32;
+        state.last = Some(last);
     }
 
     /// Runs one block pass of `config.block` rows over `ids` at positions
