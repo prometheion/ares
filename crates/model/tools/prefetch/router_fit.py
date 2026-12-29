@@ -4,7 +4,6 @@
 Usage:
   router_fit.py --self-test
   router_fit.py LAYER_DIR [--out FILE] [--workers N]
-  router_fit.py --merge DIR [--out SUMMARY.json] [--tables FILE] [--model NAME]
 
 numpy only. A LAYER_DIR holds meta.json and the plain little-endian files
 `qwen4exp_predict export --layer T` wrote for one target layer. For every
@@ -27,12 +26,11 @@ distance d = 1..4 of the layer the script:
   and each kind of text apart, at K, 2K and 3K named, and on the margin curve
   (with the judging precision beside each target).
 
-`--merge DIR` pools all layer-*.json files of a results directory into one
-summary JSON and, with `--tables`, writes the markdown tables.
+`router_tables.py --merge DIR` pools the layer JSONs and writes the tables.
 """
+import argparse
 import json
 import os
-import sys
 
 # Each forked worker handles one pair on one BLAS thread, so the pool uses
 # the cores without oversubscribing them.
@@ -58,14 +56,9 @@ def parse_name(name):
 
 
 def select_rows(arr, idx):
-    n = len(idx)
-    if n == 0:
+    if len(idx) == 0:
         return arr[:0]
-    if idx[0] == 0 and idx[-1] == n - 1:
-        return arr[:n]
-    if idx[-1] - idx[0] + 1 == n:
-        return arr[idx[0] : idx[-1] + 1]
-    return arr[idx]
+    return arr[idx[0] : idx[0] + len(idx)]
 
 
 def fold_gram(X, Y, folds):
@@ -130,12 +123,6 @@ def fit_ridge(X, Y, folds, ranks=False):
     if ranks:
         return lam, B, oof, oof16, oof64
     return lam, B, oof
-
-
-def truncate(B, rank):
-    u, s, vt = np.linalg.svd(B, full_matrices=False)
-    r = min(rank, len(s))
-    return (u[:, :r] * s[:r]) @ vt[:r, :]
 
 
 def truncate_pair(B):
@@ -295,44 +282,6 @@ def wins(plain_logits, corrected_logits, picks, tier, k, folds):
     return True
 
 
-def bars_for_fit(logits_fit, picks_fit, tier_fit, k):
-    rows_prompt = STATE["fit_prompt_local"]
-    rows_gen = STATE["fit_gen_local"]
-    return (
-        select_bars(
-            logits_fit[rows_prompt],
-            picks_fit[rows_prompt],
-            tier_fit[rows_prompt],
-            k,
-        ),
-        select_bars(
-            logits_fit[rows_gen],
-            picks_fit[rows_gen],
-            tier_fit[rows_gen],
-            k,
-        ),
-    )
-
-
-def evaluate_variants(
-    fit_logits, judge_logits, picks_fit, tier_fit, picks_judge, tier_judge, k, widths
-):
-    metrics = {}
-    for name, fl in fit_logits.items():
-        bp, bg = bars_for_fit(fl, picks_fit, tier_fit, k)
-        metrics[name] = group_metrics(
-            judge_logits[name],
-            picks_judge,
-            tier_judge,
-            k,
-            widths,
-            bp,
-            bg,
-            STATE["expert_bytes"],
-        )
-    return metrics
-
-
 def worker_pair(task):
     layer, d, variant = task
     k = STATE["k"]
@@ -344,102 +293,57 @@ def worker_pair(task):
     picks_fit = select_rows(STATE["picks"], fit)
     tier_fit = select_rows(STATE["tier"], fit)
     real_fit = select_rows(STATE["real"], fit)
-    b_fit = select_rows(arrays["b"], fit)
-    logits_b_fit = b_fit @ WT
+    picks_judge = select_rows(STATE["picks"], judge)
+    tier_judge = select_rows(STATE["tier"], judge)
+    source = {"d": "c", "e": "b"}[variant]
+    x_fit = select_rows(arrays[source], fit)
+    x_judge = select_rows(arrays[source], judge)
+    plain_fit = x_fit @ WT
+    plain_judge = x_judge @ WT
+    y = real_fit - plain_fit
     if variant == "d":
-        a_fit = select_rows(arrays["a"], fit)
-        c_fit = select_rows(arrays["c"], fit)
-        logits_a_fit = a_fit @ WT
-        logits_c_fit = c_fit @ WT
-        a_judge = select_rows(arrays["a"], judge)
-        b_judge = select_rows(arrays["b"], judge)
-        c_judge = select_rows(arrays["c"], judge)
-        picks_judge = select_rows(STATE["picks"], judge)
-        tier_judge = select_rows(STATE["tier"], judge)
-        logits_a_judge = a_judge @ WT
-        logits_b_judge = b_judge @ WT
-        logits_c_judge = c_judge @ WT
-        Y = real_fit - logits_c_fit
-        lam, B, oof, oof16, oof64 = fit_ridge(c_fit, Y, STATE["folds"], ranks=True)
-        corrected = logits_c_fit + oof
-        kept = wins(logits_c_fit, corrected, picks_fit, tier_fit, k, STATE["folds"])
+        lam, B, oof, oof16, oof64 = fit_ridge(x_fit, y, STATE["folds"], ranks=True)
+        B16, B64 = truncate_pair(B)
+    else:
+        lam, B, oof = fit_ridge(x_fit, y, STATE["folds"], ranks=False)
+    corrected = plain_fit + oof
+    kept = wins(plain_fit, corrected, picks_fit, tier_fit, k, STATE["folds"])
+    fit_logits = {variant: corrected if kept else plain_fit}
+    judge_logits = {
+        variant: plain_judge + x_judge @ B if kept else plain_judge
+    }
+    if variant == "d":
+        for key in ("a", "b", "c"):
+            fit_logits[key] = select_rows(arrays[key], fit) @ WT
+            judge_logits[key] = select_rows(arrays[key], judge) @ WT
         if kept:
-            fit_d = corrected
-            fit_f16 = logits_c_fit + oof16
-            fit_f64 = logits_c_fit + oof64
-            B16, B64 = truncate_pair(B)
-            judge_d = logits_c_judge + c_judge @ B
-            judge_f16 = logits_c_judge + c_judge @ B16
-            judge_f64 = logits_c_judge + c_judge @ B64
+            fit_logits["f16"] = plain_fit + oof16
+            fit_logits["f64"] = plain_fit + oof64
+            judge_logits["f16"] = plain_judge + x_judge @ B16
+            judge_logits["f64"] = plain_judge + x_judge @ B64
         else:
-            fit_d = logits_c_fit
-            fit_f16 = logits_c_fit
-            fit_f64 = logits_c_fit
-            judge_d = logits_c_judge
-            judge_f16 = logits_c_judge
-            judge_f64 = logits_c_judge
-        fit_logits = {
-            "a": logits_a_fit,
-            "b": logits_b_fit,
-            "c": logits_c_fit,
-            "d": fit_d,
-            "f16": fit_f16,
-            "f64": fit_f64,
-        }
-        judge_logits = {
-            "a": logits_a_judge,
-            "b": logits_b_judge,
-            "c": logits_c_judge,
-            "d": judge_d,
-            "f16": judge_f16,
-            "f64": judge_f64,
-        }
-        metrics = evaluate_variants(
-            fit_logits,
-            judge_logits,
-            picks_fit,
-            tier_fit,
+            fit_logits["f16"] = fit_logits["f64"] = fit_logits["c"]
+            judge_logits["f16"] = judge_logits["f64"] = judge_logits["c"]
+    metrics = {}
+    rp = STATE["fit_prompt_local"]
+    rg = STATE["fit_gen_local"]
+    for name, fl in fit_logits.items():
+        bp = select_bars(fl[rp], picks_fit[rp], tier_fit[rp], k)
+        bg = select_bars(fl[rg], picks_fit[rg], tier_fit[rg], k)
+        metrics[name] = group_metrics(
+            judge_logits[name],
             picks_judge,
             tier_judge,
             k,
             widths,
+            bp,
+            bg,
+            STATE["expert_bytes"],
         )
-        return {
-            "layer": layer,
-            "d": d,
-            "variant": "d",
-            "kept": bool(kept),
-            "lambda": float(lam),
-            "metrics": metrics,
-        }
-    picks_judge = select_rows(STATE["picks"], judge)
-    tier_judge = select_rows(STATE["tier"], judge)
-    b_judge = select_rows(arrays["b"], judge)
-    logits_b_judge = b_judge @ WT
-    Y = real_fit - logits_b_fit
-    lam, B, oof = fit_ridge(b_fit, Y, STATE["folds"], ranks=False)
-    corrected = logits_b_fit + oof
-    kept = wins(logits_b_fit, corrected, picks_fit, tier_fit, k, STATE["folds"])
-    if kept:
-        fit_e = corrected
-        judge_e = logits_b_judge + b_judge @ B
-    else:
-        fit_e = logits_b_fit
-        judge_e = logits_b_judge
-    metrics = evaluate_variants(
-        {"e": fit_e},
-        {"e": judge_e},
-        picks_fit,
-        tier_fit,
-        picks_judge,
-        tier_judge,
-        k,
-        widths,
-    )
     return {
         "layer": layer,
         "d": d,
-        "variant": "e",
+        "variant": variant,
         "kept": bool(kept),
         "lambda": float(lam),
         "metrics": metrics,
@@ -497,6 +401,11 @@ def load_layer(dirpath):
         and np.all(np.diff(fit_idx) == 1)
     ):
         raise ValueError("the fitting recordings must be contiguous in the export")
+    if len(judge_idx) and not (
+        judge_idx[-1] - judge_idx[0] + 1 == len(judge_idx)
+        and np.all(np.diff(judge_idx) == 1)
+    ):
+        raise ValueError("the judging recordings must be contiguous in the export")
     fit_base = int(fit_idx[0]) if len(fit_idx) else 0
     fit_prompt_local, fit_gen_local = [], []
     for start, end, prompt_rows in fit_recordings:
@@ -619,253 +528,6 @@ def merge_layer(results, meta):
     }
 
 
-def merge_metrics(a, b):
-    for key, value in b.items():
-        if isinstance(value, dict):
-            a.setdefault(key, {})
-            merge_metrics(a[key], value)
-        elif isinstance(value, list):
-            if key not in a:
-                a[key] = list(value)
-            else:
-                a[key] = [x + y for x, y in zip(a[key], value)]
-        else:
-            a[key] = a.get(key, 0) + value
-
-
-def merge_dir(dirpath, name):
-    import glob
-
-    layers = [
-        json.load(open(p)) for p in sorted(glob.glob(os.path.join(dirpath, "layer-*.json")))
-    ]
-    if not layers:
-        raise ValueError(f"no layer-*.json files in {dirpath}")
-    agg = {}
-    kept = {}
-    pairs = {}
-    bytes_tot = {"dense": 0, "rank16": 0, "rank64": 0}
-    N = E = K = 0
-    for layer in layers:
-        N, E, K = layer["n_embd"], layer["experts"], layer["used"]
-        for p in layer["pairs"]:
-            d = int(p["d"])
-            kept.setdefault(d, [0, 0])
-            pairs[d] = pairs.get(d, 0) + 1
-            kept[d][0] += int(p["kept_d"])
-            kept[d][1] += int(p["kept_e"])
-            if p["kept_d"]:
-                for key in bytes_tot:
-                    bytes_tot[key] += p["bytes"][key]
-            for var, groups in p["metrics"].items():
-                agg.setdefault(d, {}).setdefault(var, {})
-                for g, m in groups.items():
-                    agg[d][var].setdefault(g, {})
-                    merge_metrics(agg[d][var][g], m)
-    return {
-        "name": name,
-        "layers": len(layers),
-        "n_embd": N,
-        "experts": E,
-        "used": K,
-        "kept": {str(d): v for d, v in sorted(kept.items())},
-        "pairs": {str(d): v for d, v in sorted(pairs.items())},
-        "bytes": bytes_tot,
-        "agg": agg,
-    }
-
-
-def pct(a, b):
-    return float("nan") if b == 0 else 100.0 * a / b
-
-
-def pooled(agg, d, var, group):
-    """Sum one judging group (kind-prompt or kind-gen) over layers."""
-    groups = agg.get(d) if d in agg else agg[str(d)]
-    groups = groups[var]
-    m = groups.get(group)
-    if m is None:
-        return None
-    return {
-        "cold_picks": m["cold_picks"],
-        "found": m["found"],
-        "named": m["named"],
-        "used": m["used"],
-        "curve": m["curve"],
-    }
-
-
-def aggregate_variant(s, d, var, split, kinds):
-    tot_cp = tot_f = tot_n = tot_u = 0
-    for kind in kinds:
-        m = pooled(s["agg"], d, var, f"{kind}-{split}")
-        if m is None:
-            continue
-        tot_cp += m["cold_picks"]
-        tot_f += m["found"][0]
-        tot_n += m["named"][0]
-        tot_u += m["used"][0]
-    return tot_cp, tot_f, tot_n, tot_u
-
-
-def aggregate_curve(s, d, split, kinds, i):
-    cp = f = n = u = w = rows = 0
-    for kind in kinds:
-        m = pooled(s["agg"], d, "d", f"{kind}-{split}")
-        if m is None:
-            continue
-        cp += m["curve"]["picks"]
-        f += m["curve"]["found"][i]
-        n += m["curve"]["named"][i]
-        u += m["curve"]["used"][i]
-        w += m["curve"]["waste_bytes"][i]
-        rows += m["curve"]["rows"]
-    waste = w * s["pairs"][str(d)] / max(1, rows) / 1e6
-    return cp, f, n, u, waste
-
-
-def table_lines(s):
-    out = []
-    K = s["used"]
-    title = {"35b": "Qwen4-35B-A3B Q6_K", "flash": "Qwen3.8-Flash-Next IQ2_XS"}.get(
-        s["name"], s["name"]
-    )
-    out.append(f"## {title}")
-    out.append("")
-    kinds = sorted(
-        {
-            g[: -len("-prompt")]
-            for d in s["agg"]
-            for v in s["agg"][d]
-            for g in s["agg"][d][v]
-            if g.endswith("-prompt")
-        }
-    )
-    vars4 = ["a", "c", "d", "f64"]
-    out.append(
-        f"Generated rows (decode) lead: K = {K} named, all judging texts pooled "
-        "(share of missing picks named / share of named cold experts picked, %):"
-    )
-    out.append("")
-    out.append(
-        "| d | " + " | ".join(vars4) + " | untrained recall | untrained precision |"
-    )
-    out.append("|---|" + "---|" * (len(vars4) + 2))
-    for d in sorted(s["agg"]):
-        cells = []
-        values = {}
-        for v in vars4:
-            values[v] = aggregate_variant(s, d, v, "gen", kinds)
-            cp, f, n, u = values[v]
-            cells.append(f"{pct(f, cp):.1f}/{pct(u, n):.1f}")
-
-        def untrained(metric):
-            a_cp, a_f, a_n, a_u = values["a"]
-            c_cp, c_f, c_n, c_u = values["c"]
-            d_cp, d_f, d_n, d_u = values["d"]
-            if metric == "r":
-                a, c, df = a_f / a_cp, c_f / c_cp, d_f / d_cp
-            else:
-                a, c, df = a_u / a_n, c_u / c_n, d_u / d_n
-            gain = df - a
-            return float("nan") if gain == 0 else 100.0 * (c - a) / gain
-
-        out.append(
-            f"| {d} | "
-            + " | ".join(cells)
-            + f" | {untrained('r'):.0f} % | {untrained('p'):.0f} % |"
-        )
-    out.append("")
-    out.append(
-        f"By kind, retained d, K = {K} named (G named/picked %, then P named/picked %):"
-    )
-    out.append("")
-    out.append("| d | " + " | ".join(kinds) + " |")
-    out.append("|---|" + "---|" * len(kinds))
-    for d in sorted(s["agg"]):
-        cells = []
-        for kind in kinds:
-            parts = []
-            for split in ("gen", "prompt"):
-                m = pooled(s["agg"], d, "d", f"{kind}-{split}")
-                if m is None:
-                    parts.append("--")
-                else:
-                    parts.append(
-                        f"{pct(m['found'][0], m['cold_picks']):.1f}/{pct(m['used'][0], m['named'][0]):.1f}"
-                    )
-            cells.append(f"G {parts[0]}; P {parts[1]}")
-        out.append(f"| {d} | " + " | ".join(cells) + " |")
-    out.append("")
-    out.append(
-        f"Prompt rows second (a prompt reads an expert once for many rows): K = {K} named, "
-        "all judging texts pooled (share of missing picks named / share of named cold experts picked, %):"
-    )
-    out.append("")
-    out.append(
-        "| d | " + " | ".join(vars4) + " | untrained recall | untrained precision |"
-    )
-    out.append("|---|" + "---|" * (len(vars4) + 2))
-    for d in sorted(s["agg"]):
-        cells = []
-        values = {}
-        for v in vars4:
-            values[v] = aggregate_variant(s, d, v, "prompt", kinds)
-            cp, f, n, u = values[v]
-            cells.append(f"{pct(f, cp):.1f}/{pct(u, n):.1f}")
-
-        def untrained(metric):
-            a_cp, a_f, a_n, a_u = values["a"]
-            c_cp, c_f, c_n, c_u = values["c"]
-            d_cp, d_f, d_n, d_u = values["d"]
-            if metric == "r":
-                a, c, df = a_f / a_cp, c_f / c_cp, d_f / d_cp
-            else:
-                a, c, df = a_u / a_n, c_u / c_n, d_u / d_n
-            gain = df - a
-            return float("nan") if gain == 0 else 100.0 * (c - a) / gain
-
-        out.append(
-            f"| {d} | "
-            + " | ".join(cells)
-            + f" | {untrained('r'):.0f} % | {untrained('p'):.0f} % |"
-        )
-    out.append("")
-    out.append(
-        "Margin curve of retained d: bar from out-of-fold fitting logits, prompt and generated apart; "
-        "cell is G named % / picked % / wasted MB per token; P likewise (target precision 50, 35, 20 %):"
-    )
-    out.append("")
-    out.append("| d | 50% | 35% | 20% |")
-    out.append("|---|---|---|---|")
-    for d in sorted(s["agg"]):
-        cells = []
-        for i in range(len(CURVE_TARGETS)):
-            parts = []
-            for split in ("gen", "prompt"):
-                cp, f, n, u, waste = aggregate_curve(s, d, split, kinds, i)
-                parts.append(
-                    f"{split[0].upper()} {pct(f, cp):.1f}/{pct(u, n):.1f}/{waste:.1f}"
-                )
-            cells.append("; ".join(parts))
-        out.append(f"| {d} | " + " | ".join(cells) + " |")
-    out.append("")
-    kp = s["kept"]
-    pp = s["pairs"]
-    out.append(
-        "Pairs kept (d, e): "
-        + ", ".join(f"d={d}: {kp[str(d)][0]}/{pp[str(d)]}" for d in sorted(s["kept"]))
-        + "."
-    )
-    out.append(
-        f"Correction files for kept d pairs: dense f32 {s['bytes']['dense']/1e6:.0f} MB; "
-        f"rank 16 factored {s['bytes']['rank16']/1e6:.1f} MB; "
-        f"rank 64 factored {s['bytes']['rank64']/1e6:.1f} MB."
-    )
-    out.append("")
-    return out
-
-
 def self_test():
     rng = np.random.default_rng(5)
     n, e, k = 24, 8, 2
@@ -901,7 +563,8 @@ def self_test():
     cp0, pf0, _, _ = stats_at_width(plain_judge, picks_judge, tier_judge, k)
     _, cf0, _, _ = stats_at_width(corr_judge, picks_judge, tier_judge, k)
     assert cf0.sum() > pf0.sum(), "the real correction names more of the cold picks"
-    rank2 = truncate(B, 2)
+    u, s, vt = np.linalg.svd(B, full_matrices=False)
+    rank2 = (u[:, :2] * s[:2]) @ vt[:2, :]
     rel2 = np.linalg.norm(rank2 - B_true) / np.linalg.norm(B_true)
     assert rel2 < 0.05, f"rank 2 keeps the correction within {rel2:.3f}"
     assert oof16.shape == oof.shape and oof64.shape == oof.shape
@@ -940,64 +603,23 @@ def self_test():
 
 
 def main():
-    args = sys.argv[1:]
-    if "--self-test" in args:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test", action="store_true")
+    p.add_argument("layer_dir", nargs="?")
+    p.add_argument("--out")
+    p.add_argument("--workers", type=int, default=os.cpu_count() or 1)
+    args = p.parse_args()
+    if args.self_test:
         self_test()
         return
-    if "--merge" in args:
-        i = args.index("--merge")
-        if i + 1 >= len(args):
-            raise SystemExit("--merge needs a results directory")
-        dirpath = args[i + 1]
-        out = tables = None
-        name = os.path.basename(os.path.normpath(dirpath))
-        j = 1
-        while j < len(args):
-            if args[j] == "--out" and j + 1 < len(args):
-                out = args[j + 1]
-                j += 2
-            elif args[j] == "--tables" and j + 1 < len(args):
-                tables = args[j + 1]
-                j += 2
-            elif args[j] == "--model" and j + 1 < len(args):
-                name = args[j + 1]
-                j += 2
-            elif j in (i, i + 1):
-                j += 1
-            else:
-                print(f"unknown argument {args[j]!r}", file=sys.stderr)
-                sys.exit(2)
-        summary = merge_dir(dirpath, name)
-        if out:
-            with open(out, "w") as f:
-                json.dump(summary, f, indent=1)
-        if tables:
-            with open(tables, "w") as f:
-                f.write("\n".join(table_lines(summary)) + "\n")
-        return
-    if not args:
-        print(__doc__.strip(), file=sys.stderr)
-        sys.exit(2)
-    layer_dir = args[0]
-    out = None
-    workers = os.cpu_count() or 1
-    i = 1
-    while i < len(args):
-        if args[i] == "--out" and i + 1 < len(args):
-            out = args[i + 1]
-            i += 2
-        elif args[i] == "--workers" and i + 1 < len(args):
-            workers = int(args[i + 1])
-            i += 2
-        else:
-            print(f"unknown argument {args[i]!r}", file=sys.stderr)
-            sys.exit(2)
-    results = fit_layer(layer_dir, workers)
-    meta = json.load(open(os.path.join(layer_dir, "meta.json")))
+    if not args.layer_dir:
+        p.error("LAYER_DIR is needed")
+    results = fit_layer(args.layer_dir, args.workers)
+    meta = json.load(open(os.path.join(args.layer_dir, "meta.json")))
     merged = merge_layer(results, meta)
     text = json.dumps(merged, indent=1)
-    if out:
-        with open(out, "w") as f:
+    if args.out:
+        with open(args.out, "w") as f:
             f.write(text + "\n")
     else:
         print(text)
