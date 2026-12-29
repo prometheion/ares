@@ -70,6 +70,14 @@ brackets the best and the worst.
 - Every type gives the same bits as on dev/0.2 on the three cards, in both roles, at 1, 2, 4 and 8
   rows and on the four tiles.
 
+**Turing (class 75) was not timed**, and none of the bounds was measured there. On 75 the Q4_0 for
+8 pairs and Q2_0 for 2 pairs bounds are left out (`__CUDA_ARCH__ >= 800` in `expertrows_l.cu` and
+`expertrows_i.cu`): with them the first spilled 240 bytes and the second 16, and without them
+they compile to 176 and 92 registers with no spill (dev/0.2: 176 and 117). Five kernels grow on
+75, enough that fewer blocks fit a multiprocessor, and stay so: IQ2_XXS for 1 pair 79 to 106
+registers, IQ4_NL for 1 pair 122 to 143, IQ4_NL for 2 pairs 127 to 142, Q4_0 for 1 row 64 to 75,
+and IQ2_XXS in the whole-row form for 1 row 64 to 73.
+
 The 35B itself. UD-IQ3_XXS on one 5060 Ti (greedy, no drafts, `--ram 24G`, load 0.2 to
 7.3), dev/0.2 and the branch in turn, tokens a second:
 

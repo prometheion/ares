@@ -5,11 +5,14 @@
 #include "common.cuh"
 #include "expertrows_mm.cuh"
 
-// Measured with the activation as an argument (docs/dev/experiments/expert-kinds.md).
+// Measured with the activation as an argument on classes 8.6 and 8.9
+// (docs/dev/experiments/expert-kinds.md); Turing (75) was not timed and takes no bound here.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ3XXS>, 4, 4)
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ2XS>, 4, 4)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ20>, 2, 5)
+#endif
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ20>, 8, 2)
 #endif
 
