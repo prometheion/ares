@@ -415,7 +415,7 @@ duplicates in linear time; a request past either limit or with a repeated name i
 **The format is read off the template** (`ToolFormat::detect` in `ares-tokenizer`): it renders an
 assistant message calling made-up tools with made-up arguments, takes the texts between names,
 keys and values as the format's pieces, and accepts them only if they reproduce the rendered calls
-exactly. Two forms are understood. The first is the one Qwen3.8-27B, Qwen3.8-Flash-Next and
+exactly. Five forms are understood. The first is the one Qwen3.8-27B, Qwen3.8-Flash-Next and
 the Qwen3.5 models write (llama.cpp's Qwen3-Coder format):
 
 ```text
@@ -443,9 +443,31 @@ arguments as an object (what the models of earlier Qwen generations and many fin
 It has the same pieces without the three of an argument (`ToolFormat::json_arguments`: the
 pieces of an argument are empty): `call_open` runs to the opening quote of the name, `name_close`
 from its closing quote to the arguments, and `call_close` starts with the bracket that closes the
-object. A template in any other form (the arguments as a string of JSON, the name after the
-arguments, several calls in one array) has no format here; a request with tools for it gets a 400
-that says so.
+object.
+
+The third form is Mistral's: a marker, the name, `[ARGS]` and one JSON object that ends the call
+(`ToolFormat::call_close` is empty). The fourth is DeepSeek-V4.1's DSML (`ToolFormat::dsml` is
+set): a block of calls, each with the name in a tag, and each argument in a tag whose `string`
+attribute says whether the value is text (`string="true"`) or JSON (`string="false"`):
+
+```text
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="NAME">
+<｜DSML｜ parameter name="KEY" string="true">VALUE</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+```
+
+The call's tags, the gaps between them and the attribute's two values are pieces of `DsmlFormat`.
+The grammar writes a string as text and other values as JSON, as the attribute says; the live
+splitter reads a block at every cut of the stream (`crates/server/src/tools/dsml.rs`), and the
+form is read off the template without a model's name. The fifth is Muse Glimmer's channeled form:
+each reply part is a channel behind a header of control tokens, and a call is the body of the
+channel named after its tool.
+
+A template in any other form (the arguments as a string of JSON, the name after the arguments,
+several calls in one array) has no format here; a request with tools for it gets a 400 that says
+so.
 
 Hermes' own templates write no text for an assistant turn that calls tools (the turn is
 `<|im_start|>assistant` and then the calls), so the probe's answer text is not in the rendering.

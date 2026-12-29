@@ -71,6 +71,7 @@ pub fn tool_format(trigger: &str) -> ToolFormat {
         call_close: "</function> </tool_call>".into(),
         before_calls: "  ".into(),
         between_calls: " ".into(),
+        dsml: None,
     }
 }
 

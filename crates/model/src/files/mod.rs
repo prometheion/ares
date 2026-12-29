@@ -12,6 +12,8 @@
 
 mod error;
 mod keys;
+#[cfg(test)]
+mod keys_tests;
 mod table;
 
 use std::path::Path;

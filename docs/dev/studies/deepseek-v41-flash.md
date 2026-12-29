@@ -408,8 +408,9 @@ The table is a file of its own, the same for every quant, so a user can mix (G `
 | BF16 | 393.2 GB | 0 | 512 |
 
 **A trap:** the MXFP8 file says type 43, which llama.cpp uses for plain E4M3 without a scale. Newer
-llama.cpp refuses it, older read it wrong without an error (G `engram/README.md`). Ares has no type 43 and
-refuses it today.
+llama.cpp refuses it, older read it wrong without an error (G `engram/README.md`). Ares knows type 43
+as plain E4M3 (`GgmlType::F8_E4M3`) and decodes it row by row, without the MXFP8 block scales, so it
+would read that table wrong as the older llama.cpp did, until a row decoder for MXFP8 is written.
 
 - **Ares today.** Rows by the last tokens, read ahead, a row cache, a gate with the same formula
   (`crates/model/src/mixture/ngram.rs`, `crates/gpu/src/ngram.rs`).
@@ -560,8 +561,10 @@ left [code: R `tokenizer.json`; L `src/llama-vocab.cpp:333-339`]:
 [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 ```
 
-Ares knows `qwen35`, `qwen4` and `inkling2` (`crates/tokenizer/src/vocab.rs:257-259`). Caldera has a
-hand-written splitter to port (C `src/models/deepseek41/tokenizer/pretok_joyai.cpp`).
+Ares reads the name: `joyai-llm` is a row of the pre-tokenizers (`crates/tokenizer/src/pretok.rs`),
+three patterns one after the other, each on what the last left, and the test of the real header compares
+its token ids with llama.cpp's (`crates/tokenizer/tests/joyai.rs`, `joyai_ids.txt`). Caldera's
+hand-written splitter (C `src/models/deepseek41/tokenizer/pretok_joyai.cpp`) is the same three passes.
 
 **Control tokens in user text are text.** The reference marks which parts of the prompt are its own and
 encodes the same spelling inside a message as ordinary characters (R `encoding.py:156-187`). This is new in
@@ -596,8 +599,14 @@ form, Unsloth's own port of the template. Rules that a template engine meets:
 
 `string="true"` is raw text, `"false"` is JSON.
 
-- **Ares today.** It reads a tool format off the template: two forms and the channel form
-  (`crates/tokenizer/src/tools.rs:11-37`). DSML is neither: the attribute says the type of the value.
+- **Ares now.** It reads the DSML form off the template (`DsmlFormat` in `ares_api`, detection in
+  `crates/tokenizer/src/tools.rs`): the block of calls, each argument's tag and its `string` attribute,
+  with nothing known by a model's name. The grammar writes raw text and JSON as the attribute says
+  (`crates/grammar/src/calls.rs`), the stream splitter reads calls at every cut
+  (`crates/server/src/tools/dsml.rs`), and the template's cases are golden conversations with
+  `reasoning_effort` low, high and max (`crates/tokenizer/tests/deepseek41_chat.rs`). The template also
+  accepts the aliases `minimal`, `medium`, `xhigh` and `none`, and an integer from 1 to 100; the maker's
+  encoder names only low, high and max.
 - **The best source is K**, DeepSeek's encoder in Rust under MIT (`deepseek-recipe-encoding/src/v4/dsv41.rs`,
   419 lines), with a parser for streamed replies. It keeps the places of control tokens apart from text
   (`deepseek-recipe-encoding/src/tokenizer.rs`), as 1214 does. Its last commit is two months older than 1214,
@@ -932,6 +941,28 @@ layout from the drafter's file.
 
 Each step is one pull request or a few, can be merged alone, and has its own test. A step needs those before it
 unless it says otherwise.
+
+**Step 1 stands built.** `crates/model/src/deepseek41` has the configuration, the weight table by
+role and the writer of the made-up file; no pipeline runs the architecture. Its tests are
+`crates/model/tests/deepseek41.rs` (made-up headers and the made-up file), `deepseek41_real.rs`
+(`ARES_TEST_DEEPSEEK41`, the real part 1 header) and the golden list
+`crates/model/tests/golden/deepseek41-tensors.txt` made from the six parts' headers: 1043
+tensors. The header corrected or completed these points of the study:
+
+- `attention.compress_ratios` has 43 entries: the 40 model layers' ratios followed by three zeros
+  for the DSpark block (`headers.txt` line 41); the table above says only "three more".
+- The model header records the DSpark geometry itself in `deepseek41.dspark.*`: block size 5,
+  noise token 128 799, target layers 37, 38 and 39, Markov rank 256, 128 experts and 3 used
+  (`headers.txt` lines 64-69). The drafter file's keys are `dflash.*` (lines 1174-1206).
+- The Engram keys are `engram.vocab_size` 16 000 000, `engram.compressed_vocab_size` 99 092,
+  `engram.pad_token_id` 2 and `engram.token_map` of 129 280 entries (`headers.txt` lines 60-63).
+  `ple.layer_multipliers`, `ple.head_offsets` and `ple.head_vocab_sizes` are flat arrays of 8,
+  48 and 48 entries (lines 56-58), and the offsets are the running sums of the vocabularies.
+- The header has `embedding_length_out` 20 480 (four times 5120) and `hash_layer_count` 0
+  (`headers.txt` lines 46 and 59), which the table above did not name.
+- `per_layer_token_embd.weight` [256, 768 022 850] is the single tensor of part 6
+  (`headers.txt` line 1164). The weight table takes it when the model file holds it; it is left
+  out when the file has none.
 
 | Step | What | Held to |
 | --- | --- | --- |

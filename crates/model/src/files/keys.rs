@@ -87,15 +87,19 @@ impl<'g> Keys<'g> {
         }
     }
 
-    /// A finite float above zero.
+    /// A finite float above zero that still is one as `f32`.
     pub(crate) fn float(&self, suffix: &str) -> Result<f32, FileError> {
         let value = self.value(suffix)?;
         let x =
             value.as_f64().ok_or_else(|| self.bad(suffix, format!("is {value}, not a float")))?;
-        if !(x.is_finite() && x > 0.0) {
-            return Err(self.bad(suffix, format!("is {x}, it must be positive")));
+        let narrowed = x as f32;
+        if !(x.is_finite() && x > 0.0 && narrowed.is_finite() && narrowed > 0.0) {
+            return Err(self.bad(
+                suffix,
+                format!("is {x}, it must be positive and fit a finite 32-bit float"),
+            ));
         }
-        Ok(x as f32)
+        Ok(narrowed)
     }
 
     /// An array of unsigned integers, `None` when the key is absent.
@@ -106,6 +110,19 @@ impl<'g> Keys<'g> {
     /// An array of unsigned integers that the file must have.
     pub(crate) fn required_uints(&self, suffix: &str) -> Result<Vec<u64>, FileError> {
         self.uints(suffix)?.ok_or_else(|| FileError::MissingKey { key: self.name(suffix) })
+    }
+
+    /// An array of floating point numbers, `None` when the key is absent.
+    ///
+    /// From the contributor's `crates/model/src/files/keys.rs` (ghasty3, #555,
+    /// commit b0ad555b).
+    pub(crate) fn floats(&self, suffix: &str) -> Result<Option<Vec<f32>>, FileError> {
+        self.array(suffix, "a number", |item| item.as_f64().map(|x| x as f32))
+    }
+
+    /// An array of floating point numbers that the file must have.
+    pub(crate) fn required_floats(&self, suffix: &str) -> Result<Vec<f32>, FileError> {
+        self.floats(suffix)?.ok_or_else(|| FileError::MissingKey { key: self.name(suffix) })
     }
 
     /// An array of booleans, `None` when the key is absent.

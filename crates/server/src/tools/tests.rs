@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::*;
+use ares_api::DsmlFormat;
 
 fn format() -> ToolFormat {
     ToolFormat {
@@ -16,6 +17,7 @@ fn format() -> ToolFormat {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -556,6 +558,7 @@ fn json_format() -> ToolFormat {
         call_close: "}\n</tool_call>".into(),
         before_calls: "\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -732,6 +735,7 @@ fn without_end_format() -> ToolFormat {
         call_close: String::new(),
         before_calls: String::new(),
         between_calls: String::new(),
+        dsml: None,
     }
 }
 
@@ -949,4 +953,698 @@ fn the_tagged_form_has_no_json_drift() {
     sorted.take(splitter.push(BARE));
     sorted.take(splitter.finish());
     assert_eq!((sorted.calls.len(), sorted.content.as_str()), (0, BARE));
+}
+
+const DSML: &str = "\u{ff5c}DSML\u{ff5c}";
+
+fn dsml() -> ToolFormat {
+    let calls_open = format!("<{DSML} calls>");
+    let calls_close = format!("</{DSML} calls>");
+    let invoke_open = format!("<{DSML} invoke name=\"");
+    let invoke_close = format!("</{DSML} invoke>");
+    let param_open = format!("<{DSML} parameter name=\"");
+    let param_close = format!("</{DSML} parameter>");
+    ToolFormat {
+        call_open: format!("{calls_open}\n{invoke_open}"),
+        name_close: "\">\n".into(),
+        param_open: param_open.clone(),
+        key_close: "\" string=\"true\">".into(),
+        param_close: format!("{param_close}\n"),
+        call_close: format!("{invoke_close}\n{calls_close}"),
+        before_calls: "\n\n".into(),
+        between_calls: "\n".into(),
+        dsml: Some(DsmlFormat {
+            before_calls: "\n\n".into(),
+            calls_open,
+            calls_gap: "\n".into(),
+            between_calls: "\n".into(),
+            before_calls_close: "\n".into(),
+            calls_close,
+            invoke_open,
+            name_close: "\">".into(),
+            invoke_gap: "\n".into(),
+            invoke_close,
+            param_open,
+            key_close: "\" string=\"".into(),
+            string_value: "true".into(),
+            json_value: "false".into(),
+            value_open: "\">".into(),
+            param_close,
+            between_params: "\n".into(),
+        }),
+    }
+}
+
+fn dsml_invoke(name: &str, arguments: &[(&str, &str, bool)]) -> String {
+    let mut text = format!("<{DSML} invoke name=\"{name}\">\n");
+    for (at, (key, value, is_string)) in arguments.iter().enumerate() {
+        if at > 0 {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "<{DSML} parameter name=\"{key}\" string=\"{}\">{value}</{DSML} parameter>",
+            if *is_string { "true" } else { "false" }
+        ));
+    }
+    text.push_str(&format!("\n</{DSML} invoke>"));
+    text
+}
+
+fn dsml_block(invokes: &[String]) -> String {
+    format!("<{DSML} calls>\n{}\n</{DSML} calls>", invokes.join("\n"))
+}
+
+fn dsml_sorted_in(text: &str, cuts: &[usize], parallel: bool) -> (Sorted, usize) {
+    let mut splitter = splitter_in(dsml(), parallel);
+    let mut sorted = Sorted::default();
+    let mut from = 0;
+    for &cut in cuts.iter().chain([&text.len()]) {
+        sorted.take(splitter.push(&text[from..cut]));
+        from = cut;
+    }
+    sorted.take(splitter.finish());
+    (sorted, splitter.unread())
+}
+
+fn dsml_every_cut(text: &str) -> Vec<usize> {
+    (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect()
+}
+
+#[test]
+fn dsml_text_without_a_call_is_content_as_it_is() {
+    for text in [
+        "Sunny.\n",
+        "a < b and a <\u{ff5c}DSML\u{ff5c} call is no tag\n\n",
+        "",
+        "  \n",
+        "ends in <\u{ff5c}DSML\u{ff5c} call",
+    ] {
+        let cuts = dsml_every_cut(text);
+        for cuts in [&[][..], &cuts] {
+            let (got, unread) = dsml_sorted_in(text, cuts, true);
+            assert_eq!((got.content.as_str(), got.calls.len(), unread), (text, 0, 0));
+        }
+    }
+}
+
+#[test]
+fn dsml_one_call_is_content_and_call_with_json_arguments() {
+    let body = dsml_invoke(
+        "get_weather",
+        &[
+            ("city", "Köln \"am\" Rhein\n\\o/", true),
+            ("days", "3", false),
+            ("where", "{\"lat\": 50.9, \"lon\": 6.9}", false),
+            ("note", "null", false),
+        ],
+    );
+    let text = format!("I will look.\n\n{}", dsml_block(&[body]));
+    let whole = dsml_sorted_in(&text, &[], true);
+    assert_eq!(whole.1, 0);
+    assert_eq!(whole.0.content, "I will look.");
+    assert_eq!(whole.0.calls.len(), 1);
+    assert_eq!(whole.0.calls[0].0, "call_0");
+    assert_eq!(whole.0.calls[0].1, "get_weather");
+    let got: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+    assert_eq!(
+        got,
+        json!({
+            "city": "Köln \"am\" Rhein\n\\o/",
+            "days": 3,
+            "where": {"lat": 50.9, "lon": 6.9},
+            "note": null
+        })
+    );
+    assert_eq!(dsml_sorted_in(&text, &dsml_every_cut(&text), true), whole);
+    let mut splitter = splitter_in(dsml(), true);
+    let mut from = 0;
+    for &cut in dsml_every_cut(&text).iter().chain([&text.len()]) {
+        for part in splitter.push(&text[from..cut]) {
+            if let Part::Content(content) = part {
+                assert!(!content.contains("DSML") && !content.contains("invoke"), "{content:?}");
+            }
+        }
+        from = cut;
+    }
+    assert_eq!(dsml_sorted_in(&text, &[], false), whole);
+}
+
+#[test]
+fn dsml_several_calls_with_json_arrays_and_empty_arguments() {
+    let invokes = [
+        dsml_invoke(
+            "run",
+            &[
+                ("command", "make \"all\"\n", true),
+                ("timeout", "30", false),
+                ("flags", "[\"a\", true, null, {\"k\": [1, 2]}]", false),
+            ],
+        ),
+        dsml_invoke("ping", &[]),
+    ];
+    let text = dsml_block(&invokes);
+    let whole = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+    assert_eq!((whole.0.content.as_str(), whole.1), ("", 0));
+    assert_eq!(whole.0.calls.len(), 2);
+    assert_eq!(whole.0.calls[0].1, "run");
+    let first: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+    assert_eq!(
+        first,
+        json!({
+            "command": "make \"all\"\n",
+            "timeout": 30,
+            "flags": ["a", true, null, {"k": [1, 2]}]
+        })
+    );
+    assert_eq!((whole.0.calls[1].1.as_str(), whole.0.calls[1].2.as_str()), ("ping", "{}"));
+    let one = dsml_sorted_in(&text, &[], false);
+    assert_eq!(one.0.calls.len(), 1);
+    assert!(one.0.content.contains("ping"), "{:?}", one.0.content);
+}
+
+#[test]
+fn dsml_special_characters_are_escaped_in_strings_and_kept_in_json() {
+    let raw =
+        "Tab\there, quote \" and \\\\ slash, unicode äöüß 日本 \u{1f600}, <b>tag</b>, </think>";
+    let json_value = "{\"s\": \"quote \\\" slash \\\\ 日本 <b>\", \"n\": -2.5e3}";
+    let body = dsml_invoke(
+        "write",
+        &[("text", raw, true), ("config", json_value, false), ("empty", "", true)],
+    );
+    let text = dsml_block(&[body]);
+    let whole = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+    assert_eq!(whole.1, 0);
+    let args: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+    assert_eq!(args["text"], json!(raw));
+    assert_eq!(
+        args["config"],
+        serde_json::json!({"s": "quote \" slash \\ 日本 <b>", "n": -2500.0})
+    );
+    assert_eq!(args["empty"], json!(""));
+}
+
+#[test]
+fn dsml_malformed_markup_is_content_or_an_unread_call() {
+    for text in [
+        format!("See <{DSML} calls> for the syntax."),
+        format!("<{DSML} calls>\nplain text after the tag"),
+    ] {
+        let (got, unread) = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+        assert_eq!(got.content, text);
+        assert!(got.calls.is_empty());
+        assert_eq!(unread, 1);
+    }
+    let cut = format!("<{DSML} calls>\n<{DSML} invoke name=\"get_we");
+    let (got, unread) = dsml_sorted_in(&cut, &[], true);
+    assert!(got.calls.is_empty());
+    assert_eq!(unread, 1);
+    let bad = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"f\">\n<{DSML} parameter name=\"a\" string=\"maybe\">1</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>"
+    );
+    let (got, _) = dsml_sorted_in(&bad, &dsml_every_cut(&bad), true);
+    assert_eq!(got.calls.len(), 1);
+    assert_eq!(got.calls[0].1, "f");
+    assert_eq!(got.calls[0].2, "{}");
+    assert!(got.content.contains("maybe"), "{:?}", got.content);
+    let cut = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"f\">\n<{DSML} parameter name=\"a\" string=\"false\">{{\"x\": [1"
+    );
+    let (got, unread) = dsml_sorted_in(&cut, &[], true);
+    assert_eq!(got.calls.len(), 1);
+    assert_eq!(got.calls[0].1, "f");
+    assert!(got.calls[0].2.starts_with("{\"a\":"), "{:?}", got.calls);
+    assert_eq!(unread, 1);
+}
+
+#[test]
+fn dsml_a_reply_cut_inside_a_call_never_leaks_markup_to_content() {
+    let valid = format!(
+        "I will look.\n\n{}",
+        dsml_block(&[dsml_invoke("get_weather", &[("city", "Köln", true), ("days", "3", false)])])
+    );
+    let open = format!("<{DSML} calls>");
+    let start = valid.find(&open).unwrap() + open.len();
+    for cut in (start..valid.len()).filter(|at| valid.is_char_boundary(*at)) {
+        let (got, _) = dsml_sorted_in(&valid[..cut], &[], true);
+        assert_eq!(got.content, "I will look.", "cut at {cut}: {:?}", got.calls);
+    }
+    // A cut inside the closing tag of the block keeps the complete call and
+    // drops the partial tag.
+    let cut = valid.rfind(&format!("</{DSML} calls>")).unwrap() + 5;
+    let (got, _) = dsml_sorted_in(&valid[..cut], &[], true);
+    assert_eq!(got.content, "I will look.");
+    assert_eq!(got.calls.len(), 1);
+}
+
+#[test]
+fn dsml_text_before_between_and_behind_calls_is_content() {
+    let first = dsml_block(&[dsml_invoke("get_weather", &[("city", "Berlin", true)])]);
+    let second = dsml_block(&[dsml_invoke("now", &[])]);
+    let text = format!("Before.{first}Between.{second}After.");
+    let whole = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+    assert_eq!(whole.1, 0);
+    assert_eq!(whole.0.content, "Before.Between.After.");
+    let names: Vec<&str> = whole.0.calls.iter().map(|(_, name, _)| name.as_str()).collect();
+    assert_eq!(names, ["get_weather", "now"]);
+}
+
+#[test]
+fn dsml_a_marker_inside_a_string_stays_in_the_string() {
+    let raw = format!("a <{DSML} invoke name=\"x\"> b <{DSML} calls> c <{DSML} parameter>");
+    let json = format!("{{\"tag\": \"<{DSML} invoke name=\\\"x\\\">\"}}");
+    let body = dsml_invoke("write", &[("text", &raw, true), ("config", &json, false)]);
+    let text = dsml_block(&[body]);
+    let whole = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+    assert_eq!(whole.1, 0);
+    let args: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+    assert_eq!(args["text"], json!(raw));
+    assert_eq!(args["config"]["tag"], json!(format!("<{DSML} invoke name=\"x\">")));
+}
+
+#[test]
+fn dsml_a_json_argument_that_is_no_json_is_kept_like_the_other_forms_keep_it() {
+    // Neither form repairs or quotes a JSON value the model broke: each
+    // passes it through as written, and the arguments are no JSON.
+    let raw = "three";
+    let want = format!("{{\"days\":{raw}}}");
+    assert!(serde_json::from_str::<Value>(&want).is_err());
+    let one = vec![call("get_weather", &want)];
+
+    let tagged = format!(
+        "<tool_call>\n<function=get_weather>\n<parameter=days>\n{raw}\n</parameter>\n</function>\n</tool_call>"
+    );
+    let got = sorted(&tagged);
+    assert_eq!((got.content.as_str(), calls(&got)), ("", one.clone()));
+
+    let json = format!(
+        "<tool_call>\n{{\"name\": \"get_weather\", \"arguments\": {{\"days\":{raw}}}}}\n</tool_call>"
+    );
+    let (got, unread) = json_sorted_in(&json, &every_cut(&json), true);
+    assert_eq!((got.content.as_str(), calls(&got), unread), ("", one.clone(), 0));
+
+    let without_end = format!("[TOOL_CALLS]get_weather[ARGS]{want}");
+    let (got, unread) = without_end_sorted_in(&without_end, &every_cut(&without_end), true);
+    assert_eq!((got.content.as_str(), calls(&got), unread), ("", one.clone(), 0));
+
+    let text = dsml_block(&[dsml_invoke("get_weather", &[("days", raw, false)])]);
+    let (got, unread) = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+    assert_eq!((got.content.as_str(), calls(&got), unread), ("", one, 0));
+}
+
+/// A tagged format whose closing tag has no line break, so a JSON string can
+/// hold it.
+fn tagged_close() -> ToolFormat {
+    let mut format = format();
+    format.param_close = "</parameter>".into();
+    format
+}
+
+#[test]
+fn a_tagged_json_value_may_hold_the_closing_tag_inside_a_string() {
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "cfg": {"type": ["array", "object"]},
+            "n": {"type": "integer"},
+        },
+        "required": ["cfg", "n"],
+    }))
+    .unwrap();
+    let tools: HashMap<String, Json> = [("f".to_owned(), schema)].into();
+    let split = |text: &str, cuts: &[usize]| {
+        let mut splitter = CallSplitter::new(tagged_close(), tools.clone(), true, "call_".into());
+        let mut sorted = Sorted::default();
+        let mut from = 0;
+        for &cut in cuts.iter().chain([&text.len()]) {
+            sorted.take(splitter.push(&text[from..cut]));
+            from = cut;
+        }
+        sorted.take(splitter.finish());
+        (sorted, splitter.unread())
+    };
+    let values = [
+        r#"["x</parameter>y"]"#.to_owned(),
+        r#"{"s": "a", "n": 1, "arr": ["x</parameter>y"]}"#.to_owned(),
+        r#"{"s": "say \"</parameter>\" now"}"#.to_owned(),
+        r#"{"k</parameter>v": 1}"#.to_owned(),
+    ];
+    for value in values {
+        let text = format!(
+            "<tool_call>\n<function=f>\n<parameter=cfg>\n{value}</parameter>\
+             <parameter=n>\n3</parameter></function>\n</tool_call>"
+        );
+        let want: Value = serde_json::from_str(&value).unwrap();
+        let whole = split(&text, &[]);
+        assert_eq!(whole.1, 0, "{value}");
+        assert_eq!(whole.0.content, "", "{value}");
+        assert_eq!(whole.0.calls.len(), 1, "{value}");
+        let args: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+        assert_eq!(args, json!({"cfg": want, "n": 3}), "{value}");
+        let every = every_cut(&text);
+        assert_eq!(split(&text, &every), whole, "{value} cut everywhere");
+        for step in [2, 3, 5] {
+            let cuts: Vec<usize> = every.iter().copied().step_by(step).collect();
+            assert_eq!(split(&text, &cuts), whole, "{value} every {step}");
+        }
+    }
+}
+
+#[test]
+fn a_tagged_json_value_whose_string_is_unfinished_at_the_end_leaves_the_call_open() {
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"cfg": {"type": ["array", "object"]}},
+        "required": ["cfg"],
+    }))
+    .unwrap();
+    let tools: HashMap<String, Json> = [("f".to_owned(), schema)].into();
+    let text = "<tool_call>\n<function=f>\n<parameter=cfg>\n{\"s\": \"unfinished";
+    let mut splitter = CallSplitter::new(tagged_close(), tools, true, "call_".into());
+    let mut sorted = Sorted::default();
+    sorted.take(splitter.push(text));
+    sorted.take(splitter.finish());
+    assert_eq!(sorted.content, "");
+    assert_eq!(calls(&sorted), [call("f", "{\"cfg\":{\"s\": \"unfinished")]);
+    assert_eq!(splitter.unread(), 1);
+}
+
+#[test]
+fn a_dsml_json_value_may_hold_the_closing_tag_inside_a_string() {
+    let tag = format!("</{DSML} parameter>");
+    let values = [
+        format!("[\"x{tag}y\"]"),
+        format!("{{\"s\": \"a\", \"n\": 1, \"arr\": [\"x{tag}y\"]}}"),
+        format!("{{\"s\": \"say \\\"{tag}\\\" now\"}}"),
+        format!("{{\"k{tag}v\": 1}}"),
+    ];
+    for value in values {
+        let body = dsml_invoke(
+            "f",
+            &[("before", "one", true), ("cfg", value.as_str(), false), ("after", "two", true)],
+        );
+        let text = dsml_block(&[body]);
+        let want: Value = serde_json::from_str(&value).unwrap();
+        let whole = dsml_sorted_in(&text, &[], true);
+        assert_eq!(whole.1, 0, "{value}");
+        assert_eq!(whole.0.content, "", "{value}");
+        assert_eq!(whole.0.calls.len(), 1, "{value}");
+        let args: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+        assert_eq!(args, json!({"before": "one", "cfg": want, "after": "two"}), "{value}");
+        assert_eq!(
+            dsml_sorted_in(&text, &dsml_every_cut(&text), true),
+            whole,
+            "{value} cut everywhere"
+        );
+    }
+    // The example the review ran, with a call after it.
+    let value = format!("[\"x{tag}y\"]");
+    let text =
+        format!("I will look.\n\n{}", dsml_block(&[dsml_invoke("f", &[("cfg", &value, false)])]));
+    let whole = dsml_sorted_in(&text, &dsml_every_cut(&text), true);
+    assert_eq!(whole.1, 0);
+    assert_eq!(whole.0.content, "I will look.");
+    let args: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+    assert_eq!(args["cfg"], json!([format!("x{tag}y")]));
+}
+
+#[test]
+fn a_dsml_json_value_whose_string_is_unfinished_at_the_end_leaves_the_call_open() {
+    let text = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"f\">\n\
+         <{DSML} parameter name=\"cfg\" string=\"false\">{{\"s\": \"unfinished"
+    );
+    let (got, unread) = dsml_sorted_in(&text, &[], true);
+    assert_eq!(got.content, "");
+    assert_eq!(calls(&got), [call("f", "{\"cfg\":{\"s\": \"unfinished")]);
+    assert_eq!(unread, 1);
+    // At the end of the reply a closing tag inside the unfinished string is
+    // taken as the end of the value.
+    let text = format!("{text}</{DSML} parameter>");
+    let (got, unread) = dsml_sorted_in(&text, &[], true);
+    assert_eq!(got.content, "");
+    assert_eq!(calls(&got), [call("f", "{\"cfg\":{\"s\": \"unfinished")]);
+    assert_eq!(unread, 1);
+}
+
+fn tagged_json_tools() -> HashMap<String, Json> {
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "cfg": {"type": ["array", "object"]},
+            "ok": {"type": "boolean"},
+        },
+        "required": ["cfg"],
+    }))
+    .unwrap();
+    [("f".to_owned(), schema.clone()), ("g".to_owned(), schema)].into()
+}
+
+fn tagged_json_sorted(
+    format: &ToolFormat,
+    tools: &HashMap<String, Json>,
+    text: &str,
+    cuts: &[usize],
+) -> (Sorted, usize) {
+    let mut splitter = CallSplitter::new(format.clone(), tools.clone(), true, "call_".into());
+    let mut sorted = Sorted::default();
+    let mut from = 0;
+    for &cut in cuts.iter().chain([&text.len()]) {
+        sorted.take(splitter.push(&text[from..cut]));
+        from = cut;
+    }
+    sorted.take(splitter.finish());
+    (sorted, splitter.unread())
+}
+
+fn tagged_one(body: &str) -> String {
+    format!("<tool_call>\n<function=f>\n{body}</function>\n</tool_call>")
+}
+
+const TAGGED_SECOND_CALL: &str = "<tool_call>\n<function=g>\n<parameter=cfg>\n[1]</parameter>\
+                                  <parameter=ok>\ntrue</parameter></function>\n</tool_call>";
+
+fn damaged_json_values() -> Vec<(String, String)> {
+    vec![
+        ("forgotten bracket".into(), r#"{"a": [1, 2"#.into()),
+        ("forgotten quote".into(), r#"{"a": "5"#.into()),
+        ("odd quote".into(), r#"5" pipe"#.into()),
+        ("odd quote".into(), r#"it"s"#.into()),
+        ("raw line break in a string".into(), "{\"a\": \"5\nmore".into()),
+    ]
+}
+
+#[test]
+fn a_tagged_damaged_json_value_ends_at_its_closing_tag() {
+    let format = tagged_close();
+    let tools = tagged_json_tools();
+    let split = |text: &str, cuts: &[usize]| tagged_json_sorted(&format, &tools, text, cuts);
+    for (what, value) in damaged_json_values() {
+        // Followed by another parameter.
+        let text = tagged_one(&format!(
+            "<parameter=cfg>\n{value}</parameter><parameter=ok>\ntrue</parameter>"
+        ));
+        let want = format!("{{\"cfg\":{value},\"ok\":true}}");
+        let whole = split(&text, &[]);
+        assert_eq!((whole.0.content.as_str(), whole.1), ("", 0), "{what}: {text:?}");
+        assert_eq!(calls(&whole.0), [call("f", &want)], "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+
+        // Followed by the end of the call.
+        let text = tagged_one(&format!("<parameter=cfg>\n{value}</parameter>"));
+        let want = format!("{{\"cfg\":{value}}}");
+        let whole = split(&text, &[]);
+        assert_eq!((whole.0.content.as_str(), whole.1), ("", 0), "{what}: {text:?}");
+        assert_eq!(calls(&whole.0), [call("f", &want)], "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+
+        // Followed by a second call.
+        let text = format!("{text}\n{TAGGED_SECOND_CALL}");
+        let whole = split(&text, &[]);
+        assert_eq!(whole.0.calls.len(), 2, "{what}: {text:?}");
+        assert_eq!(whole.0.calls[0].1, "f", "{what}: {text:?}");
+        assert_eq!(whole.0.calls[0].2, want, "{what}: {text:?}");
+        assert_eq!(whole.0.calls[1].1, "g", "{what}: {text:?}");
+        assert_eq!(whole.0.calls[1].2, "{\"cfg\":[1],\"ok\":true}", "{what}: {text:?}");
+        assert_eq!(whole.1, 0, "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+
+        // Followed by text.
+        let text = format!("{text} Done.");
+        let whole = split(&text, &[]);
+        assert_eq!(whole.0.calls.len(), 2, "{what}: {text:?}");
+        assert_eq!(whole.0.content, " Done.", "{what}: {text:?}");
+        assert_eq!(whole.1, 0, "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+    }
+}
+
+#[test]
+fn a_dsml_damaged_json_value_ends_at_its_closing_tag() {
+    for (what, value) in damaged_json_values() {
+        // Followed by another parameter.
+        let body = dsml_invoke("f", &[("cfg", value.as_str(), false), ("ok", "true", false)]);
+        let text = dsml_block(&[body]);
+        let want = format!("{{\"cfg\":{value},\"ok\":true}}");
+        let whole = dsml_sorted_in(&text, &[], true);
+        assert_eq!((whole.0.content.as_str(), whole.1), ("", 0), "{what}: {text:?}");
+        assert_eq!(calls(&whole.0), [call("f", &want)], "{what}: {text:?}");
+        assert_eq!(
+            dsml_sorted_in(&text, &dsml_every_cut(&text), true),
+            whole,
+            "{what} at every cut: {text:?}"
+        );
+
+        // Followed by the end of the call.
+        let text = dsml_block(&[dsml_invoke("f", &[("cfg", value.as_str(), false)])]);
+        let want = format!("{{\"cfg\":{value}}}");
+        let whole = dsml_sorted_in(&text, &[], true);
+        assert_eq!((whole.0.content.as_str(), whole.1), ("", 0), "{what}: {text:?}");
+        assert_eq!(calls(&whole.0), [call("f", &want)], "{what}: {text:?}");
+        assert_eq!(
+            dsml_sorted_in(&text, &dsml_every_cut(&text), true),
+            whole,
+            "{what} at every cut: {text:?}"
+        );
+
+        // Followed by a second call.
+        let second = dsml_invoke("g", &[("cfg", "[1]", false), ("ok", "true", false)]);
+        let text = dsml_block(&[dsml_invoke("f", &[("cfg", value.as_str(), false)]), second]);
+        let whole = dsml_sorted_in(&text, &[], true);
+        assert_eq!(whole.0.calls.len(), 2, "{what}: {text:?}");
+        assert_eq!(whole.0.calls[0].1, "f", "{what}: {text:?}");
+        assert_eq!(whole.0.calls[0].2, want, "{what}: {text:?}");
+        assert_eq!(whole.0.calls[1].1, "g", "{what}: {text:?}");
+        assert_eq!(whole.0.calls[1].2, "{\"cfg\":[1],\"ok\":true}", "{what}: {text:?}");
+        assert_eq!(whole.1, 0, "{what}: {text:?}");
+        assert_eq!(
+            dsml_sorted_in(&text, &dsml_every_cut(&text), true),
+            whole,
+            "{what} at every cut: {text:?}"
+        );
+
+        // Followed by text.
+        let text = format!("{text} Done.");
+        let whole = dsml_sorted_in(&text, &[], true);
+        assert_eq!(whole.0.calls.len(), 2, "{what}: {text:?}");
+        assert_eq!(whole.0.content, " Done.", "{what}: {text:?}");
+        assert_eq!(whole.1, 0, "{what}: {text:?}");
+        assert_eq!(
+            dsml_sorted_in(&text, &dsml_every_cut(&text), true),
+            whole,
+            "{what} at every cut: {text:?}"
+        );
+    }
+}
+
+/// A string that holds the closing tag followed by the end of the call as
+/// text falls to the end of the value and of the call: what follows the tag
+/// begins as the form goes on, so it is taken for the call's end.
+#[test]
+fn a_string_holding_the_closing_tag_and_the_call_end_falls_to_the_call_end() {
+    let format = tagged_close();
+    let close = format.param_close.clone();
+    let call_close = format.call_close.clone();
+    let value = format!("{{\"s\": \"x{close}{call_close}\"}}");
+    let text = format!("<tool_call>\n<function=f>\n<parameter=cfg>\n{value}{close}{call_close}");
+    let tools = tagged_json_tools();
+    let whole = tagged_json_sorted(&format, &tools, &text, &[]);
+    assert_eq!(whole.1, 0);
+    assert_eq!(calls(&whole.0), [call("f", "{\"cfg\":{\"s\": \"x}")]);
+    assert_eq!(whole.0.content, format!("\"}}{close}{call_close}"));
+    assert_eq!(
+        tagged_json_sorted(&format, &tools, &text, &every_cut(&text)),
+        whole,
+        "at every cut"
+    );
+
+    let close = format!("</{DSML} parameter>");
+    let invoke_close = format!("</{DSML} invoke>");
+    let value = format!("{{\"s\": \"x{close}{invoke_close}\"}}");
+    let text = dsml_block(&[dsml_invoke("f", &[("cfg", &value, false)])]);
+    let (whole, unread) = dsml_sorted_in(&text, &[], true);
+    assert_eq!(unread, 0);
+    assert_eq!(calls(&whole), [call("f", "{\"cfg\":{\"s\": \"x}")]);
+    assert_eq!(whole.content, format!("\"}}{close}\n{invoke_close}\n</{DSML} calls>"));
+    assert_eq!(dsml_sorted_in(&text, &dsml_every_cut(&text), true), (whole, unread));
+}
+
+#[test]
+fn random_damaged_json_calls_stream_whole_and_keep_the_next_call() {
+    let mut rng = Lcg(0x5eed_1234);
+    let format = tagged_close();
+    let tools = tagged_json_tools();
+    let pieces = ["a", "1", " ", ",", ":", "\"", "[", "]", "{", "}"];
+    let damaged_kinds = ["{\"a\": [1, 2", "{\"a\": \"5", "it\"s", "5\" pipe", "{\"a\": \"5\nmore"];
+    for round in 0..5000 {
+        let dsml = round % 2 == 0;
+        let tag = if dsml { format!("</{DSML} parameter>") } else { format.param_close.clone() };
+        let value = match rng.below(6) {
+            0 => format!("[\"x{tag}y\"]"),
+            1 => format!("{{\"k{tag}v\": 1}}"),
+            2 => format!("[\"x{tag}y\"]"),
+            3 => {
+                let mut value = damaged_kinds[rng.below(damaged_kinds.len())].to_owned();
+                for _ in 0..rng.below(3) {
+                    value.push_str(pieces[rng.below(pieces.len())]);
+                }
+                value
+            }
+            4 => {
+                let mut value = damaged_kinds[rng.below(damaged_kinds.len())].to_owned();
+                value.push_str(pieces[rng.below(pieces.len())]);
+                value
+            }
+            _ => format!("[{}]", rng.below(100)),
+        };
+        let with_ok = rng.below(2) == 0;
+        let before = ["", "Sure.\n\n", "I look.\n"][rng.below(3)];
+        let after = ["", "\nDone.", " Done."][rng.below(3)];
+        let want = if with_ok {
+            format!("{{\"cfg\":{value},\"ok\":true}}")
+        } else {
+            format!("{{\"cfg\":{value}}}")
+        };
+        let (text, whole) = if dsml {
+            let first = if with_ok {
+                dsml_invoke("f", &[("cfg", value.as_str(), false), ("ok", "true", false)])
+            } else {
+                dsml_invoke("f", &[("cfg", value.as_str(), false)])
+            };
+            let second = dsml_invoke("g", &[("cfg", "[1]", false), ("ok", "true", false)]);
+            let text = format!("{before}{}{after}", dsml_block(&[first, second]));
+            let whole = dsml_sorted_in(&text, &[], true);
+            (text, whole)
+        } else {
+            let first_body = if with_ok {
+                format!("<parameter=cfg>\n{value}</parameter><parameter=ok>\ntrue</parameter>")
+            } else {
+                format!("<parameter=cfg>\n{value}</parameter>")
+            };
+            let text = format!(
+                "{before}{}{after}",
+                format_args!("{}{}", tagged_one(&first_body), format!("\n{TAGGED_SECOND_CALL}"))
+            );
+            let whole = tagged_json_sorted(&format, &tools, &text, &[]);
+            (text, whole)
+        };
+        assert_eq!(whole.0.calls.len(), 2, "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[0].1, "f", "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[0].2, want, "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[1].1, "g", "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[1].2, "{\"cfg\":[1],\"ok\":true}", "round {round}: {text:?}");
+        assert_eq!(whole.1, 0, "round {round}: {text:?}");
+        let mut cuts: Vec<usize> = (0..rng.below(5))
+            .map(|_| rng.below(text.len()))
+            .filter(|at| *at > 0 && text.is_char_boundary(*at))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        cuts.truncate(3);
+        let cut = if dsml {
+            dsml_sorted_in(&text, &cuts, true)
+        } else {
+            tagged_json_sorted(&format, &tools, &text, &cuts)
+        };
+        assert_eq!(cut, whole, "round {round}: {text:?} cut at {cuts:?}");
+    }
 }
