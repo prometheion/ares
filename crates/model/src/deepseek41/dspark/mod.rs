@@ -9,6 +9,6 @@ pub mod synthetic;
 pub mod weights;
 
 pub use config::{ARCHITECTURE, Config, Experts, HyperConnection};
-pub use reference::{BlockOut, Draft, Reference, State};
+pub use reference::{BlockOut, Draft, DraftTies, Reference, State, pick_experts, pick_token};
 pub use synthetic::Synthetic;
 pub use weights::{Layer, Weights};

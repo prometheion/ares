@@ -68,6 +68,15 @@ impl State {
     }
 }
 
+/// The choices of a draft window that had a tie at their border.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftTies {
+    /// Expert pick borders that tied, as `(row, layer)`.
+    pub picks: Vec<(usize, usize)>,
+    /// Draft token argmaxes that tied another token, by row.
+    pub tokens: Vec<usize>,
+}
+
 /// What one block pass produces before the heads: the collapsed hidden row of
 /// every draft and the experts each layer picked.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +85,8 @@ pub struct BlockOut {
     pub hidden: Vec<Vec<f32>>,
     /// The picked experts of every layer and draft row.
     pub routes: Vec<Vec<Vec<u32>>>,
+    /// Expert pick borders that tied, as `(row, layer)`.
+    pub pick_ties: Vec<(usize, usize)>,
 }
 
 /// One draft block: the drafted tokens, their logits, confidences and hidden
@@ -93,6 +104,55 @@ pub struct Draft {
     pub hidden: Vec<Vec<f32>>,
     /// The picked experts of every layer and draft row.
     pub routes: Vec<Vec<Vec<u32>>>,
+    /// The expert-pick and token borders that tied.
+    pub ties: DraftTies,
+}
+
+/// Picks the `config.experts.used` experts with the largest `score + bias`,
+/// largest first and equal ones by lower id first, and weighs them with
+/// `scale * score / (sum of picked scores + 1e-20)` (the division is left out
+/// for a single pick, as in the model's `Gate.forward` and the main
+/// reference). The last flag says whether the choice had a tie at its border.
+pub fn pick_experts(config: &Config, scores: &[f32], bias: &[f32]) -> (Vec<u32>, Vec<f32>, bool) {
+    let e = &config.experts;
+    assert_eq!(scores.len(), e.count, "one score per expert");
+    assert_eq!(bias.len(), e.count, "one bias per expert");
+    assert!(e.used > 0 && e.used <= e.count, "the number of picks must fit the experts");
+    let biased = |id: usize| scores[id] + bias[id];
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| biased(b).total_cmp(&biased(a)).then(a.cmp(&b)));
+    let picked = &order[..e.used];
+    let ids: Vec<u32> = picked.iter().map(|&id| id as u32).collect();
+    let tie = if e.used == e.count {
+        false
+    } else {
+        let border = biased(picked[e.used - 1]);
+        order[e.used..].iter().any(|&id| biased(id) == border)
+    };
+    let sum: f64 = picked.iter().map(|&id| f64::from(scores[id])).sum();
+    let scale = f64::from(e.weights_scale);
+    let weights: Vec<f32> = if e.used > 1 {
+        picked.iter().map(|&id| (scale * f64::from(scores[id]) / (sum + 1e-20)) as f32).collect()
+    } else {
+        picked.iter().map(|&id| (scale * f64::from(scores[id])) as f32).collect()
+    };
+    (ids, weights, tie)
+}
+
+/// The draft token: the largest logit, lower id first on a tie. The flag says
+/// whether another token had the same largest logit.
+pub fn pick_token(logits: &[f32]) -> (u32, bool) {
+    assert!(!logits.is_empty(), "a vocabulary has at least one logit");
+    let mut best = 0usize;
+    let mut best_value = f32::NEG_INFINITY;
+    for (id, out) in logits.iter().enumerate() {
+        if *out > best_value {
+            best_value = *out;
+            best = id;
+        }
+    }
+    let tie = logits.iter().enumerate().any(|(id, &v)| id != best && v == best_value);
+    (best as u32, tie)
 }
 
 /// The CPU DSpark drafter over one mapped drafter file.
@@ -195,6 +255,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             .map(|r| p0.checked_add(r as u32).expect("a draft position fits in 32 bits"))
             .collect();
         let mut routes = Vec::with_capacity(c.n_layer);
+        let mut pick_ties = Vec::new();
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             let mut attn_mix = Vec::with_capacity(rows);
             let mut attn_in = Vec::with_capacity(rows);
@@ -243,7 +304,10 @@ impl<'a, 'g> Reference<'a, 'g> {
             let mut layer_routes = Vec::with_capacity(rows);
             let mut next_h = Vec::with_capacity(rows);
             for r in 0..rows {
-                let (moe_out, picked) = self.moe(layer, &lw.moe, &ffn_in[r]);
+                let (moe_out, picked, tie) = self.moe(layer, &lw.moe, &ffn_in[r]);
+                if tie {
+                    pick_ties.push((r, layer));
+                }
                 layer_routes.push(picked);
                 next_h.push(hc_write_values(
                     n,
@@ -259,7 +323,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             pre = ffn_mix.iter().map(|mixes| mixes.pre.clone()).collect();
         }
         let hidden = (0..rows).map(|r| hc_read_values(n, hc, &h[r], &pre[r])).collect();
-        BlockOut { hidden, routes }
+        BlockOut { hidden, routes, pick_ties }
     }
 
     /// Runs one draft block of the newest token `anchor` and `block - 1`
@@ -287,8 +351,9 @@ impl<'a, 'g> Reference<'a, 'g> {
         let mut tokens = Vec::with_capacity(c.block);
         let mut logits = Vec::with_capacity(c.block);
         let mut confidence = Vec::with_capacity(c.block);
+        let mut token_ties = Vec::new();
         let mut prev = anchor;
-        for hidden in &block.hidden {
+        for (r, hidden) in block.hidden.iter().enumerate() {
             let normed = self.rms(hidden, &self.weights.output_norm);
             let base = head(&normed);
             assert_eq!(base.len(), c.n_vocab, "the target head has {} logits", c.n_vocab);
@@ -298,16 +363,12 @@ impl<'a, 'g> Reference<'a, 'g> {
             let bias = matmul(1, &self.weights.markov_w2, &e, 1);
             assert_eq!(bias.len(), c.n_vocab, "the Markov head has {} logits", c.n_vocab);
             let mut row = vec![0.0f32; c.n_vocab];
-            let mut best = 0usize;
-            let mut best_value = f32::NEG_INFINITY;
-            for (id, (out, (&base, &bias))) in
-                row.iter_mut().zip(base.iter().zip(&bias)).enumerate()
-            {
+            for (out, (&base, &bias)) in row.iter_mut().zip(base.iter().zip(&bias)) {
                 *out = base + bias;
-                if *out > best_value {
-                    best_value = *out;
-                    best = id;
-                }
+            }
+            let (best, tied) = pick_token(&row);
+            if tied {
+                token_ties.push(r);
             }
             let mut logit = 0.0f64;
             for (d, &v) in hidden.iter().enumerate() {
@@ -316,12 +377,19 @@ impl<'a, 'g> Reference<'a, 'g> {
             for (d, &v) in e.iter().enumerate() {
                 logit += f64::from(v) * f64::from(self.weights.conf_proj[n + d]);
             }
-            tokens.push(best as u32);
+            tokens.push(best);
             logits.push(row);
             confidence.push(sigmoid(logit) as f32);
-            prev = best as u32;
+            prev = best;
         }
-        Draft { tokens, logits, confidence, hidden: block.hidden, routes: block.routes }
+        Draft {
+            tokens,
+            logits,
+            confidence,
+            hidden: block.hidden,
+            routes: block.routes,
+            ties: DraftTies { picks: block.pick_ties, tokens: token_ties },
+        }
     }
 
     fn rms(&self, x: &[f32], weight: &[f32]) -> Vec<f32> {
@@ -426,27 +494,12 @@ impl<'a, 'g> Reference<'a, 'g> {
         outputs
     }
 
-    fn moe(&self, layer: usize, moe: &MoeWeights<'_>, x: &[f32]) -> (Vec<f32>, Vec<u32>) {
+    fn moe(&self, layer: usize, moe: &MoeWeights<'_>, x: &[f32]) -> (Vec<f32>, Vec<u32>, bool) {
         let c = self.config;
-        let e = &c.experts;
         let logits = matmul(1, &moe.router, x, 1);
         let scores: Vec<f32> =
             logits.iter().map(|&v| softplus(f64::from(v)).sqrt() as f32).collect();
-        let biased = |id: usize| scores[id] + moe.router_bias[id];
-        let mut order: Vec<usize> = (0..scores.len()).collect();
-        order.sort_by(|&a, &b| biased(b).total_cmp(&biased(a)).then(a.cmp(&b)));
-        let picked = &order[..e.used];
-        let ids: Vec<u32> = picked.iter().map(|&id| id as u32).collect();
-        let sum: f64 = picked.iter().map(|&id| f64::from(scores[id])).sum();
-        let scale = f64::from(e.weights_scale);
-        let weights: Vec<f32> = if e.used > 1 {
-            picked
-                .iter()
-                .map(|&id| (scale * f64::from(scores[id]) / (sum + 1e-20)) as f32)
-                .collect()
-        } else {
-            picked.iter().map(|&id| (scale * f64::from(scores[id])) as f32).collect()
-        };
+        let (ids, weights, tie) = pick_experts(c, &scores, &moe.router_bias);
         let n = c.n_embd;
         let mut routed = vec![0.0f64; n];
         for (&expert, &weight) in ids.iter().zip(&weights) {
@@ -459,7 +512,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             self.ffn(&moe.shared_gate, &moe.shared_up, &moe.shared_down, x, c.clamp_shexp[layer]);
         let output =
             routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect();
-        (output, ids)
+        (output, ids, tie)
     }
 
     fn expert_ffn(&self, layer: usize, moe: &MoeWeights<'_>, expert: usize, x: &[f32]) -> Vec<f32> {

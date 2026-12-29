@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use ares_gguf::Gguf;
 use ares_model::deepseek41::Config as MainConfig;
 use ares_model::deepseek41::Error;
-use ares_model::deepseek41::dspark::{Config, Reference, State, Synthetic, Weights};
+use ares_model::deepseek41::dspark::{
+    Config, DraftTies, Reference, State, Synthetic, Weights, pick_experts, pick_token,
+};
 use ares_model::deepseek41::reference::{
     LogitRows, Reference as MainReference, Rounding, SequenceState,
 };
@@ -395,7 +397,21 @@ fn the_dspark_drafter_matches_llama_cpp() {
                 let got =
                     reference.draft(&state, golden_window.anchor, golden_window.p0, embed, head);
                 assert_eq!(got.tokens, golden_window.tokens, "{} {label} window {p0}", case.name);
+                assert_eq!(
+                    got.ties,
+                    DraftTies::default(),
+                    "{} {label} window {p0} has a tie at a choice border",
+                    case.name
+                );
                 for row in 0..c.block {
+                    let max =
+                        golden_window.logits[row].iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+                    assert_eq!(
+                        golden_window.logits[row].iter().filter(|&&v| v == max).count(),
+                        1,
+                        "{} window {p0} row {row} has a token tie in the golden",
+                        case.name
+                    );
                     let diff = relative_rms(&got.logits[row], &golden_window.logits[row]);
                     case_worst = case_worst.max(diff);
                     let conf = f64::from((got.confidence[row] - golden_window.conf[row]).abs());
@@ -1063,6 +1079,64 @@ fn the_heads_match_a_plain_calculation() {
 }
 
 #[test]
+fn equal_scores_pick_the_lower_ids_and_report_ties() {
+    let drafter = Synthetic::tiny(1);
+    let gguf = open("pick-ties", drafter.bytes());
+    let config = Config::from_gguf(&gguf).expect("the description");
+    let mut c = config.clone();
+    c.experts.used = 2;
+    let n = c.experts.count;
+    let bias = vec![0.0f32; n];
+    let mut scores = vec![0.0f32; n];
+    scores[0] = 5.0;
+    scores[1] = 2.0;
+    scores[2] = 2.0;
+    let (ids, weights, tie) = pick_experts(&c, &scores, &bias);
+    assert_eq!(&ids[..2], &[0, 1]);
+    assert!(tie);
+    let scale = f64::from(c.experts.weights_scale);
+    let sum = 7.0;
+    for (id, &w) in ids.iter().zip(&weights) {
+        let want = (scale * f64::from(scores[*id as usize]) / (sum + 1e-20)) as f32;
+        assert!((w - want).abs() < 1e-6, "{w} against {want}");
+    }
+    let mut scores2 = vec![0.0f32; n];
+    scores2[0] = 5.0;
+    scores2[1] = 3.0;
+    scores2[2] = 2.0;
+    let (ids, _, tie) = pick_experts(&c, &scores2, &bias);
+    assert_eq!(&ids[..2], &[0, 1]);
+    assert!(!tie);
+    let all = vec![0.5f32; n];
+    let (ids, _, tie) = pick_experts(&c, &all, &bias);
+    assert_eq!(&ids[..2], &[0, 1]);
+    assert!(tie);
+    assert_eq!(pick_token(&[1.0, 2.0, 2.0, 0.5]), (1, true));
+    assert_eq!(pick_token(&[1.0, 3.0, 2.0]), (1, false));
+    assert_eq!(pick_token(&[2.0, 2.0, 2.0]), (0, true));
+}
+
+#[test]
+fn a_single_pick_is_not_normalised() {
+    let drafter = Synthetic::tiny(1);
+    let gguf = open("single-pick", drafter.bytes());
+    let config = Config::from_gguf(&gguf).expect("the description");
+    let mut c = config.clone();
+    c.experts.used = 1;
+    let n = c.experts.count;
+    let mut scores = vec![0.25f32; n];
+    scores[3] = 0.8;
+    let bias = vec![0.0f32; n];
+    let (ids, weights, tie) = pick_experts(&c, &scores, &bias);
+    assert_eq!(ids, vec![3]);
+    let want = (f64::from(c.experts.weights_scale) * 0.8) as f32;
+    assert_eq!(weights, vec![want]);
+    assert!(!tie);
+    // llama.cpp's DSpark graph normalises a single pick (src/models/dspark.cpp:802);
+    // R's Gate.forward and this reference do not. Variant d1 is therefore not in the golden.
+}
+
+#[test]
 fn the_block_matches_a_plain_calculation() {
     let main_gguf = open("block-main", MainSynthetic::tiny(1).bytes());
     let main = MainConfig::from_gguf(&main_gguf).expect("the main description");
@@ -1072,7 +1146,7 @@ fn the_block_matches_a_plain_calculation() {
     let config = Config::from_gguf(&gguf).expect("the description");
     let weights = Weights::load(&gguf, &config).expect("the tensors");
     let width = config.target_layers.len() * config.n_embd;
-    let taps: Vec<Vec<f32>> = (0..15)
+    let taps: Vec<Vec<f32>> = (0..16)
         .map(|p| (0..width).map(|i| (((p * 7 + i * 11) % 41) as f32 - 20.0) * 0.02).collect())
         .collect();
     let mut ids = vec![config.noise_token; config.block];
