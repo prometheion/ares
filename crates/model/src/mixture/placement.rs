@@ -900,7 +900,7 @@ pub(super) fn unshared(c: &Shape) -> Option<&'static str> {
 }
 
 /// The refusal of a split that puts every device on every layer, where the model's feed-forward
-/// parts keep devices from sharing them ([`unshared`]).
+/// parts keep devices from sharing them (`unshared`).
 pub fn refuse_unshared(c: &Shape) -> Result<(), Error> {
     match unshared(c) {
         Some(what) => Err(Error::Invalid(format!(
