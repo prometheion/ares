@@ -779,6 +779,10 @@ its widths and its `SquaredRelu` (bound 16) form (768 in, 4096 inside).
 | iq4_nl / q2_0 (gate of 32 values, 2560 x 640) | 1198 | 275 | 2216 | 812 | 281 | 72 | 538 | 212 |
 | mxfp4 / q2_0 (gate of 32 values, 2560 x 640) | 1142 | 177 | 2133 | 765 | 256 | 59 | 520 | 213 |
 
+The pairs that had kernels before (13 of the Flash-Next files), old and new three times in turn, load average 9 falling: with one
+row the medians differ by -4 to +3 %, as the runs do among themselves. With 8 rows the pairs with IQ4_NL as down take about 3 %
+longer (IQ4_XS with it 215 to 221 us on the pool, 1036 to 1069 on one thread); their code is the same, so probably where it lies.
+
 Mistral's pair is 7.0 times as fast on one thread at one row (and 4.3 times on the pool);
 every gate type is faster than its decoded path (2.1 to 6.4 times at one row on one thread,
 1.4 to 4.3 on the pool), so all seven keep the written kernel.
