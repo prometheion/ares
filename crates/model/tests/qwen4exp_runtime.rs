@@ -2939,8 +2939,7 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
         // The short request comes once the long prompt's pass has begun. The long prompt
         // restores the history's checkpoint first, and a short request asked before its pass
         // begins reads its own prompt as a pass of one micro-batch with a copy of the far
-        // slots (#195), the first of two, between no pieces (2026-12-16, the RTX 4070 under
-        // load: a fixed 5 ms was not always enough).
+        // slots (#195), the first of two, between no pieces.
         let waited = std::time::Instant::now();
         while model.passes().expect("the parts are open") == passes_before {
             assert!(
