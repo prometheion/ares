@@ -2950,18 +2950,22 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
             std::thread::sleep(Duration::from_micros(50));
         }
         let asked = begun.elapsed();
-        let (short_rx, short_first) = submit_timed(&runtime, 5, &short, 8);
+        let (short_rx, short_first, passes_at_short) =
+            submit_timed_watching(&runtime, Some(&model), 5, &short, 8);
         let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
         let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
         let counters = runtime.snapshot().expect("the runtime is running").counters;
         let paused = counters.steps_paused;
         let passes = model.passes().expect("the parts are open") - passes_before;
+        let passes_at_short =
+            passes_at_short.lock().unwrap().expect("the short request wrote text") - passes_before;
         runtime.shutdown();
         let (short_at, long_at) =
             (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
         eprintln!(
             "CUT FAR {placement:?}: short asked after {asked:?}, its first token after {:?}; the \
-             long prompt's after {:?}; {paused} steps paused; {passes} passes lent for",
+             long prompt's after {:?}; {paused} steps paused; {passes} passes lent for, \
+             {passes_at_short} at the short request",
             short_at.duration_since(begun),
             long_at.duration_since(begun),
         );
@@ -2974,7 +2978,12 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
         assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
         assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
         // The long prompt's pass alone: the short request's step runs on the own scratch.
-        assert_eq!(passes, 1, "{placement:?}: a step between the pieces took a loan of its own");
+        // By its first text its step has run and the pass is still paused; the long
+        // prompt's later rows may then read as a pass of their own to copy the far slots.
+        assert_eq!(
+            passes_at_short, 1,
+            "{placement:?}: a step between the pieces took a loan of its own"
+        );
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
     }
@@ -3027,6 +3036,9 @@ fn long_prompts_that_come_at_once_are_read_one_after_the_other() {
 /// When a request's first text arrived, once it has.
 type FirstText = Arc<Mutex<Option<std::time::Instant>>>;
 
+/// The model's pass count when the request's first text arrived, once it has.
+type PassesAtFirstText = Arc<Mutex<Option<u64>>>;
+
 /// [`submit`], which also notes when the request's first text arrived.
 fn submit_timed(
     runtime: &Runtime,
@@ -3034,15 +3046,36 @@ fn submit_timed(
     prompt: &[u32],
     max_tokens: u32,
 ) -> (mpsc::Receiver<Result<Vec<u32>, String>>, FirstText) {
+    let (rx, first, _) = submit_timed_watching(runtime, None, id, prompt, max_tokens);
+    (rx, first)
+}
+
+/// [`submit_timed`], which also notes `model`'s pass count when the request's first text
+/// arrived: the sink runs on the conductor's thread before the next step is planned.
+fn submit_timed_watching(
+    runtime: &Runtime,
+    model: Option<&Arc<Mixture>>,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+) -> (mpsc::Receiver<Result<Vec<u32>, String>>, FirstText, PassesAtFirstText) {
     let (tx, rx) = mpsc::channel();
     let first = Arc::new(Mutex::new(None));
+    let passes = Arc::new(Mutex::new(None));
     let text = Arc::new(Mutex::new(String::new()));
     let sink = {
-        let (text, first) = (text.clone(), first.clone());
+        let (text, first, passes) = (text.clone(), first.clone(), passes.clone());
+        let model = model.cloned();
         EventSink::new(move |event| {
             match event {
                 Event::Text(piece) => {
                     first.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                    if let Some(model) = &model {
+                        passes
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| model.passes().expect("the parts are open"));
+                    }
                     text.lock().unwrap().push_str(&piece);
                 }
                 Event::Done { .. } => {
@@ -3075,7 +3108,7 @@ fn submit_timed(
             sink,
         )
         .unwrap();
-    (rx, first)
+    (rx, first, passes)
 }
 
 /// A test that fails while its engine is in the middle of a prompt read layer by layer leaves
