@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ares_api::{LogprobRequest, Sampling, TokenProbs};
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_model::mixture::{HandOver, Mixture, MixtureGpu, ModelOptions, Options, Spread};
@@ -20,7 +21,7 @@ use ares_runtime::expert_store::Serve;
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
 use common::helpers::{Rng, behind_the_best};
-use common::model::{Wrapped, byte_tokenizer, submit_words};
+use common::model::{Wrapped, byte_tokenizer, submit_sampled, submit_words};
 
 mod common;
 
@@ -273,13 +274,14 @@ fn prompts_of_described_mixtures_start_as_the_reference_on_vulkan() {
     }
 }
 
-/// The two answers of 24 tokens to each of `prompts`, which come twice in a row, of the model of
-/// `case` with its prompt cache, and the least of a second prompt that the cache held.
+/// How far the second answer to each of `prompts`, which come twice in a row, starts from the first,
+/// of the model of `case` with its prompt cache ([`apart`]), and the least of a second prompt that
+/// the cache held.
 fn twice<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     (case, path): &(Case, PathBuf),
     devices: Vec<D>,
     prompts: &[Vec<u32>],
-) -> (Vec<[Vec<u32>; 2]>, u32) {
+) -> (Vec<f64>, u32) {
     let gguf = Gguf::open(path).unwrap();
     let shape = case.describe(&gguf).0;
     let n_layer = shape.n_layer();
@@ -324,7 +326,10 @@ fn twice<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     let all = shape.experts().count as u32;
     model.fill(&mut |_| (0..all).collect()).expect("the parts are open").expect("the tiers fill");
     let ask = |id, prompt: &[u32]| {
-        let answer = submit_words(&runtime, id, prompt, 24);
+        let probabilities = Some(LogprobRequest { top: 20, after_chain: false });
+        let greedy =
+            Sampling { temperature: Some(0.0), logprobs: probabilities, ..Sampling::default() };
+        let answer = submit_sampled(&runtime, id, prompt, 1, greedy);
         answer.recv_timeout(Duration::from_secs(120)).expect("an answer in time").unwrap()
     };
     let mut held = u32::MAX;
@@ -332,7 +337,7 @@ fn twice<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
         let (first, second) = (ask(id, prompt), ask(id + 1, prompt));
         assert_eq!(first.usage.cached_prompt_tokens, 0, "a prompt that is new");
         held = held.min(second.usage.cached_prompt_tokens);
-        [first.tokens, second.tokens]
+        apart(&first.probs[0], &second.probs[0])
     });
     let answers = answers.collect();
     let restored = runtime.snapshot().expect("the engine runs").counters.checkpoints_restored;
@@ -341,13 +346,24 @@ fn twice<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     (answers, held)
 }
 
+/// The RMS between two rows' logarithms of the probabilities of the tokens that both have among their
+/// most likely ones.
+fn apart(a: &TokenProbs, b: &TokenProbs) -> f64 {
+    let of = |token| b.alternatives.iter().find(|other| other.token == token);
+    let both = a.alternatives.iter().filter_map(|one| Some((one.logprob, of(one.token)?.logprob)));
+    let off: Vec<f64> = both.map(|(a, b)| f64::from(a - b).powi(2)).collect();
+    (off.iter().sum::<f64>() / off.len() as f64).sqrt()
+}
+
 /// The state of recurrent layers that update it more than once a row goes to the prompt cache and
 /// comes back. (The other mixtures here have Qwen4's recurrent layers, which `qwen4exp_prefix.rs`
 /// holds to the same answers.)
 ///
-/// A second answer starts from rows that were read in other steps, whose last bits decide a near
-/// tie. Of twelve prompts 8 to 10 had the same 24 tokens twice; with half of the state left behind
-/// none had, on either backend (measured 2026-12-29).
+/// The second answer's first token comes straight from the restored state, and its row was read in
+/// another step than the first one's. Of twelve prompts the one in the middle is 0.005 to 0.007 off
+/// on an RTX 4070, an RTX 3060 and an RTX 5060 Ti, on CUDA and on Vulkan, and 0.5 to 0.9 with half of the
+/// state left behind. A row that picks another expert at a near tie is as far off as that, so no row
+/// says it alone, nor do the tokens (measured 2026-12-29).
 fn prompts_resume<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
     let mut tested = 0;
     for model in &described() {
@@ -360,15 +376,16 @@ fn prompts_resume<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
             let mut rng = Rng(seed);
             (0..300).map(|_| rng.below(shape.n_vocab as u64) as u32).collect()
         };
-        let prompts: Vec<Vec<u32>> = (1..=6).map(prompt).collect();
+        let prompts: Vec<Vec<u32>> = (1..=12).map(prompt).collect();
         for parts in 1..=D::count().min(2) {
             let devices = (0..parts).map(|d| D::open(d)).collect();
-            let (answers, held) = twice::<D>(model, devices, &prompts);
-            let same = answers.iter().filter(|[first, second]| first == second).count();
+            let (mut off, held) = twice::<D>(model, devices, &prompts);
+            off.sort_by(f64::total_cmp);
+            let median = off[off.len() / 2];
             let what = format!("{}, {parts} device(s)", model.0.name);
-            eprintln!("RES {what}: {held} of 300 tokens from the cache, {same} of 6 answers alike");
+            eprintln!("RES {what}: {held} of 300 tokens from the cache, the rows {off:.3?} off");
             assert!(held >= 256, "{what}: {held} tokens from the cache");
-            assert!(same >= 3, "{what}: {same} of 6 answers alike: {answers:?}");
+            assert!(median < 0.05, "{what}: the row in the middle is {median:.3} off");
         }
     }
     assert!(tested > 0, "no described mixture has such layers");

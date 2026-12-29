@@ -42,9 +42,16 @@ with f16, and it is not explained.** No layer shows it by itself. A pick that ch
 stays in the recurrent state for the rest of the text, which fits, but was not shown. The real file
 decides.
 
-**The prompt cache.** Of a prompt of 300 tokens that comes again, 299 come from the cache. Of twelve
-such prompts 8 to 10 got the same 24 tokens twice, on CUDA, Vulkan and Vulkan over two devices. With
-half of the state left behind on purpose none did.
+**The prompt cache.** Of a prompt of 300 tokens that comes again, 299 come from the cache. The logarithms
+of the first token's probabilities, against those of the first answer, over twelve prompts:
+
+| State | In the middle | Of all rows |
+| --- | ---: | ---: |
+| as it is, three cards, CUDA and Vulkan, one device and two | 0.005 to 0.007 | 0.004 to 0.57 |
+| half of it left behind on purpose, the same devices | 0.5 to 0.9 | 0.32 to 1.44 |
+
+The tokens say less: on the 5060 Ti 8 to 10 of 12 answers were the same 24 tokens twice, on the 4070 two
+of six.
 
 ## Registers
 
