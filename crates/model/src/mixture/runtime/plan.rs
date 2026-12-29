@@ -453,8 +453,8 @@ pub(super) fn place_in<B: MixtureGpu>(
         let shape = PartShape { role, first, shares, head, peers };
         let (mp, plan) = (memory.multiprocessors, memory.plan);
         let frame = Frame::new_for(config, &opts.part, &shape, mp, &[], plan)?;
-        let (kv, keys) = block_page(&opts.part, head)?;
-        page_bytes.push(frame.pool_bytes().div_ceil(pages) + kv + keys);
+        // The MTP block's pages lie in a pool of its own, which its bytes count.
+        page_bytes.push(frame.pool_bytes().div_ceil(pages));
     }
     Ok((placement, page_bytes))
 }

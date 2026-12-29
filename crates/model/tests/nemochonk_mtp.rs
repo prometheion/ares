@@ -17,7 +17,7 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_model::mixture::{
     BlockBytes, BlockPlan, Mixture, MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options,
-    Spread,
+    Spread, place,
 };
 use ares_model::nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
 use ares_model::nemochonk::{
@@ -112,8 +112,13 @@ fn start<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
 ) -> (Runtime, Arc<Mixture<D::Gpu>>) {
     let gguf = Gguf::open(file).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer();
+    // As the server opens it: the plan knows the block before the parts take anything.
+    let planned = |block: &PathBuf| {
+        BlockPlan::of::<D::Gpu>(&gguf, &Gguf::open(block).unwrap()).expect("the block is read")
+    };
+    let mtp_block = (!how.plain).then(|| Arc::new(planned(block)));
     let opts = ModelOptions {
-        part: options(how),
+        part: Options { mtp_block, ..options(how) },
         headroom: 512 << 20,
         spread: Spread::Layers,
         bounds: (devices.len() > 1).then(|| vec![0, n_layer / 2, n_layer]),
@@ -124,6 +129,7 @@ fn start<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
         serve: Serve::Stream,
         ..ModelOptions::default()
     };
+    let (placement, _) = place::<D::Gpu>(&gguf, &devices, &opts).unwrap();
     let model = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     let model = match how.plain {
         true => model,
@@ -147,6 +153,12 @@ fn start<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     gpu.ram_limit += 512 << 20;
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
+    // The pages of the model are the model's alone: the block has a pool of its own.
+    for (plan, part) in placement.devices.iter().zip(model.reports()) {
+        let pages = part.ledger.iter().find(|(name, _)| name == "state pages");
+        let pages = pages.map(|(_, bytes)| *bytes);
+        assert_eq!(pages, Some(plan.pools), "the pages of device {}, {how:?}", part.index);
+    }
     // Every expert in a slot: a link leaves out what has none.
     let all = shape().n_expert as u32;
     model.fill(&mut |_| (0..all).collect()).expect("the parts are open").expect("the tiers fill");
