@@ -513,6 +513,10 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let used = c.experts().used as u32;
         let own = model.part.own_rows();
         let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram);
+        let per_step = 8 * (c.n_layer() as u32 + 1);
+        for (index, part) in parts.iter().enumerate() {
+            flow.open_exit(index, part, &devices[index], per_step)?;
+        }
 
         let wide = c.wide() as u32;
         let (mesh, lanes) = if devices.len() > 1 && placement.tensor.is_none() {
@@ -1226,10 +1230,150 @@ impl<B: MixtureGpu> Drop for Session<'_, B> {
         // left waiting, for a while, before the buffers go.
         let idle = |streams: &[B::Stream]| streams.iter().all(|s| s.is_idle().unwrap_or(true));
         self.flow.drain(|| idle(&self.streams));
-        if idle(&self.streams) {
-            for stream in &self.streams {
-                let _ = stream.synchronize();
+        // With the exits open the kernels that wait for the other part have ended; wait for
+        // every stream, idle or not, so that nothing of the parts is freed under a kernel that
+        // still runs.
+        for stream in &self.streams {
+            let _ = stream.synchronize();
+        }
+        // The flags go with the parts: nothing writes them from here on.
+        for index in 0..self.parts.len() {
+            self.flow.close_exit(index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_cuda::{CacheFormat, Device, Wait, device_count};
+    use ares_gguf::Gguf;
+    use ares_gpu::{Segment, StepRecord};
+
+    use super::*;
+    use crate::mixture::{ModelOptions, Options, Spread, StepEnv};
+    use crate::qwen4exp::synthetic::Synthetic;
+
+    /// A worker that fails before it writes the flag the mixer waits for leaves a kernel of the
+    /// mixer waiting on the peer's exchange flag; dropping the session must let it go instead of
+    /// freeing the parts under it.
+    #[test]
+    fn a_hand_driven_session_lets_a_waiting_kernel_go_before_its_parts_drop() {
+        if std::env::var_os("ARES_TEST_CUDA").is_none() {
+            eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+            return;
+        }
+        if device_count().expect("the CUDA driver") < 2 {
+            eprintln!("skipped: two devices that share layers");
+            return;
+        }
+        let synthetic = Synthetic::small_kernels(11);
+        let path =
+            std::env::temp_dir().join(format!("ares-session-drop-{}.gguf", std::process::id()));
+        std::fs::write(&path, synthetic.bytes()).expect("the test directory is writable");
+        let gguf = Gguf::open(&path).expect("the writer makes a valid file");
+        let (architecture, shape) = crate::mixture::describe(&gguf).expect("the mixture's shape");
+        let tensors = (architecture.tensors)(&gguf).expect("the mixture's tensors");
+        let devices =
+            vec![Device::open(0, Wait::Block).unwrap(), Device::open(1, Wait::Block).unwrap()];
+        let options = SessionOptions {
+            model: ModelOptions {
+                part: Options {
+                    kv: (CacheFormat::Q8, CacheFormat::Q8),
+                    logit_rows: 8,
+                    window_rows: 8,
+                    cells: 512,
+                    ..Options::default()
+                },
+                headroom: 512 << 20,
+                spread: Spread::Tensor {
+                    mixer: Some(0),
+                    core_share: Some(0.5),
+                    shared_on_mixer: Some(false),
+                    worker_shares: None,
+                },
+                reserve: Some(0),
+                cpu_workers: Some(2),
+                ..ModelOptions::default()
+            },
+            ram_tier: Some(64 << 20),
+            ..SessionOptions::default()
+        };
+        let mut session = Session::open(&gguf, &shape, &tensors, devices, options)
+            .expect("the model opens on two cards that share layers");
+        let count = shape.experts().count as u32;
+        session.fill(&mut |_| (0..count).collect()).expect("the tiers fill");
+
+        // The seam: every part whose kernels wait for the other's flags has its exit open, as
+        // the runtime's device has.
+        for (index, part) in session.parts.iter().enumerate() {
+            if part.exchange_flags().unwrap().is_some() {
+                assert!(
+                    session.flow.exits[index].lock().unwrap().is_some(),
+                    "no exit is open for the part on device {index}"
+                );
             }
         }
+
+        // A step in which the worker fails before it writes the flag the mixer waits for: the
+        // mixer's first layer is enqueued and the worker's is not.
+        let tokens: Vec<u32> = (0..4).map(|i| (i * 7 + 1) % shape.n_vocab as u32).collect();
+        let segments =
+            vec![Segment { row0: 0, n_rows: tokens.len() as u32, slot: 0, pos0: 0, direct: true }];
+        let out_rows = [tokens.len() as u32 - 1];
+        let record = StepRecord::new(&segments, &tokens, None, &out_rows).unwrap();
+        let asked: Vec<(u32, &[u32])> = vec![(0, tokens.as_slice())];
+        session.flow.lock_ngram().ask(&asked).unwrap();
+        session.flow.lock_feed().store.grow_ram(1).unwrap();
+        session.step += 1;
+        let dims = record.dims();
+        let windows: Vec<(u32, u32)> = Vec::new();
+        for (index, stream) in session.streams.iter().enumerate() {
+            let windows = Some((windows.as_slice(), None));
+            session
+                .flow
+                .begin(u64::from(session.step), dims.n_rows, &tokens, windows, index, stream, None)
+                .unwrap();
+            session.flow.look_ahead(&mut session.parts[index], index, dims.n_rows, stream).unwrap();
+        }
+        let per_step = 8 * (shape.n_layer() as u32 + 1);
+        let xbase = session.step.wrapping_mul(per_step).wrapping_add(1);
+        for device in 0..session.parts.len() {
+            let env = StepEnv {
+                trees: &[],
+                tree_parents: &[],
+                stream: &session.streams[device],
+                record: &record,
+                segments: &segments,
+                token: session.step,
+                tokens: &tokens,
+                ngram: None,
+                inbound: None,
+                xbase,
+                pools: session.pools[device].ptr(),
+                replay: &[],
+            };
+            session.parts[device].begin(&env).unwrap();
+        }
+        let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
+            stream: &session.streams[0],
+            record: &record,
+            segments: &segments,
+            token: session.step,
+            tokens: &tokens,
+            ngram: None,
+            inbound: None,
+            xbase,
+            pools: session.pools[0].ptr(),
+            replay: &[],
+        };
+        session.flow.enqueue_layer(&mut session.parts[0], 0, &env, 0).unwrap();
+        assert!(
+            !session.streams[0].is_idle().unwrap(),
+            "the mixer's kernel waits for the worker's flag"
+        );
+        drop(session);
+        let _ = std::fs::remove_file(&path);
     }
 }
