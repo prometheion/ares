@@ -144,7 +144,9 @@ impl JsonStyle {
         let mut whole = String::new();
         write_string(&mut whole, text);
         for c in whole.chars() {
-            if c.is_ascii() {
+            // A private-use character stays itself: the conversation's encoder marks places of
+            // the text with one and takes it out again.
+            if c.is_ascii() || ('\u{e000}'..='\u{f8ff}').contains(&c) {
                 out.push(c);
             } else {
                 for unit in c.encode_utf16(&mut [0; 2]) {

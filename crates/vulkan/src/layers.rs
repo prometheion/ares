@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use ares_core::{Activation, GatedNorm, GgmlType, RecurrentShape};
+use ares_core::{Activation, GatedNorm, GgmlType, LayerForms, RecurrentShape};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -783,33 +783,40 @@ impl LayerKernels {
         &self.device
     }
 
-    /// Makes the pipelines of every kernel now, on all cores (the delta rule in its selected
-    /// shape, without the window that walks draft trees, whose pipeline is made when a step
-    /// first has a tree): the runtime calls this when it loads a model, so that no step pays
-    /// for a compilation.
-    pub fn prepare(&self) -> Result<()> {
-        let d = &self.delta[self.delta_selected].1;
-        let all = [
-            &self.embed_gather,
-            &self.head_norm,
-            &self.gather_rows,
-            &self.rope_table,
-            &self.attn_prep,
-            &self.gated_norm_quant[0],
-            &self.hidden_quant.of(Activation::PLAIN)[0],
-            &self.gated_norm_f16[0],
-            &self.hidden_f16.of(Activation::PLAIN)[0],
-            &self.place_rows,
-            &self.partial_to_wire,
-            &self.merge_wire,
-            &self.conv_window,
-            &self.conv_commit,
-            &d.window_f32,
-            &d.window_f16,
-            &d.commit_f32,
-            &d.commit_f16,
-        ];
-        crate::module::make_all(&self.device, &all)
+    /// Makes the pipelines now that the steps of a model whose layers have `forms` launch, on all
+    /// cores: a load calls this, so that no step pays for a compilation. Those of the walk that takes
+    /// draft trees are made when a step first has a tree, and those that compute in f16 only on a
+    /// device that does.
+    pub fn prepare(&self, forms: &LayerForms) -> Result<()> {
+        let f16 = self.device.has_float16();
+        let mut all = vec![&self.embed_gather, &self.gather_rows, &self.attn_prep];
+        all.extend(forms.rotates.then_some(&self.rope_table));
+        for activation in &forms.activations {
+            all.extend(self.hidden_quant.of(*activation));
+            all.extend(self.hidden_f16.of(*activation).iter().filter(|_| f16));
+        }
+        if let Some(form) = &forms.recurrent {
+            let k = match Self::is_product(&form.shape)? {
+                true => &self.product,
+                false => &self.delta[self.delta_selected].1,
+            };
+            let gated = gated_form(form.norm, form.norm_heads);
+            all.extend([&self.conv_window, &self.conv_commit, &self.gated_norm_quant[gated]]);
+            all.extend(f16.then_some(&self.gated_norm_f16[gated]));
+            all.extend(match form.state_f16 {
+                true => [&k.window_f16, &k.commit_f16],
+                false => [&k.window_f32, &k.commit_f32],
+            });
+        }
+        all.extend(forms.fixed_streams.then_some(&self.stream_step));
+        // Two activations may share a pipeline: it is made once.
+        let mut once: Vec<&Arc<Lazy>> = Vec::with_capacity(all.len());
+        for lazy in all {
+            if !once.iter().any(|known| Arc::ptr_eq(known, lazy)) {
+                once.push(lazy);
+            }
+        }
+        crate::module::make_all(&self.device, &once)
     }
 
     fn grid(&self, groups: u32) -> [u32; 3] {
@@ -2030,7 +2037,81 @@ impl LayerKernels {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_MERGE_WIDTH;
+    use ares_core::{OutputGate, RecurrentForm};
+
+    use super::*;
+
+    /// A load makes the pipelines of the layers its model has and no others: of Mistral 5 Nano the
+    /// delta product, the gated norm with the gate in front and a weight for each head, its
+    /// activation and the step of its streams; of a Qwen model the gated delta rule and its forms.
+    #[test]
+    fn a_load_makes_the_pipelines_of_the_layers_its_model_has() {
+        if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+            eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
+            return;
+        }
+        let made = |lazy: &Arc<Lazy>| lazy.is_made();
+        for ordinal in crate::test_devices().unwrap() {
+            let device = Device::open(ordinal).unwrap();
+            if device.physical().quantized_unsupported.is_some() {
+                continue;
+            }
+            let kernels = Kernels::load(&device).unwrap();
+            let shape = RecurrentShape {
+                n_k_heads: 24,
+                n_v_heads: 24,
+                head_dim: 128,
+                head_v_dim: 64,
+                updates: 3,
+                conv_kernel: 4,
+            };
+            let squared = Activation::SquaredRelu { bound: 16.0 };
+            let nano = LayerForms {
+                recurrent: Some(RecurrentForm {
+                    shape,
+                    state_f16: false,
+                    norm: GatedNorm { gate: OutputGate::Silu, in_front: true },
+                    norm_heads: 24,
+                }),
+                activations: vec![squared],
+                fixed_streams: true,
+                rotates: false,
+            };
+            let qwen = LayerForms {
+                recurrent: Some(RecurrentForm {
+                    shape: RecurrentShape::delta_rule(16, 32, 128, 4),
+                    state_f16: true,
+                    norm: GatedNorm::behind(OutputGate::Sigmoid),
+                    norm_heads: 1,
+                }),
+                activations: vec![Activation::PLAIN],
+                fixed_streams: false,
+                rotates: true,
+            };
+            for (forms, is_nano) in [(&nano, true), (&qwen, false)] {
+                let k = LayerKernels::load(&kernels).unwrap();
+                k.prepare(forms).unwrap();
+                let rule = &k.delta[k.delta_selected].1;
+                let what = format!("{}, Mistral's: {is_nano}", device.info().name);
+                assert!(made(&k.embed_gather) && made(&k.conv_window), "{what}");
+                assert!(!made(&k.head_norm), "{what}: the head norm is launched by nothing");
+                for (lazy, name, of_nano) in [
+                    (&k.rope_table, "the rope table", false),
+                    (&k.product.window_f32, "the product's window", true),
+                    (&k.product.commit_f32, "the product's commit", true),
+                    (&k.gated_norm_quant[1], "the norm behind the gate", true),
+                    (&k.hidden_quant.of(squared)[0], "the squared ReLU", true),
+                    (&k.stream_step, "the streams' step", true),
+                    (&rule.window_f16, "the rule's window", false),
+                    (&rule.commit_f16, "the rule's commit", false),
+                    (&k.gated_norm_quant[0], "the gate behind the norm", false),
+                    (&k.hidden_quant.of(Activation::PLAIN)[0], "SwiGLU", false),
+                ] {
+                    assert_eq!(made(lazy), of_nano == is_nano, "{what}: {name}");
+                }
+            }
+        }
+    }
 
     /// The widest row of the merge kernels is what the shader holds in registers: 256
     /// invocations of 4 values times `MAX_CHUNKS_PER_THREAD` chunks. The number is written in two

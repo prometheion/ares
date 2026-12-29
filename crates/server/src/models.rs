@@ -359,7 +359,8 @@ struct Entry {
     last_used: Duration,
     /// Its place in the line of loads, while someone wants it loaded.
     wanted: Option<u64>,
-    /// A load nobody waits for: at start, or asked through the endpoint.
+    /// A load nobody waits for: at start, or asked through the endpoint, also
+    /// while the model is being unloaded or is to make room for another one.
     asked: bool,
     /// What is being fetched for it.
     fetching: Option<String>,
@@ -387,6 +388,18 @@ impl Entry {
     /// Whether requests hold the model or are about to.
     fn busy(&self) -> bool {
         self.leases > 0 || self.owed > 0
+    }
+
+    /// Whether its place in the line of loads is somebody's.
+    fn load_wanted(&self) -> bool {
+        self.wanted.is_some() && (self.waiters > 0 || self.asked)
+    }
+
+    /// Takes it out of the line of loads. An unload asked for during the load that ends here
+    /// goes with it: it is not the next load's. A load that only waits for room keeps it.
+    fn leave_line(&mut self) {
+        (self.wanted, self.asked, self.blocked) = (None, false, None);
+        self.unload_asked = false;
     }
 
     fn status(&self) -> (&'static str, Option<String>) {
@@ -442,9 +455,50 @@ struct Shared {
 /// step, while nothing else wakes it.
 const STUCK_LOOK: Duration = Duration::from_secs(1);
 
+/// When a loaded model is to be unloaded.
+enum Unload {
+    /// Now, and why.
+    Now(String),
+    /// Once it has been idle until then.
+    At(Duration),
+    /// Not for anything that is known yet.
+    Not,
+}
+
+impl State {
+    /// When entry `index`, which is loaded, is to be unloaded.
+    fn unload(&self, index: usize, now: Duration) -> Unload {
+        let entry = &self.entries[index];
+        // At the end nothing waits for a request: the engine ends them.
+        if self.stopping {
+            Unload::Now("the server is stopping".to_owned())
+        } else if entry.leases > 0 {
+            Unload::Not
+        } else if let Some(why) = &entry.broken {
+            Unload::Now(format!("its engine failed: {why}"))
+        } else if entry.owed > 0 {
+            // The requests it was loaded for come first.
+            Unload::Not
+        } else if entry.unload_asked {
+            Unload::Now("asked to".to_owned())
+        } else if let Some(taker) = entry.gives_way_to {
+            Unload::Now(format!("to make room for {}", self.entries[taker].preset.id))
+        } else if let Some(idle) = entry.preset.idle_unload {
+            let due = entry.last_used + idle;
+            if now >= due {
+                Unload::Now(format!("idle for {} s", (now - entry.last_used).as_secs()))
+            } else {
+                Unload::At(due)
+            }
+        } else {
+            Unload::Not
+        }
+    }
+}
+
 enum Job {
     Load(usize),
-    Unload(usize, String),
+    Unload(usize),
     Restart(usize),
     Wait(Option<Duration>),
     Exit,
@@ -501,8 +555,8 @@ impl Shared {
         let mut changed = false;
         for entry in &mut state.entries {
             // A load that nobody waits for any more is not done.
-            if entry.wanted.is_some() && (ending || (entry.waiters == 0 && !entry.asked)) {
-                (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
+            if entry.wanted.is_some() && (ending || !entry.load_wanted()) {
+                entry.leave_line();
                 self.say(entry, None);
                 changed = true;
             }
@@ -520,7 +574,8 @@ impl Shared {
             if let Some(taker) = state.entries[index].gives_way_to
                 && state.entries[taker].wanted.is_none()
             {
-                state.entries[index].gives_way_to = None;
+                // It stays loaded: a load asked for meanwhile has nothing left to do.
+                (state.entries[index].gives_way_to, state.entries[index].asked) = (None, false);
                 for entry in &mut state.entries {
                     entry.blocked = None;
                 }
@@ -550,33 +605,10 @@ impl Shared {
             }
             let look = now + STUCK_LOOK;
             deadline = Some(deadline.map_or(look, |known| known.min(look)));
-            // At the end nothing waits for a request: the engine ends them.
-            let why = if stopping {
-                Some("the server is stopping".to_owned())
-            } else if entry.leases > 0 {
-                None
-            } else if let Some(why) = &entry.broken {
-                Some(format!("its engine failed: {why}"))
-            } else if entry.owed > 0 {
-                // The requests it was loaded for come first.
-                None
-            } else if entry.unload_asked {
-                Some("asked to".to_owned())
-            } else if let Some(taker) = entry.gives_way_to {
-                Some(format!("to make room for {}", state.entries[taker].preset.id))
-            } else if let Some(idle) = entry.preset.idle_unload {
-                let due = entry.last_used + idle;
-                if now >= due {
-                    Some(format!("idle for {} s", (now - entry.last_used).as_secs()))
-                } else {
-                    deadline = Some(deadline.map_or(due, |known| known.min(due)));
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                return Job::Unload(index, why);
+            match state.unload(index, now) {
+                Unload::Now(_) => return Job::Unload(index),
+                Unload::At(due) => deadline = Some(deadline.map_or(due, |known| known.min(due))),
+                Unload::Not => {}
             }
         }
         if stopping {
@@ -652,9 +684,12 @@ impl Shared {
         self.changed();
     }
 
-    async fn unload(&self, index: usize, why: String) {
+    /// Unloads entry `index`, if there is still a reason to: since the manager saw one, a
+    /// request may have taken the model, or a load may have been asked for.
+    async fn unload(&self, index: usize) {
         let unit = {
             let mut state = self.lock();
+            let Unload::Now(why) = state.unload(index, self.clock.now()) else { return };
             let entry = &mut state.entries[index];
             entry.phase = Phase::Unloading;
             self.say(entry, Some(why));
@@ -681,6 +716,10 @@ impl Shared {
             entry.attempts += 1;
         }
         self.say(entry, None);
+        // A load asked for while the unload ran, or before it, when the model was to make room.
+        if entry.asked {
+            self.want(&mut state, index);
+        }
         drop(state);
         self.changed();
     }
@@ -770,6 +809,10 @@ impl Shared {
         {
             let mut state = self.lock();
             let entry = &mut state.entries[index];
+            // Taken back while the loader looked: the manager takes it out of the line.
+            if !entry.load_wanted() {
+                return true;
+            }
             tracing::info!(model = %entry.preset.id, "{what} is not there yet: fetching it first");
             say!("Download  {what} is not there yet");
             entry.phase = Phase::Fetching;
@@ -807,7 +850,7 @@ impl Shared {
                     | LoadFailure::NoRoom(why)
                     | LoadFailure::DevicesLost(why),
                 ) => {
-                    (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
+                    entry.leave_line();
                     entry.failure = Some(why);
                     entry.attempts += 1;
                 }
@@ -829,6 +872,10 @@ impl Shared {
     async fn load_entry(&self, index: usize) {
         let (preset, site, room) = {
             let mut state = self.lock();
+            // Taken back since the manager chose it, which takes it out of the line.
+            if !state.entries[index].load_wanted() {
+                return;
+            }
             let site = self.site(&state, index);
             let room = self.shared_room(&state, Some(index));
             let entry = &mut state.entries[index];
@@ -922,7 +969,7 @@ impl Shared {
         if let Err(LoadFailure::DevicesLost(why)) = result {
             // No other model and no next attempt can load in this process.
             let entry = &mut state.entries[index];
-            (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
+            entry.leave_line();
             entry.attempts += 1;
             let reason = format!(
                 "the load of the model '{}' failed, and the driver refuses every device to the \
@@ -987,7 +1034,7 @@ impl Shared {
         if let Some(why) = failed {
             let entry = &mut state.entries[index];
             entry.phase = Phase::Unloaded;
-            (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
+            entry.leave_line();
             entry.failure = Some(why);
             entry.attempts += 1;
             self.say(entry, None);
@@ -1005,7 +1052,7 @@ impl Shared {
                         self.load(index).await;
                     }
                 }
-                Job::Unload(index, why) => self.unload(index, why).await,
+                Job::Unload(index) => self.unload(index).await,
                 Job::Restart(index) => self.restart(index),
                 Job::Wait(None) => self.wake.notified().await,
                 Job::Wait(Some(until)) => {
@@ -1493,9 +1540,18 @@ impl Models {
         let index = shared.resolve(&state, name)?;
         let entry = &mut state.entries[index];
         entry.unload_asked = false;
-        if matches!(entry.phase, Phase::Unloaded | Phase::Fetching) {
-            entry.asked = true;
-            shared.want(&mut state, index);
+        match entry.phase {
+            Phase::Unloaded | Phase::Fetching => {
+                entry.asked = true;
+                shared.want(&mut state, index);
+            }
+            // It joins the line of loads when the unload that runs has ended.
+            Phase::Unloading => entry.asked = true,
+            // The load that runs is its own from now on, also when that finds no room and
+            // the request that wanted it goes away.
+            Phase::Loading => entry.asked = true,
+            // One that is to make room for another load is loaded again after that one.
+            Phase::Loaded => entry.asked = entry.gives_way_to.is_some(),
         }
         drop(state);
         shared.changed();

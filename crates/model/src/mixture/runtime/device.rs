@@ -487,7 +487,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
     }
 
     /// A record without rows (the saves that wait for a record when the engine
-    /// ends, #81): the start of a step (`pipeline::step`: the commit of the step
+    /// ends, #81, and the rows the MTP block has yet to follow when it idles,
+    /// #570): the start of a step (`pipeline::step`: the commit of the step
     /// before, the pages freed, the tables, the MTP block's following and the
     /// copies of the prefix cache) and nothing of the model. It is no step of
     /// the store.

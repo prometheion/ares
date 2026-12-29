@@ -113,6 +113,25 @@ MODELS = [
         "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight"],
         "family_quant": "UD-Q4_K_XL",
     },
+    {
+        "name": "mistral-5-nano",
+        "title": "Mistral 5 Nano",
+        "repository": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+        "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+        "prefix": "NemoChonk-Nano-95B-A7B-Preview-",
+        "licence": (
+            "Mistral 5 Ecosystem Open-Weight License",
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
+        ),
+        # The repository has the MTP block in a file of its own, which Ares does not run yet.
+        "mtp": None,
+        "mtp_by_default": False,
+        "dflash": None,
+        "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ssm_a.weight"],
+        "family_quant": "UD-Q4_K_XL",
+        # No quant in BF16.
+        "shape_quant": "UD-Q8_K_XL",
+    },
 ]
 
 # ggml's types by number, as ares-core names them, and their blocks (values, bytes).

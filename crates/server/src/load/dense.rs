@@ -425,7 +425,7 @@ impl Placed for DensePlaced<'_> {
             ),
             None => log_all_in_vram(context),
         }
-        let booking = Booking::of(&self.held, budget.lockable());
+        let booking = Booking::of(&self.held, budget.page_locked());
         Ok(Loaded::new(runtime, self.name, self.held, budget.takes(self.site)).booking(booking))
     }
 }
@@ -2594,7 +2594,7 @@ mod tests {
                 usage: None,
                 device_local: false,
             };
-            plan.heap = Some(HeapCap { cap, ..HeapCap::of(0, heap, 0) });
+            plan.heap = Some(HeapCap { cap, ..HeapCap::of((0, 3), heap, 0) });
             let cache = Some(std::path::PathBuf::from("/cache"));
             let options = LoadOptions { ram: Some(ram), cache, ..options.clone() };
             plan.wide_steps(&options, &device, &one, (8, None), true).unwrap().short_of_ram
@@ -2623,6 +2623,7 @@ mod tests {
                 ordinal: 0,
                 heap,
                 others: 0,
+                kept: 0,
                 // A cap from the file, ample beside the wide footprint.
                 cap: locked + (1 << 20),
                 pool: Some((0, pool)),
@@ -2679,6 +2680,7 @@ mod tests {
                 ordinal: 0,
                 heap,
                 others: 0,
+                kept: 0,
                 cap: pool.left(0),
                 pool: Some((0, pool)),
                 beside: u64::MAX,
@@ -2730,6 +2732,7 @@ mod tests {
                 device_local: false,
             },
             others: 0,
+            kept: 0,
             cap: plain,
             beside: plain,
             pool: Some((0, pool)),
@@ -2805,6 +2808,7 @@ mod tests {
                 ordinal: 0,
                 heap,
                 others: 0,
+                kept: 0,
                 // What `of_held` reckoned before the plan: the file's size alone.
                 cap: pool.left(gguf.file_size().min(pool.device())),
                 pool: Some((0, pool)),
@@ -2861,6 +2865,7 @@ mod tests {
                 ordinal: 0,
                 heap,
                 others: 0,
+                kept: 0,
                 cap: pool.left(gguf.file_size().min(pool.device())),
                 pool: Some((0, pool)),
                 beside: u64::MAX,

@@ -765,6 +765,7 @@ fn runs_the_wider_dialect_as_llama_cpp_and_python_do() {
             "{{ {'b': 'ä😀', 'a': 1} | tojson(ensure_ascii=true, sort_keys=true, separators=(',', ':')) }}",
             r#"{"a":1,"b":"\u00e4\ud83d\ude00"}"#,
         ),
+        ("{{ 'ä\u{e000}\u{f8fc}' | tojson(ensure_ascii=true) }}", "\"\\u00e4\u{e000}\u{f8fc}\""),
         // Keys that are only methods of other values, and tests.
         (
             "{{ {'x': {'default': 3}}.x.default }}{{ {'format': 4}.format }}{{ {'first': 5}.first }}",

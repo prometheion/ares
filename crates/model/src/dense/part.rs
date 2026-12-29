@@ -32,6 +32,7 @@ use super::placement::Placement;
 use super::steps::{group_rows, most_groups};
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::pipeline::Shape;
+use crate::pipeline::weights::layer_forms;
 use crate::pipeline::{DraftBlock, Tensors};
 
 mod block;
@@ -882,6 +883,7 @@ impl<B: Gpu> Part<B> {
             balance,
         )?;
 
+        layers.prepare(&layer_forms(c, w.blocks.iter().map(|block| &block.mixer), opts.state))?;
         let (d, rows) = (c.n_embd as u64, u64::from(opts.max_rows));
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };

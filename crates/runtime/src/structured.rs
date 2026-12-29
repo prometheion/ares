@@ -13,7 +13,7 @@
 use std::sync::{Arc, OnceLock};
 
 use ares_api::{EngineError, Structure};
-use ares_grammar::{Compiler, Guide, Vocabulary};
+use ares_grammar::{Compiler, Error, Guide, Vocabulary};
 use ares_sampler::TokenMask;
 
 use crate::model::Model;
@@ -60,7 +60,8 @@ impl Grammars {
     /// # Errors
     ///
     /// [`EngineError::InvalidRequest`] naming what is wrong with the grammar or
-    /// the schema; [`EngineError::Internal`] when the engine could not be built.
+    /// the schema; [`EngineError::Internal`] when the engine could not be built, or
+    /// the machine has no room to compile the grammar.
     pub fn filter(&self, structure: &Structure) -> Result<Box<dyn TokenFilter>, EngineError> {
         let compiler = match self.compiler.wait() {
             Ok(compiler) => compiler,
@@ -70,10 +71,17 @@ impl Grammars {
                 )));
             }
         };
-        let guide = compiler
-            .guide(structure)
-            .map_err(|e| EngineError::InvalidRequest(describe(structure, &e.to_string())))?;
+        let guide = compiler.guide(structure).map_err(|e| refusal(structure, &e))?;
         Ok(Box::new(GrammarFilter { guide, failure: None }))
+    }
+}
+
+/// What a client is told when no guide can be made for `structure`.
+fn refusal(structure: &Structure, error: &Error) -> EngineError {
+    let message = describe(structure, &error.to_string());
+    match error {
+        Error::Machine(_) => EngineError::Internal(message),
+        _ => EngineError::InvalidRequest(message),
     }
 }
 
@@ -138,5 +146,19 @@ impl TokenFilter for GrammarFilter {
 
     fn failure(&mut self) -> Option<String> {
         self.failure.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_grammar_that_is_wrong_is_a_wrong_request() {
+        let structure = Structure::new(ares_api::Shape::JsonSchema("{}".into()));
+        let wrong = refusal(&structure, &Error::Schema("wrong".into()));
+        assert_eq!(wrong, EngineError::InvalidRequest("json_schema: wrong".into()));
+        let full = refusal(&structure, &Error::Machine("full".into()));
+        assert_eq!(full, EngineError::Internal("json_schema: full".into()));
     }
 }

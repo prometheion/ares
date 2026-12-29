@@ -41,8 +41,8 @@ enum Read {
 
 /// The described mixtures, their files written.
 fn described() -> Vec<(Case, PathBuf)> {
-    let cases = made_up("qwen4exp").into_iter().chain(made_up("nemochonk"));
-    let cases = cases.filter(|case| !case.is_its_file() && !case.by_layers_alone);
+    let changed = made_up("qwen4exp").into_iter().filter(|case| !case.is_its_file());
+    let cases = changed.chain(made_up("nemochonk")).filter(|case| !case.by_layers_alone);
     let written = cases.enumerate().map(|(at, case)| {
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("described-{at}.gguf"));
         std::fs::write(&path, &case.file).expect("the test directory is writable");
@@ -402,5 +402,84 @@ fn a_prompt_of_a_described_mixture_resumes_from_the_cache() {
 fn a_prompt_of_a_described_mixture_resumes_from_the_cache_on_vulkan() {
     if vulkan_enabled() {
         prompts_resume::<ares_vulkan::Device>();
+    }
+}
+
+/// What the plan of a mixture books on each device is what its part reserves there when it opens, kind
+/// by kind: weights, the state of the sequences, K and V with the indexer's keys, and a step's
+/// buffers. A plan that books less takes the difference from the expert slots at the load; one that
+/// books more leaves VRAM empty.
+fn plans_book_what_the_parts_take<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
+    let mut tested = 0;
+    for case in made_up("qwen4exp").into_iter().chain(made_up("nemochonk")) {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("planned.gguf");
+        std::fs::write(&path, &case.file).expect("the test directory is writable");
+        let gguf = Gguf::open(&path).unwrap();
+        let shape = case.describe(&gguf).0;
+        if !case.is_its_file() || !shape.has_experts() {
+            continue;
+        }
+        for parts in 1..=D::count().min(2) {
+            tested += 1;
+            let devices: Vec<D> = (0..parts).map(|d| D::open(d)).collect();
+            let opts = ModelOptions {
+                part: Options {
+                    kv: (CacheFormat::Q8, CacheFormat::Q8),
+                    max_rows: 32,
+                    logit_rows: 8,
+                    window_rows: 8,
+                    max_slots: 2,
+                    cells: CELLS,
+                    pool_pages: PAGES,
+                    ..Options::default()
+                },
+                headroom: 512 << 20,
+                spread: Spread::Layers,
+                bounds: (parts > 1).then(|| vec![0, shape.n_layer() / 2, shape.n_layer()]),
+                reserve: Some(0),
+                cpu_workers: Some(2),
+                ..ModelOptions::default()
+            };
+            let (placement, _) =
+                ares_model::mixture::place::<D::Gpu>(&gguf, &devices, &opts).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            let tokenizer = byte_tokenizer(None);
+            let model = Mixture::new(gguf, tokenizer, "made", &devices, opts, CELLS).unwrap();
+            let model = Arc::new(model);
+            let config = RuntimeConfig {
+                pages: PAGES,
+                cells_per_page: 128,
+                max_slots: 2,
+                ..Default::default()
+            };
+            let wrapped: Arc<dyn Model> = Arc::new(Wrapped::new(model.clone()).cache(false));
+            let mut gpu = GpuConfig::new(&config, &*wrapped);
+            gpu.ram_limit += 256 << 20;
+            gpu.vram_headroom = 512 << 20;
+            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+            for (plan, report) in placement.devices.iter().zip(model.reports()) {
+                let what = format!("{}, device {} of {parts}", case.name, report.index);
+                let pages = report.ledger.iter().find(|(name, _)| name == "state pages");
+                assert_eq!(plan.weights, report.weights, "{what}: the weights");
+                assert_eq!(plan.state, 2 * report.state_per_slot, "{what}: the state");
+                assert_eq!(Some(plan.pools), pages.map(|(_, bytes)| *bytes), "{what}: the pools");
+                // A device behind the first gets the residual of 32 rows, one step's and the next's.
+                let inbox = if report.index > 0 { 2 * 32 * 4 * shape.wide() as u64 } else { 0 };
+                assert_eq!(plan.step, report.scratch + inbox, "{what}: a step's buffers");
+                assert_eq!(report.slots, plan.experts, "{what}: a slot for every expert");
+            }
+            runtime.shutdown();
+        }
+    }
+    assert!(tested > 0, "no made-up mixture is the file of its architecture");
+}
+
+#[test]
+fn a_plan_books_what_the_parts_take() {
+    if enabled() {
+        plans_book_what_the_parts_take::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        plans_book_what_the_parts_take::<ares_vulkan::Device>();
     }
 }

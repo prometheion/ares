@@ -56,7 +56,7 @@ struct Model {
 fn models() -> Vec<Model> {
     let mut models = Vec::new();
     let named = ARCHITECTURES.iter().map(|architecture| architecture.name);
-    for name in named.chain(["nemochonk"]) {
+    for name in named {
         for case in made_up(name) {
             let dir = common::TempDir::new("mixture-suite");
             let path = dir.file("model.gguf", &case.file);

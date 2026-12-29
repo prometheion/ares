@@ -13,8 +13,7 @@
 //! pipeline runs: how a file of each is read into a description. The dense pipeline ([`dense`])
 //! runs every dense model on the devices from its description, and the mixture pipeline
 //! ([`mixture`]) the mixtures; [`pipeline`] holds what both share around the blocks
-//! (`docs/dev/architecture/pipelines.md`). [`nemochonk`] (Mistral 5 Nano, a mixture) has its
-//! configuration, weights, CPU reference and made-up models, and no pipeline runs it yet.
+//! (`docs/dev/architecture/pipelines.md`).
 
 pub mod architectures;
 mod blocks;

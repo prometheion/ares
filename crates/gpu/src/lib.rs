@@ -60,7 +60,7 @@ pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulk
 /// What the router and the experts of a mixture compute.
 pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 /// What the recurrent blocks of a model compute.
-pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
+pub use ares_core::{GatedNorm, LayerForms, OutputGate, RecurrentForm, RecurrentShape};
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
     DevicePtr, ENTRY_CELLS, EmbedRows, ExpertTable, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY,

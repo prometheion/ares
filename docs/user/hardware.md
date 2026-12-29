@@ -99,7 +99,7 @@ much as one that finished. The whole list of what to run, and what to send back,
 | Model | On Vulkan |
 | --- | --- |
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
+| Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano (text; run on one NVIDIA card) | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
 **Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
 235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
@@ -370,7 +370,7 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 | Part | What it holds |
 | --- | --- |
 | What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights, the checkpoint places that are always kept, and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
-| The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
+| The tier of experts | Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. A conversation also takes the room of experts where its next turn is spared more time than reading them from the SSD costs, by what the engine measures while it runs: most conversations of the last minutes without `--cache`, few with it, since they come back from the SSD. |
 
 The checkpoint places that are always kept are one for each request that can run at once
@@ -382,11 +382,50 @@ lower `--parallel` gives it back.
 | --- | ---: | ---: | ---: |
 | Flash-Next | 113 MiB | 676 MiB | 338 MiB |
 | Qwen4 35B-A3B | 63 MiB | 379 MiB | 189 MiB |
+| Mistral 5 Nano | 30 MiB | 181 MiB | 91 MiB |
 | Qwen3.8-27B | 150 MiB | 900 MiB | 450 MiB |
 
 Below the limit, the engine holds what the machine has available less a small headroom. When
 other programs need memory, it gives memory back between steps, the prompt cache first, and takes
 it again when it is free.
+
+### On Vulkan the driver sets a second limit
+
+Memory that a Vulkan device reads lies in a heap of the driver's, which is smaller than the RAM.
+The engine page-locks no more than that heap less a rest, whatever `--ram` says; the load's log
+names the heap and what may be locked. CUDA has no such heap.
+
+| Driver | The heap | What the engine page-locks of it |
+| --- | --- | --- |
+| NVIDIA's own | three quarters of the RAM | all but 512 MiB |
+| AMD's on Linux (RADV, AMDVLK) | half of the RAM | three quarters of the heap |
+| others | the driver's | three quarters of the heap |
+
+K and V beyond VRAM, the prompt cache and the step buffers must fit there, and a dense model's RAM
+ends there. **A mixture's experts go on past it, in ordinary RAM**, up to `--ram` and what the
+machine has: the CPU computes them as it computes the others, and one that goes to the card is
+copied once more on its way. The load's log says how many lie there (`... the devices do not
+reach`).
+
+The server locks that RAM, so that the system does not write it to swap, where it is allowed to.
+Most systems allow a program 8 MiB; the log then warns, and warns again if experts do go to swap.
+To allow it: `LimitMEMLOCK=infinity` in the systemd unit, `--ulimit memlock=-1` for a container, or
+`ulimit -l unlimited` in the shell. In an unprivileged LXC container the host has to allow it.
+Without swap there is nothing to do.
+
+**On AMD under Linux the heap can be made larger**, which keeps more of the experts and of a long
+context where the card reads them. The heap (the kernel calls it GTT) takes its size from the
+kernel's limit of memory for GPUs, half of the RAM unless `ttm.pages_limit` says otherwise, in
+pages of 4 KiB. For 48 GiB, 48 x 262144 pages, add this to the kernel's command line and restart:
+
+```
+ttm.pages_limit=12582912
+```
+
+Leave the system some GiB: memory the card uses cannot be taken back in a hurry. The older
+`amdgpu.gttsize` (in MiB) still works but is
+[deprecated](https://docs.kernel.org/gpu/amdgpu/module-parameters.html), and the driver's log
+asks for `ttm.pages_limit` instead. Ares has not been run with either.
 
 ### Several models
 
@@ -434,7 +473,7 @@ What UD-Q4_K_XL held on one and on two 12 GiB cards is in
 | --- | --- |
 | Model weights | read with io_uring, with direct I/O where the file system allows it (else through the page cache) |
 | Experts of a mixture | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
-| Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next and 20 to 105 GiB for Qwen4 35B-A3B; the free space is checked before a download, with 1 GiB to spare |
+| Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next, 20 to 105 GiB for Qwen4 35B-A3B and 25 to 54 GiB for Mistral 5 Nano; the free space is checked before a download, with 1 GiB to spare |
 | The n-gram table of Flash-Next and Qwen4 35B-A3B | read row by row from the model file as tokens need them, through a cache of 16 MiB; it never takes VRAM, and RAM only as the system's page cache keeps it |
 | Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart; segments are preallocated, on btrfs without copy on write, and `--cache-write-budget` caps what it writes in a day |
 

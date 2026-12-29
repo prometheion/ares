@@ -253,6 +253,43 @@ fn a_model_whose_drafters_are_paused_is_asked_for_no_drafts_of_them() {
     assert!(mtp_windows() > before + 20, "the drafter drafts again");
 }
 
+/// What the last step left in borrowed memory for the start of the next record (the rows of a
+/// prompt that the MTP block follows) is read before the engine idles and the model gives the
+/// memory back (#570): a prompt whose request ends with its step is followed by a record
+/// without rows, not by the next request's, which would find other bytes there.
+#[test]
+fn what_the_next_record_reads_is_read_before_the_model_gives_its_memory_back() {
+    let model = model(|c| {
+        c.own_rows = 8;
+        c.max_rows = 128;
+    });
+    let due = model.config().follow_due.clone();
+    let records = Arc::new(Mutex::new(Vec::<(u32, Option<bool>)>::new()));
+    let (seen, mut owed) = (records.clone(), false);
+    let rt = runtime_with(&model, config(false, 4096), |e| {
+        e.with_observer(move |record| {
+            // Whether the rows of a step on borrowed memory are still there for this record.
+            let there = due.swap(record.rows() > 8, Ordering::AcqRel);
+            let owes = std::mem::replace(&mut owed, record.rows() > 8);
+            seen.lock().unwrap().push((record.rows(), owes.then_some(there)));
+        })
+    });
+    let long = "a prompt longer than the rows the model keeps memory for";
+    for _ in 0..3 {
+        start(&rt, request(long, Some(1))).unwrap().finish();
+        // The engine idles, and then a short request comes.
+        std::thread::sleep(Duration::from_millis(20));
+        start(&rt, request("short", Some(2))).unwrap().finish();
+    }
+    rt.shutdown();
+    let records = records.lock().unwrap();
+    let wide = records.iter().filter(|(rows, _)| *rows > 8).count();
+    let read: Vec<_> =
+        records.iter().filter_map(|(rows, there)| Some((*rows, (*there)?))).collect();
+    assert_eq!(wide, 3, "{records:?}");
+    assert_eq!(read, [(0, true); 3], "{records:?}");
+}
+
 #[test]
 fn text_that_does_not_repeat_gets_few_drafts_accepted() {
     let model = model(never_repeating);

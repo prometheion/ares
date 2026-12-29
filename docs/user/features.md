@@ -7,23 +7,23 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 
 ## Models
 
-| | Qwen3.8 27B (`qwen35`) and Muse Glimmer 1.5 30B (`muse-glimmer`), dense | Flash-Next and Qwen4 35B-A3B (`qwen4exp`, mixtures of experts) |
+| | Qwen3.8 27B (`qwen35`) and Muse Glimmer 1.5 30B (`muse-glimmer`), dense | Flash-Next and Qwen4 35B-A3B (`qwen4exp`) and Mistral 5 Nano (`nemochonk`), mixtures of experts |
 | --- | --- | --- |
-| Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
+| Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer (not Mistral 5 Nano); the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
 | Weight types | all 28 GGUF types; the scales of NVFP4 files are applied ([models.md](models.md#weight-types)) | all 28, in every tensor; the same for those scales |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
 | Context | `--context`, or the model's default (262 144 for Muse Glimmer, of its 1 048 576) or own (262 144 for the 27B) as far as VRAM holds it | `--context`, or the model's default (262 144 for Qwen4 35B-A3B, of its 1 048 576) or own (Flash-Next) as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
-| Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too |
-| MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)) |
+| Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too; not Mistral 5 Nano, which rotates no positions |
+| MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)); not yet on Mistral 5 Nano |
 | DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
-| Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
+| Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too; not yet on Mistral 5 Nano |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, FP8, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (AMD and every other GPU CUDA does not run; Intel and integrated GPUs tried on one device; `--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card, or split by layers over NVIDIA cards; K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | AMD cards through HIP (`--backend hip`) | RDNA 4 by itself (one RX 9070 XT ran it), RDNA 3 and 2 for testers; one card or split ([hardware.md](hardware.md#amd-cards-through-hip)) | the same; one card or split by layers |
-| LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
+| LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same; on Mistral 5 Nano checked on a made-up model |
 
 ## Speed
 
@@ -90,7 +90,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | --- | --- |
 | Access | API keys (`--api-key`, `--api-key-file`), CORS (`--cors-origins`), Host and Origin checks ([api.md](api.md#keys-and-access)) |
 | Configuration | every option also as `ARES_<NAME>` and in `--config <FILE>` ([options.md](options.md)) |
-| Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next`, `qwen4-35b-a3b` or `muse-glimmer`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
+| Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next`, `qwen4-35b-a3b`, `muse-glimmer` or `mistral-5-nano`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
 | Setup | `ares setup`: the model and the quant asked for, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes ([options.md](options.md#the-preset-file)) |
 | The line | the prompt with the least left to compute starts first, and a longer one after at most 32 later ones; `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |

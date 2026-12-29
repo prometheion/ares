@@ -13,6 +13,12 @@
 //! (`PROT_NONE`), the offsets keep their meaning, and [`HostRegion::at`] turns an offset into the
 //! address in its piece's own memory.
 //!
+//! Where the memory a device reaches has a limit of its own (the host heap on Vulkan, #568), a
+//! piece that does not fit under it takes ordinary memory instead ([`Locker::lock_ordinary`]):
+//! the process's own, at the same place in the region, which the CPU computes from and the reader
+//! reads into as from any piece. No device may be given an address in it: every address a device
+//! gets comes from `HostRegion::for_device`, which refuses such a piece.
+//!
 //! A piece is locked once: a released piece keeps its lock until its
 //! [`Released`] is dropped and its unlock done (where no step runs, see
 //! [`ares_cuda::gate`]), and it is not locked again before. The driver
@@ -79,6 +85,17 @@ pub trait Locker: Send {
     /// stay mapped until the returned value has been dropped (for a locker that is not in
     /// place: `ptr` is not read or written).
     unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError>;
+
+    /// Gives the piece ordinary memory, which no device reaches, when [`Locker::lock`] had no room
+    /// ([`StoreError::NoRoom`]). It is where `lock` would have put it: in place, or memory of its
+    /// own where [`Locker::in_place`] is false. No room either for a locker that has none to give.
+    ///
+    /// # Safety
+    ///
+    /// As [`Locker::lock`].
+    unsafe fn lock_ordinary(&mut self, _ptr: *mut u8, _len: usize) -> Result<Locked, StoreError> {
+        Err(StoreError::NoRoom("the tier lies in memory the devices reach alone".into()))
+    }
 
     /// Whether pieces are locked where they lie in the region. Asked once, when the region is
     /// made. False: every piece has memory of its own, and the region is address space only.
@@ -266,6 +283,10 @@ pub struct HostRegion {
     in_place: bool,
     /// Per piece, where its bytes lie while it is locked, if not in place.
     bases: Vec<Option<NonNull<u8>>>,
+    /// Per piece: it lies in ordinary memory, which no device reaches.
+    ordinary: Vec<bool>,
+    /// The bytes of those pieces.
+    ordinary_bytes: usize,
 }
 
 // SAFETY: the region is memory that only the store uses, and the store is used
@@ -305,6 +326,8 @@ impl HostRegion {
             start: start.min(len),
             in_place,
             bases: vec![None],
+            ordinary: vec![false],
+            ordinary_bytes: 0,
         })
     }
 
@@ -354,6 +377,7 @@ impl HostRegion {
         self.locks = spans.iter().map(|_| None).collect();
         self.releasing = spans.iter().map(|_| Arc::default()).collect();
         self.bases = spans.iter().map(|_| None).collect();
+        self.ordinary = vec![false; spans.len()];
     }
 
     /// Whether pieces are locked where they lie in the region ([`Locker::in_place`]). If not,
@@ -371,7 +395,7 @@ impl HostRegion {
     pub(super) fn at(&self, offset: usize, len: usize) -> *mut u8 {
         debug_assert!(offset < self.len, "an offset {offset} in a region of {} bytes", self.len);
         if !self.in_place {
-            let piece = self.spans.partition_point(|(start, _)| *start <= offset).saturating_sub(1);
+            let piece = self.piece_of(offset);
             let (start, piece_len) = self.spans[piece];
             debug_assert!(
                 offset >= start && offset + len <= start + piece_len,
@@ -385,6 +409,39 @@ impl HostRegion {
         }
         // SAFETY: the offset is inside the region's address space.
         unsafe { self.map.ptr.as_ptr().add(offset) }
+    }
+
+    /// The piece that holds `offset`.
+    fn piece_of(&self, offset: usize) -> usize {
+        self.spans.partition_point(|(start, _)| *start <= offset).saturating_sub(1)
+    }
+
+    /// The address of `len` bytes at `offset` of the region for a copy a device makes, or for
+    /// its kernels to read. This is the one place where a device gets an address in the tier: a
+    /// piece of ordinary memory is refused.
+    pub(super) fn for_device(&self, offset: usize, len: usize) -> Result<*mut u8, StoreError> {
+        let piece = self.piece_of(offset);
+        if self.ordinary[piece] {
+            return Err(StoreError::Plan(format!(
+                "a device was to reach piece {piece} of the RAM tier, which lies in ordinary memory"
+            )));
+        }
+        Ok(self.at(offset, len))
+    }
+
+    /// Whether the piece that holds `offset` lies in ordinary memory, which no device reaches.
+    pub(super) fn is_ordinary_at(&self, offset: usize) -> bool {
+        self.ordinary[self.piece_of(offset)]
+    }
+
+    /// Whether piece `index` lies in ordinary memory.
+    pub fn is_ordinary(&self, index: usize) -> bool {
+        self.ordinary[index]
+    }
+
+    /// The bytes of the held pieces that lie in ordinary memory.
+    pub fn ordinary_bytes(&self) -> usize {
+        self.ordinary_bytes
     }
 
     pub(super) fn ptr(&self) -> NonNull<u8> {
@@ -422,7 +479,7 @@ impl HostRegion {
         self.releasing[index].load(Ordering::Acquire)
     }
 
-    /// Bytes that are locked now.
+    /// Bytes that are locked now, those of ordinary memory with them.
     pub fn locked_bytes(&self) -> usize {
         (0..self.locks.len()).filter(|i| self.is_locked(*i)).map(|i| self.span(i).1).sum()
     }
@@ -435,8 +492,9 @@ impl HostRegion {
     }
 
     /// Locks piece `index` with the region's own locker. A piece whose
-    /// release is not dropped yet is refused.
-    pub(super) fn lock(&mut self, index: usize) -> Result<(), StoreError> {
+    /// release is not dropped yet is refused. With `ordinary` a piece the devices' memory has no
+    /// room for takes ordinary memory, where the locker has some.
+    pub(super) fn lock(&mut self, index: usize, ordinary: bool) -> Result<(), StoreError> {
         if self.is_locked(index) {
             return Ok(());
         }
@@ -450,7 +508,17 @@ impl HostRegion {
         // SAFETY: the piece is whole pages of the mapping, which outlives
         // the lock: the locks are dropped before the mapping, and a released
         // piece holds the mapping.
-        let locked = unsafe { self.locker.lock(ptr, len)? };
+        let mut locked = unsafe { self.locker.lock(ptr, len) };
+        let mut lies_ordinary = false;
+        if ordinary && matches!(locked, Err(StoreError::NoRoom(_))) {
+            // SAFETY: as above.
+            match unsafe { self.locker.lock_ordinary(ptr, len) } {
+                // Neither: the first says who holds the memory.
+                Err(StoreError::NoRoom(_)) => {}
+                other => (locked, lies_ordinary) = (other, true),
+            }
+        }
+        let locked = locked?;
         match (self.in_place, locked.at) {
             (true, None) => {}
             (false, Some(at)) if (at.as_ptr() as usize).is_multiple_of(4096) => {
@@ -475,6 +543,8 @@ impl HostRegion {
             }
         }
         self.locks[index] = Some(locked.hold);
+        self.ordinary[index] = lies_ordinary;
+        self.ordinary_bytes += if lies_ordinary { len } else { 0 };
         Ok(())
     }
 
@@ -483,6 +553,9 @@ impl HostRegion {
         let lock = self.locks[index].take()?;
         self.bases[index] = None;
         let (at, len) = self.span(index);
+        if std::mem::take(&mut self.ordinary[index]) {
+            self.ordinary_bytes -= len;
+        }
         let releasing = self.releasing[index].clone();
         releasing.store(true, Ordering::Release);
         Some(Released {
@@ -532,7 +605,7 @@ mod tests {
         let whole = (region.ptr().as_ptr(), region.len());
         assert_eq!(resident(whole.0, whole.1), 0, "address space only");
         for piece in 0..2 {
-            region.lock(piece).unwrap();
+            region.lock(piece, true).unwrap();
             let (ptr, len) = region.piece_ptr(piece);
             // SAFETY: the piece is the region's own memory.
             unsafe { std::ptr::write_bytes(ptr, 0xA5, len) };
@@ -544,12 +617,12 @@ mod tests {
         assert_eq!(resident(whole.0, whole.1), 16 * MIB, "not before it is dropped");
         // Its lock is in the release until that is dropped: no second lock.
         assert!(region.is_releasing(1) && !region.is_locked(1));
-        assert!(region.lock(1).is_err(), "a piece on its way back is not locked again");
+        assert!(region.lock(1, true).is_err(), "a piece on its way back is not locked again");
         give_back(&region, 1, released);
         assert_eq!(resident(whole.0, whole.1), 8 * MIB, "the piece went back to the system");
         assert!(region.release(1).is_none(), "not locked any more");
         // The piece reads as new memory when it is taken again.
-        region.lock(1).unwrap();
+        region.lock(1, true).unwrap();
         let (ptr, _) = region.piece_ptr(1);
         // SAFETY: as above.
         assert_eq!(unsafe { *ptr }, 0);
@@ -568,8 +641,8 @@ mod tests {
         assert!(!region.in_place());
         let spans: Vec<(usize, usize)> = (0..3).map(|i| (i * 8 * MIB, 8 * MIB)).collect();
         region.cut(&spans);
-        region.lock(0).unwrap();
-        region.lock(2).unwrap();
+        region.lock(0, true).unwrap();
+        region.lock(2, true).unwrap();
         assert_eq!(live.bytes(), 16 * MIB);
         // A byte of piece 0 is at its own memory, not at the region's address.
         let base0 = region.bases[0].expect("piece 0 has memory").as_ptr();
@@ -592,16 +665,52 @@ mod tests {
         let released = region.release(2).expect("locked");
         assert_eq!(region.bases[2], None);
         assert_eq!(live.bytes(), 16 * MIB, "not before it is dropped");
-        assert!(region.lock(2).is_err(), "a piece on its way back is not locked again");
+        assert!(region.lock(2, true).is_err(), "a piece on its way back is not locked again");
         give_back(&region, 2, released);
         assert_eq!(live.bytes(), 8 * MIB);
         assert_eq!(region.at(16 * MIB + 77, 1), region.ptr().as_ptr().wrapping_add(16 * MIB + 77));
         // Locked again, it is memory of its own once more.
-        region.lock(2).unwrap();
+        region.lock(2, true).unwrap();
         assert_eq!(live.bytes(), 16 * MIB);
         assert!(region.bases[2].is_some());
         // SAFETY: as above.
         assert_eq!(unsafe { *region.at(16 * MIB + 77, 1) }, 0xA5);
+    }
+
+    /// #568: past what the devices reach a piece takes ordinary memory, if it may, and no address
+    /// in it is given for a device; the piece taken again may be one the devices reach.
+    #[test]
+    fn no_address_in_a_piece_of_ordinary_memory_is_given_to_a_device() {
+        use crate::testing::CappedLocker;
+        const MIB: usize = 1 << 20;
+        for locker in [CappedLocker::new(8 * MIB), CappedLocker::displaced(8 * MIB)] {
+            let seen = locker.clone();
+            let mut region = HostRegion::elastic(16 * MIB, 16 * MIB, Box::new(locker)).unwrap();
+            region.cut(&[(0, 8 * MIB), (8 * MIB, 8 * MIB)]);
+            region.lock(0, true).unwrap();
+            assert!(matches!(region.lock(1, false), Err(StoreError::NoRoom(_))), "none asked for");
+            region.lock(1, true).unwrap();
+            assert_eq!((region.is_ordinary(0), region.is_ordinary(1)), (false, true));
+            assert_eq!((region.locked_bytes(), region.ordinary_bytes()), (16 * MIB, 8 * MIB));
+            // The last byte of the one, the first of the other.
+            assert_eq!(region.for_device(8 * MIB - 1, 1).unwrap(), region.at(8 * MIB - 1, 1));
+            let refused = region.for_device(8 * MIB, 1).unwrap_err().to_string();
+            assert!(
+                refused.contains("piece 1 of the RAM tier, which lies in ordinary"),
+                "{refused}"
+            );
+            // The host writes and reads it as any other.
+            let at = region.at(8 * MIB, 4096);
+            assert!(seen.is_ordinary(at, 1));
+            // SAFETY: the piece is 8 MiB of the region's memory.
+            unsafe { at.write_bytes(3, 4096) };
+            let released = region.release(1).unwrap();
+            give_back(&region, 1, released);
+            assert_eq!((seen.ordinary(), region.ordinary_bytes()), (0, 0));
+            seen.set_cap(16 * MIB);
+            region.lock(1, true).unwrap();
+            assert!(region.for_device(8 * MIB, 1).is_ok());
+        }
     }
 
     /// A locker whose pieces are not where it said they would be is refused by name: a piece in
@@ -637,7 +746,7 @@ mod tests {
             let wrong = Wrong { claims_in_place, answer };
             let mut region =
                 HostRegion::elastic(8 << 20, 8 << 20, Box::new(wrong)).expect("address space");
-            let error = region.lock(0).unwrap_err().to_string();
+            let error = region.lock(0, true).unwrap_err().to_string();
             assert!(error.contains("piece 0 of the RAM tier") && error.contains(said), "{error}");
             assert!(!region.is_locked(0), "nothing is held after a refusal");
         }
@@ -670,7 +779,7 @@ mod tests {
                 let begun = std::time::Instant::now();
                 for index in 0..pieces {
                     let one = std::time::Instant::now();
-                    region.lock(index).unwrap();
+                    region.lock(index, true).unwrap();
                     slowest = slowest.max(one.elapsed());
                 }
                 let locking = begun.elapsed();

@@ -38,6 +38,7 @@ use ares_core::units::Bytes;
 use ares_gguf::{Gguf, Writer};
 use ares_hub::dir::write_whole;
 use ares_hub::{Dir, FetchError, Hub, Kept, Named, Single};
+use ares_model::architectures;
 use ares_model::drafters::{About, Full, Kind, Level, Work, is_written};
 use ares_model::files::fingerprint;
 
@@ -341,7 +342,15 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
             mtp.into_iter().chain(wants_dflash.then_some(Drafter::Dflash)).collect()
         }
     };
+    // A model whose block Ares does not run has no official one either.
+    let unbuilt = architectures::of(gguf).filter(|architecture| architecture.unbuilt_block);
     let official = |kind: Kind| {
+        if let (Kind::Mtp, Some(architecture)) = (kind, unbuilt) {
+            return Err(refuse(format!(
+                "--drafters mtp: {}; without the option it answers without drafts",
+                architecture.described_block()
+            )));
+        }
         let Some(named) = named else {
             return Err(refuse(match kind {
                 Kind::Mtp => {

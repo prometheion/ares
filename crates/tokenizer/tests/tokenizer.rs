@@ -369,3 +369,16 @@ fn an_empty_token_gets_a_name_and_does_not_break_the_rest() {
     assert_eq!(t.token_text(270).unwrap(), b"[EMPTY_270]");
     assert_eq!(t.encode("hello", plain()), [HELLO]);
 }
+
+#[test]
+fn a_break_before_a_one_character_control_token_keeps_it_plain() {
+    let mut texts = token_texts();
+    texts.push("☃".to_owned());
+    let mut types = token_types();
+    types.push(3);
+    let t = tiny().tokens(texts).types(types).load("onechar").unwrap();
+    let id = N_TOKENS as u32;
+    assert_eq!(t.encode("☃", parsing()), [id]);
+    assert_eq!(t.encode_with_plain_breaks("☃", parsing(), &[0]), bytes("☃"));
+    assert_eq!(t.encode_with_plain_breaks("☃", parsing(), &[3]), [id]);
+}

@@ -17,4 +17,4 @@ pub mod units;
 pub use experts::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 pub use ggml_type::GgmlType;
 pub use ledger::{Ledger, LedgerError};
-pub use recurrent::{GatedNorm, OutputGate, RecurrentShape};
+pub use recurrent::{GatedNorm, LayerForms, OutputGate, RecurrentForm, RecurrentShape};

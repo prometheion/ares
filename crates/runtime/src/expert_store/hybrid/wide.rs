@@ -125,6 +125,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 // An expert with a weight beyond f16, which the device's many-row kernels hold
                 // as f16, is the CPU's (#166).
                 cpu_only: self.beyond_range(layer, misses[*i].0).is_some(),
+                staged: self.is_staged(layer, misses[*i].0),
             })
             .collect();
         let shape = hybrid.shapes[layer];

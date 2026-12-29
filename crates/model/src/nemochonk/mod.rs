@@ -7,9 +7,10 @@
 //! the mixer. The specification is `docs/dev/studies/mistral-5-nano.md`,
 //! sections 2 to 4.
 //!
-//! What exists: the configuration, the weights, a CPU reference and a writer of
-//! small made-up models. No pipeline runs the architecture yet, so the server
-//! refuses its files by name.
+//! The mixture pipeline ([`crate::mixture`]) runs the model from its description
+//! ([`Config::shape`], [`Weights`]). Beside them are a CPU reference and a
+//! writer of small made-up models. The MTP block of the files is described and
+//! has its reference, and no pipeline runs it yet.
 
 pub mod config;
 mod error;

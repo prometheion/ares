@@ -50,8 +50,7 @@ ares-model
   qwen35/            config, weights, reference
   muse_glimmer/      config, weights, reference, the made-up models, the image tower (vision/)
   qwen4exp/          config, weights, reference, the made-up models (synthetic.rs)
-  nemochonk/         config, weights, reference and the made-up model of Mistral 5 Nano; no pipeline
-                     runs it yet
+  nemochonk/         config, weights, reference and the made-up model of Mistral 5 Nano
   qwen3vl/, dflash/  the image tower; the DFlash drafter, generic over the backend
   synthetic/         the made-up models by architecture, and those the suites run (cases.rs)
 ares-server
@@ -94,9 +93,10 @@ functions from a file to its description (`Shape`, `Tensors`), and its MTP block
 own holds it (`Block`: which files are one, which tensors, how it is read). The server's load, its
 check and outlook, `--help-json`, the drafters, the LoRA adapters and the self-check ask this table
 and compare no names. The shape decides the pipeline (`Shape::has_experts`), and what the dense
-pipeline does not run of a shape is refused by its name in one place (`Shape::check_dense`). An
-architecture no pipeline runs yet (`nemochonk`) has no row. The functions are called at load, never
-in a step.
+pipeline does not run of a shape is refused by its name in one place (`Shape::check_dense`). A
+row also says where a model's MTP block is one no pipeline runs yet (`unbuilt_block`, Mistral 5
+Nano's): a load leaves it in the file, neither booked nor read, and a load that asks for it is refused
+with that sentence. The functions are called at load, never in a step.
 
 A test (`no_shared_code_names_an_architecture`) fails when code under `blocks/`, `dense/`,
 `mixture/` or `pipeline/` names an architecture.
@@ -177,17 +177,17 @@ and lent VRAM are the pipeline's. Flash-Next and Qwen4-35B-A3B are two files of 
 4. `tests/mixture_pipeline.rs` runs the made-up models without a line for them.
 
 What the pipeline still takes for granted, beside the lines of `check_mixture`, and where the parts
-of the two mixtures that come next go (their own parts are in
-[studies/deepseek-v41-flash.md](../studies/deepseek-v41-flash.md) and
-[studies/mistral-5-nano.md](../studies/mistral-5-nano.md)):
+of the mixture that comes next go (its own parts are in
+[studies/deepseek-v41-flash.md](../studies/deepseek-v41-flash.md)). Mistral 5 Nano's are there
+([`recurrent-kinds.md`](recurrent-kinds.md)), but for its MTP block:
 
 | Part | Needed by | In the description | What assumes Qwen4's today |
 | --- | --- | --- | --- |
-| Another stream mixer | both | A kind beside `Shape::mixer_rank`; `StreamMixerTensors` becomes an enum | `LayerW::mixers`, `Part::read`, the write per stream (`take_write`), the read time that names the mixer of two devices |
+| Another stream mixer | DeepSeek | A kind beside those of `Shape::stream_mix` and of `StreamMixerTensors` | `LayerW::mixers`, `Part::read`, the write per stream (`take_write`), the read time that names the mixer of two devices |
 | Sliding windows beside an indexer | DeepSeek | `Shape::windows`, `Indexer`: there | The mixture's K/V group keeps no rings, and a ring refuses an indexer |
 | One stored vector for K and V, layers that read another layer's, a low-rank query, sinks, a grouped output | DeepSeek | The store of an attention layer, new in `LayerKind::Attention`: its source and ratio; a second form of `AttentionTensors` | Each attention layer owns its K, V and keys (`Layers::of` in `part/frame.rs`) |
 | Several n-gram layers with a token map, without a convolution | DeepSeek | `Lookup::layer` becomes a list, the map an `Option`; a second form of `LookupTensors` | One gather a step (`mixture/ngram.rs`), one layer's history in the frame |
-| Delta product | Mistral | New fields of `Recurrent`, roles for q, k and v apart | `RecurrentW`, `blocks/recurrent.rs` |
+| An MTP block of one plain residual | Mistral | A kind beside those of `DraftBlock`; `unbuilt_block` of its row goes | `mixture/mtp.rs`, `part/mtp.rs` read the streams of the model |
 | DSpark | DeepSeek | A drafter of its own kind, its layers in the description's terms | The store's layers have one number of experts, the block's too; the picks a token takes are the model's (`mtp::block_shape`) |
 
 The other kinds of routers and experts, a narrower width of the experts, shared experts without a

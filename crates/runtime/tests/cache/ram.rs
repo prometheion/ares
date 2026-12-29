@@ -518,3 +518,35 @@ fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
     }
     assert!(ram.checkpoints() > floor, "{}", ram.checkpoints());
 }
+
+/// The record without rows that runs before the engine idles (#570) carries the save of the
+/// request's end state. When the room for its place goes before that record, the save is
+/// given up as in any step, and the engine serves on.
+#[test]
+fn a_save_whose_room_goes_before_the_engine_idles_is_given_up() {
+    let ram = PinnedRam::new(1 << 30);
+    let mut config = model().config().clone();
+    config.room_taken_from = Some(ram.clone());
+    let due = config.follow_due.clone();
+    let model = Arc::new(SyntheticModel::new(config).unwrap());
+    let alone = Arc::new(AtomicU32::new(0));
+    let seen = alone.clone();
+    let e = engine_with(&model, self::config(64, 64, None), |host| {
+        host.with_ram(ram.clone()).with_observer(move |record| {
+            // Every step with rows leaves something for the next record.
+            due.store(record.rows() > 0, Ordering::Release);
+            seen.fetch_add(u32::from(record.rows() == 0), Ordering::SeqCst);
+        })
+    });
+    let first = text_of(1, 14);
+    let answer = e.ask(&first, 1);
+    let deadline = std::time::Instant::now() + LIMIT;
+    while alone.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no record without rows ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let second = format!("{first}{}{}", answer.run.text, text_of(3, 40));
+    assert_eq!(e.ask(&second, 10).run.text, fresh(&second, 10));
+    e.consistent();
+    assert!(e.snapshot().counters.checkpoints_dropped > 0, "the save was given up");
+}

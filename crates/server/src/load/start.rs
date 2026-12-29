@@ -89,6 +89,7 @@ where
         vram_headroom: VRAM_HEADROOM,
         ram_limit: budget.lockable(),
         ram_shared: site.shared.is_some(),
+        ram_visible: budget.visible(),
         profile: options.step_profile.map(|steps| ares_runtime::ProfileLog {
             steps,
             top: 8,

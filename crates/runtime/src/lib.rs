@@ -106,8 +106,9 @@ pub use model::{
 };
 pub use profile::ProfileLog;
 pub use ram::{
-    CacheBuffer, ContextLock, ContextRegion, ContextShort, ExpertsWorth, Kept, LockedChunk, Look,
-    Machine, Meminfo, MemorySource, MomentBooking, PinnedRam, PlaceChunks, Rule, Verdict,
+    CacheBuffer, ContextLock, ContextRegion, ContextShort, ExpertsWorth, Kept, Lacking,
+    LockedChunk, Look, Machine, Meminfo, MemorySource, MomentBooking, PinnedRam, PlaceChunks, Rule,
+    Verdict, unlocked_bytes,
 };
 pub use record::{
     Commit, DraftChances, FREED_PER_RECORD, ImageRun, InnerSave, PageCopy, RecordFull, RecordView,

@@ -1697,4 +1697,126 @@ pub(super) static MODELS: &[Named] = &[
         shape: include_str!("../../data/muse-glimmer.shape"),
         types: include_str!("../../data/muse-glimmer.types"),
     },
+    Named {
+        name: "mistral-5-nano",
+        title: "Mistral 5 Nano",
+        architecture: "nemochonk",
+        licence: Licence {
+            name: "Mistral 5 Ecosystem Open-Weight License",
+            link: "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
+        },
+        source: Source {
+            repository: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            revision: "230bd63684ec5070de38c6feecec8ce2767de429",
+        },
+        quants: &[
+            Quant {
+                name: "UD-IQ2_XXS",
+                files: &[
+                    File {
+                        path: "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+                        bytes: 26760020512,
+                        sha256: "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q2_K_XL",
+                files: &[
+                    File {
+                        path: "NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf",
+                        bytes: 38325811744,
+                        sha256: "fd09188dc98e3e33729367362be9d7287440c0c5a727de7b8f621d54efbad329",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-IQ3_XXS",
+                files: &[
+                    File {
+                        path: "NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf",
+                        bytes: 41400149536,
+                        sha256: "188ff74867fc4e4658269c961164232537bb8a7bc1666b6d91a780c1a5861e29",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q3_K_XL",
+                files: &[
+                    File {
+                        path: "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+                        bytes: 49906151968,
+                        sha256: "47fc2bff47fa9bfa7298aac15229bb436e843fd4d1340b29928a1d7f48687821",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q4_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+                        bytes: 49524185280,
+                        sha256: "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d",
+                        older: &[],
+                    },
+                    File {
+                        path: "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+                        bytes: 3858659584,
+                        sha256: "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q8_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+                        bytes: 49963182176,
+                        sha256: "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392",
+                        older: &[],
+                    },
+                    File {
+                        path: "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf",
+                        bytes: 8061577568,
+                        sha256: "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+        ],
+        tables: &[],
+        mtp: None,
+        mtp_by_default: false,
+        dflash: None,
+        family: &[
+            &[
+                Norm {
+                    tensor: "output_norm.weight",
+                    sha256: "d91a7d0232a7346d18e05150b1ec08afbb6876fcd671467f0a4eb62cbc729752",
+                },
+                Norm {
+                    tensor: "blk.0.attn_norm.weight",
+                    sha256: "8f0827bc35340cdb17a479f7afe39f56285eeab8b68b80fd5e3d17c6e97682fa",
+                },
+                Norm {
+                    tensor: "blk.0.ssm_a.weight",
+                    sha256: "23f564c0c0579f722616923b759510f335a950cfe4108e08424f93050c342ce0",
+                },
+            ],
+        ],
+        older_mtp: &[],
+        shape: include_str!("../../data/mistral-5-nano.shape"),
+        types: include_str!("../../data/mistral-5-nano.types"),
+    },
 ];

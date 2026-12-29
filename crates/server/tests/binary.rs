@@ -116,7 +116,7 @@ fn help_json_gives_every_option_as_data() {
         .iter()
         .map(|name| name.as_str().unwrap())
         .collect();
-    assert_eq!(architectures, ["qwen35", "qwen4exp", "muse-glimmer"]);
+    assert_eq!(architectures, ["qwen35", "qwen4exp", "muse-glimmer", "nemochonk"]);
     assert_eq!(
         architectures,
         ares_server::load::architectures().collect::<Vec<_>>(),
@@ -355,24 +355,30 @@ fn an_architecture_without_an_implementation_is_refused_by_name() {
     assert!(stderr.contains("this build runs qwen35"), "{stderr}");
     assert!(!stderr.contains("listening"), "nothing is served: {stderr}");
 
-    // Mistral 5 Nano's: the model crate has a reference for it and no pipeline runs it. A whole
-    // file of the architecture is refused.
-    let tiny = scratch("nemochonk-model").join("tiny.gguf");
-    Synthetic::tiny(1).write(&tiny, Holds::ModelAndBlock).unwrap();
-    let output = ares(&["--port", "0", "--model", tiny.to_str().unwrap()]);
-    assert_eq!(output.status.code(), Some(1));
-    let refused = self::stderr(&output);
-    assert!(
-        refused.contains("the model architecture 'nemochonk' has no implementation on the devices"),
-        "{refused}"
-    );
-    assert!(!refused.contains("listening"), "nothing is served: {refused}");
-
     let nameless = scratch("nameless-model").join("nameless.gguf");
     GgufBuilder::new().tensor_f32("w", &[1], &[1.0]).write(&nameless).unwrap();
     let output = ares(&["--port", "0", "--model", nameless.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(self::stderr(&output).contains("declares no architecture"));
+}
+
+/// Mistral 5 Nano's files carry an MTP block, which no pipeline runs yet. A load that asks for it,
+/// by its kind or by a file of it, is refused with that sentence, before a device is touched.
+#[test]
+fn a_block_no_pipeline_runs_is_refused_by_name() {
+    let dir = scratch("nemochonk-model");
+    let (model, block) = (dir.join("tiny.gguf"), dir.join("block.gguf"));
+    Synthetic::tiny(1).write(&model, Holds::ModelAndBlock).unwrap();
+    Synthetic::tiny(1).write(&block, Holds::Block).unwrap();
+    for drafter in ["mtp", block.to_str().unwrap()] {
+        let model = model.to_str().unwrap();
+        let output = ares(&["--port", "0", "--model", model, "--drafters", drafter]);
+        assert_eq!(output.status.code(), Some(1));
+        let refused = self::stderr(&output);
+        let why = "Ares does not run the MTP block of a nemochonk model yet";
+        assert!(refused.contains("--drafters") && refused.contains(why), "{refused}");
+        assert!(!refused.contains("listening"), "nothing is served: {refused}");
+    }
 }
 
 #[test]

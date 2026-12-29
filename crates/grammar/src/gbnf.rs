@@ -24,6 +24,12 @@ const REPEAT_LIMIT: u32 = 2000;
 /// How deeply grammar items may nest, in the parser and in the emitter.
 const MAX_NESTING: usize = 128;
 
+/// The most rules of a grammar, each with the groups inside each other in it. The engine calls
+/// itself for the rule that a rule names and for a group inside another, so a grammar that is one
+/// long chain is as deep as this. It took less than 3.5 KiB of its stack for each (2026-12-27), and
+/// the stack a grammar is compiled on has 6 KiB for each.
+const MOST_LEVELS: usize = 100_000;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     /// Characters, in order.
@@ -501,6 +507,14 @@ impl Parser<'_> {
 impl Parser<'_> {
     /// The Lark grammar with the same language.
     fn emit(&self) -> Result<String, Error> {
+        let levels = |body: &Option<Node>| 1 + body.as_ref().map_or(0, groups);
+        let levels: usize = self.rules.iter().map(levels).sum();
+        if levels > MOST_LEVELS {
+            return Err(Error::Gbnf(format!(
+                "grammar: it has {levels} rules and groups inside each other, and at most \
+                 {MOST_LEVELS} are served"
+            )));
+        }
         let mut out = String::new();
         let root = self.ids["root"];
         let _ = writeln!(out, "start: {}", self.rule_name(root));
@@ -611,6 +625,32 @@ impl Parser<'_> {
                 }
             }
         })
+    }
+}
+
+/// How many groups are inside each other in the rule with the body `node`, as
+/// [`Parser::emit_item`] writes them.
+fn groups(node: &Node) -> usize {
+    match node {
+        Node::Alt(alternatives) => alternatives.iter().map(groups_of_sequence).max().unwrap_or(0),
+        other => groups_of_sequence(other),
+    }
+}
+
+fn groups_of_sequence(node: &Node) -> usize {
+    match node {
+        Node::Seq(items) => items.iter().map(groups_of_item).max().unwrap_or(0),
+        other => groups_of_item(other),
+    }
+}
+
+fn groups_of_item(node: &Node) -> usize {
+    match node {
+        Node::Seq(_) | Node::Alt(_) => 1 + groups(node),
+        Node::Repeat { item, .. } => {
+            groups_of_item(item) + usize::from(matches!(**item, Node::Repeat { .. }))
+        }
+        _ => 0,
     }
 }
 

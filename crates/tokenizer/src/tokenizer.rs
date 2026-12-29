@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,12 +63,212 @@ thread_local! {
 struct Marker {
     id: u32,
     text: Box<[u8]>,
+    /// Whether the marker is a control or unknown token, which a marked plain
+    /// position in the text keeps from being cut.
+    control: bool,
+    /// Whether the marker's text is one character, whose break stands before it.
+    single_char: bool,
 }
 
 /// A piece of the input: text for BPE, or a token that was spelled out.
 enum Piece {
     Text(Range<usize>),
     Token(u32),
+}
+
+/// A trie of the control-token spellings, with the id of every token that ends at a
+/// node and the byte length of the node's last character.
+#[derive(Debug, Default)]
+struct ControlTrie {
+    nodes: Vec<TrieNode>,
+}
+
+#[derive(Debug, Default)]
+struct TrieNode {
+    children: Vec<(char, usize)>,
+    ids: Vec<u32>,
+    last_char: usize,
+}
+
+impl ControlTrie {
+    fn insert(&mut self, text: &str, id: u32) {
+        let mut node = 0;
+        for c in text.chars() {
+            let next = self.nodes[node].children.iter().find(|(ch, _)| *ch == c).map(|(_, n)| *n);
+            node = match next {
+                Some(next) => next,
+                None => {
+                    let next = self.nodes.len();
+                    self.nodes.push(TrieNode::default());
+                    self.nodes[node].children.push((c, next));
+                    next
+                }
+            };
+        }
+        let node = &mut self.nodes[node];
+        if !node.ids.contains(&id) {
+            node.ids.push(id);
+        }
+        node.last_char = text.chars().next_back().map_or(0, char::len_utf8);
+    }
+
+    fn matches(&self, text: &str, start: usize, skip: &[u32], out: &mut Vec<usize>) {
+        let mut node = 0;
+        for (at, c) in text[start..].char_indices() {
+            let Some((_, next)) =
+                self.nodes[node].children.iter().find(|(ch, _)| *ch == c).copied()
+            else {
+                break;
+            };
+            node = next;
+            if allowed(&self.nodes[node].ids, skip) {
+                let end = start + at + c.len_utf8();
+                out.push(end - self.nodes[node].last_char);
+            }
+        }
+    }
+}
+
+fn allowed(ids: &[u32], skip: &[u32]) -> bool {
+    !ids.is_empty() && (skip.is_empty() || ids.iter().any(|id| !skip.contains(id)))
+}
+
+fn add_id(map: &mut HashMap<Box<str>, Vec<u32>>, text: &str, id: u32) {
+    let ids = map.entry(text.into()).or_default();
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+/// The control spellings and their proper prefixes, suffixes and middles, worked out once
+/// when the tokenizer is loaded.
+#[derive(Debug, Default)]
+struct ControlTexts {
+    full: ControlTrie,
+    prefixes: HashMap<Box<str>, Vec<u32>>,
+    suffixes: HashMap<Box<str>, Vec<u32>>,
+    middles: HashMap<Box<str>, Vec<u32>>,
+    lead_chars: Vec<char>,
+    prefix_last: HashSet<char>,
+    suffix_first: HashSet<char>,
+    max_prefix_bytes: usize,
+    max_suffix_bytes: usize,
+    max_middle_bytes: usize,
+}
+
+impl ControlTexts {
+    fn build(markers: &[Marker]) -> Self {
+        let mut control =
+            Self { full: ControlTrie { nodes: vec![TrieNode::default()] }, ..Self::default() };
+        for marker in markers.iter().filter(|m| m.control && !m.text.is_empty()) {
+            let Ok(text) = std::str::from_utf8(&marker.text) else { continue };
+            let id = marker.id;
+            if let Some(first) = text.chars().next()
+                && !control.lead_chars.contains(&first)
+            {
+                control.lead_chars.push(first);
+            }
+            control.full.insert(text, id);
+            for (at, c) in text.char_indices() {
+                let end = at + c.len_utf8();
+                if end < text.len() {
+                    add_id(&mut control.prefixes, &text[..end], id);
+                    control.prefix_last.insert(c);
+                    control.max_prefix_bytes = control.max_prefix_bytes.max(end);
+                }
+            }
+            for (at, c) in text.char_indices().skip(1) {
+                add_id(&mut control.suffixes, &text[at..], id);
+                control.suffix_first.insert(c);
+                control.max_suffix_bytes = control.max_suffix_bytes.max(text.len() - at);
+            }
+            let mut lefts = Vec::new();
+            for (at, c) in text.char_indices() {
+                if c.is_alphanumeric() {
+                    break;
+                }
+                let end = at + c.len_utf8();
+                if end < text.len() {
+                    lefts.push(end);
+                }
+            }
+            let mut rights = Vec::new();
+            for (at, c) in text.char_indices().rev() {
+                if c.is_alphanumeric() {
+                    break;
+                }
+                if at > 0 {
+                    rights.push(at);
+                }
+            }
+            for &left in &lefts {
+                for &right in &rights {
+                    if left < right {
+                        add_id(&mut control.middles, &text[left..right], id);
+                        control.max_middle_bytes = control.max_middle_bytes.max(right - left);
+                    }
+                }
+            }
+        }
+        control
+    }
+
+    fn positions(&self, text: &str, skip: &[u32]) -> Vec<usize> {
+        let mut positions = Vec::new();
+        if self.full.nodes.len() <= 1 || text.is_empty() {
+            return positions;
+        }
+        for &lead in &self.lead_chars {
+            for (i, _) in text.match_indices(lead) {
+                self.full.matches(text, i, skip, &mut positions);
+            }
+        }
+        let trimmed_start = text.trim_start_matches(crate::jinja::is_space);
+        let start = text.len() - trimmed_start.len();
+        let trimmed_end = text.trim_end_matches(crate::jinja::is_space);
+        let end = trimmed_end.len();
+        if start < end {
+            let core = &text[start..end];
+            let first = core.chars().next().expect("the core is not empty");
+            if self.max_suffix_bytes > 0 && self.suffix_first.contains(&first) {
+                for (at, c) in core.char_indices() {
+                    let prefix_end = at + c.len_utf8();
+                    if prefix_end > self.max_suffix_bytes {
+                        break;
+                    }
+                    if let Some(ids) = self.suffixes.get(&core[..prefix_end])
+                        && allowed(ids, skip)
+                    {
+                        positions.push(start);
+                        break;
+                    }
+                }
+            }
+            let last = core.chars().next_back().expect("the core is not empty");
+            if self.max_prefix_bytes > 0 && self.prefix_last.contains(&last) {
+                for (at, _) in core.char_indices().rev() {
+                    if core.len() - at > self.max_prefix_bytes {
+                        break;
+                    }
+                    if let Some(ids) = self.prefixes.get(&core[at..])
+                        && allowed(ids, skip)
+                    {
+                        positions.push(end);
+                        break;
+                    }
+                }
+            }
+            if core.len() <= self.max_middle_bytes
+                && let Some(ids) = self.middles.get(core)
+                && allowed(ids, skip)
+            {
+                positions.push(end);
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
 }
 
 /// Turns text into token ids and back, as llama.cpp does for the model it was
@@ -85,6 +286,8 @@ pub struct Tokenizer {
     /// defined ones.
     markers_all: Vec<Marker>,
     markers_user: Vec<Marker>,
+    /// The control-token spellings and their proper prefixes, suffixes and middles.
+    control: ControlTexts,
     /// The chat templates of the model file: the default one, and the one for
     /// conversations with tools if the file has it. A template that cannot be
     /// used keeps its error until someone renders a chat.
@@ -115,13 +318,26 @@ impl Tokenizer {
             .filter(|id| vocab.attrs[*id as usize] & attr::SPECIAL != 0)
             .collect();
         ids.sort_by_key(|id| std::cmp::Reverse(vocab.texts.get(*id as usize).len()));
-        let marker = |id: &u32| Marker { id: *id, text: vocab.texts.get(*id as usize).into() };
-        let markers_all = ids.iter().map(marker).collect();
-        let markers_user = ids
+        let marker = |id: &u32| {
+            let bytes = vocab.texts.get(*id as usize);
+            let single_char = std::str::from_utf8(bytes).is_ok_and(|text| {
+                let mut chars = text.chars();
+                chars.next().is_some() && chars.next().is_none()
+            });
+            Marker {
+                id: *id,
+                text: bytes.into(),
+                control: vocab.attrs[*id as usize] & (attr::CONTROL | attr::UNKNOWN) != 0,
+                single_char,
+            }
+        };
+        let markers_all: Vec<Marker> = ids.iter().map(marker).collect();
+        let markers_user: Vec<Marker> = ids
             .iter()
             .filter(|id| vocab.attrs[**id as usize] & (attr::CONTROL | attr::UNKNOWN) == 0)
             .map(marker)
             .collect();
+        let control = ControlTexts::build(&markers_all);
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let mut tokenizer = Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -129,6 +345,7 @@ impl Tokenizer {
             rules,
             markers_all,
             markers_user,
+            control,
             chat: None,
             chat_tool_use: None,
         };
@@ -207,6 +424,22 @@ impl Tokenizer {
         self.markers_all.iter().find(|m| *m.text == *text.as_bytes()).map(|m| m.id)
     }
 
+    /// The texts of the control and unknown tokens: the ones that [`encode`](Self::encode)
+    /// cuts only with `parse_special`, not the user-defined tokens that any text spells.
+    pub fn control_token_texts(&self) -> Vec<&str> {
+        self.markers_all
+            .iter()
+            .filter(|m| m.control && !m.text.is_empty())
+            .filter_map(|m| std::str::from_utf8(&m.text).ok())
+            .collect()
+    }
+
+    /// The byte positions in `text` where a break keeps a control-token spelling
+    /// plain, without the control tokens of `skip`.
+    pub fn control_break_positions(&self, text: &str, skip: &[u32]) -> Vec<usize> {
+        self.control.positions(text, skip)
+    }
+
     /// The tokens of `text`.
     ///
     /// The text is bytes, not `&str`: llama.cpp accepts anything, and so does
@@ -221,12 +454,38 @@ impl Tokenizer {
         out
     }
 
+    /// Like [`encode`](Self::encode), with `plain_breaks` byte offsets in `text`, in
+    /// ascending order, where a control-token spelling is plain. A control or unknown
+    /// token whose text spans a position strictly inside it is not cut; user-defined
+    /// tokens are cut as before.
+    pub fn encode_with_plain_breaks(
+        &self,
+        text: impl AsRef<[u8]>,
+        options: EncodeOptions,
+        plain_breaks: &[usize],
+    ) -> Vec<u32> {
+        let text = text.as_ref();
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
+        self.encode_into_with_plain_breaks(text, options, plain_breaks, &mut out);
+        out
+    }
+
     /// Like [`encode`](Self::encode), appending to `out`.
     pub fn encode_into(&self, text: &[u8], options: EncodeOptions, out: &mut Vec<u32>) {
+        self.encode_into_with_plain_breaks(text, options, &[], out);
+    }
+
+    fn encode_into_with_plain_breaks(
+        &self,
+        text: &[u8],
+        options: EncodeOptions,
+        plain_breaks: &[usize],
+        out: &mut Vec<u32>,
+    ) {
         if options.add_special && self.vocab.add_bos {
             out.extend(self.vocab.special.bos);
         }
-        match self.pieces(text, options.parse_special) {
+        match self.pieces(text, options.parse_special, plain_breaks) {
             None => self.encode_text(text, out),
             Some(pieces) => {
                 for piece in pieces {
@@ -290,7 +549,12 @@ impl Tokenizer {
     /// is looked for in the pieces of text that the markers before it left,
     /// and every occurrence is cut out. A marker never reaches into the text
     /// of one cut before it, even when that makes the markers overlap.
-    fn pieces(&self, text: &[u8], parse_special: bool) -> Option<Vec<Piece>> {
+    fn pieces(
+        &self,
+        text: &[u8],
+        parse_special: bool,
+        plain_breaks: &[usize],
+    ) -> Option<Vec<Piece>> {
         let markers = if parse_special { &self.markers_all } else { &self.markers_user };
         // The places where some marker could start, by first byte.
         let mut leads = [false; 256];
@@ -333,6 +597,17 @@ impl Tokenizer {
                         || text[candidate..candidate + marker.text.len()] != *marker.text
                     {
                         continue;
+                    }
+                    if marker.control && !plain_breaks.is_empty() {
+                        let gap = plain_breaks.partition_point(|offset| *offset <= candidate);
+                        let inside = plain_breaks
+                            .get(gap)
+                            .is_some_and(|offset| *offset < candidate + marker.text.len());
+                        let before =
+                            marker.single_char && gap > 0 && plain_breaks[gap - 1] == candidate;
+                        if inside || before {
+                            continue;
+                        }
                     }
                     if candidate > from {
                         next.push(Piece::Text(from..candidate));
@@ -403,6 +678,15 @@ impl Tokenizer {
     pub fn chat_template_source(&self) -> Option<&str> {
         let template = self.chat.as_ref().or(self.chat_tool_use.as_ref())?.as_ref().ok()?;
         Some(template.source())
+    }
+
+    /// The texts of every chat template of the model file that compiled: the
+    /// default one and the one for conversations with tools.
+    pub fn chat_template_sources(&self) -> Vec<&str> {
+        [self.chat.as_ref(), self.chat_tool_use.as_ref()]
+            .into_iter()
+            .filter_map(|template| template?.as_ref().ok().map(ChatTemplate::source))
+            .collect()
     }
 
     /// Compiles `source` as a chat template of this model, with the texts of
