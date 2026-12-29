@@ -128,7 +128,7 @@ struct Variant {
 
 fn noop(_: &mut Config, _: &mut MainShape) {}
 
-/// The review's variant d1 (one expert used) is left out of the golden:
+/// The review's variants d and d1 (one expert used) are left out of the golden:
 /// llama.cpp's DSpark graph normalises a single pick (with a 6.1e-5 sum
 /// clamp), while R's `Gate.forward` and this reference do not divide a single
 /// pick; `a_single_pick_is_not_normalised` checks our choice.
@@ -624,6 +624,7 @@ fn plain_ffn(
     down: &Matrix<'_>,
     x: &[f32],
     limit: f32,
+    weight: f32,
     trained: bool,
 ) -> Vec<f32> {
     let mut input = x.to_vec();
@@ -642,6 +643,9 @@ fn plain_ffn(
             (silu * f64::from(u)) as f32
         })
         .collect();
+    for v in &mut act {
+        *v *= weight;
+    }
     if trained {
         plain_round8(&mut act);
     }
@@ -686,10 +690,11 @@ fn plain_moe(
             &moe.down_exps.expert(ex),
             x,
             config.clamp_exp[layer],
+            weight,
             trained,
         );
         for (sum, &v) in routed.iter_mut().zip(&out) {
-            *sum += f64::from(weight) * f64::from(v);
+            *sum += f64::from(v);
         }
     }
     let shared = plain_ffn(
@@ -698,6 +703,7 @@ fn plain_moe(
         &moe.shared_down,
         x,
         config.clamp_shexp[layer],
+        1.0,
         trained,
     );
     let output = routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect();
@@ -986,8 +992,12 @@ fn the_seed_refuses_rows_that_do_not_follow_the_last_cell() {
         assert!(text.contains("does not follow"), "{text}");
         assert_eq!(state.last_position(), Some(1));
     }
-    reference.seed(&mut state, 2, std::slice::from_ref(&tap));
-    assert_eq!(state.last_position(), Some(2));
+    // A window without an accepted row changes nothing, and several rows end at their last one.
+    let before = state.clone();
+    reference.seed(&mut state, 2, &[]);
+    assert_eq!(state, before);
+    reference.seed(&mut state, 2, &[tap.clone(), tap.clone(), tap.clone()]);
+    assert_eq!(state.last_position(), Some(4));
 }
 
 #[test]
@@ -1180,7 +1190,7 @@ fn a_single_pick_is_not_normalised() {
     assert_eq!(weights, vec![want]);
     assert!(!tie);
     // llama.cpp's DSpark graph normalises a single pick (src/models/dspark.cpp:802);
-    // R's Gate.forward and this reference do not. Variant d1 is therefore not in the golden.
+    // R's Gate.forward and this reference do not. Variants d and d1 are therefore not in the golden.
 }
 
 #[test]

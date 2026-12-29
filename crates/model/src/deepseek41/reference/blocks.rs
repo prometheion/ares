@@ -472,12 +472,14 @@ pub fn swiglu_clamped(gate: &[f32], up: &[f32], limit: f32) -> Vec<f32> {
         .collect()
 }
 
+/// `weight` scales the hidden values, in front of their rounding, as the maker's `Expert` does.
 fn ffn(
     gate: &Matrix<'_>,
     up: &Matrix<'_>,
     down: &Matrix<'_>,
     x: &[f32],
     limit: f32,
+    weight: f32,
     rounding: Rounding,
 ) -> Vec<f32> {
     let mut input = x.to_vec();
@@ -487,6 +489,7 @@ fn ffn(
     let g = matmul(1, gate, &input, 1);
     let u = matmul(1, up, &input, 1);
     let mut act = swiglu_clamped(&g, &u, limit);
+    act.iter_mut().for_each(|v| *v *= weight);
     if rounding == Rounding::AsTrained {
         round8(&mut act);
     }
@@ -502,7 +505,7 @@ pub fn expert_ffn(
     expert: usize,
     x: &[f32],
 ) -> Vec<f32> {
-    expert_ffn_with(config, layer, moe, expert, x, Rounding::Plain)
+    expert_ffn_with(config, layer, moe, expert, x, 1.0, Rounding::Plain)
 }
 
 fn expert_ffn_with(
@@ -511,6 +514,7 @@ fn expert_ffn_with(
     moe: &MoeWeights<'_>,
     expert: usize,
     x: &[f32],
+    weight: f32,
     rounding: Rounding,
 ) -> Vec<f32> {
     assert!(expert < moe.gate_exps.n_expert(), "expert {expert} is outside the layer");
@@ -520,6 +524,7 @@ fn expert_ffn_with(
         &moe.down_exps.expert(expert),
         x,
         config.layers[layer].clamp_exp,
+        weight,
         rounding,
     )
 }
@@ -544,6 +549,7 @@ fn shared_expert_with(
         &moe.shared_down,
         x,
         config.layers[layer].clamp_shexp,
+        1.0,
         rounding,
     )
 }
@@ -574,9 +580,13 @@ fn routed_experts_with(
     let n = config.n_embd;
     let mut sum = vec![0.0f64; n];
     for (&id, &weight) in ids.iter().zip(weights) {
-        let out = expert_ffn_with(config, layer, moe, id as usize, x, rounding);
+        // The maker weighs the hidden values, in front of their rounding. Without roundings the
+        // weight stays on the output, where llama.cpp has it.
+        let (inside, outside) =
+            if rounding == Rounding::AsTrained { (weight, 1.0) } else { (1.0, weight) };
+        let out = expert_ffn_with(config, layer, moe, id as usize, x, inside, rounding);
         for (s, &v) in sum.iter_mut().zip(&out) {
-            *s += f64::from(weight) * f64::from(v);
+            *s += f64::from(outside) * f64::from(v);
         }
     }
     sum.into_iter().map(|v| v as f32).collect()

@@ -6,7 +6,7 @@
 # built as tools/deepseek41-reference/README.md says; the made-up files are
 # written by crates/model/tests/deepseek41_dspark.rs into CARGO_TARGET_TMPDIR as
 # deepseek41-dspark-<variant>-{main.gguf,drafter.gguf,scenario.txt}.
-# Variant d1 (one expert used) is left out: llama.cpp's DSpark graph normalises a
+# Variants d and d1 (one expert used) are left out: llama.cpp's DSpark graph normalises a
 # single pick, while R's Gate.forward and this reference do not.
 # No golden window has a tie at an expert pick border or a token argmax.
 # format: case <variant>; layers <layers>; text <n> <ids...>; tap <pos> <values...>;

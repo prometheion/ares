@@ -483,6 +483,7 @@ fn plain_ffn(
     down: &ares_model::deepseek41::weights::Matrix<'_>,
     x: &[f32],
     limit: f32,
+    weight: f32,
     rounding: Rounding,
 ) -> Vec<f32> {
     let mut input = x.to_vec();
@@ -492,6 +493,9 @@ fn plain_ffn(
     let g = plain_matvec(gate, &input);
     let u = plain_matvec(up, &input);
     let mut act = plain_swiglu(&g, &u, limit);
+    for v in &mut act {
+        *v *= weight;
+    }
     if rounding == Rounding::AsTrained {
         round8(&mut act);
     }
@@ -615,6 +619,7 @@ fn the_experts_and_shared_expert_clamp_apart_and_match_a_plain_calculation() {
             &moe_w.down_exps.expert(expert),
             &x,
             clamped.layers[layer].clamp_exp,
+            1.0,
             Rounding::Plain,
         );
         close(&got, &want, "expert");
@@ -633,6 +638,7 @@ fn the_experts_and_shared_expert_clamp_apart_and_match_a_plain_calculation() {
         &moe_w.shared_down,
         &x,
         clamped.layers[layer].clamp_shexp,
+        1.0,
         Rounding::Plain,
     );
     close(&shared, &want_shared, "shared");
@@ -678,6 +684,7 @@ fn the_mixture_matches_a_plain_calculation() {
         &moe_w.shared_down,
         &x,
         config.layers[layer].clamp_shexp,
+        1.0,
         Rounding::Plain,
     );
     close(&stages.shared, &plain_shared, "shared");
@@ -761,10 +768,11 @@ fn plain_moe(
             &moe_w.down_exps.expert(id),
             x,
             config.layers[layer].clamp_exp,
+            w,
             rounding,
         );
         for (r, &v) in routed.iter_mut().zip(&out) {
-            *r += f64::from(w) * f64::from(v);
+            *r += f64::from(v);
         }
     }
     let shared = plain_ffn(
@@ -773,6 +781,7 @@ fn plain_moe(
         &moe_w.shared_down,
         x,
         config.layers[layer].clamp_shexp,
+        1.0,
         rounding,
     );
     routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect()

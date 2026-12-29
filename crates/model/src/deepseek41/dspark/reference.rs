@@ -183,7 +183,10 @@ impl<'a, 'g> Reference<'a, 'g> {
     /// stored ring latents with `round8`; `AsTrained` also rounds the block
     /// latents and attention output and the inputs of the quantized matrices
     /// (`fc`, `wq_a`, `wq_b`, `wkv`, `wo_b`, and the routed and shared
-    /// experts), as the maker's forward does.
+    /// experts), as the maker's forward does; `fc` only counts among them if
+    /// the maker keeps its weight in FP8. The maker's bf16 casts are not
+    /// modelled, and this option was never compared with the maker's code
+    /// running.
     pub fn rounding(mut self, rounding: Rounding) -> Self {
         self.rounding = rounding;
         self
@@ -522,28 +525,47 @@ impl<'a, 'g> Reference<'a, 'g> {
         let n = c.n_embd;
         let mut routed = vec![0.0f64; n];
         for (&expert, &weight) in ids.iter().zip(&weights) {
-            let out = self.expert_ffn(layer, moe, expert as usize, x);
+            // The maker weighs the hidden values, in front of their rounding. Without roundings
+            // the weight stays on the output, where llama.cpp has it.
+            let trained = self.rounding == Rounding::AsTrained;
+            let (inside, outside) = if trained { (weight, 1.0) } else { (1.0, weight) };
+            let out = self.expert_ffn(layer, moe, expert as usize, x, inside);
             for (sum, &v) in routed.iter_mut().zip(&out) {
-                *sum += f64::from(weight) * f64::from(v);
+                *sum += f64::from(outside) * f64::from(v);
             }
         }
-        let shared =
-            self.ffn(&moe.shared_gate, &moe.shared_up, &moe.shared_down, x, c.clamp_shexp[layer]);
+        let shared = self.ffn(
+            &moe.shared_gate,
+            &moe.shared_up,
+            &moe.shared_down,
+            x,
+            c.clamp_shexp[layer],
+            1.0,
+        );
         let output =
             routed.into_iter().zip(&shared).map(|(r, &s)| (r + f64::from(s)) as f32).collect();
         (output, ids, tie)
     }
 
-    fn expert_ffn(&self, layer: usize, moe: &MoeWeights<'_>, expert: usize, x: &[f32]) -> Vec<f32> {
+    fn expert_ffn(
+        &self,
+        layer: usize,
+        moe: &MoeWeights<'_>,
+        expert: usize,
+        x: &[f32],
+        weight: f32,
+    ) -> Vec<f32> {
         self.ffn(
             &moe.gate_exps.expert(expert),
             &moe.up_exps.expert(expert),
             &moe.down_exps.expert(expert),
             x,
             self.config.clamp_exp[layer],
+            weight,
         )
     }
 
+    /// `weight` scales the hidden values, in front of their rounding, as the maker's `Expert` does.
     fn ffn(
         &self,
         gate: &crate::files::Matrix<'_>,
@@ -551,6 +573,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         down: &crate::files::Matrix<'_>,
         x: &[f32],
         limit: f32,
+        weight: f32,
     ) -> Vec<f32> {
         let trained = self.rounding == Rounding::AsTrained;
         let mut input = x.to_vec();
@@ -560,6 +583,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         let g = matmul(1, gate, &input, 1);
         let u = matmul(1, up, &input, 1);
         let mut act = swiglu_clamped(&g, &u, limit);
+        act.iter_mut().for_each(|v| *v *= weight);
         if trained {
             round8(&mut act);
         }

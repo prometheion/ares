@@ -190,7 +190,8 @@ out  = wo_b @ (g[0], .., g[7])                     (N)
   `2^ceil(log2(max|x| / 448))`, with `max|x|` at least 1e-4 (R `kernel.py:41-124`).
 - **Every product with a trained FP8 or FP4 matrix rounds its input with `round8` too** (R
   `model.py:181-212`): `wq_a`, `wq_b`, `wkv`, `wo_b`, Engram's matrix and all three of an expert and of the
-  shared expert. The formulas of this study leave it out. The indexer's query matrix is FP8 as well (it has a scale in the
+  shared expert. A routed expert's hidden values are multiplied by its weight first and rounded then
+  (R `model.py:850-853`). The formulas of this study leave it out. The indexer's query matrix is FP8 as well (it has a scale in the
   checkpoint), so its input is rounded too. Not rounded are the inputs of the matrices kept in BF16 or F32:
   compressor, the indexer's key matrix and `weights_proj`, `wo_a` (its input is rounded in the formula), router, head,
   hyper-connections. In Ares the products with quantized matrices round to 8 bits in their own way.
@@ -1018,7 +1019,13 @@ description reads its own `dflash` file and checks it against the main model's `
 geometry, the tensors load by role, a made-up drafter file matches the made-up main model, the ring seed,
 three-layer block (single-pass hyper-connections, window attention over the ring and all block rows, and
 its mixture) and the confidence and Markov heads have a plainly written second calculation in
-`deepseek41_dspark.rs`; the heads follow llama.cpp's `build_dspark_markov_head`. No pipeline, expert tier
+`deepseek41_dspark.rs`; the heads follow llama.cpp's `build_dspark_markov_head`. It rounds
+nothing unless `Rounding` asks for it, reports ties, and refuses a seed that does not follow the last
+accepted row. `golden/deepseek41-dspark.txt` holds it to llama.cpp over 386 rows of eight made-up
+drafters: the worst relative RMS of the logits is 1.0e-6 on llama.cpp's taps and 2.5e-6 on those of our
+main reference. The as-trained option was never compared with the maker's code running, and leaves its
+bf16 casts out. Whether the maker rounds the input of `fc` depends on that weight being FP8, which the
+GGUF does not tell. No pipeline, expert tier
 or server path runs the drafter yet.
 
 The sources disagreed in five places. R and llama.cpp cut the Engram n-gram at an image token, an id outside
@@ -1026,7 +1033,7 @@ the token map and the start of the text, replacing that token and all older ones
 contributor's hash had no cut for an image or an out-of-range id, and this reference follows R and llama.cpp.
 R's `Gate.forward` and llama.cpp's main graph normalise the picked weights only when more than one expert is
 picked, while llama.cpp's DSpark graph normalises even a single pick with a 6.1e-5 clamp on the sum; this
-reference follows R and the main graph for every mixture, so a single pick is not divided; the contributor
+reference follows R and the main graph in the main model and in the drafter: a single pick is not divided; the contributor
 divided even for one pick, which the real model (six picks) never reaches. The contributor's oracle
 imitates R's bfloat16 and FP8/FP4 activation rounding, which
 llama.cpp and the other Ares references do not; the plain reference keeps `f32` storage with `f64` sums and
