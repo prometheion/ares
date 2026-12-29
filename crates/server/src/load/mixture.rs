@@ -329,7 +329,15 @@ impl Pipeline for MixtureLoad<'_> {
             SavedSpread::write::<D::Gpu>(dir, &options.model, &devices, choice);
         }
         log_split(&held, &placement, why_split);
-        log_context(options, context.tokens, &context.why, pages, longest, parallel);
+        log_context(
+            options,
+            context.tokens,
+            &context.why,
+            pages,
+            longest,
+            parallel,
+            context.default_line.as_deref(),
+        );
         log_drafting(&asked, draft_held.as_ref());
         for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
             let kv_per_1000 = per_page * 1000 / u64::from(CELLS_PER_PAGE);
@@ -896,6 +904,8 @@ struct Context {
     far_page: u64,
     /// Why, for the log.
     why: String,
+    /// The load's line about the model's default context, where it has one.
+    default_line: Option<String>,
     /// The spread with the split a trial placement measured pinned.
     spread: Spread,
     /// The bounds of a split by layers the trial placement measured (`Placement::layers`),
@@ -1092,6 +1102,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
     fn context(&self, config: &Shape, spread: Spread) -> Result<Context, LoadError> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
+        let (asked, wish, wanted, share) = self.wanted_context(config);
+        let context = asked.unwrap_or(wish.tokens);
+        let longest = self.near_longest(wish);
         let trial = TRIAL_CONTEXT.min(model_context);
         let gguf = self.options.open_model()?;
         let kind = plan::AttentionKind::of(&gguf);
@@ -1142,10 +1155,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
             None => 0,
         };
         let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
-        let context = self.options.context.unwrap_or(model_context);
-        let asked = self.options.context;
-        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
-        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
             kv_ram(
@@ -1177,7 +1186,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             &placement,
             (&slots, &floors),
             &parts,
-            (wanted, share),
+            (wanted, share, longest),
             (held, heat.as_ref()),
         );
         // The pool of K/V and keys is one buffer a device, under its largest (#322): the near
@@ -1200,7 +1209,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .map(|((floor, (kv, _)), copies)| floor + kv * u64::from(near) + copies)
             .collect();
         let fit = plan::key_pages(&slots, &near_floors, &parts, share).min(in_buffer);
-        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
+        let plan = plan::ContextPlan::new(asked, wish, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
             join(
@@ -1325,9 +1334,28 @@ impl<B: MixtureGpu> Planning<'_, B> {
             far_most,
             far_page,
             why: plan.why(),
+            default_line: plan.default_line(),
             spread,
             bounds: placement.layers.as_ref().map(|trial| trial.bounds.clone()),
         })
+    }
+
+    /// The context asked (`--context`) or wished when none was named: the asked
+    /// value, the wish, the pages of all sequences, and the keys' share.
+    fn wanted_context(&self, config: &Shape) -> (Option<u32>, plan::Wish, u32, u64) {
+        let asked = self.options.context;
+        let wish =
+            plan::default_wish(self.model_context, config.default_context, self.options.parallel);
+        let tokens = asked.unwrap_or(wish.tokens);
+        let pages = plan::pool_pages(tokens, self.asked.parallel);
+        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
+        (asked, wish, pages, share)
+    }
+
+    /// The longest sequence the near-page weighing uses: the context asked or
+    /// wished, or less where one request holds less than the pool.
+    fn near_longest(&self, wish: plan::Wish) -> u32 {
+        self.options.context.unwrap_or(wish.tokens).min(self.longest_request)
     }
 
     /// The first pages of K and V that stay in VRAM, by value per byte (#211,
@@ -1351,7 +1379,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         placement: &Placement,
         (slots, floors): (&[u64], &[u64]),
         parts: &[(u64, u64)],
-        (wanted, share): (u32, u64),
+        (wanted, share, longest): (u32, u64, u32),
         (held, heat): (f64, Option<&ExpertProfile>),
     ) -> NearPlan {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
@@ -1483,7 +1511,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // sequence, the context or less where one request holds less than the pool, with the
         // near pages chosen without them, which they only shorten. With them a near page spares
         // only the reads they miss.
-        let longest = self.options.context.unwrap_or(self.model_context).min(self.longest_request);
         let far = copies
             .iter()
             .zip(&devices)
@@ -2109,11 +2136,12 @@ pub(super) fn outlook(
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
     let fit = plan::key_pages(&slots, &floors, &parts, share);
+    let wish = plan::default_wish(model_context, config.default_context, options.parallel);
     // Without a limit named the outlook knows no RAM of the machine it describes: the keys in
     // VRAM alone bound its context.
     let ram = options.ram.map(|_| {
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
-        let context = options.context.unwrap_or(model_context);
+        let context = options.context.unwrap_or(wish.tokens);
         // The drafters' files are not open here: the MTP block's experts count in
         // `drafter_bytes` alone.
         // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
@@ -2130,7 +2158,7 @@ pub(super) fn outlook(
         )
     });
     let ram = ram.transpose()?;
-    let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
+    let context = plan::ContextPlan::new(options.context, wish, fit, parallel, ram);
     let all = plan::pool_pages(context.context(), parallel);
     if options.context.is_some_and(|_| fit < all) || context.too_short().is_some() {
         return Err(LoadError::NoRoom(
@@ -2857,6 +2885,7 @@ impl SavedSpread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ares_testing::temp::TempDir;
 
     /// #438: a load left to choose takes one device where several are open and one takes no host
     /// pages (AMD's Vulkan drivers), as the RAM tier of a mixture cannot be shared with it. A
@@ -3077,6 +3106,76 @@ mod tests {
         assert_eq!(found.unwrap().context, trained as u32);
     }
 
+    /// The 35B's default context is 262144 of its 1048576 tokens, a wish
+    /// bounded by memory and the model's own; `--context` above and below it is
+    /// exactly what was asked; `--parallel 8` grows it to 524288.
+    #[test]
+    fn a_mixtures_default_context_is_a_wish_bounded_by_memory_and_parallel() {
+        use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
+        let dir = std::env::temp_dir().join(format!("ares-default-context-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Small indexer keys, so the keys of the default's pages fit beside
+        // the made-up model's few expert slots.
+        let keys = |n_ctx| Shape {
+            n_ctx,
+            indexer_dim: 64,
+            block: 32,
+            top_k: 64,
+            ..Shape::small_kernels()
+        };
+        let made = Synthetic { shape: keys(1_048_576), ..Synthetic::small_kernels(1) };
+        let path = dir.join("model.gguf");
+        made.write(&path).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let card = DeviceFacts {
+            ordinal: 0,
+            room: 64 << 30,
+            multiprocessors: 80,
+            bandwidth: 7e11,
+            rate_measured: false,
+            total: 64 << 30,
+            others: None,
+            largest_buffer: u64::MAX,
+        };
+        let base = LoadOptions { ram: Some(64 << 30), ..LoadOptions::new(path.to_str().unwrap()) };
+        let of = |options: &LoadOptions| {
+            outlook(&gguf, options, std::slice::from_ref(&card), false, 0, Backend::Cuda).unwrap()
+        };
+        assert_eq!(of(&base).context, 262_144);
+        for named in [524_288u32, 131_072] {
+            let options = LoadOptions { context: Some(named), ..base.clone() };
+            assert_eq!(of(&options).context, named);
+        }
+        let eight = of(&LoadOptions { parallel: Some(8), ..base.clone() });
+        assert_eq!(eight.context, 524_288);
+        // Memory holds less than the default: fewer tokens (from the share of
+        // `--ram`), still at least the least a model is served with.
+        let little = of(&LoadOptions { ram: Some(300 << 20), ..base.clone() });
+        assert!(
+            little.context < 262_144 && little.context >= plan::SINGLE_DEVICE_MIN_CONTEXT,
+            "{}",
+            little.context
+        );
+        // Flash-Next's files name context_length 262144 and keep the model's
+        // own context (no default).
+        let flash = Synthetic { shape: keys(262_144), ..Synthetic::small_kernels(1) };
+        let flash_path = dir.join("flash.gguf");
+        flash.write(&flash_path).unwrap();
+        let flash_gguf = Gguf::open(&flash_path).unwrap();
+        let flash_options = LoadOptions::new(flash_path.to_str().unwrap());
+        let found = outlook(
+            &flash_gguf,
+            &flash_options,
+            std::slice::from_ref(&card),
+            false,
+            0,
+            Backend::Cuda,
+        )
+        .unwrap();
+        assert_eq!(found.context, 262_144);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `--ubatch-size` above the device default is the width of the micro-batches of a prompt
     /// read alone, which `--batch-size` bounds, and never below the parts' own rows (#409).
     #[test]
@@ -3236,5 +3335,174 @@ mod tests {
         .unwrap();
         assert_eq!(ram.tier, ram.tier_floor, "the tier keeps only its floor");
         std::fs::remove_file(&path).ok();
+    }
+    fn mixture_planning<'a>(
+        options: &'a LoadOptions,
+        asked: &'a Asked,
+        site: &'a Site,
+        held: &'a [Held],
+        devices: &'a [ares_cuda::Device],
+        model_context: u32,
+        longest_request: u32,
+    ) -> Planning<'a, ares_gpu::Cuda> {
+        Planning {
+            options,
+            lora: None,
+            site,
+            asked,
+            held,
+            devices,
+            bounds: None,
+            own_rows: 1,
+            prompt_rows: 1,
+            model_context,
+            longest_request,
+            heap: None,
+        }
+    }
+
+    fn mixture_asked(options: &LoadOptions) -> Asked {
+        Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            parallel: options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS),
+            window: 1,
+            mtp: None,
+            dflash: None,
+            drafter_bytes: 0,
+            vocabulary: None,
+            prune: None,
+            projector: None,
+        }
+    }
+
+    fn mixture_35b_shape() -> (TempDir, std::path::PathBuf, Gguf, Shape) {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let dir = TempDir::new("mixture-default-plan");
+        let made = Synthetic {
+            shape: Made { n_ctx: 1_048_576, ..Made::small_kernels() },
+            ..Synthetic::small_kernels(1)
+        };
+        let path = dir.file("model.gguf", &made.bytes());
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        (dir, path, gguf, config)
+    }
+
+    /// `Planning::context`'s wish and pages take the model's default (262144
+    /// for the 35B), grown only with a named `--parallel`: 8 gives 524288;
+    /// `--context` alone is exact and keeps the asked keys' share.
+    #[test]
+    fn a_mixtures_planning_context_uses_the_default_wish() {
+        let (_dir, _path, _gguf, config) = mixture_35b_shape();
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let held: &[Held] = &[];
+        let devices: &[ares_cuda::Device] = &[];
+        let options = LoadOptions::new("m.gguf");
+        let asked = mixture_asked(&options);
+        let plan = mixture_planning(
+            &options,
+            &asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let (named, wish, pages, share) = plan.wanted_context(&config);
+        assert_eq!(named, None);
+        assert_eq!((wish.tokens, wish.cause), (262_144, plan::WishCause::Default));
+        assert_eq!(pages, plan::pool_pages(262_144, asked.parallel));
+        assert_eq!(share, plan::KEYS_SHARE);
+
+        let eight_options = LoadOptions { parallel: Some(8), ..options.clone() };
+        let eight_asked = mixture_asked(&eight_options);
+        let eight_plan = mixture_planning(
+            &eight_options,
+            &eight_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let (named, wish, pages, share) = eight_plan.wanted_context(&config);
+        assert_eq!(named, None);
+        assert_eq!((wish.tokens, wish.cause), (524_288, plan::WishCause::Grown(8)));
+        assert_eq!(pages, plan::pool_pages(524_288, eight_asked.parallel));
+        assert_eq!(share, plan::KEYS_SHARE);
+
+        let named_options = LoadOptions { context: Some(131_072), ..options.clone() };
+        let named_asked = mixture_asked(&named_options);
+        let named_plan = mixture_planning(
+            &named_options,
+            &named_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let (context, wish, pages, share) = named_plan.wanted_context(&config);
+        assert_eq!(context, Some(131_072));
+        assert_eq!(wish.tokens, 262_144);
+        assert_eq!(pages, plan::pool_pages(131_072, named_asked.parallel));
+        assert_eq!(share, 1);
+    }
+
+    /// The near-page weighing's longest sequence takes the default wish
+    /// (262144 for the 35B), not the model's own 1048576; a named context or
+    /// `--parallel 8` is its own.
+    #[test]
+    fn a_mixtures_near_weighs_the_default_longest() {
+        let (_dir, _path, _gguf, config) = mixture_35b_shape();
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let held: &[Held] = &[];
+        let devices: &[ares_cuda::Device] = &[];
+        let options = LoadOptions::new("m.gguf");
+        let asked = mixture_asked(&options);
+        let plan = mixture_planning(
+            &options,
+            &asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, options.parallel);
+        assert_eq!(plan.near_longest(wish), 262_144);
+
+        let eight_options = LoadOptions { parallel: Some(8), ..options.clone() };
+        let eight_asked = mixture_asked(&eight_options);
+        let eight_plan = mixture_planning(
+            &eight_options,
+            &eight_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, eight_options.parallel);
+        assert_eq!(eight_plan.near_longest(wish), 524_288);
+
+        let named_options = LoadOptions { context: Some(131_072), ..options.clone() };
+        let named_asked = mixture_asked(&named_options);
+        let named_plan = mixture_planning(
+            &named_options,
+            &named_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, named_options.parallel);
+        assert_eq!(named_plan.near_longest(wish), 131_072);
     }
 }

@@ -126,7 +126,7 @@ What is left out is decided from the devices and the model, and the log says how
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--context <TOKENS>` | Tokens of sequence state for all sequences together. One request holds at most this or the model's own context; only `--max-request-context` lets it hold more than the model's own, with YaRN ([models.md](models.md#past-the-trained-context)). With more than the model's own named and no `--max-request-context`, the load's log says so. Where K and V lie follows the model's attention, read from its file: full attention (Qwen3.8-27B) holds a named context in VRAM, and the load fails if the devices cannot hold it; attention with an indexer (Flash-Next, Qwen4-35B-A3B, a dense Qwen4) keeps the indexer's keys in VRAM and the K and V in page-locked RAM inside `--ram`, but for the first pages, which take the VRAM the weights leave (a mixture weighs them against its expert slots): the load fails if the keys do not fit beside the fewest expert slots (a dense Qwen4: beside the weights), or if `--ram` cannot hold the K and V at all, and warns, saying what is left for the tier of experts and the prompt cache, when they take more than the default would give them. | the model's own context (262144 for Qwen3.8). Full attention: as much of it as the free VRAM holds, rounded down to a multiple of 1024. With an indexer: as much of it as its keys hold in half of the VRAM above the fewest expert slots and its K and V in what the tier of experts leaves of `--ram` (without `--ram`, of what the machine has available), at least half of it; the load fails if that is fewer than 8192 tokens (a named `--context` may be smaller), and its log says which bound it was |
+| `--context <TOKENS>` | Tokens of sequence state for all sequences together. One request holds at most this or the model's own context; only `--max-request-context` lets it hold more than the model's own, with YaRN ([models.md](models.md#past-the-trained-context)). With more than the model's own named and no `--max-request-context`, the load's log says so. Where K and V lie follows the model's attention, read from its file: full attention (Qwen3.8-27B) holds a named context in VRAM, and the load fails if the devices cannot hold it; attention with an indexer (Flash-Next, Qwen4-35B-A3B, a dense Qwen4) keeps the indexer's keys in VRAM and the K and V in page-locked RAM inside `--ram`, but for the first pages, which take the VRAM the weights leave (a mixture weighs them against its expert slots): the load fails if the keys do not fit beside the fewest expert slots (a dense Qwen4: beside the weights), or if `--ram` cannot hold the K and V at all, and warns, saying what is left for the tier of experts and the prompt cache, when they take more than the default would give them. | the smaller of the model's default context (262144 for Qwen4 35B-A3B and Muse Glimmer 1.5 30B; the model's own for the others), its own context and what memory holds; with `--parallel N` named, the default grows to N times 65536 tokens where that is more (Muse Glimmer is 524288 with `--parallel 8`). Full attention: as much of it as the free VRAM holds, rounded down to a multiple of 1024. With an indexer: as much of it as its keys hold in half of the VRAM above the fewest expert slots and its K and V in what the tier of experts leaves of `--ram` (without `--ram`, of what the machine has available), at least half of it; the load fails if that is fewer than 8192 tokens (a named `--context` may be smaller), and its log says which bound it was |
 | `--parallel <N>` | Sequences that run at once. Each takes VRAM for its recurrent state and, without `--cache`, a checkpoint place in RAM ([hardware.md](hardware.md#ram)); further requests wait. At least 1; a mixture (Flash-Next, Qwen4 35B-A3B) at most 8. A mixture reads long prompts that wait at the same time one after the other, each layer by layer, not side by side; the widest steps of a very long one take turns with shorter prompts. A prompt of one piece (at most `--ubatch-size` rows, halved until a step of them takes at most 0.65 seconds) is answered between the first's micro-batches, and one of a better `priority` is read in pieces beside it (see [features.md](features.md)). | `4` |
 | `--kv <FORMAT>` | Storage format of K and V: `f16`, `q8`, `q7`, `q6`, `q5` or `q4`, or two names `K,V` such as `q8,f16`. See [models.md](models.md). | `q8` |
 
@@ -228,15 +228,21 @@ These options give a field of a request its default for this model. The option
 is the field's name with dashes (`--top-p` for `top_p`), and takes the values a
 request may send, in the forms below (a request's `top_k: -1` and llama.cpp's
 string of letters for `samplers` are a request's alone). A request's own value
-always holds. The defaults below are the
-engine's own: without options a reply is greedy.
+always holds; where it leaves a field out, the option or preset key holds, then
+the main model file's `general.sampling.*` key, then the engine's own value. Ares
+takes the four keys the files of its models carry: `temp`, `top_k`, `top_p` and
+`min_p`. A request that names no temperature is therefore not greedy when the
+model file names `temp` or an option sets `--temperature`; `--temperature 0` or
+`"temperature": 0` is greedy, and with only these four keys it is greedy for
+every file. A `general.sampling.*` key Ares does not take, and a value outside
+its option's range, is named in the log and not taken; the load goes on.
 
 | Option | Meaning | Values | Default |
 | --- | --- | --- | --- |
-| `--temperature <T>` | Temperature; `0` picks the most probable token | from 0 | `0` |
-| `--top-k <N>` | Keep the N most probable tokens | a number of tokens, `0` for all | `0` |
-| `--top-p <P>` | Keep the most probable tokens that hold P of the probability | above 0, at most 1 | `1` |
-| `--min-p <P>` | Drop tokens less than P times as probable as the best | 0 to 1 | `0` |
+| `--temperature <T>` | Temperature; `0` picks the most probable token | from 0 | the model file's `temp`, else `0` |
+| `--top-k <N>` | Keep the N most probable tokens | a number of tokens, `0` for all | the model file's `top_k`, else `0` |
+| `--top-p <P>` | Keep the most probable tokens that hold P of the probability | above 0, at most 1 | the model file's `top_p`, else `1` |
+| `--min-p <P>` | Drop tokens less than P times as probable as the best | 0 to 1 | the model file's `min_p`, else `0` |
 | `--typical-p <P>` | Locally typical sampling | above 0, at most 1; `1` is off | `1` |
 | `--top-n-sigma <N>` | Keep the tokens within N standard deviations of the best logit | a number; `0` or less is off | `0` |
 | `--xtc-probability <P>` | XTC: the chance that the most probable tokens are removed | 0 to 1 | `0` (off) |

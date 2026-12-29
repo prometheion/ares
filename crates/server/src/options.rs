@@ -539,9 +539,12 @@ pub const OPTIONS: &[Opt] = &[
          model's own, with YaRN). A model with full attention holds them in VRAM; one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
          --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the \
          default gives them loads with a warning that says what is left for the experts and \
-         the prompt cache [default: the model's own context, as far as VRAM holds it, or the \
-         indexer's keys; with an indexer also as far as RAM holds its K and V beside the tier \
-         of experts, at least half of the free RAM]",
+         the prompt cache [default: the smaller of the model's default context (262144 for \
+         Qwen4 35B-A3B and Muse Glimmer 1.5 30B; the model's own for the others), its own \
+         context and what memory holds, as far as VRAM holds it, or the indexer's keys; \
+         with a named --parallel N the default grows to 65536 per sequence where that is \
+         more (Muse Glimmer is 524288 with --parallel 8); with an indexer also as far as RAM \
+         holds its K and V beside the tier of experts, at least half of the free RAM]",
     )
     .heading("Sequence state."),
     Opt::model(
@@ -853,12 +856,13 @@ pub const OPTIONS: &[Opt] = &[
         number,
         "<T>",
         "a number from 0 on (0 picks the best token)",
-        "0 picks the most probable token [default: 0]"
+        "0 picks the most probable token [default: the model file's, else 0]"
     )
     .heading(
         "What a request gets for a field it leaves out. An option has the name of the field \
          with dashes (--top-p for top_p), and a request's own value always holds. The \
-         defaults named here are the engine's own.",
+         defaults named here are the option, else the model file's general.sampling.* key, \
+         else the engine's own.",
     ),
     field!(
         "--top-k",
@@ -866,7 +870,7 @@ pub const OPTIONS: &[Opt] = &[
         count,
         "<N>",
         "a number of tokens, 0 for no cut",
-        "Keep the N most probable tokens, 0 for all [default: 0]"
+        "Keep the N most probable tokens, 0 for all [default: the model file's, else 0]"
     ),
     field!(
         "--top-p",
@@ -874,7 +878,8 @@ pub const OPTIONS: &[Opt] = &[
         number,
         "<P>",
         "a number above 0 and at most 1 (1 cuts nothing)",
-        "Keep the most probable tokens that hold P of the probability, 1 for all [default: 1]"
+        "Keep the most probable tokens that hold P of the probability, 1 for all \
+         [default: the model file's, else 1]"
     ),
     field!(
         "--min-p",
@@ -882,7 +887,8 @@ pub const OPTIONS: &[Opt] = &[
         number,
         "<P>",
         "a number from 0 to 1 (0 cuts nothing)",
-        "Drop tokens less than P times as probable as the best, 0 for none [default: 0]"
+        "Drop tokens less than P times as probable as the best, 0 for none \
+         [default: the model file's, else 0]"
     ),
     field!(
         "--typical-p",

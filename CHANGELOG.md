@@ -8,6 +8,8 @@ the release's notes.
 
 ### Breaking changes
 
+- A request that names no temperature is no longer greedy: it takes the server's options or the model file's `general.sampling.*` defaults (`temp`, `top_k`, `top_p`, `min_p`); `--temperature 0` or `"temperature": 0` brings that back (#588)
+
 ### Features
 
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
@@ -42,6 +44,7 @@ the release's notes.
 - Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#582)
 - A mixture that fits its cards takes a longer context where the RAM bounds it: experts with a slot in VRAM are no longer booked for the RAM (#582)
 - Tool calls that end with their JSON object (Mistral's form) are read and held to their schema, and reasoning_effort takes max where the template knows it (#585)
+- A model's default context without `--context`: Qwen4 35B-A3B and Muse Glimmer 1.5 30B 262 144 tokens (Muse grows to 524 288 with `--parallel 8`); the first start of the 35B on several cards compares the splits once more (#591)
 
 ### Performance
 
@@ -122,6 +125,7 @@ the release's notes.
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
+- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
 
 ### Other
 
