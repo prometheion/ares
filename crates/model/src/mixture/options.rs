@@ -67,7 +67,9 @@ pub enum WorkerLag {
     LayersAwaitAsk,
     /// On the first part, after the first micro-batch of a pass's first group at its first
     /// layer, it stands still until the engine has been asked something, then goes on to
-    /// pause there. For a test that needs a request to cut into the pass whatever the load.
+    /// pause there. Only a pass of more than one micro-batch, which can pause between
+    /// pieces; a pass of the own rows that only copies the far slots runs free. For a test
+    /// that needs a request to cut into the pass whatever the load.
     AwaitAsk,
 }
 
