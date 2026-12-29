@@ -2049,6 +2049,7 @@ mod tests {
     #[test]
     fn experts_of_every_activation_agree_with_the_reference() {
         let detected = Features::detect();
+        let forms = [detected.portable(), detected];
         let activations = [
             Activation::SwiGlu { clamp: Some(10.0) },
             Activation::SwiGlu { clamp: Some(0.5) },
@@ -2056,20 +2057,23 @@ mod tests {
             Activation::SquaredRelu { bound: 1.0 },
         ];
         let types = ExpertShape::types();
-        for (i, ty) in types.enumerate() {
+        for ty in types {
             for activation in activations {
                 for (gate_ty, down_ty) in
                     [(ty, GgmlType::Q2_0), (ty, GgmlType::Q8_0), (GgmlType::Q4_K, ty)]
                 {
-                    let features = if i % 3 == 0 { detected.portable() } else { detected };
                     let n_ff = (2 * down_ty.block_values()).max(384) as usize;
-                    for n_rows in [1, 5] {
-                        let error =
-                            check_with(gate_ty, down_ty, activation, 512, n_ff, n_rows, features);
-                        assert!(
-                            error < 5e-3,
-                            "{gate_ty} and {down_ty}, {activation:?}, {n_rows} rows: {error:e}"
-                        );
+                    for features in forms {
+                        for n_rows in [1, 5] {
+                            let error = check_with(
+                                gate_ty, down_ty, activation, 512, n_ff, n_rows, features,
+                            );
+                            assert!(
+                                error < 5e-3,
+                                "{gate_ty} and {down_ty}, {activation:?}, {n_rows} rows, \
+                                 {features:?}: {error:e}"
+                            );
+                        }
                     }
                 }
             }

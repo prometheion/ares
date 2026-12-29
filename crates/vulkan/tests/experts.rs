@@ -231,11 +231,12 @@ fn router_forms() -> [RouterForm; 5] {
     ]
 }
 
-/// `layer` with a router of `form` and, unless it is the plain one, a bias that changes picks.
-fn with_router(mut layer: Layer<'static>, form: RouterForm) -> Layer<'static> {
+/// `layer` with a router of `form` and, unless it is the plain one, a bias that changes picks,
+/// drawn from `seed` so that two routers of a test have biases of their own.
+fn with_router(mut layer: Layer<'static>, form: RouterForm, seed: u64) -> Layer<'static> {
     layer.shape.form.router = form;
     if form != RouterForm::PLAIN {
-        let mut rng = Rng(0xB1A5);
+        let mut rng = Rng(0xB1A5 + seed);
         layer.bias = Some((0..layer.shape.n_experts).map(|_| rng.unit() * 0.3).collect());
         layer.name = format!("{}, {form:?}", layer.name);
     }
@@ -862,7 +863,7 @@ fn the_routers_of_later_layers_predict_what_they_would_pick() {
     let after = layer_of("many experts".into(), shape, 34, &mut random_blocks_of_one_size);
     predict_on(gpus, &next, &after);
     for form in router_forms().into_iter().skip(1) {
-        let layer = |seed| with_router(synthetic_layer(GgmlType::IQ2_S, seed), form);
+        let layer = |seed| with_router(synthetic_layer(GgmlType::IQ2_S, seed), form, seed);
         predict_on(gpus, &layer(35), &layer(36));
     }
 }
@@ -877,6 +878,13 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
             let rig = Rig::new(gpu, next, n_rows, 1);
             let second = DeviceBuffer::new(&gpu.device, shape.router_bytes()).unwrap();
             second.write(0, &f32_bytes(&after.router)).unwrap();
+            // The second router's bias is its layer's, not the next layer's.
+            let second_bias = after.bias.as_ref().map(|bias| {
+                let buffer = DeviceBuffer::new(&gpu.device, 4 * bias.len() as u64).unwrap();
+                buffer.write(0, &f32_bytes(bias)).unwrap();
+                buffer
+            });
+            let second_bias_at = second_bias.as_ref().map(DeviceBuffer::ptr);
             let list_bytes = shape.predict_list_bytes(n_rows);
             let lists = DeviceBuffer::new(&gpu.device, 2 * list_bytes).unwrap();
             let logits = DeviceBuffer::new(&gpu.device, 2 * shape.logits_bytes(n_rows)).unwrap();
@@ -907,7 +915,7 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
                     host
                 };
             let host =
-                predict(&[(rig.router.ptr(), rig.bias_at()), (second.ptr(), rig.bias_at())], 99);
+                predict(&[(rig.router.ptr(), rig.bias_at()), (second.ptr(), second_bias_at)], 99);
             for (d, layer) in [next, after].into_iter().enumerate() {
                 let bytes = &host[d * list_bytes as usize..(d + 1) * list_bytes as usize];
                 assert!(PredictedList::parse(bytes, 98).is_none(), "a list of another step");
@@ -936,7 +944,7 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
                 }
             }
             // One router alone leaves the second list as it was.
-            let host = predict(&[(second.ptr(), rig.bias_at())], 100);
+            let host = predict(&[(second.ptr(), second_bias_at)], 100);
             let one = PredictedList::parse(&host[..list_bytes as usize], 100).unwrap();
             let two = PredictedList::parse(&host[list_bytes as usize..], 99).unwrap();
             assert!(one.experts().eq(two.experts()), "the second list of before is untouched");
@@ -948,7 +956,7 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
 fn the_router_routes_more_rows_than_a_decode_step_takes() {
     let Some(gpus) = gpus() else { return };
     for form in router_forms() {
-        route_many_rows(gpus, &with_router(synthetic_layer(GgmlType::IQ2_S, 21), form));
+        route_many_rows(gpus, &with_router(synthetic_layer(GgmlType::IQ2_S, 21), form, 21));
     }
 }
 
@@ -1106,7 +1114,7 @@ fn reference_prune(
 fn a_pruned_router_computes_what_its_rule_says() {
     let Some(gpus) = gpus() else { return };
     for form in router_forms() {
-        prune_by_every_rule(gpus, &with_router(synthetic_layer(GgmlType::IQ2_S, 31), form));
+        prune_by_every_rule(gpus, &with_router(synthetic_layer(GgmlType::IQ2_S, 31), form, 31));
     }
 }
 
@@ -1241,7 +1249,8 @@ fn prune_by_every_rule(gpus: &[Gpu], layer: &Layer<'_>) {
 fn experts_are_weighed_by_a_router_of_any_form() {
     let Some(gpus) = gpus() else { return };
     for (i, form) in router_forms().into_iter().enumerate().skip(1) {
-        let layer = with_router(synthetic_layer(GgmlType::IQ2_S, 60 + i as u64), form);
+        let seed = 60 + i as u64;
+        let layer = with_router(synthetic_layer(GgmlType::IQ2_S, seed), form, seed);
         check_layer_of_types(gpus, &layer, 70 + i as u64, &[1, 3, 8]);
     }
 }
