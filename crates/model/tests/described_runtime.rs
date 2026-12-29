@@ -23,7 +23,7 @@ use common::model::{Wrapped, byte_tokenizer, submit_words};
 
 mod common;
 
-const CELLS: u32 = 512;
+const CELLS: u32 = 1024;
 const PAGES: u32 = 16;
 
 /// How a prompt is read.
@@ -223,7 +223,7 @@ fn prompts_are_read<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
     for model in &described() {
         let gguf = Gguf::open(&model.1).unwrap();
         let (shape, _) = model.0.describe(&gguf);
-        let prompt: Vec<u32> = (0..300).map(|_| rng.below(shape.n_vocab as u64) as u32).collect();
+        let prompt: Vec<u32> = (0..640).map(|_| rng.below(shape.n_vocab as u64) as u32).collect();
         let trace = model.0.trace(&gguf, &prompt);
         let want = trace.logits.last().unwrap();
         for parts in 1..=D::count().min(2) {

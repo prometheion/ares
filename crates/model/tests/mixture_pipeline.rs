@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use ares_core::BiasOn;
 use ares_cuda::CacheFormat;
 use ares_gguf::{Gguf, TensorInfo};
 use ares_gpu::Gpu;
@@ -29,7 +30,9 @@ use ares_model::mixture::{
     InRam, LayerOut, MixtureGpu, ModelOptions, Options, Probe, Rows, Session, SessionOptions,
     Spread, Wanted,
 };
-use ares_model::pipeline::Shape;
+use ares_model::pipeline::shape::FeedForward;
+use ares_model::pipeline::{Shape, Tensors};
+use ares_model::qwen4exp::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_model::synthetic::{Case, made_up, qwen4exp};
 use ares_runtime::expert_store::{Serve, StoreStats};
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
@@ -323,6 +326,108 @@ fn auto_split<D: TestDevice<Gpu: MixtureGpu>>() {
     );
 }
 
+/// A bias on the logit chooses by logit plus the bias and weighs by the plain scores, through
+/// the pipeline: the logits match the reference of the same description and differ from the
+/// reference with the bias on the score.
+#[test]
+fn a_bias_on_the_logit_goes_through_the_pipeline() {
+    if enabled() {
+        bias_on_logit::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        bias_on_logit::<ares_vulkan::Device>();
+    }
+}
+
+fn described_logits(
+    gguf: &Gguf,
+    shape: &Shape,
+    tensors: &Tensors<'_>,
+    tokens: &[u32],
+) -> Vec<Vec<f32>> {
+    let config = Config::from_gguf(gguf).unwrap();
+    let weights = Weights::load(gguf, &config).unwrap();
+    let mut state = SequenceState::new(&config);
+    let window = Reference::new(&config, &weights)
+        .with_feed_forward(shape, tensors)
+        .forward(&mut state, tokens, LogitRows::All)
+        .unwrap();
+    window.logits.chunks_exact(config.n_vocab).map(<[f32]>::to_vec).collect()
+}
+
+fn bias_on_logit<D: TestDevice<Gpu: MixtureGpu>>() {
+    let model = models()
+        .into_iter()
+        .find(|model| model.case.name.contains("root of softplus"))
+        .expect("a made-up mixture with a router bias");
+    let gguf = Gguf::open(&model.path).unwrap();
+    let (mut shape, tensors) = model.case.describe(&gguf);
+    for ff in &mut shape.ff {
+        if let FeedForward::Experts(e) = ff {
+            e.router.bias_on = BiasOn::Logit;
+        }
+    }
+    let mut scored = shape.clone();
+    for ff in &mut scored.ff {
+        if let FeedForward::Experts(e) = ff {
+            e.router.bias_on = BiasOn::Score;
+        }
+    }
+    let tokens = model.tokens(80, 47);
+    let want = described_logits(&gguf, &shape, &tensors, &tokens);
+    let by_score = described_logits(&gguf, &scored, &tensors, &tokens);
+    let different = want.iter().zip(&by_score).map(|(a, b)| rel_l2(a, b)).fold(0.0f64, f64::max);
+    assert!(different > 1e-2, "a bias on the logit changes nothing: {different:.2e}");
+
+    let devices: Vec<D> = vec![<D as TestDevice>::open(0)];
+    let options = SessionOptions {
+        model: ModelOptions {
+            part: Options {
+                kv: (CacheFormat::Q8, CacheFormat::Q8),
+                max_rows: 64,
+                logit_rows: 8,
+                window_rows: 8,
+                cells: 512,
+                ..Options::default()
+            },
+            headroom: 512 << 20,
+            spread: Spread::Layers,
+            bounds: None,
+            reserve: Some(0),
+            cpu_workers: Some(2),
+            ..ModelOptions::default()
+        },
+        ram_tier: Some(64 << 20),
+        ..SessionOptions::default()
+    };
+    let mut session = Session::open(&gguf, &shape, &tensors, devices, options)
+        .unwrap_or_else(|e| panic!("{}: {e}", D::Gpu::NAME));
+    let count = shape.experts().count as u32;
+    session.fill(&mut |_| (0..count).collect()).expect("the tiers fill");
+    let (wide, rest) = tokens.split_at(40);
+    let mut got = Vec::new();
+    session.step(&[Rows { slot: 0, tokens: wide, direct: true, wanted: Wanted::Last }]).unwrap();
+    got.push(session.logits(0).unwrap().to_vec());
+    got.extend(read(&mut session, rest));
+    let mut indices = vec![39usize];
+    indices.extend(40..80);
+    assert_eq!(got.len(), indices.len());
+    let mut off: Vec<f64> =
+        got.iter().zip(indices).map(|(got, row)| rel_l2(got, &want[row])).collect();
+    off.sort_by(f64::total_cmp);
+    let (median, worst) = (off[off.len() / 2], off[off.len() - 1]);
+    eprintln!(
+        "RES bias on the logit {}: wide and decode rows within {worst:.2e} of the reference \
+         (half within {median:.2e}), {different:.2e} from a bias on the score",
+        D::Gpu::NAME
+    );
+    assert!(
+        median < 4e-2 && worst < 2.0 * model.case.logits_within,
+        "{}: median {median:.2e}, worst {worst:.2e}",
+        D::Gpu::NAME
+    );
+}
+
 /// Both devices on every layer are refused by name where the model's experts do not allow it, and
 /// left to itself such a model is split by layers.
 #[test]
@@ -580,7 +685,8 @@ fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Pla
         // (docs/dev/experiments/expert-kinds.md).
         let coarser = if serve == Serve::Cpu { 2.0 } else { 1.0 };
         assert!(median < 0.1 * coarser, "{what}: the median {median:.2e}");
-        let within = 2.0 * model.case.logits_within * coarser;
+        // All-zero logits are 1.0 off relative L2; the worst stays well below that.
+        let within = (2.0 * model.case.logits_within * coarser).min(0.6);
         assert!(worst < within, "{what}: the worst {worst:.2e}");
         assert_eq!(wide.missing == 0, experts == Experts::Vram, "{what}: {wide:?}");
         assert_eq!(wide.cpu_experts > 0, serve == Serve::Cpu, "{what}: {wide:?}");

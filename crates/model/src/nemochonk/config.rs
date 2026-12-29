@@ -316,8 +316,9 @@ impl Config {
                     score: Score::Sigmoid,
                     bias_on: BiasOn::Score,
                     scale: e.scale,
-                    // The weights are shares of the picks' scores whatever these add up to: a
-                    // sigmoid is above this number for every logit an f32 router makes.
+                    // The weights are shares of the picks' scores whatever these add up to. A
+                    // sigmoid falls below this number for logits under about -46, below the
+                    // measured range of -16 to 7.7.
                     floor: 1e-20,
                 },
                 activation,

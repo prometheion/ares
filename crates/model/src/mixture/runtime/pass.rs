@@ -490,14 +490,17 @@ impl<B: MixtureGpu> Flow<B> {
     fn hand_over_parts(&self, feed: &Feed<B>) -> Result<Vec<PartLoad>, String> {
         let costs = self.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut parts = Vec::with_capacity(costs.len());
+        let layout = feed.layout();
         for (index, cost) in costs.iter().enumerate() {
             let layers = feed.part_layers(index);
             let first = layers.start;
-            parts.push(
-                cost.load(layers.len()).map_err(|at| {
-                    format!("layer {} has not run a pass read whole yet", first + at)
-                })?,
-            );
+            parts.push(cost.load(layers.len()).map_err(|at| {
+                let name = layout
+                    .moe_layer(first + at)
+                    .map(|layer| format!("layer {layer}"))
+                    .unwrap_or_else(|| format!("layer {}", first + at));
+                format!("{name} has not run a pass read whole yet")
+            })?);
         }
         Ok(parts)
     }

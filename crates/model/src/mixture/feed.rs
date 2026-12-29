@@ -145,6 +145,9 @@ pub(super) struct Layout {
     /// The device of the MTP block and the bytes of all its experts, a layer
     /// of the tiers there.
     pub mtp: Option<(usize, u64)>,
+    /// The model's layers with experts, in the order of the model: the model layer of each
+    /// of the store's model layers, without the MTP block's.
+    pub model_layers: Vec<usize>,
 }
 
 impl Layout {
@@ -213,7 +216,24 @@ impl Layout {
             specs.push(spec);
             shapes.push(shape);
         }
-        Ok((Self { specs, shapes, factors, per_layer, expert_bytes, base, mtp: mtp_bytes }, map))
+        Ok((
+            Self {
+                specs,
+                shapes,
+                factors,
+                per_layer,
+                expert_bytes,
+                base,
+                mtp: mtp_bytes,
+                model_layers: moes,
+            },
+            map,
+        ))
+    }
+
+    /// The model layer of the model's `at`-th layer with experts.
+    pub(super) fn moe_layer(&self, at: usize) -> Option<usize> {
+        self.model_layers.get(at).copied()
     }
 
     /// The bytes of the MTP block's experts on `device`: all of them on the
@@ -1709,7 +1729,19 @@ mod tests {
             expert_bytes: 40 * 256 * slot,
             base: 1,
             mtp: Some((0, 256 * mtp.slot_bytes().unwrap())),
+            model_layers: (0..40).collect(),
         }
+    }
+
+    /// The model layer of a pass's layer with experts maps through the layers with experts,
+    /// with a gap where the model has none.
+    #[test]
+    fn a_layer_with_experts_maps_to_its_model_layer() {
+        let layout = Layout { model_layers: vec![1, 2, 4], ..layout_35b_on_two_devices() };
+        assert_eq!(
+            (layout.moe_layer(0), layout.moe_layer(2), layout.moe_layer(3)),
+            (Some(1), Some(4), None)
+        );
     }
 
     /// A tester's two RTX 3060 under a tensor split of the 35B could not load (2026-12-09):

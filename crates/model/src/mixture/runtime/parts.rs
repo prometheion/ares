@@ -664,8 +664,16 @@ impl<B: MixtureGpu> Mixture<B> {
                 vram_log(&vram_shrink_line(&shrink, names.get(shrink.device).copied()))
             }));
             let names = ordinals.clone();
+            let model_layers = layout.model_layers.clone();
+            let (base, per_layer) = (layout.base, layout.per_layer);
             feed.store.on_balance(Box::new(move |moved| {
-                balance_log(&balance_line(&moved, names.get(moved.device).copied()))
+                balance_log(&balance_line(
+                    &moved,
+                    names.get(moved.device).copied(),
+                    &model_layers,
+                    base,
+                    per_layer,
+                ))
             }));
         }
         if build.mtp {
@@ -932,10 +940,7 @@ fn buffer_lines(
     }
     for cut in plan.vram_cut() {
         let spec = &layout.specs[cut.layer];
-        let layer = match cut.layer.checked_sub(layout.base) {
-            Some(l) => format!("layer {}", l / layout.per_layer.max(1)),
-            None => "the MTP block's layer".to_owned(),
-        };
+        let layer = layer_name(&layout.model_layers, layout.base, layout.per_layer, cut.layer);
         lines.push(format!(
             "device {}: {layer} has {} expert slots in VRAM, not the {} the others of the device \
              have: one buffer of {} holds no more of its slots of {}",
@@ -947,6 +952,14 @@ fn buffer_lines(
         ));
     }
     lines
+}
+
+/// The model layer named by a store layer of `layout`, or "the MTP block's layer".
+fn layer_name(model_layers: &[usize], base: usize, per_layer: usize, at: usize) -> String {
+    match at.checked_sub(base).and_then(|index| model_layers.get(index / per_layer.max(1))) {
+        Some(layer) => format!("layer {layer}"),
+        None => "the MTP block's layer".to_owned(),
+    }
 }
 
 /// The log line of a shrink of the tier of experts in VRAM, on the device of
@@ -972,9 +985,18 @@ fn vram_shrink_line(shrink: &VramShrink, ordinal: Option<u32>) -> String {
 
 /// The log line of the expert slots moved between the layers of a device's VRAM by value per
 /// byte (#211).
-fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
+fn balance_line(
+    moved: &Balanced,
+    ordinal: Option<u32>,
+    model_layers: &[usize],
+    base: usize,
+    per_layer: usize,
+) -> String {
     let layers = |list: &[(usize, u64)]| {
-        list.iter().map(|(l, n)| format!("{n} of layer {l}")).collect::<Vec<_>>().join(", ")
+        list.iter()
+            .map(|(l, n)| format!("{n} of {}", layer_name(model_layers, base, per_layer, *l)))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let by = match moved.prices {
         Some((upload, read)) => format!(
@@ -1029,6 +1051,19 @@ pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store layer named in a log line is the model's layer: through the layers with
+    /// experts, and with the MTP block's layer ahead of the model's.
+    #[test]
+    fn a_store_layer_is_named_by_its_model_layer() {
+        let layers = [2usize, 3, 5, 6];
+        assert_eq!(layer_name(&layers, 0, 1, 0), "layer 2");
+        assert_eq!(layer_name(&layers, 0, 1, 3), "layer 6");
+        let shared = [0usize, 1];
+        assert_eq!(layer_name(&shared, 1, 2, 0), "the MTP block's layer");
+        assert_eq!(layer_name(&shared, 1, 2, 1), "layer 0");
+        assert_eq!(layer_name(&shared, 1, 2, 4), "layer 1");
+    }
 
     /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
     /// holds nothing the tier could have had is not named.
