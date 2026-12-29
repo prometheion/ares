@@ -159,6 +159,23 @@ fn two_sequences_beside_each_other_stay_independent() {
 }
 
 #[test]
+fn the_layers_behind_the_last_source_only_need_the_last_rows() {
+    let gguf = open("shortcut", 12);
+    let (config, weights) = load(&gguf);
+    let reference = Reference::new(&config, &weights);
+    for length in [7usize, 30, 110] {
+        let text = tokens(length, 13);
+        let mut full_state = SequenceState::new(&config);
+        let full = reference.forward(&mut full_state, &text, LogitRows::Last);
+        let want = full.logits_of(length - 1).expect("the last row has logits");
+        let mut state = SequenceState::new(&config);
+        let got = reference.forward_shortcut(&mut state, &text);
+        assert_eq!(bits(&got), bits(want), "length {length}");
+        assert_eq!(state, full_state, "state of length {length}");
+    }
+}
+
+#[test]
 fn the_packed_cache_option_rounds_what_is_stored() {
     let gguf = open("packed", 10);
     let (config, weights) = load(&gguf);

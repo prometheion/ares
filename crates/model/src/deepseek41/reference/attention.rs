@@ -178,7 +178,7 @@ pub fn candidate_blocks(scores: &[f64], topk_blocks: usize, block_size: usize) -
     keep
 }
 
-fn layer_freqs(config: &Config, ratio: usize) -> Vec<f64> {
+pub(crate) fn layer_freqs(config: &Config, ratio: usize) -> Vec<f64> {
     let a = &config.attention;
     let s = &a.rope_scaling;
     if ratio > 0 {
@@ -317,7 +317,10 @@ pub fn attention_block(
         Some(source) => {
             let visible = (pos + 1) / ratio;
             let cells = state.layers[source].compressed.len() / hd;
-            assert_eq!(cells, visible, "the source layer has one cell per visible group");
+            assert!(
+                cells >= visible,
+                "the source layer has {cells} cells, fewer than the {visible} visible at {pos}"
+            );
             if config.is_indexer_source(layer) {
                 let picked = if visible <= a.indexer.top_k {
                     (0..visible).collect::<Vec<_>>()

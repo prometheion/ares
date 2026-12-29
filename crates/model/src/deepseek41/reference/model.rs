@@ -3,8 +3,11 @@
 //! logits of the rows.
 
 use crate::deepseek41::config::Config;
-use crate::deepseek41::reference::attention::{RowSelections, SequenceState, attention_block};
+use crate::deepseek41::reference::attention::{
+    RowSelections, SequenceState, attention_block, layer_freqs,
+};
 use crate::deepseek41::reference::blocks::{EngramToken, norm};
+use crate::deepseek41::reference::ops::{rope_apply, round8};
 use crate::deepseek41::reference::{engram_layer, feed_forward_half, final_mix, hc_mix, hc_write};
 use crate::deepseek41::weights::Weights;
 use crate::qwen4exp::reference::LogitRows;
@@ -174,22 +177,12 @@ impl<'a, 'g> Reference<'a, 'g> {
         let mut selections = RowSelections::new(c).packed(self.packed);
 
         for layer in 0..c.n_layer {
-            let lw = &self.weights.layers[layer];
             if c.layers[layer].engram {
-                let stages = engram_layer(c, self.weights, layer, pos, engram_window, &h);
-                h = stages.output;
+                h = engram_layer(c, self.weights, layer, pos, engram_window, &h).output;
             }
-            let residual = h.clone();
-            let attn_mix = hc_mix(c, &lw.hc_attn, &h);
-            let collapsed = final_mix(c, &h, &pre);
-            let attn_in = norm(c, &collapsed, &lw.attn_norm);
-            let attn =
-                attention_block(c, self.weights, layer, state, pos, &attn_in, &mut selections);
-            h = hc_write(c, &residual, &attn.output, &attn_mix.post, &attn_mix.comb);
-
-            let ffn = feed_forward_half(c, self.weights, layer, &h, &attn_mix.pre, false);
-            h = ffn.output;
-            pre = ffn.mixes.pre;
+            let (out, next_pre) = self.run_layer(layer, state, pos, h, pre, &mut selections);
+            h = out;
+            pre = next_pre;
             if layer < residuals.len() {
                 residuals[layer].extend_from_slice(&h);
             }
@@ -209,5 +202,167 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
         }
         normed
+    }
+
+    fn run_layer(
+        &self,
+        layer: usize,
+        state: &mut SequenceState,
+        pos: usize,
+        h: Vec<f32>,
+        pre: Vec<f32>,
+        selections: &mut RowSelections,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let c = self.config;
+        let lw = &self.weights.layers[layer];
+        let residual = h.clone();
+        let attn_mix = hc_mix(c, &lw.hc_attn, &h);
+        let collapsed = final_mix(c, &h, &pre);
+        let attn_in = norm(c, &collapsed, &lw.attn_norm);
+        let attn = attention_block(c, self.weights, layer, state, pos, &attn_in, selections);
+        let h = hc_write(c, &residual, &attn.output, &attn_mix.post, &attn_mix.comb);
+        let ffn = feed_forward_half(c, self.weights, layer, &h, &attn_mix.pre, false);
+        (ffn.output, ffn.mixes.pre)
+    }
+
+    fn attention_input(&self, layer: usize, h: &[f32], pre: &[f32]) -> Vec<f32> {
+        let c = self.config;
+        let collapsed = final_mix(c, h, pre);
+        norm(c, &collapsed, &self.weights.layers[layer].attn_norm)
+    }
+
+    fn window_latent(&self, layer: usize, m: &[f32], pos: usize) -> Vec<f32> {
+        let c = self.config;
+        let a = &c.attention;
+        let hd = a.head_dim;
+        let lw = &self.weights.layers[layer];
+        let mut kv = norm(c, &matmul(1, &lw.kv, m, 1), &lw.kv_a_norm);
+        rope_apply(
+            &mut kv[hd - a.rope_dim..],
+            &layer_freqs(c, c.layers[layer].compression),
+            pos,
+            false,
+        );
+        if self.packed {
+            round8(&mut kv);
+        }
+        kv
+    }
+
+    /// Runs `tokens` and returns the logits of the last row, computing a layer
+    /// behind the last K/V source only on the last rows it needs.
+    ///
+    /// A layer behind the last source reads older tokens only through the
+    /// source's shared compressed cache (already made for every row by the
+    /// source layer) and its own sliding window. So the last row of the final
+    /// layer needs the last row of the layer before it at the window's width,
+    /// that layer the window before it, and so on: `1 + (n_layer - 1 - l) *
+    /// (window - 1)` rows of each layer after the source. The window rings of
+    /// those layers are filled for their newest `window` rows, so the state
+    /// then equals a full run's state.
+    pub fn forward_shortcut(&self, state: &mut SequenceState, tokens: &[u32]) -> Vec<f32> {
+        let c = self.config;
+        let rows = tokens.len();
+        assert!(rows > 0, "a window needs at least one row");
+        assert!(
+            tokens.iter().all(|&t| (t as usize) < c.n_vocab),
+            "a token is outside the vocabulary of {}",
+            c.n_vocab
+        );
+        let start_pos = state.position;
+        assert!(start_pos + rows <= c.n_ctx, "the rows pass the context of {} tokens", c.n_ctx);
+        let Some(last_source) = (0..c.n_layer).filter(|&l| c.is_kv_source(l)).max() else {
+            let window = self.forward(state, tokens, LogitRows::Last);
+            return window.logits_of(rows - 1).expect("last row has logits").to_vec();
+        };
+        let late_engram = ((last_source + 1)..c.n_layer).any(|l| c.layers[l].engram);
+        if last_source + 1 == c.n_layer || late_engram {
+            let window = self.forward(state, tokens, LogitRows::Last);
+            return window.logits_of(rows - 1).expect("last row has logits").to_vec();
+        }
+
+        let n = c.n_embd;
+        let hc = c.hyper_connection.count;
+        let wide = c.wide();
+        let window = c.attention.sliding_window;
+        let hd = c.attention.head_dim;
+
+        let mut outputs: Vec<Vec<f32>> = Vec::with_capacity(rows);
+        let mut pres: Vec<Vec<f32>> = Vec::with_capacity(rows);
+        let mut row_selections: Vec<RowSelections> = Vec::with_capacity(rows);
+        for (row_index, &token) in tokens.iter().enumerate() {
+            let pos = start_pos + row_index;
+            let mut engram_window = state.history.clone();
+            engram_window.push(EngramToken { id: token, image: false });
+            let mut row = vec![0.0f32; n];
+            self.weights.token_embd.decode_row(token as usize, &mut row);
+            let mut h = vec![0.0f32; wide];
+            for stream in 0..hc {
+                h[stream * n..(stream + 1) * n].copy_from_slice(&row);
+            }
+            let mut pre = vec![0.0f32; hc];
+            pre[0] = 1.0;
+            let mut selections = RowSelections::new(c).packed(self.packed);
+            for layer in 0..=last_source {
+                if c.layers[layer].engram {
+                    h = engram_layer(c, self.weights, layer, pos, &engram_window, &h).output;
+                }
+                let (out, next_pre) = self.run_layer(layer, state, pos, h, pre, &mut selections);
+                h = out;
+                pre = next_pre;
+            }
+            outputs.push(h);
+            pres.push(pre);
+            row_selections.push(selections);
+            if let Some(e) = &c.engram {
+                state.history.push(EngramToken { id: token, image: false });
+                let keep = e.ngram_size - 1;
+                if state.history.len() > keep {
+                    let drop = state.history.len() - keep;
+                    state.history.drain(0..drop);
+                }
+            }
+        }
+
+        let mut prev_outputs = outputs;
+        let mut prev_pres = pres;
+        for layer in (last_source + 1)..c.n_layer {
+            let len = rows.min(1 + (c.n_layer - 1 - layer) * (window - 1));
+            let start_row = rows - len;
+            let look_start = start_row.saturating_sub(window - 1);
+            for q in look_start..start_row {
+                let m = self.attention_input(layer, &prev_outputs[q], &prev_pres[q]);
+                let kv = self.window_latent(layer, &m, start_pos + q);
+                let w = &mut state.layers[layer].window;
+                w.extend_from_slice(&kv);
+                let wrows = w.len() / hd;
+                if wrows > window {
+                    w.drain(0..(wrows - window) * hd);
+                }
+            }
+            let mut new_outputs = vec![Vec::new(); rows];
+            let mut new_pres = vec![Vec::new(); rows];
+            for q in start_row..rows {
+                let (out, next_pre) = self.run_layer(
+                    layer,
+                    state,
+                    start_pos + q,
+                    prev_outputs[q].clone(),
+                    prev_pres[q].clone(),
+                    &mut row_selections[q],
+                );
+                new_outputs[q] = out;
+                new_pres[q] = next_pre;
+            }
+            prev_outputs = new_outputs;
+            prev_pres = new_pres;
+        }
+
+        let last = rows - 1;
+        let mixed = final_mix(c, &prev_outputs[last], &prev_pres[last]);
+        let normed = norm(c, &mixed, &self.weights.output_norm);
+        let logits = matmul(1, &self.weights.output, &normed, 1);
+        state.position = start_pos + rows;
+        logits
     }
 }
