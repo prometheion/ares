@@ -15,21 +15,19 @@ use ares_io::ExpertMap;
 use sha2::{Digest, Sha256};
 
 use super::super::feed::{self, MtpExperts};
-use super::super::mtp::block_shape;
-use super::super::part::Options;
+use super::super::mtp::{block_options, block_shape};
+use super::super::part::{Frame, Options, PartShape};
 use super::super::placement::{DeviceMemory, Placement, TensorChoice};
-use super::super::runtime::{
-    drafter_bytes, mtp_page_bytes, page_parts_for, slot_floors, step_rows_for, tier_want,
-};
+use super::super::runtime::{drafter_bytes, page_parts_for, slot_floors, step_rows_for, tier_want};
 use super::super::usage::profile_key;
 use super::{LayerShare, Layout, Role};
 use crate::architectures::Architecture;
 use crate::blocks::arena::hash_source;
 use crate::mixture::describe;
 use crate::nemochonk::synthetic::{Holds, Shape as NanoShape, Synthetic as Nano, Types};
-use crate::pipeline::shape::StreamMix;
+use crate::pipeline::shape::{FeedForward, StreamMix};
 use crate::pipeline::weights::Arena;
-use crate::pipeline::{DraftBlock, Shape, StreamsBlockTensors, Tensors};
+use crate::pipeline::{BlockResidual, DraftBlock, Shape, StreamsBlockTensors, Tensors};
 use crate::qwen4exp::synthetic::Synthetic;
 
 const MIB: u64 = 1 << 20;
@@ -104,7 +102,7 @@ fn files() -> Vec<File> {
             true,
         ),
     ];
-    // Mistral 5 Nano, whose MTP block no pipeline runs: with the block in the file and without it.
+    // Mistral 5 Nano with its MTP block in the file and without it, for a load that does not draft.
     let nano =
         |holds| Nano { shape: NanoShape::kernels(), seed: 8, types: Types::Shipped }.bytes(holds);
     let alone = open("nano.gguf", nano(Holds::Model));
@@ -236,7 +234,11 @@ fn lines_of(file: &File) -> Vec<String> {
         ..Options::default()
     };
     lines.push(format!("drafter {}", drafter_bytes(file.mtp(), None)));
-    lines.push(format!("mtp page {}", mtp_page_bytes(&c, &opts).unwrap()));
+    // K and V of a page of a block of the model's kind.
+    let one = c.draft_block(FeedForward::Experts(c.experts()), BlockResidual::Streams);
+    let part = PartShape::whole(&one, 0..1, true);
+    let frame = Frame::new(&one, &block_options(&opts), &part, 1).unwrap();
+    lines.push(format!("mtp page {}", frame.page_parts().0));
     let rows = [64 * MIB, 256 * MIB, 4 * GIB, 12 * GIB].map(|total| {
         step_rows_for(&c, &[(total, u64::MAX), (12 * GIB, 4 * GIB - 4)], &opts).unwrap()
     });
@@ -376,8 +378,8 @@ fn a_mixtures_plan_takes_the_bytes_it_took() {
         assert_eq!(line, before, "line {} of tests/golden/mixture-plans.txt", at + 1);
     }
     assert_eq!(lines.len(), before.len());
-    // A block that no load runs takes nothing: the two plans are one, but for where the experts lie
-    // in a file that has more behind them.
+    // A block that a load does not draft with takes nothing: the two plans are one, but for where the
+    // experts lie in a file that has more behind them.
     let of = |name: &str| {
         let lines = lines.iter().skip_while(|line| **line != format!("== {name}")).skip(1);
         let lines = lines.take_while(|line| !line.starts_with("== "));

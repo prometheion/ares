@@ -49,7 +49,7 @@ use crate::dense::Placement;
 use crate::dense::halves;
 use crate::files::Matrix;
 use crate::pipeline::shape::FeedForward;
-use crate::pipeline::{Shape, StreamsBlockTensors, Tensors};
+use crate::pipeline::{BlockResidual, Shape, StreamsBlockTensors, Tensors};
 
 /// The launches that follow a step of the model's rows: the rows of a launch that only writes
 /// keys are a share of the model's ([`block_rows`]).
@@ -155,7 +155,13 @@ impl<B: Gpu> Part<B> {
         if c.n_stream < 2 {
             return Err(invalid("a draft block of the model's kind reads several streams"));
         }
-        let shape = c.draft_block(FeedForward::swiglu(block.layer.ffn.dense().up.rows()));
+        if block.residual != BlockResidual::Streams {
+            return Err(invalid(
+                "the dense pipeline runs a draft block of the model's streams alone",
+            ));
+        }
+        let ff = FeedForward::swiglu(block.layer.ffn.dense().up.rows());
+        let shape = c.draft_block(ff, block.residual);
         let tensors = Tensors {
             embedding: *embedding,
             output_norm: Vec::new(),

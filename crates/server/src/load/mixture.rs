@@ -35,11 +35,11 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::mixture::{
-    DeviceMemory, Mixture, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement,
-    PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
-    indexer_of, memory_of, mtp_page_bytes, near_price, page_parts, page_parts_for, place,
-    place_for, profile_key, reads_layer_by_layer, slot_floors, step_growth, step_rows,
-    step_rows_for, tier_want, window_price,
+    BlockPlan, DeviceMemory, Mixture, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options,
+    Placement, PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
+    indexer_of, memory_of, near_price, page_parts, page_parts_for, place, place_for, profile_key,
+    reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
+    window_price,
 };
 use ares_model::pipeline::Shape;
 use ares_model::vision::Projector;
@@ -290,8 +290,15 @@ impl Pipeline for MixtureLoad<'_> {
         let scalable = config.rotates_whole_context();
         let longest_request = super::served_context(options, trained, file, scalable);
         super::log_rope(options, trained, file, scalable, longest_request);
+        let block = match &asked.mtp {
+            Some((_, file)) => {
+                Some(Arc::new(BlockPlan::of::<D::Gpu>(&gguf, file).map_err(model_error)?))
+            }
+            None => None,
+        };
         let mut planning = Planning::<D::Gpu> {
             options,
+            block,
             site,
             asked: &asked,
             held: &held,
@@ -539,8 +546,8 @@ struct Asked {
     /// (`--drafters mtp`) or a file of its own.
     mtp: Option<(PathBuf, Gguf)>,
     dflash: Option<Arc<ares_model::dflash::File>>,
-    /// What the drafters take on the device with the head ([`drafter_bytes`]).
-    drafter_bytes: u64,
+    /// What the DFlash drafter takes on the device with the head ([`drafter_bytes`]).
+    dflash_bytes: u64,
     vocabulary: Option<Arc<[u32]>>,
     prune: Option<PruneSetup>,
     projector: Option<Projector>,
@@ -652,9 +659,9 @@ impl Asked {
         if options.draft_device.is_some() && dflash.is_none() && !promised {
             return Err(refuse(NO_DFLASH));
         }
-        let drafter_bytes = match options.draft_device {
+        let dflash_bytes = match options.draft_device {
             Some(DraftDevice::Own(..)) => dflash.as_deref().map_or(0, away_bytes),
-            _ => drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref()),
+            _ => drafter_bytes(None, dflash.as_deref()),
         };
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel > MAX_ROWS {
@@ -667,7 +674,7 @@ impl Asked {
         }
         let prune = expert_prune(options, gguf, config)?;
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self { kv, parallel, window, mtp, dflash, drafter_bytes, vocabulary, prune, projector })
+        Ok(Self { kv, parallel, window, mtp, dflash, dflash_bytes, vocabulary, prune, projector })
     }
 
     /// Whether a model drafter takes part.
@@ -984,6 +991,8 @@ impl FarBlocksMap {
 /// step in the parts' own memory.
 struct Planning<'a, B: MixtureGpu> {
     options: &'a LoadOptions,
+    /// The MTP block of [`Asked::mtp`] as every placement counts it.
+    block: Option<Arc<BlockPlan>>,
     lora: Option<Arc<ares_model::lora::LoraSet>>,
     site: &'a Site,
     asked: &'a Asked,
@@ -1038,7 +1047,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 far_copies,
                 far_price,
                 prune: asked.prune.clone(),
-                drafter_bytes: asked.drafter_bytes,
+                drafter_bytes: asked.dflash_bytes,
+                mtp_block: self.block.clone(),
                 mtp_window,
                 trees: plan::SERVED_TREES,
                 lora: self.lora.clone(),
@@ -1155,11 +1165,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
             .map_err(model_error)?;
         // The MTP block's K and V of a far page lie in host memory beside the model's.
-        let block = match self.asked.mtp {
-            Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
-            None => 0,
-        };
-        let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
+        let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>();
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
             kv_ram(
@@ -1453,7 +1459,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
                     };
                 }
             };
-            let layers = (*kv / price.layer_bytes.max(1)) as u32;
+            // The MTP block's K and V are part of a page, and no layer a decode row reads.
+            let own = placement.devices[d].layers.clone();
+            let layers = own.filter(|layer| config.is_attention(*layer)).count() as u32;
             let prices = ExpertPrices {
                 ram: price.upload,
                 drive: drive_rate.map(|rate| price.upload + expert as f64 / rate),
@@ -1681,7 +1689,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
             }
         };
         let indexer = indexer_of(config);
-        let block = indexer.block.max(1) as u32;
+        // The copies have blocks of their own, however few cells the indexer picks at a time.
+        let block = (indexer.block as u32).max(ares_cuda::FAR_BLOCK_CELLS);
         let least = indexer.dense_limit() as u32;
         let kept_share = if kept { worth::FAR_KEPT } else { 0.0 };
         let cells = price.widest(kept_share, block, (least, longest.max(least)));
@@ -3002,16 +3011,14 @@ mod tests {
         assert!(message.contains("recurrent state 63.0 MiB per sequence"), "{message}");
     }
 
-    /// A model whose MTP block Ares does not run is not told to draft with it.
+    /// A model without an MTP block is not told to draft with it.
     #[test]
     fn a_model_without_a_drafter_is_not_offered_one() {
         let of = |name| no_speculation(architectures::named(name));
         assert!(of("qwen4exp").contains("(--drafters mtp)"));
-        let nano = of("nemochonk");
-        assert!(
-            nano.contains("does not run the MTP block") && !nano.contains("--drafters"),
-            "{nano}"
-        );
+        assert!(of("nemochonk").contains("(--drafters mtp)"));
+        let muse = of("muse-glimmer");
+        assert!(muse.contains("has no MTP block") && !muse.contains("--drafters"), "{muse}");
     }
 
     /// What the drafter's load measured is told under the device it was measured on: the one with
@@ -3072,7 +3079,7 @@ mod tests {
             window: 8,
             mtp: None,
             dflash: None,
-            drafter_bytes: 0,
+            dflash_bytes: 0,
             vocabulary: None,
             prune: None,
             projector: None,
@@ -3418,6 +3425,7 @@ mod tests {
     ) -> Planning<'a, ares_gpu::Cuda> {
         Planning {
             options,
+            block: None,
             lora: None,
             site,
             asked,
@@ -3439,7 +3447,7 @@ mod tests {
             window: 1,
             mtp: None,
             dflash: None,
-            drafter_bytes: 0,
+            dflash_bytes: 0,
             vocabulary: None,
             prune: None,
             projector: None,

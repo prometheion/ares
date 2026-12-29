@@ -26,9 +26,9 @@ pub use crate::files::{ExpertStack, Matrix};
 use crate::files::{FileError, Table};
 use crate::pipeline::shape::{Experts, FeedForward, Lookup};
 use crate::pipeline::{
-    AttentionTensors, Columns, ExpertTensors, FeedForwardTensors, FfnTensors, GateTensors,
-    InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors, LowRankMixer,
-    MixerTensors, NormTensors, RecurrentTensors, SharedTensors, StreamMixerTensors,
+    AttentionTensors, BlockResidual, Columns, ExpertTensors, FeedForwardTensors, FfnTensors,
+    GateTensors, InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors,
+    LowRankMixer, MixerTensors, NormTensors, RecurrentTensors, SharedTensors, StreamMixerTensors,
     StreamsBlockTensors, Tensors,
 };
 use crate::qwen4exp::config::Config;
@@ -948,6 +948,7 @@ impl<'g> From<MtpWeights<'g>> for StreamsBlockTensors<'g> {
     fn from(w: MtpWeights<'g>) -> Self {
         let columns = |p: Projection<'g>| Columns { matrix: p.matrix, columns: p.columns };
         Self {
+            residual: BlockResidual::Streams,
             inbound: InboundTensors {
                 norm_embedding: w.norm_embedding,
                 norm_hidden: w.norm_hidden,

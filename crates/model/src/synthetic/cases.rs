@@ -61,7 +61,6 @@ macro_rules! changed {
         Architecture {
             name: qwen4exp::config::ARCHITECTURE,
             block: None,
-            unbuilt_block: false,
             shape: |gguf| Ok(described(gguf, $change).0),
             tensors: |gguf| Ok(described(gguf, $change).1),
         }

@@ -363,8 +363,8 @@ and nothing here measures that.
 
 ## What is left to the lanes of the models
 
-**Mistral 5 Nano:** its row in the table; its draft block, which has these experts too. (The read in
-front of the mixer, the streams and the delta product are in
+**Mistral 5 Nano:** its row in the table and its draft block, which has these experts too, are there. (The
+read in front of the mixer, the streams, the delta product and the block are in
 [recurrent-kinds.md](recurrent-kinds.md).) Then speed: the record that leaves a mixer earlier; the routers of a
 pass as a sweep of their own. **Nine of ten hidden codes are zero** (measured), so a down product
 that skips columns of zeros, as Basalt's CPU kernel does, is worth a trial there first.

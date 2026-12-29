@@ -214,6 +214,11 @@ pub struct FixedRead {
 }
 
 impl FixedRead {
+    /// The read of a plain residual, `rms(h) * norm`.
+    pub fn plain(norm: Vec<f32>) -> Self {
+        Self { read: vec![1.0], norm }
+    }
+
     fn is(&self, n_stream: usize, n_embd: usize) -> bool {
         self.read.len() == n_stream && self.norm.len() == n_embd
     }
@@ -228,6 +233,14 @@ pub struct FixedMixer {
     /// the head, which writes nothing back.
     pub keep: Vec<f32>,
     pub write: Vec<f32>,
+}
+
+impl FixedMixer {
+    /// A half on a plain residual, which adds its output to what it read: `h = h + u`, exactly, by
+    /// constants of 1.
+    pub fn plain(norm: Vec<f32>) -> Self {
+        Self { read: FixedRead::plain(norm), keep: vec![1.0], write: vec![1.0] }
+    }
 }
 
 /// A stream mixer of `n_stream` streams of `n_embd` values and a rank ([`StreamMix::LowRank`]).
@@ -785,7 +798,8 @@ pub enum DraftBlock<'g> {
     /// the 27B's.
     Layer(Box<MtpTensors<'g>>),
     /// A layer of the model's own kind behind an input of its own, which the part opens as a
-    /// part of one layer (`part/block.rs`): Qwen4's, of a residual of several streams.
+    /// part of one layer (`part/block.rs`): Qwen4's, of a residual of several streams, and Mistral 5
+    /// Nano's, on a plain one ([`BlockResidual`]).
     Streams(Box<StreamsBlockTensors<'g>>),
 }
 
@@ -799,10 +813,24 @@ impl<'g> DraftBlock<'g> {
     }
 }
 
-/// The MTP block of a residual of several streams (Qwen4's): its input, one attention
+/// The residual of an MTP block ([`StreamsBlockTensors`]), which says what of the model its rows
+/// start from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockResidual {
+    /// The streams of the model (Qwen4's). A row starts from the model's residual behind its last
+    /// layer, and a link from the block's own of the link before.
+    Streams,
+    /// One row of the model's width that every half reads whole and adds its output to (Mistral 5
+    /// Nano's). A row starts from what the model's head reads, the last state behind the norm in
+    /// front of it, and a link from the same of the block.
+    Plain,
+}
+
+/// The MTP block of a model whose layers mix several streams: its input, one attention
 /// layer of the model's kind with its stream mixers, and its own mixer in front of the model's
-/// output head. A row starts from the trunk's residual after its last layer, or the block's own
-/// of the link before, and the embedding of the token it is paired with:
+/// output head. A row starts from what [`BlockResidual`] says, of the model or of the block's link
+/// before, and the embedding of the token it is paired with; `c` counts the streams of the block's
+/// residual, of which a plain one has one:
 ///
 /// ```text
 /// e     = fc_embedding (rms(embedding) * norm_embedding)
@@ -811,6 +839,8 @@ impl<'g> DraftBlock<'g> {
 /// ```
 #[derive(Clone, Debug)]
 pub struct StreamsBlockTensors<'g> {
+    /// The residual of its rows.
+    pub residual: BlockResidual,
     /// What the layer's rows start from.
     pub inbound: InboundTensors<'g>,
     /// The layer: attention with its indexer and a feed-forward part of the model's kind.

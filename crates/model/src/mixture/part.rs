@@ -83,6 +83,7 @@ pub(crate) use frame::{Frame, PartShape, frame_plan_config, geometry};
 use frame::{Scratch, act_bytes, kv_layer};
 pub(super) use mailbox::HostFlags;
 use mailbox::Mailbox;
+pub(super) use mtp::own_bytes;
 #[cfg(test)]
 pub use pass::ChunkAt;
 pub use pass::{MicroPlan, PASS_RING, PassAt, PassLayout, PassSizes, chunks_of, micro_batches_at};
@@ -214,6 +215,10 @@ pub struct Options {
     /// them on the device that takes the head, so that every device's share of its layers'
     /// experts in VRAM is what the split balances.
     pub drafter_bytes: u64,
+    /// The MTP block that is to draft beside the head, whose bytes and pages the placement counts
+    /// there by what it takes with these options. With it `drafter_bytes` is the DFlash drafter's
+    /// alone.
+    pub mtp_block: Option<Arc<super::mtp::BlockPlan>>,
     /// The window of the newest cells the MTP block's links attend over instead of the
     /// indexer's picks, and the copies in VRAM that hold it (#327). The model's parts carry it
     /// for the block (`mtp::block_options`) and attend as before.
@@ -286,6 +291,7 @@ impl Default for Options {
             cpu_rows: wide::CPU_ROWS,
             pass_rows: 0,
             drafter_bytes: 0,
+            mtp_block: None,
             mtp_window: MtpWindow::default(),
             trees: true,
             lora: None,
@@ -630,6 +636,9 @@ pub struct Part<B: MixtureGpu = Cuda> {
     fused: bool,
     /// Whether the streams are mixed by constants ([`StreamMix::Fixed`]).
     fixed: bool,
+    /// Whether a step leaves what the head reads of its rows where their residual was
+    /// ([`Part::leave_states`]).
+    leaves_states: bool,
     /// Which of the two residual buffers holds the residual.
     flipped: bool,
     opts: Options,
@@ -1197,6 +1206,7 @@ impl<B: MixtureGpu> Part<B> {
             first: starts,
             fused,
             fixed: c.stream_mix == StreamMix::Fixed,
+            leaves_states: false,
             flipped: false,
             opts: stored_opts,
             device: device.clone(),
@@ -1436,6 +1446,15 @@ impl<B: MixtureGpu> Part<B> {
         }
         self.expert_at = at;
         Ok(())
+    }
+
+    /// From now on a step ends with the rows' states behind the norm in front of the head, `n_embd`
+    /// f32 a row, where their residual was ([`Part::residual`], [`Part::pass_residual`]): what the
+    /// rows of an MTP block with a plain residual start from
+    /// ([`BlockResidual::Plain`](crate::pipeline::BlockResidual)). Nothing else reads the residual
+    /// behind the head. For a part with the head.
+    pub(crate) fn leave_states(&mut self) {
+        self.leaves_states = true;
     }
 
     /// The layer kernels of the part, for a block that drives it.
@@ -3826,13 +3845,21 @@ impl<B: MixtureGpu> Part<B> {
             self.flush(env)?;
             return Ok(0);
         };
-        if dims.n_out == 0 {
+        if dims.n_out == 0 && !self.leaves_states {
             self.flush(env)?;
             return Ok(0);
         }
         let rows = dims.n_rows;
         let write = self.take_write();
         self.read(stream, &head.mixer, write, None, self.at(s.m), None, None, rows)?;
+        if self.leaves_states {
+            let (states, bytes) = (self.act_values(s.m, self.n, rows), rows * self.n * 4);
+            // SAFETY: the read wrote the rows' values; a row of the residual is at least one stream.
+            unsafe { stream.copy(self.r(), states, bytes as usize)? };
+            if dims.n_out == 0 {
+                return self.mark(stream, Phase::Mixers).map(|()| 0);
+            }
+        }
         let bytes = dims.n_out as usize * self.n_vocab as usize * 4;
         // SAFETY: `picked`, `act_p` and `head` hold `logit_rows` rows
         // (`check` bounds `n_out`), the pinned buffer the same.

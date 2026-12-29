@@ -93,10 +93,8 @@ functions from a file to its description (`Shape`, `Tensors`), and its MTP block
 own holds it (`Block`: which files are one, which tensors, how it is read). The server's load, its
 check and outlook, `--help-json`, the drafters, the LoRA adapters and the self-check ask this table
 and compare no names. The shape decides the pipeline (`Shape::has_experts`), and what the dense
-pipeline does not run of a shape is refused by its name in one place (`Shape::check_dense`). A
-row also says where a model's MTP block is one no pipeline runs yet (`unbuilt_block`, Mistral 5
-Nano's): a load leaves it in the file, neither booked nor read, and a load that asks for it is refused
-with that sentence. The functions are called at load, never in a step.
+pipeline does not run of a shape is refused by its name in one place (`Shape::check_dense`). The functions
+are called at load, never in a step.
 
 A test (`no_shared_code_names_an_architecture`) fails when code under `blocks/`, `dense/`,
 `mixture/` or `pipeline/` names an architecture.
@@ -179,7 +177,7 @@ and lent VRAM are the pipeline's. Flash-Next and Qwen4-35B-A3B are two files of 
 What the pipeline still takes for granted, beside the lines of `check_mixture`, and where the parts
 of the mixture that comes next go (its own parts are in
 [studies/deepseek-v41-flash.md](../studies/deepseek-v41-flash.md)). Mistral 5 Nano's are there
-([`recurrent-kinds.md`](recurrent-kinds.md)), but for its MTP block:
+([`recurrent-kinds.md`](recurrent-kinds.md)), its MTP block with them:
 
 | Part | Needed by | In the description | What assumes Qwen4's today |
 | --- | --- | --- | --- |
@@ -187,7 +185,6 @@ of the mixture that comes next go (its own parts are in
 | Sliding windows beside an indexer | DeepSeek | `Shape::windows`, `Indexer`: there | The mixture's K/V group keeps no rings, and a ring refuses an indexer |
 | One stored vector for K and V, layers that read another layer's, a low-rank query, sinks, a grouped output | DeepSeek | The store of an attention layer, new in `LayerKind::Attention`: its source and ratio; a second form of `AttentionTensors` | Each attention layer owns its K, V and keys (`Layers::of` in `part/frame.rs`) |
 | Several n-gram layers with a token map, without a convolution | DeepSeek | `Lookup::layer` becomes a list, the map an `Option`; a second form of `LookupTensors` | One gather a step (`mixture/ngram.rs`), one layer's history in the frame |
-| An MTP block of one plain residual | Mistral | A kind beside those of `DraftBlock`; `unbuilt_block` of its row goes | `mixture/mtp.rs`, `part/mtp.rs` read the streams of the model |
 | DSpark | DeepSeek | A drafter of its own kind, its layers in the description's terms | The store's layers have one number of experts, the block's too; the picks a token takes are the model's (`mtp::block_shape`) |
 
 The other kinds of routers and experts, a narrower width of the experts, shared experts without a

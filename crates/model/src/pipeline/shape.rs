@@ -16,6 +16,7 @@ use ares_gpu::{
 
 use crate::blocks::arena::value_ranges;
 use crate::blocks::rings::{self, RingShape};
+use crate::pipeline::tensors::BlockResidual;
 
 /// Rotary position embedding of the attention layers.
 #[derive(Clone, Debug, PartialEq)]
@@ -634,15 +635,22 @@ impl Shape {
         Err(NotMixture { what })
     }
 
-    /// The MTP block of a residual of several streams ([`DraftBlock::Streams`](super::DraftBlock))
+    /// The MTP block of a model of several streams ([`DraftBlock::Streams`](super::DraftBlock))
     /// as a model of one layer, whose feed-forward part is `ff`: what a part that runs the block
-    /// alone is built from.
-    pub fn draft_block(&self, ff: FeedForward) -> Shape {
+    /// alone is built from. A plain `residual` is one stream that constants mix
+    /// ([`FixedMixer::plain`](super::FixedMixer::plain)).
+    pub fn draft_block(&self, ff: FeedForward, residual: BlockResidual) -> Shape {
+        let (n_stream, stream_mix) = match residual {
+            BlockResidual::Streams => (self.n_stream, self.stream_mix),
+            BlockResidual::Plain => (1, StreamMix::Fixed),
+        };
         // It rotates its queries and keys where the attention layers do.
         let rotates = (0..self.n_layer()).all(|l| !self.is_attention(l) || self.rotates(l));
         Shape {
             layers: vec![LayerKind::Attention { indexer: self.attention_indexer() }],
             ff: vec![ff],
+            n_stream,
+            stream_mix,
             lookup: None,
             n_nextn: 0,
             windows: Vec::new(),
@@ -1015,9 +1023,12 @@ mod tests {
         refused(|s| s.embedding_norm = true, "norm of the embeddings");
         refused(|s| s.logit_scale = Some(0.5), "the logits");
 
-        let block = taken.draft_block(taken.ff[0]);
+        let block = taken.draft_block(taken.ff[0], BlockResidual::Streams);
         assert_eq!((block.n_layer(), block.check_mixture()), (1, Ok(())));
         assert_eq!((block.indexer(0), block.lookup.is_none()), (Some(indexer), true));
+        let plain = taken.draft_block(taken.ff[0], BlockResidual::Plain);
+        assert_eq!((plain.wide(), plain.stream_mix), (plain.n_embd, StreamMix::Fixed));
+        assert_eq!(plain.layers, block.layers);
     }
 
     /// What a slice of the key heads takes of a recurrent block: of every update its keys and the

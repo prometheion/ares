@@ -9,8 +9,8 @@
 //!
 //! The mixture pipeline ([`crate::mixture`]) runs the model from its description
 //! ([`Config::shape`], [`Weights`]). Beside them are a CPU reference and a
-//! writer of small made-up models. The MTP block of the files is described and
-//! has its reference, and no pipeline runs it yet.
+//! writer of small made-up models. The MTP block, inside a model file or in one
+//! of its own ([`MtpWeights`]), drafts for it there.
 
 pub mod config;
 mod error;

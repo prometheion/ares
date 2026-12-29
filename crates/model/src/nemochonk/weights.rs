@@ -12,8 +12,9 @@
 //! are used; an expert's when a token asks for it. Only the small vectors are
 //! decoded to `f32` once.
 
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 
+use crate::architectures::BlockForm;
 use crate::files::Table;
 pub use crate::files::{ExpertStack, Matrix};
 use crate::nemochonk::config::{
@@ -22,9 +23,10 @@ use crate::nemochonk::config::{
 };
 use crate::nemochonk::error::{Error, Result};
 use crate::pipeline::{
-    AttentionTensors, ExpertTensors, FeedForwardTensors, FfnTensors, FixedMixer, FixedRead,
-    GateTensors, IndexerTensors, LatentTensors, LayerStreams, LayerTensors, MixerTensors,
-    NormTensors, Projection, RecurrentTensors, SharedTensors, StreamMixerTensors, Tensors,
+    AttentionTensors, BlockResidual, Columns, ExpertTensors, FeedForwardTensors, FfnTensors,
+    FixedMixer, FixedRead, GateTensors, InboundTensors, IndexerTensors, LatentTensors,
+    LayerStreams, LayerTensors, MixerTensors, NormTensors, Projection, RecurrentTensors,
+    SharedTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
 };
 
 /// What a tensor of the file that the table does not take is not part of.
@@ -207,26 +209,60 @@ impl<'g> Layer<'g> {
     /// ([`Config::feed_forward`] is its other half): without the norms and the read of the streams
     /// in front of it, which make its inputs.
     pub fn feed_forward(&self) -> FeedForwardTensors<'g> {
-        let of = |ffn: &DenseFfn<'g>| FfnTensors { gate: None, up: ffn.up, down: ffn.down };
         match self.second.as_ref().map(|second| &second.ffn) {
             None => FeedForwardTensors::None,
-            Some(FeedForwardWeights::Dense(ffn)) => FeedForwardTensors::Dense(of(ffn)),
-            Some(FeedForwardWeights::Experts { moe, .. }) => {
-                FeedForwardTensors::Experts(Box::new(ExpertTensors {
-                    router: moe.router,
-                    router_bias: Some(moe.bias.clone()),
-                    gate: None,
-                    up: moe.up,
-                    down: moe.down,
-                    latent: Some(LatentTensors {
-                        down: moe.latent_down,
-                        norm: moe.routed_norm.clone(),
-                        up: moe.latent_up,
-                    }),
-                    shared: SharedTensors { scale: None, ffn: of(&moe.shared) },
-                }))
-            }
+            Some(FeedForwardWeights::Dense(ffn)) => FeedForwardTensors::Dense(ffn.tensors()),
+            Some(FeedForwardWeights::Experts { moe, .. }) => moe.tensors(),
         }
+    }
+}
+
+impl<'g> DenseFfn<'g> {
+    /// By role.
+    fn tensors(&self) -> FfnTensors<'g> {
+        FfnTensors { gate: None, up: self.up, down: self.down }
+    }
+}
+
+impl<'g> Moe<'g> {
+    /// By role, without the norm of what router and experts read.
+    fn tensors(&self) -> FeedForwardTensors<'g> {
+        FeedForwardTensors::Experts(Box::new(ExpertTensors {
+            router: self.router,
+            router_bias: Some(self.bias.clone()),
+            gate: None,
+            up: self.up,
+            down: self.down,
+            latent: Some(LatentTensors {
+                down: self.latent_down,
+                norm: self.routed_norm.clone(),
+                up: self.latent_up,
+            }),
+            shared: SharedTensors { scale: None, ffn: self.shared.tensors() },
+        }))
+    }
+}
+
+impl<'g> AttentionWeights<'g> {
+    /// By role.
+    fn tensors(self) -> MixerTensors<'g> {
+        let norm = |[weight, bias]: [Vec<f32>; 2]| NormTensors { weight, bias: Some(bias) };
+        MixerTensors::Attention(AttentionTensors {
+            q: self.q,
+            gate: GateTensors::None,
+            k: self.k,
+            v: self.v,
+            out: self.out,
+            q_norm: None,
+            k_norm: None,
+            indexer: Some(Box::new(IndexerTensors {
+                q: self.indexer_q,
+                k: self.indexer_k,
+                q_norm: norm(self.indexer_q_norm),
+                k_norm: norm(self.indexer_k_norm),
+                weights: Some(self.indexer_proj),
+            })),
+        })
     }
 }
 
@@ -278,26 +314,7 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
                     norm: d.norm,
                     out: d.out,
                 }),
-                Mixer::Attention(a) => {
-                    let norm =
-                        |[weight, bias]: [Vec<f32>; 2]| NormTensors { weight, bias: Some(bias) };
-                    MixerTensors::Attention(AttentionTensors {
-                        q: a.q,
-                        gate: GateTensors::None,
-                        k: a.k,
-                        v: a.v,
-                        out: a.out,
-                        q_norm: None,
-                        k_norm: None,
-                        indexer: Some(Box::new(IndexerTensors {
-                            q: a.indexer_q,
-                            k: a.indexer_k,
-                            q_norm: norm(a.indexer_q_norm),
-                            k_norm: norm(a.indexer_k_norm),
-                            weights: Some(a.indexer_proj),
-                        })),
-                    })
-                }
+                Mixer::Attention(a) => a.tensors(),
             },
             ffn,
             streams: Some(LayerStreams {
@@ -407,8 +424,18 @@ impl<'g> MtpWeights<'g> {
             moe: load_moe(t, n, at, experts)?,
             output_norm: t.vector(&name("nextn.shared_head_norm.weight"), n)?,
         };
+        if !n.is_multiple_of(weights.input.ty().block_values() as usize) {
+            let what = format!(
+                "{} in {} cannot be cut into the halves of its two inputs, {n} columns each",
+                name("nextn.eh_proj.weight"),
+                weights.input.ty()
+            );
+            return Err(Error::Inconsistent { what });
+        }
         // A file of the block alone has the model's embedding and head a second
-        // time. The block uses the model's.
+        // time. The block uses the model's, whose types are the model file's:
+        // of the published quants one alone has the block's file's. Copies of
+        // another shape are of another model.
         let in_model = holds_model(gguf);
         if !in_model {
             for copy in ["token_embd.weight", "output.weight"] {
@@ -426,6 +453,68 @@ impl<'g> MtpWeights<'g> {
             && gguf.u64(&format!("{ARCHITECTURE}.nextn_predict_layers")) == Some(1)
             && !holds_model(gguf)
     }
+}
+
+/// The MTP block by role: a layer of the model's kind on a plain residual, whose first input is
+/// the state the model's head reads.
+impl<'g> From<MtpWeights<'g>> for StreamsBlockTensors<'g> {
+    fn from(w: MtpWeights<'g>) -> Self {
+        let n = w.input.rows();
+        let half = |columns| Columns { matrix: w.input, columns };
+        let ffn = w.moe.tensors();
+        Self {
+            residual: BlockResidual::Plain,
+            inbound: InboundTensors {
+                norm_embedding: w.embedding_norm,
+                norm_hidden: w.state_norm,
+                fc_embedding: half(0..n),
+                fc_hidden: half(n..2 * n),
+            },
+            layer: LayerTensors {
+                mixer_norm: Vec::new(),
+                ffn_norm: Vec::new(),
+                post_mixer_norm: None,
+                post_ffn_norm: None,
+                mixer: w.attention.tensors(),
+                ffn,
+                streams: Some(LayerStreams {
+                    mixer: StreamMixerTensors::Fixed(FixedMixer::plain(w.norm)),
+                    ffn: Some(StreamMixerTensors::Fixed(FixedMixer::plain(w.ffn_norm))),
+                    routed: Some(FixedRead::plain(w.moe.norm)),
+                }),
+                lookup: None,
+            },
+            output_mixer: StreamMixerTensors::Fixed(FixedMixer {
+                read: FixedRead::plain(w.output_norm),
+                keep: Vec::new(),
+                write: Vec::new(),
+            }),
+        }
+    }
+}
+
+/// The MTP block that `gguf` holds, a model file or a file of the block alone. Every key of the
+/// architecture goes with it: they describe the model the block is for.
+pub(crate) fn block_form(gguf: &Gguf) -> Option<BlockForm> {
+    if gguf.architecture() != Some(ARCHITECTURE) {
+        return None;
+    }
+    let key = |what: &str| format!("{ARCHITECTURE}.{what}");
+    if gguf.u64(&key("nextn_predict_layers")) != Some(1) {
+        return None;
+    }
+    let layer = gguf.u64(&key("block_count"))?.checked_sub(1)?;
+    let mut meta = gguf
+        .raw_metadata()
+        .filter(|(name, ..)| *name == "general.architecture" || name.starts_with(&key("")))
+        .fold(GgufBuilder::new(), |meta, (name, ty, bytes)| meta.raw(name, ty, bytes));
+    // Without the embedding a file says so how many tokens the model has.
+    if gguf.get(&key("vocab_size")).is_none() {
+        let rows = gguf.tensor("token_embd.weight")?.dims.get(1);
+        meta = meta.u32(&key("vocab_size"), u32::try_from(rows).ok()?);
+    }
+    let prefix = block_prefix(usize::try_from(layer).ok()?);
+    Some(BlockForm { meta, experts: true, holds: Box::new(move |name| name.starts_with(&prefix)) })
 }
 
 /// Whether the file has the layers of a model: every one has its mixer's norm.

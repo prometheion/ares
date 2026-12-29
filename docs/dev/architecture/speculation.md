@@ -346,7 +346,8 @@ token costs two states and three transitions whatever the match length, where a 
 a link and of rows that only write keys and values; the lag between a pair and the block's cell; the
 per-sequence state links change) and the rows where its hidden state is tapped (the 27B: the final
 hidden state, `output_norm` of the residual after the last block, in the step's `xn`; the mixtures:
-the residual streams after the last layer). Everything else is the driver's.
+the residual streams after the last layer, or for a block on a plain residual, Mistral 5 Nano's, the state
+its head reads ([`recurrent-kinds.md`](recurrent-kinds.md#the-draft-block))). Everything else is the driver's.
 
 - **Pairs and cells.** The block reads a token and the model's hidden state of the position before
   it. The pair of the token at position `p` is the block's cell `p - lag` (the 27B 0, the mixtures
@@ -398,8 +399,15 @@ tensor split the device that embeds, under a layer split the last one, whose fin
 follows. The embedding table on the host is shared by the parts that stage rows from it. Its weights
 come from the model file (`--drafters mtp`) or a file of its own (`--drafters FILE`): `qwen35-mtp`
 for the 27B (the block's tensors under the model file's names `blk.<n_layer>.*`, or unsloth's
-`MTP/mtp-Qwen3.8-27B-*.gguf`, whose copies of embedding and head are left), `qwen4exp-mtp` for the
-mixtures.
+`MTP/mtp-Qwen3.8-27B-*.gguf`, whose copies of embedding and head are left), `qwen4exp-mtp` or
+`qwen4exp` for Qwen4's mixtures, `nemochonk` for Mistral 5 Nano.
+
+**What a mixture's plan counts for it** (`BlockPlan`): its dense weights, its K and V in VRAM, its
+indexer's keys of every page and its buffers, by the sizes its opening reserves, on the device with the
+head; and its share of a page, so that the context and the near pages are weighed with it. A test holds
+the plan to what the block took (`nemochonk_mtp.rs`). Until 2026-12-29 it was the weights and 128 MiB,
+which is less than the keys of Mistral 5 Nano's block alone at a million tokens (256 MiB). The outlook of
+a model that is not there yet still takes the 128 MiB (`drafter_bytes`).
 
 **The block's K and V are `q4`**, the only format it has: drafts are accepted at the same rate as
 with `q8`, and it takes 1.1 MiB per 1000 tokens where `q8` took 2.1. Its head is rows of the output

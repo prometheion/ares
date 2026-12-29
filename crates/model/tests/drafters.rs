@@ -206,6 +206,50 @@ fn a_mixtures_block_is_written_with_its_experts_alone_smaller() {
     assert!(Full::of(&trunk).is_none(), "a model file without the block");
 }
 
+/// The block of Mistral 5 Nano, whose experts have two matrices: written from the model's file or from
+/// its own, without the second copies of embedding and head. Its published experts take 4.25 bits a
+/// weight, so only two bits make it smaller.
+#[test]
+fn a_block_of_experts_without_a_gate_is_written_smaller() {
+    use ares_model::nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
+    use ares_model::nemochonk::{
+        Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
+    };
+    let dir = TempDir::new("drafters-nemochonk");
+    let model = Synthetic { shape: Shape::tiny(), seed: 3, types: Types::Shipped };
+    let trunk = Gguf::open(dir.file("model.gguf", &model.bytes(Holds::Model))).unwrap();
+    let config = Config::from_gguf(&trunk).unwrap();
+    let weights = Weights::load(&trunk, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tokens = model.shape.tokens(8, 5);
+    let y = reference
+        .window(&SequenceState::new(&config), &tokens[..7], LogitRows::None)
+        .unwrap()
+        .final_mix;
+    let drafts = |file: &Gguf| {
+        let head = MtpWeights::load(file, &config).unwrap();
+        let none = MtpState::new();
+        reference.draft_window(&head, &none, &y, &tokens[1..], LogitRows::None).unwrap().state
+    };
+    for (holds, name) in [(Holds::Block, "alone"), (Holds::ModelAndBlock, "in-model")] {
+        let source = Gguf::open(dir.file(&format!("{name}.gguf"), &model.bytes(holds))).unwrap();
+        let full = Full::of(&source).unwrap();
+        assert_eq!(full.kind(), Kind::Mtp);
+        assert_eq!(full.bytes_at(Level::Q4), full.bytes(), "four bits are no fewer");
+        assert!(full.bytes_at(Level::Q2) < full.bytes());
+        let written = write(&source, Level::Q2, &dir.path().join(format!("{name}-q2.gguf")));
+        assert!(MtpWeights::is_block_file(&written), "{name}");
+        assert!(written.tensors().iter().all(|t| t.name.starts_with("blk.7.")), "{name}");
+        for matrix in ["ffn_up_exps", "ffn_down_exps"] {
+            assert_eq!(ty(&written, &format!("blk.7.{matrix}.weight")), GgmlType::Q2_0);
+        }
+        assert_eq!(ty(&written, "blk.7.nextn.eh_proj.weight"), GgmlType::Q8_0);
+        let off = rel(&drafts(&written), &drafts(&source));
+        println!("{name}: the block's states are off by {off:.3}");
+        assert!(off > 0.0 && off < 0.5, "{name}: {off}");
+    }
+}
+
 #[test]
 fn a_dflash_drafter_is_written_with_its_tables_and_convolutions_kept_high() {
     let dir = TempDir::new("drafters-dflash");

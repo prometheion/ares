@@ -434,19 +434,28 @@ fn record_bytes(rows: u64, segments: u64) -> u64 {
     (64 + 32 * segments + 28 * rows).next_multiple_of(64)
 }
 
-impl<B: Gpu> Driver<B> {
-    /// Reserves and allocates what the driver needs on `device`. `layer`
-    /// says the rows of a launch that only writes keys and how many bytes of
-    /// its own a launch of `rows` rows may need (`layer_bytes`).
-    pub fn open<D: GpuDevice<Gpu = B>>(
-        device: &D,
-        ledger: &mut Ledger,
-        setup: DriverSetup,
+/// What a driver takes on its device.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DriverSizes {
+    scratch: Scratch,
+    /// The bytes of the carries, of the upload and of the upload's first half.
+    carry: u64,
+    upload: u64,
+    half: u64,
+    /// The most links of a chain.
+    links: u64,
+}
+
+impl DriverSizes {
+    /// The sizes of a driver of `setup`, whose launches that only write keys have up to
+    /// `keys_rows` rows, with their inputs in the layer's scratch when `keys_inputs`, and
+    /// `layer_bytes` bytes of the layer's own in the upload.
+    pub fn of<B: Gpu>(
+        setup: &DriverSetup,
         keys_rows: u32,
         keys_inputs: bool,
         layer_bytes: impl Fn(u32, bool) -> u64,
-    ) -> Result<Self, ModelError> {
-        let device = ares_gpu::device_of(device);
+    ) -> Self {
         let chains = u64::from(setup.max_slots);
         let links = u64::from(setup.window_rows.saturating_sub(1).max(1));
         let (width, n_embd) = (u64::from(setup.width), u64::from(setup.table.n_embd));
@@ -498,6 +507,31 @@ impl<B: Gpu> Driver<B> {
             + 256;
         let half = follow.next_multiple_of(64);
         let upload = half + step.next_multiple_of(64);
+        Self { scratch: s, carry: carry_bytes, upload, half, links }
+    }
+
+    /// All the bytes a driver reserves.
+    pub fn bytes(&self) -> u64 {
+        self.carry + self.scratch.len + self.upload
+    }
+}
+
+impl<B: Gpu> Driver<B> {
+    /// Reserves and allocates what the driver needs on `device`. `layer`
+    /// says the rows of a launch that only writes keys and how many bytes of
+    /// its own a launch of `rows` rows may need (`layer_bytes`).
+    pub fn open<D: GpuDevice<Gpu = B>>(
+        device: &D,
+        ledger: &mut Ledger,
+        setup: DriverSetup,
+        keys_rows: u32,
+        keys_inputs: bool,
+        layer_bytes: impl Fn(u32, bool) -> u64,
+    ) -> Result<Self, ModelError> {
+        let device = ares_gpu::device_of(device);
+        let chains = u64::from(setup.max_slots);
+        let sizes = DriverSizes::of::<B>(&setup, keys_rows, keys_inputs, layer_bytes);
+        let DriverSizes { scratch: s, carry: carry_bytes, upload, half, links } = sizes;
         let label = &setup.label;
         ledger.reserve(format!("{label}: hidden states kept"), carry_bytes)?;
         ledger.reserve(format!("{label}: chain scratch"), s.len)?;

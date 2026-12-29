@@ -61,7 +61,7 @@ pub use board::Board;
 pub use feed::Fill;
 pub use load::{LayerShare, Role};
 pub use misses::WideStats;
-pub use mtp::{MtpDrafted, MtpReport, MtpTimes};
+pub use mtp::{BlockBytes, BlockPlan, MtpDrafted, MtpReport, MtpTimes};
 pub use open::PartReport;
 pub use options::{HandOver, InRam, ModelOptions, Spread, WorkerLag, insist_on_in_ram};
 pub use part::{
@@ -76,9 +76,9 @@ pub use prune::{PruneMask, PruneSetup, PruneStats};
 pub use roles::{LayerTrial, RoleMemory, RoleTime, RoleTrial};
 pub use runtime::{
     ExpertCosts, Mixture, NearPrice, OpenError, StageReport, TierWant, WindowPrice, away_bytes,
-    batch_rows, drafter_bytes, memory_of, mtp_page_bytes, near_price, page_parts, page_parts_for,
-    place, place_for, reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for,
-    tier_want, window_price,
+    batch_rows, drafter_bytes, memory_of, near_price, page_parts, page_parts_for, place, place_for,
+    reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
+    window_price,
 };
 pub use session::{
     IndexerOut, LayerOut, Probe, Rows, Session, SessionOptions, StepTime, StoreRef, Wanted,

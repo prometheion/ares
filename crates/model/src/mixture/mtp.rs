@@ -1,4 +1,5 @@
-//! Flash-Next's MTP block (section 4 of the specification) as the layer of
+//! The MTP block of a mixture (Flash-Next's, section 4 of its specification, and
+//! those of the same form, [`StreamsBlockTensors`]) as the layer of
 //! the shared MTP driver (`blocks/mtp.rs`), which runs its chains, its picks
 //! on the device, its carry and its following of the model.
 //!
@@ -7,9 +8,11 @@
 //! between stream mixers, which runs steps of its own in front of the
 //! model's. The model gives the driver its hidden state where it is tapped:
 //! the residual streams after the last layer (`hc` streams of `n` values a
-//! row), which the model part keeps until its next step begins. The block's
-//! cell `i` pairs the residual at cell `i` with the token at cell `i + 1`, so a
-//! pair of the token at position `p` is cell `p - 1` (the driver's lag of 1).
+//! row), or for a block on a plain residual (Mistral 5 Nano's,
+//! [`BlockResidual::Plain`](crate::pipeline::BlockResidual)) the `n` values its head reads,
+//! which the model part keeps until its next step begins. The block's cell `i`
+//! pairs the residual at cell `i` with the token at cell `i + 1`, so a pair of
+//! the token at position `p` is cell `p - 1` (the driver's lag of 1).
 //!
 //! - **Rows that only write.** A cell the model has passed gets its keys and
 //!   values and the indexer's key, and reads nothing
@@ -56,15 +59,21 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ares_core::Ledger;
-use ares_gpu::{DevicePtr, KeptRows, MAX_BATCH, Segment};
+use ares_gguf::Gguf;
+use ares_gpu::{DevicePtr, KeptRows, MAX_BATCH, PlanConfig, Segment};
 use ares_runtime::ModelError;
 
-use super::part::{ExpertAt, Options, Part, StepEnv};
+use super::describe;
+use super::load::block_bytes;
+use super::part::{
+    ExpertAt, Frame, Options, Part, PartShape, StepEnv, frame_plan_config, own_bytes,
+};
+use super::runtime::{OpenError, block_of};
 use crate::blocks::head::HeadView;
 use crate::blocks::invalid;
-use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
+use crate::blocks::mtp::{Driver, DriverSetup, DriverSizes, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpStep, MtpTimes};
-use crate::blocks::rows::HostTable;
+use crate::blocks::rows::{HostTable, TableShape};
 use crate::blocks::slots::{Extent, PageArray, PageGroup};
 use crate::mixture::backend::prelude::*;
 use crate::mixture::load::Mat;
@@ -107,6 +116,7 @@ pub(super) fn block_options(part: &Options) -> Options {
         profile: None,
         cpu_rows: 0,
         pass_rows: 0,
+        mtp_block: None,
         ..part.clone()
     }
 }
@@ -114,7 +124,111 @@ pub(super) fn block_options(part: &Options) -> Options {
 /// The block `w` of the model `c` as a model of one layer ([`Shape::draft_block`]), with the
 /// experts its own matrices hold, as the store takes them; a token uses as many as in the model.
 pub(super) fn block_shape(c: &Shape, w: &StreamsBlockTensors<'_>) -> Shape {
-    c.draft_block(FeedForward::Experts(w.layer.ffn.experts().numbers(&c.experts())))
+    let experts = w.layer.ffn.experts().numbers(&c.experts());
+    c.draft_block(FeedForward::Experts(experts), w.residual)
+}
+
+/// The setup of the block's driver beside parts opened with `part`: `width` values of a hidden
+/// state, a draft head of `head_rows` rows.
+fn driver_setup(part: &Options, width: u32, head_rows: u32, table: TableShape) -> DriverSetup {
+    DriverSetup {
+        label: String::new(),
+        width,
+        max_slots: part.max_slots,
+        // The model's steps, which the block follows, have up to this many rows.
+        max_rows: part.max_rows,
+        window_rows: MAX_BATCH,
+        head_rows,
+        head_tokens: DevicePtr::NULL,
+        table,
+        kept: KeptRows::NONE,
+        host: None,
+    }
+}
+
+/// An MTP block as the plan of its model counts it, on the device with the head.
+#[derive(Clone, Debug)]
+pub struct BlockPlan {
+    /// The block as a model of one layer.
+    shape: Shape,
+    weights: u64,
+    table: TableShape,
+    /// What its part takes beside any part of its shape (`part::mtp::own_bytes`), and what its
+    /// driver takes, on the backend of the model.
+    own: fn(&Shape, &Options, u64) -> u64,
+    driver: fn(&DriverSetup, u32) -> u64,
+}
+
+/// What an MTP block takes on its device but its experts, which are in the tiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockBytes {
+    /// Its dense weights.
+    pub weights: u64,
+    /// Its K and V in VRAM and its indexer's keys.
+    pub pools: u64,
+    /// Everything else.
+    pub buffers: u64,
+}
+
+impl BlockPlan {
+    /// The block that `file` holds (a file of its own, or the model's) for the model in `model`.
+    pub fn of<B: MixtureGpu>(model: &Gguf, file: &Gguf) -> Result<Self, OpenError> {
+        let (architecture, c) = describe(model)?;
+        let block = block_of(architecture, file, model)?;
+        let shape = block_shape(&c, &block);
+        let weights = block_bytes(&shape, &block)?;
+        let embedding = (architecture.tensors)(model)?.embedding;
+        let table =
+            TableShape { ty: embedding.ty(), n_vocab: c.n_vocab as u32, n_embd: c.n_embd as u32 };
+        let driver = |setup: &DriverSetup, keys_rows: u32| {
+            DriverSizes::of::<B>(setup, keys_rows, false, |_, _| 0).bytes()
+        };
+        Ok(Self { shape, weights, table, own: own_bytes::<B>, driver })
+    }
+
+    /// The frame of the block's part beside parts opened with `part`, and its options.
+    fn frame<C: PlanConfig>(
+        &self,
+        part: &Options,
+        (multiprocessors, plan): (u32, C),
+    ) -> Result<(Frame, Options), ModelError> {
+        let (c, opts) = (&self.shape, block_options(part));
+        let shape = PartShape::whole(c, 0..1, true);
+        Ok((Frame::new_for(c, &opts, &shape, multiprocessors, &[], plan)?, opts))
+    }
+
+    /// What the block takes beside parts opened with `part`: what its opening reserves, and of the
+    /// logits of a link with a draft vocabulary at most that ([`MtpReport`]).
+    pub fn bytes<C: PlanConfig>(
+        &self,
+        part: &Options,
+        device: (u32, C),
+    ) -> Result<BlockBytes, ModelError> {
+        let (frame, opts) = self.frame(part, device)?;
+        let slot = frame.state_bytes_per_slot();
+        let state = (slot * u64::from(opts.max_slots)).max(64);
+        let setup = driver_setup(part, self.shape.wide() as u32, self.table.n_vocab, self.table);
+        Ok(BlockBytes {
+            weights: self.weights,
+            pools: frame.pool_bytes(),
+            buffers: state
+                + frame.step_bytes(&opts)
+                + (self.own)(&self.shape, &opts, slot)
+                + (self.driver)(&setup, opts.max_rows),
+        })
+    }
+
+    /// What a page takes of the block: its K and V, and its indexer's keys.
+    pub(super) fn page_parts(&self, part: &Options) -> Result<(u64, u64), ModelError> {
+        Ok(self.frame(part, (1, frame_plan_config(1)))?.0.page_parts())
+    }
+}
+
+impl BlockBytes {
+    /// All of it.
+    pub fn total(&self) -> u64 {
+        self.weights + self.pools + self.buffers
+    }
 }
 
 /// What the block took, for reports.
@@ -258,7 +372,8 @@ impl<B: MixtureGpu> MtpLayer<B> for BlockLayer<'_, B> {
         self.part.begin(&env)?;
         self.part.enqueue_layer(&env, 0)?;
         self.part.end(&env)?;
-        // The residual of the link's rows is the next link's hidden state.
+        // The residual of the link's rows is the next link's hidden state (of a block on a plain
+        // residual their states behind its norm, [`Part::leave_states`]).
         // SAFETY: the part's residual holds the link's rows, `out` the
         // driver's room for them.
         unsafe {
@@ -311,10 +426,9 @@ impl<B: MixtureGpu> MtpBlock<B> {
         ledger: &mut Ledger,
     ) -> Result<Self, ModelError> {
         let block = block_shape(c, w);
-        // The model's steps, which the block follows, have up to this many
-        // rows; its links have up to `MAX_BATCH`, its steps that only write
-        // keys up to `keys_rows`.
-        let model_rows = opts.max_rows;
+        // Its links have up to `MAX_BATCH` rows, its steps that only write keys up to
+        // `keys_rows`.
+        let model = opts;
         let opts = block_options(opts);
         let keys_rows = opts.max_rows;
         let before = ledger.reserved();
@@ -348,7 +462,7 @@ impl<B: MixtureGpu> MtpBlock<B> {
             buffer.write(0, &list)?;
             Some(buffer)
         };
-        let wide = c.wide() as u64;
+        let wide = block.wide() as u64;
         let kept_rows = KeptRows {
             rows: kept_at,
             tokens: kept_tokens.as_ref().map_or(DevicePtr::NULL, B::DeviceBuffer::ptr),
@@ -359,15 +473,10 @@ impl<B: MixtureGpu> MtpBlock<B> {
             ledger,
             DriverSetup {
                 label: format!("{name} MTP block"),
-                width: wide as u32,
-                max_slots: opts.max_slots,
-                max_rows: model_rows,
-                window_rows: MAX_BATCH,
-                head_rows: view.rows,
                 head_tokens,
-                table: shape,
                 kept: kept_rows,
                 host: Some(table),
+                ..driver_setup(model, wide as u32, view.rows, shape)
             },
             keys_rows,
             false,
@@ -621,6 +730,7 @@ mod tests {
     use crate::mixture::describe;
     use crate::mixture::load::expert_shape;
     use crate::mixture::part::{Frame, PartShape};
+    use crate::pipeline::BlockResidual;
     use crate::qwen4exp::synthetic::Synthetic;
 
     /// The part of a block has room for the experts of the block's own matrices, the numbers its
@@ -658,7 +768,8 @@ mod tests {
         let scratch = |c: &Shape| {
             Frame::new(c, &opts, &PartShape::whole(c, 0..1, true), 1).unwrap().step_bytes(&opts)
         };
-        assert!(scratch(&block) > scratch(&c.draft_block(FeedForward::Experts(models))));
+        let models = FeedForward::Experts(models);
+        assert!(scratch(&block) > scratch(&c.draft_block(models, BlockResidual::Streams)));
 
         // The model's own block has the model's numbers.
         let file = open("own", small.draft_bytes(None));
@@ -666,6 +777,6 @@ mod tests {
         else {
             panic!("the block of a mixture is a layer of the model's kind");
         };
-        assert_eq!(block_shape(&c, &w), c.draft_block(c.ff[0]));
+        assert_eq!(block_shape(&c, &w), c.draft_block(c.ff[0], BlockResidual::Streams));
     }
 }

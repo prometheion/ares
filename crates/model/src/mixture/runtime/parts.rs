@@ -35,9 +35,9 @@ use super::device::MixtureDevice;
 use super::{Mixture, block_of, pass, widest_rows};
 use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
-use crate::pipeline::Tensors;
 use crate::pipeline::away::{Away, AwayReport, DraftHead};
 use crate::pipeline::meeting::Meeting;
+use crate::pipeline::{BlockResidual, Tensors};
 use crate::vision::TowerAt;
 use ares_gpu::Cuda;
 
@@ -175,7 +175,7 @@ impl<B: MixtureGpu> Mixture<B> {
         // The drafters, next to the part that holds the head: before the
         // room for slots is counted, their weights and rings are taken from
         // the experts'.
-        let mut block = self.open_mtp(&part, index, &mut cx)?;
+        let mut block = self.open_mtp(&mut part, index, &mut cx)?;
         let mtp_far = match &mut block {
             Some(block) => block.open_far(cx.ram)?.map(|pool| Arc::new(Mutex::new(pool))),
             None => None,
@@ -386,7 +386,7 @@ impl<B: MixtureGpu> Mixture<B> {
     /// The MTP block, on the part that holds the head.
     fn open_mtp(
         &self,
-        part: &Part<B>,
+        part: &mut Part<B>,
         index: usize,
         cx: &mut DeviceContext<'_, B>,
     ) -> Result<Option<MtpBlock<B>>, ModelError> {
@@ -411,6 +411,9 @@ impl<B: MixtureGpu> Mixture<B> {
             cx.device,
             cx.ledger,
         )?;
+        if head.residual == BlockResidual::Plain {
+            part.leave_states();
+        }
         *self.mtp_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.report());
         Ok(Some(block))
     }

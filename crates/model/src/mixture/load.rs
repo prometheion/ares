@@ -556,6 +556,16 @@ impl<'g> Layout<'g> {
         }
     }
 
+    /// The one layer of an MTP block, its own mixer in front of the head and its input.
+    fn block(
+        &mut self,
+        c: &Shape,
+        w: &StreamsBlockTensors<'g>,
+    ) -> Result<(LayerW, StreamsW, MtpInW), ModelError> {
+        let layer = self.layer(c, 0, &w.layer, Role::Whole, &LayerShare::whole(c, 0))?;
+        Ok((layer, self.mixer(&w.output_mixer), self.mtp_in(&w.inbound)?))
+    }
+
     fn mtp_in(&mut self, w: &InboundTensors<'g>) -> Result<MtpInW, ModelError> {
         Ok(MtpInW {
             norm_embedding: self.floats(&w.norm_embedding),
@@ -599,6 +609,14 @@ pub(crate) fn head_bytes(w: &Tensors<'_>, lora: Option<&Arc<LoraSet>>) -> u64 {
     let mut layout = Layout { arena: Arena::sizing(lora.cloned()) };
     layout.head(w, None);
     layout.arena.len.next_multiple_of(ALIGN)
+}
+
+/// Bytes of the dense weights of the MTP block `w` in an arena of its own
+/// ([`DeviceWeights::load_block`]); `c` is the block as a model of one layer.
+pub(crate) fn block_bytes(c: &Shape, w: &StreamsBlockTensors<'_>) -> Result<u64, ModelError> {
+    let mut layout = Layout { arena: Arena::sizing(None) };
+    layout.block(c, w)?;
+    Ok(layout.arena.bytes())
 }
 
 impl Layout<'_> {
@@ -745,9 +763,7 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         lora: Option<Arc<LoraSet>>,
     ) -> Result<Self, ModelError> {
         let mut layout = Layout { arena: Arena::with_ranges(Ranges::default(), lora.clone()) };
-        let layer = layout.layer(c, 0, &w.layer, Role::Whole, &LayerShare::whole(c, 0))?;
-        let mixer = layout.mixer(&w.output_mixer);
-        let mtp_in = layout.mtp_in(&w.inbound)?;
+        let (layer, mixer, mtp_in) = layout.block(c, w)?;
         let lora_embed = layout.arena.lora_embedding();
         let lora_groups = std::mem::take(&mut layout.arena.lora_groups);
         let lora_bound: Vec<(u32, String)> =

@@ -105,8 +105,8 @@ tokens first, the model's logits in that order.
     store reads none of its route records.
   - The block never misses, so transit is sized by the other layers' slots, not by the block's
     larger experts (Unsloth's Q8_0 block would make every transit slot 5 MiB instead of 1.4).
-  - The placement counts the block's other tensors with the drafters' bytes on the head's device
-    (`Options::drafter_bytes`). A layer split counts the residual's inbox on every device after
+  - The placement counts what the block takes besides on the head's device (`Options::mtp_block`).
+    A layer split counts the residual's inbox on every device after
     the first (two parcels of a step's rows, 640 MiB at 8192 rows). The estimate leaves out
     transit (about 0.2 GiB a card); the load lists each device's ledger
     ([`two-small-cards.md`](../experiments/two-small-cards.md)).
@@ -425,7 +425,7 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   [`qwen4-35b.md`](../experiments/qwen4-35b.md), #333; not measured on Flash-Next).
 - *The MTP block's K and V* (one layer, `q4`) lie where the model's do: its part opens a far pool
   of its own (`MtpBlock::open_far`), which the flow locks with the parts' (`Flow::far`), and the
-  load counts them in what `--ram` must hold (`mtp_page_bytes`). In VRAM they took 720 MiB with
+  load counts them in what `--ram` must hold (`Options::mtp_block`). In VRAM they took 720 MiB with
   their keys for the 35B's 1 048 576 tokens on one RTX 4070; 128 MiB now.
 - *Which pages are far.* The pool hands out its lowest free page first (`PagePool`), so a fresh
   pool's first sequence has its first `near` pages in VRAM and the rest in RAM. Where only page 0

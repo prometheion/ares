@@ -219,7 +219,7 @@ impl<B: MixtureGpu> PartPrune<B> {
         ledger: &mut Ledger,
         n_experts: usize,
     ) -> Result<Self, ModelError> {
-        let bytes = n_experts.max(1) as u64;
+        let bytes = Self::drafter_bytes(n_experts);
         ledger.reserve(format!("{name} drafter: experts in VRAM"), bytes)?;
         let cached = B::DeviceBuffer::new(device, bytes)?;
         let prune = Prune {
@@ -235,6 +235,11 @@ impl<B: MixtureGpu> PartPrune<B> {
             mask: None,
             from_table: true,
         })
+    }
+
+    /// What [`PartPrune::drafter`] takes on the device.
+    pub(super) fn drafter_bytes(n_experts: usize) -> u64 {
+        n_experts.max(1) as u64
     }
 
     /// Whether the bytes come from the layer's slot table ([`PartPrune::drafter`]).

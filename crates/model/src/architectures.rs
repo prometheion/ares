@@ -29,10 +29,6 @@ pub struct Architecture {
     pub name: &'static str,
     /// Its MTP block in a file of the block alone, where it has one that a pipeline runs.
     pub block: Option<Block>,
-    /// Whether its models have an MTP block that no pipeline runs yet: a load leaves the block of
-    /// a model file where it lies, and one that asks for it is refused
-    /// ([`Architecture::described_block`]).
-    pub unbuilt_block: bool,
     /// The shape of a model of it. The keys are read strictly: one that is unknown or missing is
     /// refused by its name.
     pub shape: fn(&Gguf) -> Result<Shape, Error>,
@@ -45,7 +41,7 @@ pub struct Architecture {
 /// The MTP block of an architecture, as a file of its own holds it.
 #[derive(Debug)]
 pub struct Block {
-    /// The architecture its files name, beside the model's own.
+    /// The architecture its files name, beside the model's own; the model's where they have none.
     pub name: &'static str,
     /// What its files are, as a clause for the refusal of another file.
     pub described: &'static str,
@@ -92,7 +88,6 @@ pub static ARCHITECTURES: &[Architecture] = &[
                 Ok(DraftBlock::Layer(Box::new(block.into())))
             },
         }),
-        unbuilt_block: false,
         shape: |gguf| Ok(qwen35::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = qwen35::Config::from_gguf(gguf).map_err(Error::of)?;
@@ -113,7 +108,6 @@ pub static ARCHITECTURES: &[Architecture] = &[
                 streams_block(file, &config)
             },
         }),
-        unbuilt_block: false,
         shape: |gguf| Ok(qwen4exp::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = qwen4exp::Config::from_gguf(gguf).map_err(Error::of)?;
@@ -130,18 +124,27 @@ pub static ARCHITECTURES: &[Architecture] = &[
     Architecture {
         name: muse_glimmer::config::ARCHITECTURE,
         block: None,
-        unbuilt_block: false,
         shape: |gguf| Ok(muse_glimmer::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = muse_glimmer::Config::from_gguf(gguf).map_err(Error::of)?;
             Ok(muse_glimmer::Weights::load(gguf, &config).map_err(Error::of)?.into())
         },
     },
-    // Mistral 5 Nano. A file of it may hold its MTP block behind the layers.
+    // Mistral 5 Nano.
     Architecture {
         name: nemochonk::config::ARCHITECTURE,
-        block: None,
-        unbuilt_block: true,
+        block: Some(Block {
+            name: nemochonk::config::ARCHITECTURE,
+            described: "an MTP block is a file of architecture 'nemochonk' that holds the block \
+                        alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
+            is_file: nemochonk::MtpWeights::is_block_file,
+            form: nemochonk::weights::block_form,
+            tensors: |file, model| {
+                let config = nemochonk::Config::from_gguf(model).map_err(Error::of)?;
+                let block = nemochonk::MtpWeights::load(file, &config).map_err(Error::of)?;
+                Ok(DraftBlock::Streams(Box::new(block.into())))
+            },
+        }),
         shape: |gguf| Ok(nemochonk::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = nemochonk::Config::from_gguf(gguf).map_err(Error::of)?;
@@ -208,9 +211,6 @@ impl Architecture {
     pub fn described_block(&self) -> String {
         match &self.block {
             Some(block) => block.described.to_owned(),
-            None if self.unbuilt_block => {
-                format!("Ares does not run the MTP block of a {} model yet", self.name)
-            }
             None => format!("a {} model has no MTP block", self.name),
         }
     }
@@ -232,8 +232,8 @@ mod tests {
     fn every_architecture_is_named_once_and_no_block_is_a_model() {
         let mut names: Vec<&str> = ARCHITECTURES.iter().map(|a| a.name).collect();
         assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer", "nemochonk"]);
-        let blocks = ARCHITECTURES.iter().filter_map(|a| a.block.as_ref()).map(|b| b.name);
-        names.extend(blocks);
+        let blocks = ARCHITECTURES.iter().filter_map(|a| Some((a.name, a.block.as_ref()?.name)));
+        names.extend(blocks.filter(|(model, block)| model != block).map(|(_, block)| block));
         let count = names.len();
         names.sort_unstable();
         names.dedup();
@@ -289,10 +289,5 @@ mod tests {
         let muse = named("muse-glimmer").unwrap();
         assert_eq!(muse.described_block(), "a muse-glimmer model has no MTP block");
         assert!(named("qwen35").unwrap().described_block().contains("'qwen35-mtp'"));
-        let nano = named("nemochonk").unwrap();
-        assert_eq!(
-            nano.described_block(),
-            "Ares does not run the MTP block of a nemochonk model yet"
-        );
     }
 }

@@ -20,7 +20,10 @@
 //!   ```
 //!
 //!   The MTP driver gathers the embeddings on the device (`blocks/mtp.rs`);
-//!   `e` is added to every stream by the stream write.
+//!   `e` is added to every stream by the stream write. A block on a plain residual
+//!   (Mistral 5 Nano's, [`BlockResidual::Plain`]) has one stream, and in the residual's place the
+//!   state behind the norm in front of the head; its file has both projections side by side in
+//!   one matrix, whose product over the two inputs is this sum.
 //! - **Steps one after the other without the host.** The driver enqueues a
 //!   chain's links and the rows that follow the model back to back, so the
 //!   part sends each step's record and plan from a buffer of a ring
@@ -54,7 +57,7 @@ use super::{
 use crate::mixture::backend::prelude::*;
 use crate::mixture::load::{DeviceWeights, Mat, MixerW};
 use crate::mixture::prune::PartPrune;
-use crate::pipeline::{Shape, StreamsBlockTensors};
+use crate::pipeline::{BlockResidual, Shape, StreamsBlockTensors};
 use ares_gpu::Cuda;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and
@@ -88,6 +91,57 @@ impl<B: MixtureGpu> State<B> {
     pub(super) fn counts(&self) -> DevicePtr {
         self.counts.ptr()
     }
+}
+
+/// Where the buffers of an MTP block's input lie in their scratch ([`State`]), and what the block
+/// takes beside a part of one layer.
+struct Room {
+    e: u64,
+    input: u64,
+    act: u64,
+    act_f16: u64,
+    /// The bytes of the scratch, of the saved state and of the counts of picks.
+    scratch: u64,
+    saved: u64,
+    counts: u64,
+}
+
+impl Room {
+    fn of<B: MixtureGpu>(c: &Shape, opts: &Options, slot_bytes: u64) -> Self {
+        let rows = u64::from(opts.max_rows);
+        let (row, n) = (c.wide() as u64 * 4, c.n_embd as u32);
+        let e = rows * row;
+        let input = e + rows * u64::from(n) * 4;
+        let act = (input + rows * row).next_multiple_of(ares_cuda::Kernels::ACTIVATION_LINE);
+        // The projections of a wide step take up to `rows` rows of `N` values at a time,
+        // a link's eight at a time.
+        let act_rows = opts.max_rows.max(MAX_BATCH);
+        let act_f16 = (act + B::Kernels::quantized_activation_bytes(n, act_rows))
+            .next_multiple_of(ares_cuda::Kernels::ACTIVATION_LINE);
+        let f16_bytes = if opts.max_rows > MAX_BATCH {
+            B::Kernels::prefill_activation_bytes(ares_gpu::PrefillPath::F16, n, opts.max_rows)
+        } else {
+            0
+        };
+        let scratch = act_f16 + f16_bytes;
+        let saved = slot_bytes * u64::from(opts.max_slots);
+        let counts = c.experts().count as u64 * 4;
+        Self { e, input, act, act_f16, scratch, saved, counts }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.scratch + self.saved + self.counts
+    }
+}
+
+/// The bytes an MTP block's part of `c` with the options `opts` takes beside those of any part of
+/// that shape: what [`Part::open_mtp`] reserves beside [`Part::assemble`].
+pub(in crate::mixture) fn own_bytes<B: MixtureGpu>(
+    c: &Shape,
+    opts: &Options,
+    slot_bytes: u64,
+) -> u64 {
+    Room::of::<B>(c, opts, slot_bytes).bytes() + PartPrune::<B>::drafter_bytes(c.experts().count)
 }
 
 impl<B: MixtureGpu> Part<B> {
@@ -148,40 +202,27 @@ impl<B: MixtureGpu> Part<B> {
             false,
             &format!("{name} MTP block"),
         )?;
-        let rows = u64::from(opts.max_rows);
-        let (row, n) = (c.wide() as u64 * 4, c.n_embd as u32);
-        let (normed, e) = (0, rows * row);
-        let input = e + rows * u64::from(n) * 4;
-        let act = (input + rows * row).next_multiple_of(ares_cuda::Kernels::ACTIVATION_LINE);
-        // The projections of a wide step take up to `rows` rows of `N` values at a time,
-        // a link's eight at a time.
-        let act_rows = opts.max_rows.max(MAX_BATCH);
-        let act_f16 = (act + B::Kernels::quantized_activation_bytes(n, act_rows))
-            .next_multiple_of(ares_cuda::Kernels::ACTIVATION_LINE);
-        let f16_bytes = if opts.max_rows > MAX_BATCH {
-            B::Kernels::prefill_activation_bytes(ares_gpu::PrefillPath::F16, n, opts.max_rows)
-        } else {
-            0
-        };
-        let len = act_f16 + f16_bytes;
-        let saved = part.f.slot_bytes * u64::from(opts.max_slots);
-        let count_bytes = c.experts().count as u64 * 4;
-        ledger.reserve(format!("{name} MTP block input"), len + saved + count_bytes)?;
-        let counts = B::DeviceBuffer::new(device, count_bytes)?;
-        counts.write(0, &vec![0u8; count_bytes as usize])?;
+        let room = Room::of::<B>(c, opts, part.f.slot_bytes);
+        ledger.reserve(format!("{name} MTP block input"), room.bytes())?;
+        let counts = B::DeviceBuffer::new(device, room.counts)?;
+        counts.write(0, &vec![0u8; room.counts as usize])?;
         part.mtp = Some(State {
-            scratch: B::DeviceBuffer::new(device, len)?,
-            normed,
-            e,
-            input,
-            act,
-            act_f16,
+            scratch: B::DeviceBuffer::new(device, room.scratch)?,
+            normed: 0,
+            e: room.e,
+            input: room.input,
+            act: room.act,
+            act_f16: room.act_f16,
             rows: opts.max_rows,
-            saved: B::DeviceBuffer::new(device, saved)?,
+            // Nothing for an indexer that scores every cell alone, which carries no state.
+            saved: B::DeviceBuffer::new(device, room.saved.max(16))?,
             counts,
-            counts_host: B::PinnedBuffer::new(device, count_bytes as usize)?,
+            counts_host: B::PinnedBuffer::new(device, room.counts as usize)?,
         });
         part.prune = Some(PartPrune::drafter(name, device, ledger, c.experts().count)?);
+        if w.residual == BlockResidual::Plain {
+            part.leave_states();
+        }
         part.set_inbox_ring(device, INBOX_RING)?;
         part.measure_mixers();
         part.measure_experts(&[w.layer.ffn.experts()]);
@@ -388,8 +429,10 @@ impl<B: MixtureGpu> Part<B> {
     /// [`Part::restore_slot`] finds it.
     pub fn save_slot(&self, stream: &B::Stream, slot: u32) -> Result<(), ModelError> {
         let (state, saved, len) = self.slot_copy(slot)?;
-        // SAFETY: both ranges are one slot of buffers of `max_slots` slots.
-        unsafe { stream.copy(saved, state, len)? };
+        if len > 0 {
+            // SAFETY: both ranges are one slot of buffers of `max_slots` slots.
+            unsafe { stream.copy(saved, state, len)? };
+        }
         Ok(())
     }
 
@@ -397,8 +440,10 @@ impl<B: MixtureGpu> Part<B> {
     /// it.
     pub fn restore_slot(&self, stream: &B::Stream, slot: u32) -> Result<(), ModelError> {
         let (state, saved, len) = self.slot_copy(slot)?;
-        // SAFETY: as in `save_slot`.
-        unsafe { stream.copy(state, saved, len)? };
+        if len > 0 {
+            // SAFETY: as in `save_slot`.
+            unsafe { stream.copy(state, saved, len)? };
+        }
         Ok(())
     }
 

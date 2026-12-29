@@ -1169,7 +1169,7 @@ mod tests {
         std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
         let (_, config) = describe(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
-        let block = config.draft_block(config.ff[0]);
+        let block = config.draft_block(config.ff[0], crate::pipeline::BlockResidual::Streams);
         let part = Options { max_rows: 512, max_slots: 2, cells: 4096, ..Options::default() };
         let opts = block_options(&part);
         assert_eq!((opts.max_rows, opts.whole_rows(), opts.logit_rows), (64, 8, 8));

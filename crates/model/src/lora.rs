@@ -377,7 +377,7 @@ fn load_one(
 /// Whether the base model's tensor `name` belongs to its MTP block, which runs without the
 /// step's per-row scales.
 fn is_mtp_target(base: &Gguf, name: &str) -> bool {
-    let has_block = |a: &&architectures::Architecture| a.block.is_some() || a.unbuilt_block;
+    let has_block = |a: &&architectures::Architecture| a.block.is_some();
     let Some(architecture) = architectures::of(base).filter(has_block) else {
         return false;
     };

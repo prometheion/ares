@@ -41,7 +41,7 @@ use ares_tokenizer::{ChatOptions, Tokenizer};
 use super::feed::{Fill, Layout, MtpExperts};
 use super::flow::{Flow, wide_wait_us};
 use super::misses::WideStats;
-use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch, block_shape};
+use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch, block_options, block_shape};
 use super::ngram;
 use super::open::PartReport;
 use super::options::ModelOptions;
@@ -77,9 +77,8 @@ pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
-    TierWant, away_bytes, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
-    page_parts_for, place, place_for, reads_layer_by_layer, slot_floors, step_growth, step_rows,
-    step_rows_for, tier_want,
+    TierWant, away_bytes, batch_rows, drafter_bytes, memory_of, page_parts, page_parts_for, place,
+    place_for, reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
 };
 use plan::{place_in, widest_rows};
 
@@ -206,7 +205,7 @@ impl<B: MixtureGpu> std::fmt::Debug for Mixture<B> {
 /// The MTP block that `file` holds, for the model of `gguf`, a mixture of `architecture`: a layer of
 /// the model's own kind behind an input of its own, which is the one form of block the mixture
 /// pipeline runs.
-fn block_of<'g>(
+pub(super) fn block_of<'g>(
     architecture: &Architecture,
     file: &'g Gguf,
     gguf: &Gguf,
@@ -602,7 +601,7 @@ impl<B: MixtureGpu> Mixture<B> {
         // What the block keeps of a sequence (its slot and the carry) and of
         // a page (its K/V group and pooled keys), next to the head's part.
         let block = block_shape(c, &head);
-        let block_opts = plan::mtp_block_options(&self.opts.part);
+        let block_opts = block_options(&self.opts.part);
         let frame = Frame::new(&block, &block_opts, &PartShape::whole(&block, 0..1, true), 1)?;
         // The block's K and V of a far page lie in host memory beside the model's.
         if let Some(far) = &mut self.far {
@@ -610,14 +609,15 @@ impl<B: MixtureGpu> Mixture<B> {
         }
         let mut declared = frame.declared(&block_opts);
         let part = &mut self.declared[device];
-        part.checkpoint += declared.checkpoint + c.wide() as u64 * 4;
+        let carry = block.wide() as u64 * 4;
+        part.checkpoint += declared.checkpoint + carry;
         part.groups.append(&mut declared.groups);
         part.arrays += declared.arrays;
         // The block's host share and its staged rows and picks.
         if self.opts.serve != Serve::Stream {
             self.pinned += layout.shapes[0].host_share_bytes(MAX_BATCH);
         }
-        self.pinned += u64::from(MAX_BATCH) * c.wide() as u64 * 4 + (64 << 10);
+        self.pinned += u64::from(MAX_BATCH) * carry + (64 << 10);
         self.layout = layout;
         debug_assert!(device < n);
         drop((head, weights));

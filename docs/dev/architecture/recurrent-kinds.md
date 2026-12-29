@@ -152,6 +152,42 @@ reference, so an error of the kernels shows. In the published files' types, with
 values of three, each layer is within the rounding of its activations. Its logits say nothing there:
 the reference itself, with llama.cpp's rounding, has another token in every third row.
 
+## The draft block
+
+One attention layer with experts of its own that drafts one token further than the model
+([the study](../studies/mistral-5-nano.md), "4. The drafter"). It is a layer of the model's kind behind
+an input of its own, as Qwen4's (`StreamsBlockTensors`), and the MTP driver runs it
+([`speculation.md`](speculation.md#the-mtp-driver)). Two things are its own, and `BlockResidual::Plain`
+says both:
+
+- **Its residual is plain**: one row of the model's width that each half reads whole and adds to. That is
+  one stream that constants of 1 mix (`FixedMixer::plain`), and `1 * h + 1 * u` is exact. So the step of
+  the streams, the early read of router and experts and the experts' latent width are the model's own, and
+  no kernel is new.
+- **It starts from what the head reads**, the model's last state behind `output_norm`, and a link from the
+  same of the block. The part with the head leaves these states where the residual of its rows was
+  (`Part::leave_states`), at the end of every step and of every micro-batch of a pass: nothing reads the
+  residual behind the head. A state is `n_embd` values where Qwen4's block takes all streams.
+
+**Its input** is one product over the normed embedding and the normed state side by side. The matrix is
+read as two of `n_embd` columns each, whose products are added, as the 27B's and Qwen4's are
+(`Columns`): the same sum, and the input kernels stay as they are.
+
+**The file.** The block lies behind the layers of a model file, or in a file of its own
+(`nemochonk::MtpWeights`). The published one holds the embedding and the head a second time; the model's
+are used. A copy of another shape is refused by its name. Their types may differ: the copies are in Q8_0,
+and of the published quants UD-Q4_K_XL alone has both in it.
+
+**A smaller copy** ([`drafters.rs`](models-by-name.md#the-drafters)): the experts take 4.25 bits a weight in
+the published file (MXFP4), so only the copy in two bits is one.
+
+**Held to the reference** (`crates/model/tests/nemochonk_mtp.rs`): chains of three links behind prompts
+of 5 to 400 tokens, alone and beside another sequence, read in steps and in a pass, with K and V in RAM,
+over the indexer's picks and over a window, from the prompt cache, and behind windows accepted in part. On
+CUDA and Vulkan, 90 to 100 % of the links draft the reference's token or a near tie; the reference with
+llama.cpp's rounding has 86 to 100 % of its own. With 32 picks a row instead of 128 it was 75 %, and the
+rounding alone did as much: one cell in another's place at a near tie moves a row of random weights that far.
+
 ## In the server
 
 The architecture has its row in the table ([`pipelines.md`](pipelines.md#what-an-architecture-provides)),
@@ -165,9 +201,6 @@ and the load of a mixture takes the file like any other: nothing in it asks for 
   prompt cache.
 - **The plan books what the parts take**, kind by kind: a test holds the two against each other on both
   backends (`a_plan_books_what_the_parts_take`).
-- **The draft block.** The published quants do not hold it; a file that does loads the same way, with the
-  same plan. No load books or reads it, and `--drafters mtp` is refused with the reason
-  (`Architecture::unbuilt_block`).
 - **Copies of far cells** are weighed with the units of both: a pick is one cell, a copy four
   (`FarCopies` in `ares_runtime::worth`), and what a far cell costs a row is measured with single cells.
   They pay on an RTX 5060 Ti and not on an RTX 4070 with an RTX 3060; of the blocks a row reads they hold 91 %
@@ -178,7 +211,9 @@ and the load of a mixture takes the file like any other: nothing in it asks for 
 
 ## What is left
 
-- **The draft block**, a layer with a plain residual, and the image tower.
+- **The image tower.** Then the draft block takes a picture's rows where its cells lie, not the
+  placeholder's embedding: `Driver` gathers the embeddings of its pairs (`blocks/mtp.rs`), and that is
+  the place for them.
 - **What the first runs showed** ([experiments](../experiments/mistral-5-nano.md)), none of it a matter of this
   model alone: the trial of a split by layers does not see that one device may be left with empty VRAM;
   the default context of a million tokens takes 2 GiB of VRAM for the indexer's keys; single far cells cost

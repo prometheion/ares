@@ -214,6 +214,65 @@ fn a_block_in_a_file_of_its_own_is_the_block_in_the_model() {
     assert!(e.to_string().contains("of another model") && e.to_string().contains("layers"), "{e}");
 }
 
+/// What the pipelines read of the block: a layer of the model's kind on a plain residual, from the
+/// model's file or from one of its own, which need not have the embedding and the head again. A copy
+/// of them of another shape is refused by its name.
+#[test]
+fn the_block_is_a_layer_of_the_models_kind_on_a_plain_residual() {
+    use ares_model::architectures;
+    use ares_model::pipeline::{BlockResidual, DraftBlock, FeedForwardTensors, StreamMixerTensors};
+    let model = Synthetic { types: Types::Shipped, shape: Shape::kernels(), seed: 2 };
+    let plain = open("block-of-plain", &model.bytes(Holds::Model));
+    let both = open("block-of-both", &model.bytes(Holds::ModelAndBlock));
+    let alone = open("block-of-alone", &model.bytes(Holds::Block));
+    let architecture = architectures::of(&plain).unwrap();
+    assert!(architectures::carries_block(&both));
+    assert!(!architectures::carries_block(&plain) && !architectures::carries_block(&alone));
+    let described = (architecture.shape)(&plain).unwrap();
+    let mut inputs = Vec::new();
+    for file in [&both, &alone] {
+        let DraftBlock::Streams(block) = architecture.block_of(file, &plain).unwrap() else {
+            panic!("a layer of the model's kind");
+        };
+        assert_eq!(block.residual, BlockResidual::Plain);
+        let experts = block.layer.ffn.experts();
+        let shape = described.draft_block(
+            ares_model::pipeline::shape::FeedForward::Experts(
+                experts.numbers(&described.experts()),
+            ),
+            block.residual,
+        );
+        assert_eq!((shape.n_layer(), shape.wide()), (1, described.n_embd));
+        assert_eq!(shape.experts(), described.experts());
+        assert!(matches!(block.layer.ffn, FeedForwardTensors::Experts(_)));
+        // Every half reads the residual whole and adds to it.
+        let streams = block.layer.streams.as_ref().unwrap();
+        for mixer in [&streams.mixer, streams.ffn.as_ref().unwrap()] {
+            let StreamMixerTensors::Fixed(mixer) = mixer else { panic!("constants") };
+            assert_eq!([&mixer.read.read, &mixer.keep, &mixer.write], [&vec![1.0]; 3]);
+        }
+        // The two halves of one matrix: the embedding's columns come first.
+        let n = described.n_embd;
+        let (e, h) = (&block.inbound.fc_embedding, &block.inbound.fc_hidden);
+        assert_eq!((&e.columns, &h.columns), (&(0..n), &(n..2 * n)));
+        inputs.push(e.matrix.bytes().to_vec());
+    }
+    assert_eq!(inputs[0], inputs[1]);
+    // The experts are no weights of the device for good, and the second copies are none of the block.
+    let of_block = |name: &str| name.starts_with("blk.8.") && !name.contains("_exps");
+    let own = |file: &Gguf| -> u64 {
+        file.tensors().iter().filter(|t| of_block(&t.name)).map(|t| t.size).sum()
+    };
+    assert_eq!(architectures::block_bytes_but_experts(&alone), own(&alone));
+    assert_eq!(architectures::block_bytes_but_experts(&both), own(&both));
+
+    let larger = Shape { n_vocab: 672, ..Shape::kernels() };
+    let other = Synthetic { shape: larger, ..model }.bytes(Holds::Block);
+    let other = open("block-of-other", &other);
+    let refused = architecture.block_of(&other, &plain).unwrap_err().to_string();
+    assert!(refused.contains("another model") && refused.contains("vocabulary"), "{refused}");
+}
+
 #[test]
 fn a_value_the_implementation_does_not_compute_is_refused_by_its_key() {
     let bytes = Synthetic::tiny(1).bytes(Holds::Model);

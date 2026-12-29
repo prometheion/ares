@@ -18,7 +18,6 @@ use super::{OpenError, block_of};
 use crate::architectures;
 use crate::mixture::backend::prelude::*;
 use crate::mixture::describe;
-use crate::pipeline::shape::FeedForward;
 use crate::pipeline::{Shape, Tensors};
 
 /// The rows of a step to open the model with on `devices`: as many as the scratch of a step
@@ -359,7 +358,8 @@ pub fn place<B: MixtureGpu>(
 }
 
 /// What a page takes on each device of `placement`: the converted entries of
-/// K and V of its attention layers, and the indexer's keys. The first lies in
+/// K and V of its attention layers, and the indexer's keys, with those of the MTP
+/// block on the device with the head ([`Options::mtp_block`]). The first lies in
 /// host memory for a page beyond VRAM ([`Options::near_pages`]), the second in
 /// VRAM for every page.
 pub fn page_parts<B: MixtureGpu>(
@@ -372,20 +372,12 @@ pub fn page_parts<B: MixtureGpu>(
     page_parts_for(&describe(gguf)?.1, &multiprocessors, &opts.part, placement)
 }
 
-/// The options of the MTP block's part beside a head's part opened with `part`
-/// (`device/mtp.rs`).
-pub(super) fn mtp_block_options(part: &Options) -> Options {
-    super::super::mtp::block_options(part)
-}
-
-/// The bytes of K and V the MTP block adds to a page beyond VRAM, in host
-/// memory beside the model's ([`page_parts`]), when the model's parts are
-/// opened with `opts`. They do not depend on its experts, so the model's stand in for them.
-pub fn mtp_page_bytes(config: &Shape, opts: &Options) -> Result<u64, OpenError> {
-    let block = config.draft_block(FeedForward::Experts(config.experts()));
-    let frame =
-        Frame::new(&block, &mtp_block_options(opts), &PartShape::whole(&block, 0..1, true), 1)?;
-    Ok(frame.page_parts().0)
+/// What a page takes of the MTP block of `opts` on a device, which has the `head` or has not.
+fn block_page(opts: &Options, head: bool) -> Result<(u64, u64), OpenError> {
+    match opts.mtp_block.as_ref().filter(|_| head) {
+        Some(block) => Ok(block.page_parts(opts)?),
+        None => Ok((0, 0)),
+    }
 }
 
 /// [`page_parts`] on devices that are not open, of which the multiprocessors
@@ -400,7 +392,9 @@ pub fn page_parts_for(
     for (index, multiprocessors) in multiprocessors.iter().enumerate() {
         let PartPlan { role, first, shares, head, peers } = placement.part(config, index);
         let shape = PartShape { role, first, shares, head, peers };
-        parts.push(Frame::new(config, opts, &shape, *multiprocessors)?.page_parts());
+        let (kv, keys) = Frame::new(config, opts, &shape, *multiprocessors)?.page_parts();
+        let block = block_page(opts, head)?;
+        parts.push((kv + block.0, keys + block.1));
     }
     Ok(parts)
 }
@@ -459,7 +453,8 @@ pub(super) fn place_in<B: MixtureGpu>(
         let shape = PartShape { role, first, shares, head, peers };
         let (mp, plan) = (memory.multiprocessors, memory.plan);
         let frame = Frame::new_for(config, &opts.part, &shape, mp, &[], plan)?;
-        page_bytes.push(frame.pool_bytes().div_ceil(pages));
+        let (kv, keys) = block_page(&opts.part, head)?;
+        page_bytes.push(frame.pool_bytes().div_ceil(pages) + kv + keys);
     }
     Ok((placement, page_bytes))
 }

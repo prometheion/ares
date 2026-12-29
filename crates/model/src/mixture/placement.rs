@@ -246,6 +246,17 @@ pub fn layer_bounds(layers: usize, devices: usize, shares: &[f64]) -> Option<Vec
     Some(bounds)
 }
 
+/// What the drafters of a model opened with `opts` take on the device of `memory`, which has the
+/// head.
+fn drafters<C: ares_gpu::PlanConfig>(
+    opts: &Options,
+    memory: &DeviceMemory<C>,
+) -> Result<u64, ModelError> {
+    let block = opts.mtp_block.as_ref();
+    let block = block.map(|block| block.bytes(opts, (memory.multiprocessors, memory.plan)));
+    Ok(opts.drafter_bytes + block.transpose()?.map_or(0, |block| block.total()))
+}
+
 /// Device memory that is set aside next to what the model counts: the
 /// driver rounds every allocation up, and the expert store has tables and
 /// staging of its own.
@@ -453,7 +464,7 @@ impl Placement {
             }
             let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
             let step = frame.step_bytes(opts);
-            let drafters = if shape.head { opts.drafter_bytes } else { 0 };
+            let drafters = if shape.head { drafters(opts, memory)? } else { 0 };
             let fixed = dense + drafters + state + frame.pool_bytes() + step + MARGIN;
             let left = memory.budget.checked_sub(fixed).ok_or_else(|| {
                 ModelError::NoRoom(format!(
@@ -544,7 +555,7 @@ impl Placement {
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
         // The drafters' bytes are the head's device's, beside its share of the model; a
         // device after the first receives the residual in an inbox of its own.
-        let drafters = if head { opts.drafter_bytes } else { 0 };
+        let drafters = if head { drafters(opts, memory)? } else { 0 };
         let inbox = if layers.start > 0 { inbox_bytes(c, opts) } else { 0 };
         let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
         let step = frame.step_bytes(opts);
