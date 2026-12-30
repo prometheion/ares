@@ -440,7 +440,7 @@ every other request waiting for seconds.
   mixed input to the host where they lie among the pass's rows, the misses are split between the CPU
   and the link from the pass's picks as a wide step's are, and the CPU's sums go into their chunks'
   rows (`a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses`).
-- *Guesses.* A pass guesses the experts of a layer whose routers do not run first, the hottest first, once its first micro-batches are on their way (as many
+- *Guesses.* A pass guesses the experts of a layer whose routers do not run first, once its first micro-batches are on their way (as many
   as the ring sends ahead; a layer without experts guesses those of the next that has some; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
   does not run the wide step's next-layer router.
 - *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its
