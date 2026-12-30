@@ -41,7 +41,8 @@ WAYS = (
     "leftout-drop",
 )
 LOWRANK = {f"lowrank{r}": r for r in RANKS}
-# Order used when two ways have the same `left` in the combined rule.
+# Order used when two ways have the same `left` in the combined rule.  The
+# fallback is dropping, which beats renormalising at the same `left` of 1.
 WAY_ORDER = (
     "lowrank16",
     "lowrank8",
@@ -49,8 +50,11 @@ WAY_ORDER = (
     "lowrank2",
     "hotrod",
     "table",
-    "leftout-renorm",
+    "leftout-drop",
 )
+# The first rows of a text route on a cold tier; they are left out of both
+# fitting and judging.
+COLD_START_ROWS = 16
 ALPHAS = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e3)
 
 
@@ -352,6 +356,33 @@ def hotrod_candidate(logits, picks, tier):
     return best
 
 
+def hotrod_candidates(logits, picks, tier):
+    """HotRod's stand-ins for each pick of a row in rank order.
+
+    The j-th pick gets the highest-logit expert a tier holds that the row did
+    not pick and that no earlier pick took; -1 where none is left.
+    """
+    rows, E = logits.shape
+    K = picks.shape[1]
+    out = np.full((rows, K), -1, dtype=np.int32)
+    resident = tier != 0
+    for r in range(rows):
+        used = np.zeros(E, dtype=bool)
+        used[picks[r].astype(np.int64)] = True
+        order = np.argsort(-np.where(resident[r], logits[r], -np.inf), kind="stable")
+        ptr = 0
+        for k in range(K):
+            while ptr < E and (not resident[r, order[ptr]] or used[order[ptr]]):
+                ptr += 1
+            if ptr >= E:
+                break
+            c = int(order[ptr])
+            out[r, k] = c
+            used[c] = True
+            ptr += 1
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Closeness table and fallback selection
 
@@ -445,10 +476,10 @@ def analyze_layer(layer_dir, verbose=True):
 
     ranges = group_ranges(meta)
     fit_indices = np.concatenate(
-        [np.arange(a, b) for a, b, _, _ in ranges["fit"]]
+        [np.arange(a + COLD_START_ROWS, b) for a, b, _, _ in ranges["fit"] if b - a > COLD_START_ROWS]
     )
     judge_indices = np.concatenate(
-        [np.arange(a, b) for a, b, _, _ in ranges["judge"]]
+        [np.arange(a + COLD_START_ROWS, b) for a, b, _, _ in ranges["judge"] if b - a > COLD_START_ROWS]
     )
     Rf, Rj = fit_indices.size, judge_indices.size
     R = rows_total
@@ -512,8 +543,7 @@ def analyze_layer(layer_dir, verbose=True):
     counts_all = np.asarray([len(v) for v in pick_rows], dtype=np.int64)
 
     order_by_logit = np.argsort(-logits_fit, axis=0, kind="stable")
-    hotrod_fit = hotrod_candidate(logits_fit, picks_fit, tier_fit)
-    rows_hot = [np.flatnonzero(hotrod_fit == c) for c in range(E)]
+    hot_cands_fit = hotrod_candidates(logits_fit, picks_fit, tier_fit)
 
     ranks = RANKS
     # Tables: [rank][expert] -> params (f32 stored dequantised for int8)
@@ -565,14 +595,6 @@ def analyze_layer(layer_dir, verbose=True):
             )
             row_err[k, :, c] = rel.astype(F32)
             del dot, diff2, rel
-        # HotRod left for every picked expert whose row chooses c.
-        rh = rows_hot[c]
-        if rh.size:
-            for k in range(K):
-                vals = np.asarray(row_err[k, rh, c], dtype=np.float64)
-                x = picks_fit[rh, k].astype(np.int64)
-                hotrod_sum += np.bincount(x, weights=vals, minlength=E)
-                hotrod_count += np.bincount(x, minlength=E)
         # Low-rank tables of expert c.
         picked = pick_rows[c]
         rows_final, w_final, extra_final = select_rows(c, all_allowed, picked)
@@ -620,6 +642,14 @@ def analyze_layer(layer_dir, verbose=True):
         if verbose and (c + 1) % 32 == 0:
             print(f"    candidate {c + 1}/{E}", flush=True)
 
+    for k in range(K):
+        cand_k = hot_cands_fit[:, k]
+        ok = cand_k >= 0
+        rows_ok = np.flatnonzero(ok)
+        vals = np.asarray(row_err[k, rows_ok, cand_k[ok]], dtype=np.float64)
+        x = picks_fit[rows_ok, k].astype(np.int64)
+        hotrod_sum += np.bincount(x, weights=vals, minlength=E)
+        hotrod_count += np.bincount(x, minlength=E)
     left_hotrod = np.where(hotrod_count > 0, hotrod_sum / np.maximum(hotrod_count, 1), np.inf)
 
     # Pair sums per fitting text: err_sum[t][x,y] and counts[t][x].
@@ -759,6 +789,64 @@ def analyze_layer(layer_dir, verbose=True):
     for way in ("leftout-renorm", "leftout-drop"):
         repl_by_way[way] = (None, np.ones(M, dtype=bool))
 
+    resident_order = np.argsort(
+        -np.where(tier_judge != 0, logits_judge, -np.inf), axis=1, kind="stable"
+    )
+
+    def hotrod_errors(selected):
+        """Row errors when HotRod stands in for the selected missing picks.
+
+        In rank order each selected pick gets the highest-logit resident
+        expert the row does not pick and no earlier swap took (no candidate
+        leaves the pick exact); all computed picks then take the softmax of
+        their own logits.
+        """
+        errs = np.zeros(Rj, dtype=np.float64)
+        sel = np.flatnonzero(selected)
+        if sel.size == 0:
+            return errs
+        cand = np.full(M, -1, dtype=np.int32)
+        by_row = {}
+        for p in sel:
+            by_row.setdefault(int(miss_row[p]), []).append(int(p))
+        rows_a = np.fromiter(by_row.keys(), dtype=np.int64, count=len(by_row))
+        row_to_idx = {int(r): i for i, r in enumerate(rows_a)}
+        ids = picks_judge[rows_a].astype(np.int64).copy()
+        lg = logits_judge[rows_a[:, None], ids]
+        for i, r in enumerate(rows_a):
+            used = np.zeros(E, dtype=bool)
+            used[picks_judge[r].astype(np.int64)] = True
+            order = resident_order[r]
+            ptr = 0
+            for p in by_row[int(r)]:
+                k = int(miss_slot[p])
+                while ptr < E and (tier_judge[r, order[ptr]] == 0 or used[order[ptr]]):
+                    ptr += 1
+                if ptr >= E:
+                    break
+                c = int(order[ptr])
+                cand[p] = c
+                used[c] = True
+                ptr += 1
+                ids[i, k] = c
+                lg[i, k] = logits_judge[r, c]
+        lg = lg.astype(np.float64)
+        lg -= lg.max(axis=1, keepdims=True)
+        ex = np.exp(lg)
+        w_new = (ex / ex.sum(axis=1, keepdims=True)).astype(F32)
+        base = np.einsum("mk,kmn->mn", w_new, Y_judge[:, rows_a, :]).astype(F32)
+        rep = np.flatnonzero(cand >= 0)
+        if rep.size:
+            Y_cand = expert_output_for_pairs(cand, cand >= 0)
+            ri = np.asarray([row_to_idx[int(miss_row[p])] for p in rep], dtype=np.int64)
+            ks = miss_slot[rep]
+            diff = (Y_cand[rep] - Y_judge[ks, miss_row[rep], :]).astype(F32)
+            corr = (w_new[ri, ks, None] * diff).astype(F32)
+            np.add.at(base, ri, corr)
+        delta = (base - s[rows_a]).astype(np.float64)
+        errs[rows_a] = np.sqrt(np.sum(delta * delta, axis=1)) / np.maximum(s_norm[rows_a], 1e-30)
+        return errs
+
     def norm_rel(diff):
         return np.sqrt(np.sum(diff.astype(np.float64) ** 2, axis=1)) / np.maximum(s_norm, 1e-30)
 
@@ -793,16 +881,18 @@ def analyze_layer(layer_dir, verbose=True):
         if sel.size == 0:
             return np.zeros(Rj, dtype=np.float64)
         rows = miss_row[sel]
+        if way == "hotrod":
+            return hotrod_errors(selected)
         if way == "combined":
-            is_renorm = np.asarray([best_way[p] == "leftout-renorm" for p in sel], dtype=bool)
+            is_drop = np.asarray([best_way[p] == "leftout-drop" for p in sel], dtype=bool)
             delta = np.zeros((Rj, N), dtype=F32)
-            add = sel[~is_renorm]
+            add = sel[~is_drop]
             if add.size:
                 rows_a = miss_row[add]
                 ways_a = [best_way[p] for p in add]
                 diff = np.zeros((add.size, N), dtype=F32)
                 for wn in WAY_ORDER:
-                    if wn in ("leftout-renorm",):
+                    if wn == "leftout-drop":
                         continue
                     idx = np.asarray([i for i, z in enumerate(ways_a) if z == wn], dtype=np.int64)
                     if idx.size == 0:
@@ -811,14 +901,11 @@ def analyze_layer(layer_dir, verbose=True):
                     yrepl, _ = repl_by_way[wn]
                     diff[idx] = miss_weight[p, None] * (yrepl[p] - Y_miss[p])
                 np.add.at(delta, rows_a, diff)
-            ren_idx = sel[is_renorm]
-            lw = np.bincount(miss_row[ren_idx], weights=miss_weight[ren_idx], minlength=Rj)
+            drop_idx = sel[is_drop]
             ly = np.zeros((Rj, N), dtype=F32)
-            if ren_idx.size:
-                np.add.at(ly, miss_row[ren_idx], wy_miss[ren_idx])
-            factor = np.where(lw < 1.0, 1.0 / np.maximum(1.0 - lw, 1e-30), 0.0)
-            s2 = factor[:, None] * (s + delta - ly)
-            diff = s2 - s
+            if drop_idx.size:
+                np.add.at(ly, miss_row[drop_idx], wy_miss[drop_idx])
+            diff = delta - ly
             return np.sqrt(np.sum(diff.astype(np.float64) ** 2, axis=1)) / np.maximum(
                 s_norm, 1e-30
             )
@@ -903,8 +990,13 @@ def analyze_layer(layer_dir, verbose=True):
             errs = np.zeros(Rj, dtype=np.float64)
             row_mask = np.zeros(Rj, dtype=bool)
             if p_idx.size:
-                e = errors_single(way, p_idx)
                 rows = miss_row[p_idx]
+                if way == "hotrod":
+                    sel_mask = np.zeros(M, dtype=bool)
+                    sel_mask[p_idx] = True
+                    e = hotrod_errors(sel_mask)[rows]
+                else:
+                    e = errors_single(way, p_idx)
                 # One pick per row for this rank.
                 errs[rows] = e
                 row_mask[rows] = True
@@ -1044,9 +1136,9 @@ def _write_tiny_layer(root):
     rng = np.random.default_rng(7)
     N, FF, E, K = 32, 32, 3, 1
     texts = [
-        {"name": "fit-a", "group": "fit", "kind": "prose", "rows": 20, "prompt_rows": 12},
-        {"name": "fit-b", "group": "fit", "kind": "code", "rows": 20, "prompt_rows": 12},
-        {"name": "judge-a", "group": "judge", "kind": "prose", "rows": 10, "prompt_rows": 5},
+        {"name": "fit-a", "group": "fit", "kind": "prose", "rows": 40, "prompt_rows": 25},
+        {"name": "fit-b", "group": "fit", "kind": "code", "rows": 40, "prompt_rows": 25},
+        {"name": "judge-a", "group": "judge", "kind": "prose", "rows": 40, "prompt_rows": 25},
     ]
     start = 0
     for t in texts:
@@ -1125,6 +1217,16 @@ def self_test():
         assert float(res["left_hotrod"][0]) < 1e-6
         assert float(res["left_table"][0]) < 1e-6
         assert int(res["table_candidates"][0, 0]) == 1
+        # The first COLD_START_ROWS rows of the judging text are left out.
+        assert int(res["rows_judge"][0]) == 40 - COLD_START_ROWS
+        assert "leftout-drop" in WAY_ORDER and "leftout-renorm" not in WAY_ORDER
+
+    # 2b. HotRod gives distinct resident candidates in rank order.
+    logits = np.asarray([[5.0, 4.0, 9.0, 8.0]], dtype=F32)
+    picks = np.asarray([[0, 1]], dtype=np.uint32)
+    tier = np.asarray([[0, 0, 2, 2]], dtype=np.uint8)
+    cands = hotrod_candidates(logits, picks, tier)
+    assert cands.tolist() == [[2, 3]], cands
 
     # 3. The cheapest of all ways is never worse than one alone on fitting rows.
     # One missing pick of weight 1 per fitting row; each way misses by a
