@@ -3032,3 +3032,27 @@ A pass of 2000 rows now keeps the card about 89 % busy and still takes about 0.4
 products in f16 where Strata multiplies int8. Played through the recorded step prices
 (a simulation that gave 27.0 for main's 26.8 and 34.8 for Strata's 34.4), several waiting prompts in one pass would give
 about 34 turns a minute at four and at eight agents, and prompt kernels a quarter faster about 40 (#540, #541, #545).
+
+## Odd German words: the file's, not Ares's (2026-12-30)
+
+Swift Q6_K, Ares bb838e5e (`nodraft.ini`, 20 greedy answers of `de-nodraft.txt`), judged by
+llama.cpp 50283ac0 on the same file, prompt and prefix tokens (`/tokenize`; 3345 answer tokens):
+ordinary positions, the first token of each of 11 odd spans, and all tokens of those spans.
+
+| Places | Tokens | llama.cpp ranks Ares's token first | Mean probability of Ares's token |
+| --- | ---: | ---: | ---: |
+| ordinary | 3308 | 3144 (95.0 %) | 0.868 |
+| odd spans, first token | 11 | 10 (90.9 %) | 0.593 |
+| odd spans, all tokens | 37 | 30 (81.1 %) | 0.631 |
+| all | 3345 | 3174 (94.9 %) | 0.865 |
+
+- The odd spans of the 20 greedy answers: much, Glasfaders, Haushote, thus, Shockwave, the English
+  sentence of Windrad, corresponding, Drehzahlübertagung, 数据结构, Garraten, worbei.
+- Ten of eleven odd first tokens are llama.cpp's own best token (p 0.37 to 0.95); the exception is
+  `corresponding` (rank 3, p 0.107; best ` well` p 0.532). Inside `Glasfaders` llama.cpp prefers
+  `fad` (p 0.625) to Ares's `f` (rank 14, p 0.0012), spelling `Glasfaden`.
+- Ordinary tokens have 5.0 % non-first ranks too, including margins over 4 nats. Switches on two
+  prompts did not bring a right token back consistently; reruns shift at near ties.
+- Forty answers per quant through Ares without drafts, odd word occurrences counted by hand from
+  the hapax word list (English sentences word by word): Q6_K 78, Q8_0 79, IQ3_XXS 29, UD-Q4_K_XL 28
+  (including one runaway span of 256 `产生` counted once; UD via Vulkan on the LLM host).
