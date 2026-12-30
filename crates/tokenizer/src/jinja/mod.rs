@@ -2,7 +2,7 @@
 //!
 //! Chat templates are written for Python's Jinja and run by llama.cpp's own
 //! interpreter, which differs from both Python and MiniJinja in many small
-//! ways: `{{ none }}` prints nothing, `|length` of a string counts bytes. A prompt
+//! ways: `{{ none }}` prints nothing, strings sort by their bytes. A prompt
 //! that differs in one character is a different model input, so this module
 //! does not run templates with the defaults of MiniJinja. MiniJinja parses and
 //! runs them, in an environment that has only the filters, tests, functions and
