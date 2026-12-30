@@ -21,8 +21,8 @@
 //!   the part's own scratch, where the next step's start follows it, so the loan is free.
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_gpu::{Segment, StepRecord};
@@ -30,7 +30,7 @@ use ares_runtime::expert_store::{ExpertStore, SlotDevice};
 use ares_runtime::{Logits, ModelError, SequenceFault, StepContext};
 
 use super::super::feed::Feed;
-use super::super::flow::{Flow, Routing, Turn};
+use super::super::flow::{Flow, PassReads, Routing, Turn};
 use super::super::invalid;
 use super::super::misses::{Misses, SpanPicks, WideStats};
 use super::super::options::WorkerLag;
@@ -745,31 +745,23 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Both devices on every layer, at the end of the pass numbered `generation`: the mixer has
-    /// enqueued its read of the worker's share of micro-batch `m`, behind which `read` happens.
-    fn mark_pass_read(&self, generation: u64, m: usize, read: B::Event) {
-        let mut reads = self.pass_reads.lock().unwrap_or_else(|e| e.into_inner());
-        if reads.0 != generation {
-            *reads = (generation, Vec::new());
-        }
-        debug_assert_eq!(reads.1.len(), m, "the reads are marked in order");
-        reads.1.push(Arc::new(read));
-    }
-
-    /// Waits, serving the store, until the mixer has enqueued its read of the worker's share of
-    /// micro-batch `m` at the end of the pass numbered `generation`: what happens behind it.
-    fn await_pass_read(&self, generation: u64, m: usize) -> Result<Arc<B::Event>, ModelError> {
+    /// Waits, serving the store, until part `part` has enqueued its read of what another sent it of
+    /// micro-batch `m` in the pass numbered `generation` (`of`: in the first layer or at the end,
+    /// [`Flow::pass_inputs`] and [`Flow::pass_reads`]): what happens behind it.
+    fn await_pass_read(
+        &self,
+        of: &Mutex<PassReads<B::Event>>,
+        part: usize,
+        generation: u64,
+        m: usize,
+    ) -> Result<Arc<B::Event>, ModelError> {
         let started = Instant::now();
         loop {
-            {
-                let reads = self.pass_reads.lock().unwrap_or_else(|e| e.into_inner());
-                if reads.0 == generation
-                    && let Some(read) = reads.1.get(m)
-                {
-                    return Ok(read.clone());
-                }
+            let read = of.lock().unwrap_or_else(|e| e.into_inner()).of(part, generation, m);
+            if let Some(read) = read {
+                return Ok(read);
             }
-            self.check(started, "the mixer read the last layer's share of a micro-batch")?;
+            self.check(started, "another device read what it was sent of a micro-batch")?;
             self.pump()?;
             std::hint::spin_loop();
         }
@@ -842,7 +834,7 @@ impl<B: MixtureGpu> Flow<B> {
                     && !self.pass_paused.load(Ordering::Acquire)
             }
             WorkerLag::Stuck(from) => layer >= from,
-            WorkerLag::LayersAwaitAsk | WorkerLag::AwaitAsk => false,
+            WorkerLag::LayersAwaitAsk | WorkerLag::AwaitAsk | WorkerLag::Input(_) => false,
         } {
             self.check(started, "a test held the worker's thread back")?;
             self.pump()?;
@@ -1328,7 +1320,37 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                         replay: &micro.replay,
                     };
                     self.wait_for_the_inbox()?;
+                    // Both devices on every layer: a worker has one buffer for the rows the mixer
+                    // sends it. From the second layer on the mixer first waits for the worker's
+                    // output of the layer before, which comes behind the worker's read of the
+                    // micro-batch before. In the first layer there is none to wait for, and where the
+                    // worker's thread was late the mixer wrote the rows of this micro-batch over
+                    // those of the one before. With shared recurrent heads it got one micro-batch
+                    // ahead at most (it waits for the worker's heads of each); a worker with experts
+                    // only sends nothing in this layer, and nothing held the mixer back at all.
+                    let first_layer = shared && i == 0;
+                    if first_layer && !follows && m > 0 {
+                        let inputs = &self.flow.pass_inputs;
+                        for worker in (0..self.devices).filter(|d| *d != self.index) {
+                            let read =
+                                self.flow.await_pass_read(inputs, worker, run.generation, m - 1)?;
+                            stream.wait_event(&read)?;
+                        }
+                    }
+                    if first_layer
+                        && follows
+                        && let Some(WorkerLag::Input(late)) = self.flow.worker_lag
+                    {
+                        self.part.read_input_late(late);
+                    }
                     self.part.pass_layer(&env, i, m, &mut micro.plan)?;
+                    if first_layer && follows && m + 1 < micro_count {
+                        let read = B::Event::new(self.part.device())?;
+                        read.record(stream)?;
+                        let mut inputs =
+                            self.flow.pass_inputs.lock().unwrap_or_else(|e| e.into_inner());
+                        inputs.mark(self.index, run.generation, m, read);
+                    }
                     // A checkpoint where this micro-batch ends: the layer's state there.
                     let end = micro.first + micro.rows;
                     if let Some(&(_, place)) = run.saves.iter().find(|(row, _)| *row == end) {
@@ -1476,15 +1498,19 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     // other with nothing in between, so each waits until the mixer has read the
                     // one before (GitHub issue #72: only the MTP block reads those rows, and it
                     // followed a mix of two micro-batches' outputs).
-                    if shared && follows && m > 0 {
-                        let read = self.flow.await_pass_read(run.generation, m - 1)?;
+                    if let Some(mixer) = self.routing.mixer.filter(|_| m > 0) {
+                        let reads = &self.flow.pass_reads;
+                        let read =
+                            self.flow.await_pass_read(reads, mixer, run.generation, m - 1)?;
                         stream.wait_event(&read)?;
                     }
                     n_out += self.part.pass_end(&env, m, &mut micro.plan)?;
                     if shared && !follows && m + 1 < micro_count {
                         let read = B::Event::new(self.part.device())?;
                         read.record(stream)?;
-                        self.flow.mark_pass_read(run.generation, m, read);
+                        let mut reads =
+                            self.flow.pass_reads.lock().unwrap_or_else(|e| e.into_inner());
+                        reads.mark(self.index, run.generation, m, read);
                     }
                 }
                 run.ended = true;
