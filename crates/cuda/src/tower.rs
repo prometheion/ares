@@ -28,7 +28,7 @@
 //!
 //! [`Kernels`]: crate::Kernels
 
-use crate::device::Device;
+use crate::device::{Device, TURING_SHARED_PER_BLOCK};
 use crate::error::{Result, invalid};
 use crate::kernels::row_shared;
 use crate::memory::DevicePtr;
@@ -49,10 +49,16 @@ const ATTENTION_THREADS: u32 = 256;
 const ATTENTION_QUERIES: u32 = 128;
 const ATTENTION_KEYS: u32 = 64;
 /// The shared memory of a block of the attention, for rows of `pitch` values
-/// (`ARES_TOWER_ATT_SMEM` in the kernels): two stages of keys and values for NVIDIA's cards, one
-/// without gaps between the rows for AMD's, whose kernel holds the next one in registers.
-fn attention_shared(pitch: u32, amd: bool) -> u32 {
-    if amd { 2 * ATTENTION_KEYS * pitch * 2 } else { 2 * 2 * ATTENTION_KEYS * (pitch + 8) * 2 }
+/// (`ARES_TOWER_ATT_SMEM` in the kernels): two stages of keys and values for NVIDIA's cards, the
+/// rows 8 values apart but where that is more than a Turing card's 64 KiB; one stage without gaps
+/// between the rows for AMD's, whose kernel holds the next one in registers.
+fn attention_shared(pitch: u32, turing: bool, amd: bool) -> u32 {
+    if amd {
+        return 2 * ATTENTION_KEYS * pitch * 2;
+    }
+    let of = |row: u32| 2 * 2 * ATTENTION_KEYS * row * 2;
+    let apart = of(pitch + 8);
+    if turing && apart > TURING_SHARED_PER_BLOCK { of(pitch) } else { apart }
 }
 
 /// The most input rows one output row of [`TowerKernels::norm_f16`] holds.
@@ -177,6 +183,25 @@ impl TowerKernels {
     /// values.
     pub fn has_attention(head_dim: u32) -> bool {
         ATTENTION_HEADS.iter().any(|(d, _)| *d == head_dim)
+    }
+
+    /// The shared memory a block of the attention takes for heads of `head_dim` values here; an
+    /// error where the device's blocks have less. A tower asks when it is loaded.
+    pub fn attention_memory(&self, head_dim: u32) -> Result<u32> {
+        let info = self.device.info();
+        let pitch = head_dim.next_multiple_of(16);
+        let shared = attention_shared(pitch, info.turing_paths(), info.gfx.is_some());
+        if shared > info.max_shared_per_block_optin {
+            return Err(invalid(
+                "tower attention",
+                format!(
+                    "heads of {head_dim} values need {shared} bytes of shared memory a block, and \
+                     {} has {}",
+                    info.name, info.max_shared_per_block_optin
+                ),
+            ));
+        }
+        Ok(shared)
     }
 
     fn row_shared(&self, what: &'static str, function: &Function, floats: u32) -> Result<u32> {
@@ -810,13 +835,7 @@ impl TowerKernels {
         if count == 0 || shape.n_head == 0 {
             return Ok(());
         }
-        let shared = attention_shared(shape.pitch(), self.device.info().gfx.is_some());
-        if shared > self.device.info().max_shared_per_block_optin {
-            return Err(invalid(
-                "tower attention",
-                format!("heads of {} values need {shared} bytes of shared memory", shape.head_dim),
-            ));
-        }
+        let shared = self.attention_memory(shape.head_dim)?;
         if shared > 48 << 10 {
             function.allow_dynamic_shared(shared)?;
         }
@@ -832,5 +851,23 @@ impl TowerKernels {
         let grid = [count.div_ceil(ATTENTION_QUERIES), shape.n_head, 1];
         // SAFETY: the argument list matches ares_tower_attention_*.
         unsafe { function.launch(stream, grid, [ATTENTION_THREADS, 1, 1], shared, args) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every head size the attention has a kernel for fits the shared memory of a block on every
+    /// kind of card: 99 KiB from Ampere on, 64 KiB on Turing and AMD's. Only Turing's heads of 128
+    /// give up the gap between the rows.
+    #[test]
+    fn the_attention_fits_the_shared_memory_of_every_card() {
+        let bytes = |turing, amd| {
+            ATTENTION_HEADS.map(|(d, _)| attention_shared(d.next_multiple_of(16), turing, amd))
+        };
+        assert_eq!(bytes(false, false), [45056, 53248, 69632]);
+        assert_eq!(bytes(true, false), [45056, 53248, TURING_SHARED_PER_BLOCK]);
+        assert!(bytes(true, true).iter().all(|bytes| *bytes <= 64 << 10));
     }
 }

@@ -2239,9 +2239,14 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
 
 #[allow(clippy::too_many_arguments)]
 impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
-    fn load(device: &ares_cuda::Device, _kernels: &ares_cuda::Kernels, _head: u32) -> Result<Self> {
-        // One kernel per head size, nothing to check at load.
-        Ok(ares_cuda::TowerKernels::load(device)?)
+    fn load(device: &ares_cuda::Device, _kernels: &ares_cuda::Kernels, head: u32) -> Result<Self> {
+        let tower = ares_cuda::TowerKernels::load(device)?;
+        // One kernel per head size; a card whose blocks have too little shared memory for it is
+        // refused now, not by the first image.
+        if ares_cuda::TowerKernels::has_attention(head) {
+            tower.attention_memory(head)?;
+        }
+        Ok(tower)
     }
 
     fn has_attention(head_dim: u32) -> bool {
