@@ -176,6 +176,14 @@ impl Projector {
         }
     }
 
+    /// The rows an image of `nx` x `ny` merged cells becomes: breaks included for Pixtral.
+    pub fn rows_of_grid(&self, nx: u32, ny: u32) -> u32 {
+        match self {
+            Projector::Pixtral(_) => nx * ny + ny.saturating_sub(1),
+            _ => nx * ny,
+        }
+    }
+
     /// The fewest and the most rows an image becomes.
     pub fn rows(&self) -> (usize, usize) {
         match self {

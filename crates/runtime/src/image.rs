@@ -377,6 +377,34 @@ mod tests {
         }
     }
 
+    /// An image with a break row after each line but the last takes `nx * ny + ny - 1`
+    /// cells: its rows take consecutive rotary positions and the text after it continues
+    /// behind them; its cell names cover every row, breaks included.
+    #[test]
+    fn an_image_with_breaks_takes_a_row_per_cell_and_break() {
+        let input = Arc::new(ImageInput {
+            name: [5; 32],
+            width: 3 * 28,
+            height: 4 * 28,
+            pixels: Vec::new(),
+            nx: 3,
+            ny: 4,
+            breaks: true,
+            positions: ImagePositions::Sequential,
+        });
+        assert_eq!(input.rows(), 3 * 4 + 3);
+        assert_eq!(input.advance(), 15);
+        let spans = Spans::new(vec![ImageSpan { first: 2, image: input.clone() }]);
+        for j in 0..15u32 {
+            assert_eq!(spans.rotary(2 + j), [2 + j; 3], "row {j}");
+        }
+        assert_eq!(spans.rotary(17), [17; 3], "the text after the image");
+        assert_eq!(spans.shift(17), 0);
+        let names: Vec<u64> = (0..input.rows()).map(|j| cell_name(&input.name, j)).collect();
+        assert!(names.iter().all(|n| n >> 63 == 1));
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 15);
+    }
+
     #[test]
     fn image_cells_have_names_no_token_has() {
         let a = cell_name(&[1; 32], 0);

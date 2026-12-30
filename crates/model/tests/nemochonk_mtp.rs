@@ -419,3 +419,15 @@ fn replies_with_the_blocks_drafts_are_those_without_on_vulkan() {
         replies_are_the_same::<ares_vulkan::Device>();
     }
 }
+
+/// The block takes an image's rows for `e` where llama.cpp hands the draft context the image's
+/// rows (`docs/dev/architecture/images.md`, "The drafters"), not the pad token's embedding.
+#[test]
+#[ignore = "the MTP block reads an image cell as the pad token's embedding; taking the picture's rows is on its branch under review"]
+fn the_mtp_block_takes_the_pictures_rows() {
+    // Built when the branch lands: a chain behind an image whose cells hold a picture is held
+    // to `Reference::draft_window` given the picture's rows as the `e` of its rows (the trunk
+    // reference does not take rows of its own yet either), with the image's rows in the step's
+    // splice and its positions.
+    let _ = made();
+}

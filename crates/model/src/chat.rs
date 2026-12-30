@@ -279,10 +279,24 @@ struct WithImages {
     pads: Vec<(usize, u32)>,
 }
 
+#[cfg(test)]
 fn tokens_with_images(
     tokenizer: &Tokenizer,
     text: &str,
     images: &[(u32, Option<Arc<ImageInput>>)],
+    markers: Markers,
+    plain_breaks: &[usize],
+) -> Result<WithImages, EngineError> {
+    tokens_with_images_of(tokenizer, text, images, None, markers, plain_breaks)
+}
+
+/// [`tokens_with_images`] with each image's grid of merged cells, which kinds with break rows
+/// (Pixtral) need to put them behind every line but the last.
+fn tokens_with_images_of(
+    tokenizer: &Tokenizer,
+    text: &str,
+    images: &[(u32, Option<Arc<ImageInput>>)],
+    grids: Option<&[(u32, u32)]>,
     markers: Markers,
     plain_breaks: &[usize],
 ) -> Result<WithImages, EngineError> {
@@ -293,7 +307,13 @@ fn tokens_with_images(
             ))
         })
     };
-    let (start, pad, end) = (id(markers.start)?, id(markers.pad)?, id(markers.end)?);
+    let start = if markers.start.is_empty() { None } else { Some(id(markers.start)?) };
+    let pad = id(markers.pad)?;
+    let end = id(markers.end)?;
+    let brk = match markers.break_row {
+        Some(text) => Some(id(text)?),
+        None => None,
+    };
     let pieces: Vec<&str> = text.split(IMAGE).collect();
     if pieces.len() != images.len() + 1 {
         return Err(EngineError::InvalidRequest(
@@ -323,13 +343,27 @@ fn tokens_with_images(
         out.single.extend_from_slice(&piece);
         offset = end_at + IMAGE.len_utf8();
         let Some((rows, image)) = images.get(i) else { continue };
-        out.tokens.push(start);
+        if let Some(start) = start {
+            out.tokens.push(start);
+        }
         if let Some(image) = image {
             out.spans.push(ImageSpan { first: out.tokens.len() as u32, image: image.clone() });
         }
-        out.tokens.extend(std::iter::repeat_n(pad, *rows as usize));
+        match (brk, grids.and_then(|grids| grids.get(i).copied())) {
+            (Some(break_token), Some((nx, ny))) => {
+                for line in 0..ny {
+                    out.tokens.extend(std::iter::repeat_n(pad, nx as usize));
+                    if line + 1 < ny {
+                        out.tokens.push(break_token);
+                    }
+                }
+            }
+            _ => out.tokens.extend(std::iter::repeat_n(pad, *rows as usize)),
+        }
         out.tokens.push(end);
-        out.single.push(start);
+        if let Some(start) = start {
+            out.single.push(start);
+        }
         out.pads.push((out.single.len(), *rows));
         out.single.extend([pad, end]);
     }
@@ -638,38 +672,38 @@ fn encode_prompt(
             // The images, in the order of the conversation, with their rows: by
             // the size rule only when they are counted, resized and named when
             // they are to run.
-            let images: Vec<(u32, Option<Arc<ImageInput>>)> = {
-                let all: Vec<&ares_api::Image> = messages.iter().flat_map(|m| &m.images).collect();
-                if !all.is_empty() && projector.is_none() {
-                    return Err(EngineError::InvalidRequest(
-                        "image input needs a projector, and this model was loaded without one \
-                         (--mmproj)"
-                            .into(),
-                    ));
+            let all: Vec<&ares_api::Image> = messages.iter().flat_map(|m| &m.images).collect();
+            if !all.is_empty() && projector.is_none() {
+                return Err(EngineError::InvalidRequest(
+                    "image input needs a projector, and this model was loaded without one \
+                     (--mmproj)"
+                        .into(),
+                ));
+            }
+            if messages.iter().any(|m| m.role == Role::System && !m.images.is_empty()) {
+                return Err(EngineError::InvalidRequest(
+                    "a system message cannot hold images".into(),
+                ));
+            }
+            let image_error =
+                |e: crate::vision::Error| EngineError::InvalidRequest(format!("an image: {e}"));
+            let mut images: Vec<(u32, Option<Arc<ImageInput>>)> = Vec::with_capacity(all.len());
+            let mut grids: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+            for image in &all {
+                let projector = projector.expect("checked above");
+                if with_boundaries {
+                    let input = projector
+                        .prepare(&image.pixels, image.width, image.height)
+                        .map_err(image_error)?;
+                    grids.push((input.nx, input.ny));
+                    images.push((input.rows(), Some(Arc::new(input))));
+                } else {
+                    let (nx, ny) =
+                        projector.grid(image.width, image.height).map_err(image_error)?;
+                    grids.push((nx, ny));
+                    images.push((projector.rows_of_grid(nx, ny), None));
                 }
-                if messages.iter().any(|m| m.role == Role::System && !m.images.is_empty()) {
-                    return Err(EngineError::InvalidRequest(
-                        "a system message cannot hold images".into(),
-                    ));
-                }
-                let image_error =
-                    |e: crate::vision::Error| EngineError::InvalidRequest(format!("an image: {e}"));
-                all.iter()
-                    .map(|image| {
-                        let projector = projector.expect("checked above");
-                        if with_boundaries {
-                            let input = projector
-                                .prepare(&image.pixels, image.width, image.height)
-                                .map_err(image_error)?;
-                            Ok((input.rows(), Some(Arc::new(input))))
-                        } else {
-                            let (nx, ny) =
-                                projector.grid(image.width, image.height).map_err(image_error)?;
-                            Ok((nx * ny, None))
-                        }
-                    })
-                    .collect::<Result<_, EngineError>>()?
-            };
+            }
             let mut options = with_variables(chat, variables);
             let mut preserved = preserved_arg.map(<[u32]>::to_vec);
             let mut ch: Option<char> = None;
@@ -845,7 +879,14 @@ fn encode_prompt(
                 let raw = render_raw(messages.clone())?;
                 let (text, plain_breaks) = clean(raw);
                 let marks = projector.expect("images need one, checked above").markers();
-                let encoded = tokens_with_images(tokenizer, &text, &images, marks, &plain_breaks)?;
+                let encoded = tokens_with_images_of(
+                    tokenizer,
+                    &text,
+                    &images,
+                    Some(&grids),
+                    marks,
+                    &plain_breaks,
+                )?;
                 if !with_boundaries {
                     return Ok(EncodedPrompt {
                         tokens: encoded.tokens,
@@ -1872,6 +1913,71 @@ mod tests {
         assert_eq!(controls, [im_end, im_start]);
         let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
         assert_eq!(text, format!("<|im_end|>{content}<|im_start|>"));
+    }
+
+    #[test]
+    fn a_pixtral_image_is_pad_tokens_with_breaks_and_an_end_marker() {
+        let tokenizer = tiny_tokenizer_with(&["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
+        let path = std::env::temp_dir()
+            .join(format!("ares-model-chat-pixtral-{}.gguf", std::process::id()));
+        let bytes = crate::nemochonk::vision::synthetic::Synthetic::small(6).bytes();
+        std::fs::write(&path, bytes).unwrap();
+        let projector = Arc::new(
+            Projector::open(
+                ares_gguf::Gguf::open(&path).unwrap(),
+                None,
+                crate::qwen3vl::Home::Ram,
+                crate::qwen3vl::Layout::of::<ares_gpu::Cuda>(),
+            )
+            .unwrap(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let image = ares_api::Image {
+            at: 1,
+            width: 12,
+            height: 12,
+            pixels: Arc::new(vec![120; 12 * 12 * 3]),
+        };
+        let mut message = ares_api::Message::new(Role::User, "ab");
+        message.images.push(image);
+        let prompt = Prompt::Chat {
+            messages: vec![message],
+            tools: Vec::new(),
+            variables: Vec::new(),
+            continue_final: false,
+        };
+        let chat = chat_of(&tokenizer, "{% for m in messages %}{{ m.content }}{% endfor %}");
+        let encoded = encode_with_boundaries(&tokenizer, &chat, Some(&projector), &prompt).unwrap();
+        let counted = encode(&tokenizer, &chat, Some(&projector), &prompt).unwrap();
+        assert_eq!(counted, encoded.tokens);
+        let id = |text: &str| tokenizer.special_token_id(text).unwrap();
+        let (pad, brk, end) = (id("[IMG]"), id("[IMG_BREAK]"), id("[IMG_END]"));
+        assert_eq!(projector.markers(), crate::vision::PIXTRAL_MARKERS);
+        assert_eq!(encoded.images.len(), 1);
+        let span = &encoded.images[0];
+        assert_eq!((span.image.nx, span.image.ny, span.image.rows()), (2, 2, 5));
+        assert!(span.image.breaks);
+        let first = span.first as usize;
+        let expected_image = [pad, pad, brk, pad, pad, end];
+        assert_eq!(&encoded.tokens[first..first + 6], &expected_image);
+        let before =
+            tokenizer.encode("a", EncodeOptions { add_special: true, parse_special: true });
+        let after =
+            tokenizer.encode("b", EncodeOptions { add_special: false, parse_special: true });
+        assert_eq!(&encoded.tokens[..first], before.as_slice());
+        assert_eq!(&encoded.tokens[first + 6..], after.as_slice());
+
+        let mut plain = prompt.clone();
+        if let Prompt::Chat { messages, .. } = &mut plain {
+            messages[0].images.clear();
+        }
+        let without = encode_with_boundaries(&tokenizer, &chat, None, &plain).unwrap();
+        assert_eq!(encoded.boundaries.len(), without.boundaries.len());
+        for (with, without) in encoded.boundaries.iter().zip(&without.boundaries) {
+            let images_before =
+                encoded.images.iter().filter(|s| u64::from(s.first) < with.at).count() as u64;
+            assert_eq!(with.at, without.at + images_before * 6, "{with:?} {without:?}");
+        }
     }
 
     #[test]
