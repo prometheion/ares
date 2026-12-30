@@ -45,6 +45,7 @@ the release's notes.
 
 ### Bug fixes
 
+- In chat templates `|length` of a text counts characters, as slices do, so a template that cuts a text by its length cuts one with umlauts in the right place (#0)
 - A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole, in the tagged form and in DSML (#595)
 - On AMD cards through HIP the load no longer takes an upload for free when it prices experts in RAM, so the card may read the ones VRAM lacks itself (#514, #564)
 - A model on a file system without direct reads (a RAM disk) no longer ends in a "misaligned address" on a CUDA card that reads experts in RAM (#564)

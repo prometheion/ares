@@ -1191,7 +1191,7 @@ fn length(value: &Value) -> Result<usize, Error> {
         // bytes in both.
         ValueKind::String => {
             let text = value.as_str().unwrap_or_default();
-            budget::bytes(text.len())?;
+            budget::read(text.len())?;
             Ok(if text.is_ascii() { text.len() } else { text.chars().count() })
         }
         ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => Ok(value.len().unwrap_or(0)),

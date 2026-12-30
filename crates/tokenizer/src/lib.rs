@@ -63,7 +63,8 @@
 //!   control tokens are to be left out; here they are left out like the others.
 //! - In templates, a few things follow Python, for which the templates were written, where
 //!   llama.cpp does something else: letters beyond ASCII have an upper and a lower case;
-//!   an index into a string and a loop over one go by characters and not by bytes; a macro
+//!   an index into a string, a slice of one, a loop over one and its `length` go by characters
+//!   and not by bytes; a macro
 //!   called with a later argument by name (`m(1, c=5)`) gets it; `~` joins values that are
 //!   no strings. Whole numbers above 2^53 are exact in arithmetic, where llama.cpp computes
 //!   with doubles. And there are no tuples: `(1, 2)|string` is `[1, 2]`.

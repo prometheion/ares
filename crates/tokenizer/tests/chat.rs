@@ -215,6 +215,15 @@ fn trims_white_space_and_counts_characters_as_python_does() {
     assert_eq!(render(strips, &[user("x")], &no_prompt()).unwrap(), "ab|ab|abxx|xxab|\n a ");
 }
 
+/// A length reads a text and makes none: a template that measures every message for each message
+/// has the steps for it, a thousand messages of a thousand characters.
+#[test]
+fn measures_every_message_for_each_message() {
+    let messages = vec![user(&"ä".repeat(1000)); 1000];
+    let template = "{% for m in messages %}{% for n in messages %}{% if n.content | length != 1000 %}x{% endif %}{% endfor %}{% endfor %}ok";
+    assert_eq!(render(template, &messages, &no_prompt()).unwrap(), "ok");
+}
+
 #[test]
 fn runs_what_the_template_of_qwen4_uses() {
     // A dictionary literal keeps the order of its keys, as Python and llama.cpp do.

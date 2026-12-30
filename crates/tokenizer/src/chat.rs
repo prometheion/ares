@@ -108,9 +108,9 @@ impl Default for ChatOptions {
 ///
 /// Templates are written for Python's Jinja and run by llama.cpp's own
 /// interpreter, which differs from Python's in small ways that change the
-/// prompt: `{{ none }}` writes nothing, a list writes its items without brackets, `|length` of a
-/// string counts bytes. This crate runs templates the same way, and only those that stay inside
-/// what it has verified:
+/// prompt: `{{ none }}` writes nothing, a list writes its items without brackets. This crate
+/// runs templates the same way, but for what the crate's documentation lists, and only those that
+/// stay inside what it has verified:
 ///
 /// - statements: `if`, `elif`, `else`, `for` (with `loop`, `else`, an `if` filter, unpacking,
 ///   `break` and `continue`), `set` (also of an attribute of a `namespace`, unpacking, and as a
