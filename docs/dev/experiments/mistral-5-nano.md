@@ -230,6 +230,53 @@ Where nothing depends on the clock, in the made-up model's tests, the tokens are
 **Vulkan** on the same card, one load each, without the list: whole replies 34, 33 and 35 tokens/s without
 drafts, 34, 36 and 45 with the block.
 
+## Images
+
+2026-12-30, the branch of (#0) on 2d9da12b. `mmproj-BF16.gguf` (30 blocks of 2048, 3.14 GiB) with the kernels
+of the `pixtral` tower ([images.md](../architecture/images.md#pixtrals-projector)).
+
+**The rows** of the real tower on a picture of 280 x 224 pixels (87 rows) against the exact CPU reference, relative
+root of the squared differences. The reference with the device's f16 operands is 6.9e-3 from it, and three
+times that and 1e-3 is allowed (2.2e-2):
+
+| | CUDA | Vulkan | Vulkan from CUDA |
+| --- | ---: | ---: | ---: |
+| RTX 4070 and RTX 3060 | 7.7e-3 | 6.1e-3 | 3.4e-3 |
+| RTX 5060 Ti | 8.5e-3 | 7.7e-3 | 1.9e-3 |
+
+**What a picture's pixels are rounded to matters.** Resized to 308 x 308 and rounded to bytes, as the other
+projectors have it, a photo's rows were 0.146 from those of the unrounded pixels and a text's 0.036. llama.cpp's
+own CPU roundings carry the same rows 0.050 and 0.058. So the pixels stay `f32`, as llama.cpp keeps them.
+
+**Real pictures**, machine A, `--ram 44G --context 65536`, no drafts, greedy, `reasoning_effort` low. Five
+questions with one answer: the door code on a sign, the number of green circles among orange squares, the month with the
+most rain in a bar chart and its value, a photo (Apollo 17's Earth), and shape and colour of two pictures in
+one message; and line 17 of a page of 24 lines of six words. All are right with CUDA and the tower's weights
+in RAM, with CUDA and them in VRAM, and with Vulkan.
+
+**A picture of 1000 x 1000 pixels** is 36 x 36 cells and 35 line ends, 1331 tokens, in a prompt of 1370. Each picture was
+sent twice behind different words: the first time the tower runs, the second time its rows are in the image store, so
+the difference is the tower. Shared with builds, load average 4 to 12:
+
+| | CUDA, weights in RAM (default) | CUDA, weights in VRAM | Vulkan, weights in RAM |
+| --- | ---: | ---: | ---: |
+| First token, new picture (s) | 2.6 to 2.9 | 2.7 to 3.1 | 4.1 to 4.4 |
+| First token, rows in the store (s) | 1.9 to 2.0 | 2.0 to 2.2 | 2.6 to 2.8 |
+| The tower (s) | 0.73 to 0.85 | 0.71 to 0.88 | 1.5 to 1.7 |
+| VRAM of the tower | 684 MiB | 3.61 GiB | 683 MiB |
+| Expert slots (CUDA without `--mmproj`: 2968) | 2744 | 1792 | 2800 |
+
+- On CUDA the upload of the weights is hidden behind the pass even at PCIe 4.0 x4, so the RAM home costs no time
+  here and leaves 952 more slots. Vulkan uploads in the queue of the pass, which adds to it.
+- The tower's RAM is within `--ram`: 3.14 GiB of page-locked memory.
+- **Text prompts are as before.** Without `--mmproj` base and branch have the same 2968 slots, and on made-up models the
+  same 768 greedy tokens for 12 prompts.
+
+**The attention on tiles** in shared memory (`tower_attention_tile_d128`, for devices without cooperative matrices), the
+load's check of 2001 patches and 16 heads, old and new kernel three times in turn: with the query in f16 pairs
+in place of `f32` 3.7 ms instead of 5.8 on the RTX 4070 and 7.5 instead of 12.9 on the RTX 3060. The cooperative
+matrices take 1.7 and 3.4 ms. The integrated Intel GPU of machine A runs the tiles and passes the kernels' tests.
+
 ## Several prompts in one pass: what it could win
 
 2026-12-29, machine A, before any code for it (#172). Prompts that arrive together are read one after the
