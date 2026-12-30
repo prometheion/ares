@@ -139,13 +139,13 @@ static __device__ __forceinline__ void ares_er_gate_up(
     float* redmax = reinterpret_cast<float*>(rows_sm + NMAX);
 
     const AresErPlan plan(plan_bytes, n_experts, n_pairs, NMAX);
-    if (blockIdx.x >= plan.header()->n_items) {
+    if (blockIdx.y >= plan.header()->n_items) {
         return;
     }
-    const AresErItem item = plan.items()[blockIdx.x];
+    const AresErItem item = plan.items()[blockIdx.y];
     const uint64_t addr = expert_addr[item.expert];
     if (addr == 0) {
-        if (blockIdx.y == 0 && threadIdx.x == 0) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
             atomicAdd(&plan.header()->missing_pairs, item.count);
             plan.missing()[item.expert] = 1;
         }
@@ -156,7 +156,7 @@ static __device__ __forceinline__ void ares_er_gate_up(
     const uint32_t g = lane >> 2, t = lane & 3;
     const uint32_t count = item.count;
     const uint32_t nb_act = (count + 7) >> 3;
-    const uint32_t tile = blockIdx.y;
+    const uint32_t tile = blockIdx.x;
     const uint32_t n_chunks = n_embd >> 7;
     const size_t pitch = ares_er_act_pitch(n_embd);
 
@@ -347,7 +347,7 @@ static __device__ __forceinline__ void ares_er_gate_up(
 // Defines the gate and up kernel `NAME` for the type `T`, `NB` blocks of 8 pairs and
 // `STAGES` stages of activations.
 //
-// Grid: (items of the plan or more, rows of the pair / 64); block: ARES_ER_THREADS; dynamic shared
+// Grid: (rows of the pair / 64, items of the plan or more), as the down kernel's; block: ARES_ER_THREADS; dynamic shared
 // memory: ares_er_gate_up_shared<T, NB, STAGES>().
 #define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                              \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS, AresErGateUpBlocks<T, NB>::value) \

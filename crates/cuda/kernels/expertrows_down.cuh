@@ -119,12 +119,12 @@ static __device__ __forceinline__ void ares_er_down(
     float* weight_sm = reinterpret_cast<float*>(rows_sm + NMAX);
 
     const AresErPlan plan(plan_bytes, n_experts, n_pairs, NMAX);
-    if (blockIdx.x >= plan.header()->n_items) {
+    if (blockIdx.y >= plan.header()->n_items) {
         return;
     }
-    const AresErItem item = plan.items()[blockIdx.x];
+    const AresErItem item = plan.items()[blockIdx.y];
     const uint64_t addr = expert_addr[item.expert];
-    const uint32_t tile = blockIdx.y;
+    const uint32_t tile = blockIdx.x;
     const uint32_t count = item.count;
     if (addr == 0) {
         // The sum of the rows that wanted this expert gets nothing from it.
@@ -281,7 +281,8 @@ static __device__ __forceinline__ void ares_er_down(
 // Defines the down kernel `NAME` for the type `D`: `NB` blocks of 8 pairs, `STAGES` stages
 // of hidden values. The host passes `atomic` 1 and no scratch (see the top of the file).
 //
-// Grid: (items of the plan or more, n_embd / 64); block: ARES_ER_THREADS; dynamic shared
+// Grid: (n_embd / 64, items of the plan or more): the blocks of an item run together and find its hidden
+// values, which each of them reads whole, in the L2 cache; block: ARES_ER_THREADS; dynamic shared
 // memory: D::TABLE_BYTES + STAGES * 8 NB * 128 + 8 NB * 8 bytes.
 #define ARES_ER_DOWN_KERNEL(NAME, D, NB, STAGES)                                                               \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                        \

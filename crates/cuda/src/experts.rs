@@ -2164,6 +2164,13 @@ impl ExpertRowKernels {
         unsafe { self.plan_scatter.launch(stream, [blocks, 1, 1], block, 0, args) }
     }
 
+    /// The grid of the tile kernels for `items` items of `tiles` tiles of weight rows. The blocks of an item
+    /// come one after the other on NVIDIA's cards, so they find what each of them reads whole (the
+    /// item's activations, or its hidden values) in the L2 cache.
+    fn rows_grid(&self, items: u32, tiles: u32) -> [u32; 3] {
+        if self.amd { [items, tiles, 1] } else { [tiles, items, 1] }
+    }
+
     /// Computes the hidden values (`silu(gate x) * (up x)`, or what the shape's activation makes)
     /// of every pair of the plan whose expert has an address, for the activations `act` of
     /// `n_rows` rows.
@@ -2250,7 +2257,7 @@ impl ExpertRowKernels {
             .ptr(addresses.factors)
             .u32(act_form)
             .f32(clamp);
-        let grid = [items, shape.pair_rows() / ROWS_WEIGHT_ROWS, 1];
+        let grid = self.rows_grid(items, shape.pair_rows() / ROWS_WEIGHT_ROWS);
         let shared = rows_gate_up_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
         // are the caller's guarantee.
@@ -2332,7 +2339,7 @@ impl ExpertRowKernels {
             .u32(pairs)
             .u32(1)
             .ptr(addresses.factors);
-        let grid = [items, shape.n_embd / ROWS_WEIGHT_ROWS, 1];
+        let grid = self.rows_grid(items, shape.n_embd / ROWS_WEIGHT_ROWS);
         let Some((table, kernels)) = types::index(shape.down_ty).map(|i| &self.down[i]) else {
             return Err(invalid("expert shape", "no many-row kernel for the types".into()));
         };
