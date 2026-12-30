@@ -275,7 +275,8 @@ fn the_synthetic_tower_matches_the_reference_on_every_device() {
         n_layer: 2,
         image_size: 840,
         longest_edge: 840,
-        eps: 1e-5,
+        // Large enough beside the mean of the squares that a wrong one is seen in the rows.
+        eps: 0.1,
         rope_base: 10000.0,
         mean: [0.48, 0.46, 0.41],
         std: [0.27, 0.26, 0.28],
