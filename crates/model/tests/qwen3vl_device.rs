@@ -420,7 +420,8 @@ fn pass_in_ranges<B: Gpu>(device: &B::Device, kernels: &B::Kernels, stream: &B::
         let mut whole =
             DeviceTower::<B>::load(device, kernels, &config, &weights, home, layout).unwrap();
         let scratch = whole.scratch(300).unwrap();
-        let pixels = normalize(&config, &image.pixels);
+        let ares_runtime::Pixels::Bytes(bytes) = &image.pixels else { panic!("resized bytes") };
+        let pixels = normalize(&config, bytes);
         let expected = whole.encode(stream, &scratch, &pixels, 640, 480).unwrap().data;
         drop((whole, scratch));
         // In ranges, after half of another image's pass.

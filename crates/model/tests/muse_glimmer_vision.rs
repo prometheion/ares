@@ -365,9 +365,10 @@ fn the_projector_prepares_an_image_with_its_rule_and_its_markers() {
     // Cells of 4 x 4 pixels: 40 x 30 pixels are 10 x 7.5 cells; 7 / 10 and 8 / 10 are as far
     // from 0.75, and the larger is taken: 40 x 32 pixels.
     let rgb: Vec<u8> = (0..40 * 30 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let rgb = std::sync::Arc::new(rgb);
     let image = projector.prepare(&rgb, 40, 30).unwrap();
     assert_eq!((image.width, image.height, image.nx, image.ny), (40, 32, 10, 8));
-    assert_eq!(image.pixels.len(), 40 * 32 * 3);
+    assert_eq!(image.pixels.bytes(), 40 * 32 * 3);
     assert_eq!(projector.grid(40, 30).unwrap(), (10, 8));
     assert_eq!(image.positions, ares_runtime::ImagePositions::Sequential);
     assert_eq!(image.advance(), 80);
