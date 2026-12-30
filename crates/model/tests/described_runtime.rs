@@ -274,6 +274,94 @@ fn prompts_of_described_mixtures_start_as_the_reference_on_vulkan() {
     }
 }
 
+/// A layer whose routers run in front of its mixers has its experts computed beside them. With every
+/// expert in a slot they are done before the last micro-batch is enqueued, and that one still
+/// writes its rows of the layer's output: the experts' sums go in behind it. Until 2026-12-30 they went
+/// in as soon as they were there, and the later rows had none of them: a wrong first token,
+/// 0.7 to 1.5 of the RMS from the same prompt in steps, and wrong keys and values behind it.
+fn passes_with_every_expert_in_vram<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
+    for (case, path) in &described() {
+        let gguf = Gguf::open(path).unwrap();
+        let shape = case.describe(&gguf).0;
+        let prompts: Vec<Vec<u32>> = (1..=6)
+            .map(|seed| {
+                let mut rng = Rng(seed);
+                (0..640).map(|_| rng.below(shape.n_vocab as u64) as u32).collect()
+            })
+            .collect();
+        let read = |pass_rows: u32| -> Vec<TokenProbs> {
+            let gguf = Gguf::open(path).unwrap();
+            let opts = ModelOptions {
+                part: Options {
+                    kv: (CacheFormat::Q8, CacheFormat::Q8),
+                    max_rows: 32,
+                    own_rows: 32,
+                    logit_rows: 8,
+                    window_rows: 8,
+                    max_slots: 2,
+                    cells: CELLS,
+                    pool_pages: PAGES,
+                    ..Options::default()
+                },
+                headroom: 512 << 20,
+                spread: Spread::Layers,
+                reserve: Some(0),
+                cpu_workers: Some(2),
+                pass_rows,
+                serve: Serve::Stream,
+                ..ModelOptions::default()
+            };
+            let devices = vec![D::open(0)];
+            let row = case.architecture(&gguf);
+            let words = byte_tokenizer(None);
+            let model =
+                Mixture::described(row, gguf, words, "made", &devices, opts, CELLS).unwrap();
+            let model = Arc::new(model);
+            let config = RuntimeConfig {
+                pages: PAGES,
+                cells_per_page: 128,
+                max_slots: 2,
+                ..Default::default()
+            };
+            let wrapped: Arc<dyn Model> =
+                Arc::new(Wrapped::new(model.clone()).words().cache(false));
+            let mut gpu = GpuConfig::new(&config, &*wrapped);
+            gpu.ram_limit += 256 << 20;
+            gpu.vram_headroom = 512 << 20;
+            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+            let all = shape.experts().count as u32;
+            model.fill(&mut |_| (0..all).collect()).expect("open").expect("the tiers fill");
+            let first = |(id, prompt): (usize, &Vec<u32>)| {
+                let greedy = Sampling {
+                    temperature: Some(0.0),
+                    logprobs: Some(LogprobRequest { top: 20, after_chain: false }),
+                    ..Sampling::default()
+                };
+                let answer = submit_sampled(&runtime, id as u64 + 1, prompt, 1, greedy);
+                let answer = answer.recv_timeout(Duration::from_secs(120)).expect("in time");
+                answer.unwrap().probs[0].clone()
+            };
+            let answers = prompts.iter().enumerate().map(first).collect();
+            runtime.shutdown();
+            answers
+        };
+        let (steps, pass) = (read(0), read(CELLS));
+        let off: Vec<f64> = pass.iter().zip(&steps).map(|(a, b)| apart(a, b)).collect();
+        eprintln!("RES {}, every expert in VRAM: passes are {off:.3?} from steps", case.name);
+        assert!(off.iter().all(|off| *off < 0.05), "{}: {off:.3?}", case.name);
+    }
+}
+
+#[test]
+fn a_pass_with_every_expert_in_vram_answers_as_steps_do() {
+    if enabled() {
+        passes_with_every_expert_in_vram::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        passes_with_every_expert_in_vram::<ares_vulkan::Device>();
+    }
+}
+
 /// How far the second answer to each of `prompts`, which come twice in a row, starts from the first,
 /// of the model of `case` with its prompt cache ([`apart`]), and the least of a second prompt that
 /// the cache held.

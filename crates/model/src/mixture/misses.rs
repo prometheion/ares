@@ -268,6 +268,9 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     cpu: Option<WideCpu>,
     cpu_sums: Option<(WideSums, u32)>,
     rounds_ended: Option<Instant>,
+    /// Micro-batches of the layer are still to be enqueued ([`Misses::begin_pass`] with `ahead`). Each
+    /// writes its rows of the layer's output, which the sums are added to: the layer does not end before.
+    ahead: bool,
 }
 
 /// What a wide step leaves of the experts of store layer `at` (model layer `layer`) that have a
@@ -311,7 +314,8 @@ impl<B: MixtureGpu> Misses<B> {
     /// [`Misses::begin`] for a layer of a pass: the picks of the group's rows (`first` in the
     /// pass, `rows` of them) reach the host in `span` (`env` is the step of all the pass's
     /// rows), from this part's router or, with `relay`, from the part that routes, whose picks
-    /// the first round waits for.
+    /// the first round waits for. `ahead`: the experts run beside the layer's micro-batches, and the
+    /// layer ends behind [`Misses::all_enqueued`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_pass(
         part: &mut Part<B>,
@@ -319,14 +323,22 @@ impl<B: MixtureGpu> Misses<B> {
         feed: &Feed<B>,
         index: usize,
         layer: usize,
-        first: u32,
-        rows: u32,
+        (first, rows): (u32, u32),
         span: Arc<SpanPicks<B>>,
         relay: bool,
+        ahead: bool,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
         let board = relay.then(|| part.board());
-        Self::begin_with(part, env, feed, index, layer, first, rows, board, Some(span), owned)
+        let span = Some(span);
+        let misses =
+            Self::begin_with(part, env, feed, index, layer, first, rows, board, span, owned)?;
+        Ok(Self { ahead, ..misses })
+    }
+
+    /// Every micro-batch of the layer has been enqueued: the layer may end.
+    pub(super) fn all_enqueued(&mut self) {
+        self.ahead = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -381,6 +393,7 @@ impl<B: MixtureGpu> Misses<B> {
             cpu: None,
             cpu_sums: None,
             rounds_ended: None,
+            ahead: false,
         })
     }
 
@@ -606,6 +619,11 @@ impl<B: MixtureGpu> Misses<B> {
         env: &StepEnv<'_, B>,
         feed: &mut Feed<B>,
     ) -> Result<Progress, Error> {
+        if self.ahead {
+            // Folded now, the sums would be lost to the micro-batches that write their rows after it.
+            self.serve_cpu(part, env, feed)?;
+            return Ok(Progress::Waiting);
+        }
         let ended = *self.rounds_ended.get_or_insert_with(Instant::now);
         if !self.serve_cpu(part, env, feed)? {
             return Ok(Progress::Waiting);

@@ -1398,6 +1398,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                             &group,
                             &self.routing,
                             &run.picks,
+                            true,
                         )?;
                         early = Some((moe, misses));
                     }
@@ -1564,7 +1565,10 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                 // Every micro-batch of the group has routed: the picks of its rows go to the
                 // host, and the layer's experts run for all of them.
                 let misses = match early.take() {
-                    Some((_, misses)) => misses,
+                    Some((_, mut misses)) => {
+                        misses.all_enqueued();
+                        misses
+                    }
                     None => {
                         self.picks_to_host(stream, &run, moe)?;
                         begin_experts(
@@ -1576,6 +1580,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                             &group,
                             &self.routing,
                             &run.picks,
+                            false,
                         )?
                     }
                 };
@@ -1878,7 +1883,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
 
 /// Begins the routed experts of the `layer`-th layer with experts of `part` (the `index`-th) for the
 /// rows of `group`, whose picks reach the host in `picks`: [`Misses`] over the rows (`env` is the step
-/// of all of them), which [`Flow::advance`] and [`Flow::complete`] take on.
+/// of all of them), which [`Flow::advance`] and [`Flow::complete`] take on. `ahead`: they run beside
+/// micro-batches that are still to be enqueued ([`Misses::all_enqueued`]).
 #[allow(clippy::too_many_arguments)]
 fn begin_experts<B: MixtureGpu>(
     part: &mut Part<B>,
@@ -1889,6 +1895,7 @@ fn begin_experts<B: MixtureGpu>(
     group: &PassGroup,
     routing: &Routing,
     picks: &Arc<SpanPicks<B>>,
+    ahead: bool,
 ) -> Result<Misses<B>, ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
@@ -1898,7 +1905,8 @@ fn begin_experts<B: MixtureGpu>(
     let feed = flow.lock_feed();
     let owned = |expert: u32| routing.owns(layer, expert);
     let (first, rows, picks) = (group.first, group.rows, picks.clone());
-    Ok(Misses::begin_pass(part, env, &feed, index, layer, first, rows, picks, relay, &owned)?)
+    let span = (first, rows);
+    Ok(Misses::begin_pass(part, env, &feed, index, layer, span, picks, relay, ahead, &owned)?)
 }
 
 #[cfg(test)]
