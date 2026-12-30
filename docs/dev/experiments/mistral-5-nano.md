@@ -166,6 +166,70 @@ an expert and row on one core. The routers of later layers, applied early, do fo
 the experts they named, the layer's own router picked 55 % on machine A and 66 % on B. So a step is made of misses. What would shorten it, in this order: more slots
 (the default context), a kernel of the CPU for MXFP4, which has none written by hand, and drafts.
 
+## Drafts
+
+2026-12-30, machine A, default context, `--ram 44G`, each load from one usage profile and in an exclusive
+hold of its own, in the order the numbers have (load average 1 to 12, the run's own). The MTP block is the
+official file, in Q8_0 with its experts in MXFP4. The build is 1a245bda and the block (#0). "List" is `--draft-vocab`
+with [`tekken-general.txt`](../../user/draft-vocab.md), 52 164 of 262 144 tokens. "Whole replies" are nine
+greedy ones of 384 tokens, three of each kind. Tokens/s of prose, code and tool calls, each of two loads:
+
+| | no drafts | the block | the block and the list |
+| --- | --- | --- | --- |
+| Decode, short | 44, 45, 50; 44, 45, 51 | 44, 47, 53; 44, 47, 53 | 46, 49, 59; 49, 50, 64 |
+| Decode behind 6000 | 49, 48, 50; 49, 48, 50 | 50, 54, 61; 50, 54, 56 | 55, 57, 64; 53, 56, 59 |
+| Whole replies | 50, 47, 51; 50, 47, 50 | 54, 49, 66; 55, 51, 67 | 54, 58, 68; 53, 56, 68 |
+| Prompt of 5900 | 827; 832 | 822; 821 | 823; 821 |
+| Four agents, turns a minute | 6.44; 6.49 | 6.35; 6.31 | 6.35; 6.37 |
+
+Before #605 and #606, on 17fdff52 without drafts, the same questions had 31, 31, 34; 31, 31, 34 short, 33,
+33, 34; 30, 29, 31 behind 6000 and 33, 30, 32; 33, 30, 33 for whole replies, and the agents 4.70 and 4.86
+turns.
+
+- **One request: the block adds 3 % to short replies, 10 % behind 6000 tokens and 15 % to whole ones; with
+  the list 14, 17 and 21 %** (means). Tool calls gain most: there the n-gram drafter joins in.
+- **Four agents gain nothing** and lose 2 %. A prompt waits beside the replies for 124 to 135 of the 148 to
+  152 s, so hardly a step drafts. What is left is what the block costs: 2044 to 2072 expert slots in place
+  of 2268, and 2.2 to 2.9 s in which it follows the prompts.
+- **German** (three texts that go on without a template, two loads each): the list holds 65 % of its tokens.
+  The two texts that did not run into repeating themselves had 47 tokens/s without drafts, 56 with the block
+  and 57 with the list too (45 to 50, 48 to 64, 53 to 60). So the list gains nothing there, and loses
+  nothing.
+
+**What a link is right**, of those that were verified, both loads of the block without the list: the first
+54 % in prose (517 links), 61 % in code (166), 72 % in calls (166); with the list 55, 67 and 65 % (966, 780,
+336). The CPU reference, which has every expert of the block, has the first link right in 48 and 49 % of the
+rows of two replies in prose, 70 % in code and 73 % in calls. So the picks a link leaves out (about 70 of
+the block's 512 experts have a slot) cost little. Before #605 the block's layer was given four and eight
+times its slots: whole replies fell from 36 to 33 and 29 tokens/s, and the first link was right in 70, 73
+and 71 %.
+
+**Code is where a load can go wrong.** In the three code replies the two loads of the block verified 132 and
+34 first links, and the first start above 359: a load can hardly draft for more than a thousand tokens. The
+list's loads do not (363 and 417), whose links cost a third. Why is not known yet.
+
+**What it costs.** A load prices steps of one, two and three rows at 17 to 18, 19 to 20 and 21 to 22 ms, and
+a link at 2.4 ms, nearly all of it the head's 262 144 rows; 0.8 ms with the list. Of the links made only
+about four in ten are then verified (1130 of 3069 in the first load). Basalt gains 22 to 28 tokens/s on this
+card, from 87 ([the study](../studies/mistral-5-nano.md#4-the-drafter)).
+
+**The first start finds it by itself.** Without `--drafters`, with nothing kept and the block's file there,
+it measured 71.4 tokens/s written with the block and 50.8 without over its eight questions, and drafts with
+it; it listened after 401 s, of which the first start's measurements and the loads they take were 369. A
+line of 8 MiB/s would have held the load up longer than the 300 s a file nobody asked for may take; there
+the model loads without the block and says so.
+
+**The tokens** (the nine replies, greedy, with the picks' logprobs; two loads without drafts, one with the
+block, and one of each on Vulkan). Any two of the five loads part in all nine replies, the two without
+drafts as well: the clock decides which products the CPU computes and which the card. They part at near
+ties: where a load without drafts parts from one with, its two tokens are at most 0.30 nats apart on CUDA
+and 0.89 on Vulkan, and 0.41 where it parts from the other without. Over the rows before, the logprob of a
+pick differs by 0.013 to 0.017 nats on average (99 %: 0.11 to 0.21) between any two, with drafts or without.
+Where nothing depends on the clock, in the made-up model's tests, the tokens are the same.
+
+**Vulkan** on the same card, one load each, without the list: whole replies 34, 33 and 35 tokens/s without
+drafts, 34, 36 and 45 with the block.
+
 ## Several prompts in one pass: what it could win
 
 2026-12-29, machine A, before any code for it (#172). Prompts that arrive together are read one after the

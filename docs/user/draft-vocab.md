@@ -23,7 +23,7 @@ model verifies every draft. It changes the speed:
 | | When | Example |
 | --- | --- | --- |
 | **It pays** | the list holds what the model writes | the general list makes the 27B on two cards decode 6.5 % faster on English, code and shell than no list; an MTP link takes 1.4 ms instead of 2.3 |
-| **It costs** | the text has many tokens outside the list: a language or a kind of text the list was not made for; each such token breaks a chain of drafts | the ready lists are English and cover 0.70 to 0.82 of German text; the English list made German prose no faster than no list ([Adding a language](#adding-a-language)) |
+| **It costs** | the text has many tokens outside the list: a language or a kind of text the list was not made for; each such token breaks a chain of drafts | the ready lists are English and cover 0.70 to 0.82 of German text, Mistral 5 Nano's 0.65; the English list made German prose no faster than no list ([Adding a language](#adding-a-language)) |
 | **Smaller is not always better** | a shorter list loses more drafts than its cheaper links save | a general list at coverage 0.98 (40,851 tokens, made with German parts) has links 0.15 ms cheaper than at 0.995, and was 1 % slower on the 27B |
 
 ### What a list must be
@@ -165,7 +165,7 @@ and tool-call tags. `draft_vocab info MODEL.gguf` prints them, with the tokenize
 
 ### Adding a language
 
-A model that writes another language needs a list that holds it: the ready lists cover only 0.70
+A model that writes another language needs a list that holds it: the ready lists cover only 0.65
 to 0.82 of German text. Make a list from the corpus of the ready lists and a part in your
 language, weighted by its share of what the model writes.
 

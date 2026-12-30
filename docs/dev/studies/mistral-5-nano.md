@@ -347,11 +347,10 @@ A loader must take both.
 
 On that machine one draft paid more than three.
 
-- **Ares today.** The MTP driver and a block whose experts lie in the tiers and are never waited for
-  (`crates/model/src/mixture/part/mtp.rs`). The block's input there is made per stream, and its residual has
-  Qwen4's streams.
-- **New.** The plain residual, one product over two joined inputs, the names in
-  `crates/model/src/drafters.rs:168-195`.
+- **Ares drafts with it since 2026-12-29**, from its own file or the model's, on the driver of the other
+  mixtures (`crates/model/src/mixture/part/mtp.rs`): its experts lie in the tiers and are never waited
+  for. Built and measured: [recurrent-kinds.md](../architecture/recurrent-kinds.md#the-draft-block) and
+  [the experiments](../experiments/mistral-5-nano.md#drafts).
 - **A DFlash2 drafter exists too**:
   [TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2),
   1.84 GB, five layers, same licence. Its card gives 2.57 tokens a round over 18 prompts, and 2.42 when

@@ -28,9 +28,8 @@ a build that leaves it null, a prompt's first token differs by that BOS. A raw `
 prompt that starts with the BOS text still gets the added BOS and the text's BOS, two in all.
 
 Mistral 5 Nano always thinks; `reasoning_effort` takes `low`, `high` and `max`, the levels of its
-template. Its MTP block is a file of its own, which Ares does not run yet: the model answers without
-drafts, and `--drafters mtp` or a file of the block is refused with that sentence. Its image projector
-is refused too.
+template. Its MTP block is a file of its own, fetched beside the quant ([below](#the-mtp-block-of-a-quant)).
+Its image projector is refused.
 
 ## Models by name
 
@@ -236,10 +235,18 @@ name is always the one that drafts, and so is a kind you name. A request can tur
 `"draft": false`.
 
 `--draft-vocab` limits the tokens a model drafter proposes ([draft-vocab.md](draft-vocab.md) has
-the ready lists and how to make one). The ready lists exist for the Qwen tokenizer (`qwen35-*`),
-Muse Glimmer's (`inkling2-*`) and Mistral 5 Nano's (`tekken-*`); on a tensor split a list is also what lets a drafter see tokens
-whose head rows are on the other card. `--window` sets the rows of a sequence's window. Both need a
-model drafter.
+the ready lists and how to make one). No load takes a list by itself. The ready lists exist for the
+Qwen tokenizer (`qwen35-*`), Muse Glimmer's (`inkling2-*`) and Mistral 5 Nano's (`tekken-*`); on a
+tensor split a list is also what lets a drafter see tokens whose head rows are on the other card.
+`--window` sets the rows of a sequence's window. Both need a model drafter.
+
+For Mistral 5 Nano `tekken-general.txt` is recommended where the model writes English, code and
+calls of tools: a link of its block reads the whole head, 262 144 rows, which takes three times as
+long as the list's 52 164. On an RTX 5060 Ti whole replies are 15 % faster with the block than
+without drafts, and 21 % with the list. For German it is not made: it holds 65 % of the tokens
+of German text, and German was as fast with it as with the block alone (57 and 56 tokens/s, 47
+without drafts). A language that shares fewer tokens with English loses drafts with it
+([adding a language](draft-vocab.md#adding-a-language)).
 
 A drafter written in Q4 or Q2 has its transformer matrices in Q4_K or Q2_K. A DFlash drafter's
 selector tables and gate and its convolution projections stay higher — at most Q8_0 at both levels
