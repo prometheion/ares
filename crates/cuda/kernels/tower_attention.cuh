@@ -4,8 +4,8 @@
 // sparse layers attend in windows of the image that its patch order makes ranges.
 //
 // The language models' attention reads stored pages through tables and wants
-// heads of a multiple of 32 values; the tower's heads have 72 and its keys are
-// the image's patches, all present at once, up to 16384 of them. So this is a
+// heads of a multiple of 32 values; the towers' heads have 72, 96 or 128 and their
+// keys are the image's patches, all present at once, up to 16384 of them. So this is a
 // kernel of its own, in the shape of FlashAttention 2:
 //
 //   a block holds 128 queries of one head (8 warps of 16), their fragments in
@@ -240,7 +240,8 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
 
 // BLOCKS: the blocks an SM is to hold, which bounds the registers. Heads of 72 take 44 KiB of
 // shared memory, and two blocks fit; heads of 96 take 52 KiB, so one block is what an SM of
-// 100 KiB holds, and the bound of two would only spill its accumulators (32 bytes on sm_86).
+// 100 KiB holds, and the bound of two would only spill its accumulators (32 bytes on sm_86). Heads
+// of 128 take 68 KiB: one block.
 #define ARES_TOWER_ATTENTION(NAME, D, PITCH, BLOCKS)                                                        \
     extern "C" __global__ void __launch_bounds__(32 * ARES_TOWER_ATT_WARPS, BLOCKS)                         \
         NAME(const __half* heads, float* out, uint32_t n_patches, uint32_t n_head, uint32_t first,         \

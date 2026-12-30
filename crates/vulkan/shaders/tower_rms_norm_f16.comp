@@ -1,0 +1,59 @@
+#version 450
+#include "tower_common.glsl"
+
+// RMS norm of rows written as f16 activations (CUDA's `ares_tower_rms_norm_f16`): rows of `n`
+// values in, `(x * scale) * weight` with `scale = 1 / sqrt(mean(x^2) + eps)`, the mean in f32;
+// rows of `n_pad` values out, the values from `n` on zero, with the factors behind them
+// (`layer_f16.glsl`). One workgroup per row. The row is read from memory in both passes and the
+// values are computed twice, the second time to be written, by the same `precise` arithmetic.
+// `n` and `n_pad` are multiples of 4.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t weight;
+    uint64_t out_;
+    uint n;
+    uint n_pad;
+    uint n_rows;
+    float eps;
+} pc;
+
+vec4 normalised(uint64_t src, uint c, float scale) {
+    precise vec4 scaled = ldv4(src + 16 * uint64_t(c)) * scale;
+    precise vec4 v = scaled * ldv4(pc.weight + 16 * uint64_t(c));
+    return v;
+}
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint row = uint(g);
+    const uint quads = pc.n / 4;
+    const uint64_t src = pc.x + 4 * uint64_t(row) * pc.n;
+    float squares = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < quads; c += 256) {
+        const vec4 v = ldv4(src + 16 * uint64_t(c));
+        squares += dot(v, v);
+    }
+    const float mean = tower_block_sum(squares) / float(pc.n);
+    const float scale = 1.0 / sqrt(mean + pc.eps);
+    barrier();
+    float peak = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < quads; c += 256) {
+        const vec4 v = abs(normalised(src, c, scale));
+        peak = max(peak, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    peak = tower_block_max(peak);
+    float down, up;
+    f16_act_scale(peak, down, up);
+    for (uint c = gl_LocalInvocationID.x; c < pc.n_pad / 4; c += 256) {
+        const vec4 v = c < quads ? normalised(src, c, scale) : vec4(0.0);
+        f16_act_store(pc.out_, uint64_t(row) * pc.n_pad + 4 * c, v, down);
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        FloatRef(f16_act_factor(pc.out_, pc.n_pad, pc.n_rows, row)).v[0] = up;
+    }
+}

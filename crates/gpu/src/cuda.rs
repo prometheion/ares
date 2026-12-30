@@ -2509,14 +2509,6 @@ impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
             )
         }?)
     }
-
-    fn missing(&self) -> Vec<&'static str> {
-        ares_cuda::TowerKernels::missing(self)
-    }
-
-    fn attention_kernel_name(head_dim: u32) -> String {
-        format!("ares_tower_attention_d{head_dim}")
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

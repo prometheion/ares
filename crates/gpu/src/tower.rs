@@ -168,8 +168,8 @@ pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// RMS normalisation of `n_rows` rows of `n` f32 values with `weight` (no bias), written as
     /// `n_rows` rows of `n_pad` f16 activations (the form of
     /// [`Kernels::prepare_prefill_activations`](crate::Kernels::prepare_prefill_activations) with
-    /// `PrefillPath::F16`): `scale = 1 / sqrt(mean(x^2) + eps)`, the sum of squares over a row
-    /// accumulated in f32 in increasing index order, `mean = sum / n`, and
+    /// `PrefillPath::F16`): `scale = 1 / sqrt(mean(x^2) + eps)`, the sum of squares of a row in
+    /// f32 (the workgroup's partial sums), `mean = sum / n`, and
     /// `out[r][i] = (x[r][i] * scale) * weight[i]` in f32; values from `n` to `n_pad` are zero.
     /// Each output row is then divided by the power of two `2^e` of its largest magnitude
     /// (`frexpf`, `e` clamped to [-100, 100]), its values rounded to nearest f16
@@ -258,12 +258,4 @@ pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         step: f32,
         odd: f32,
     ) -> Result<()>;
-
-    /// The kernels of the tower this backend does not have written yet, by name: a load of a
-    /// projector that needs one is refused with these names.
-    fn missing(&self) -> Vec<&'static str>;
-
-    /// The name of this backend's attention kernel for heads of `head_dim` values, for a refusal
-    /// that names it.
-    fn attention_kernel_name(head_dim: u32) -> String;
 }

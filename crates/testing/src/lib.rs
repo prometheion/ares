@@ -5,8 +5,9 @@
 //! kernel's result is measured ([`matvec`]), the scores and picks of an indexer
 //! ([`indexer`]), the comparison of two runs of a
 //! request by their picks ([`picks`]), the synthetic `qwen35` file
-//! ([`synthetic`]), temporary directories ([`temp`]) and the exact GELU the
-//! towers' references and kernel tests share ([`gelu_erf`]). Nothing here opens
+//! ([`synthetic`]), temporary directories ([`temp`]), the exact GELU the
+//! towers' references and kernel tests share ([`gelu_erf`]) and the host's twins of the
+//! pixtral tower's row kernels ([`tower`]). Nothing here opens
 //! a device; the tests' own `common` modules open their backend's and copy
 //! values to and from it.
 
@@ -16,6 +17,7 @@ pub mod matvec;
 pub mod picks;
 pub mod synthetic;
 pub mod temp;
+pub mod tower;
 
 /// The error function in `f64`, within a few units of the last place: the series
 /// `erf(x) = 2 / sqrt(pi) e^(-x^2) sum_n 2^n x^(2n+1) / (1 3 5 ... (2n+1))`, whose terms are

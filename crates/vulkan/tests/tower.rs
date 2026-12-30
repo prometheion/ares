@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 
 use ares_quant::{f16_to_f32, f32_to_f16};
 use ares_testing::Rng;
+use ares_testing::tower::{gate_f16_values, rms_norm_f16_values, rotate_2d_values};
 use ares_vulkan::{
     AttentionKind, Device, DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid, PrefillPath,
     Stream, TowerKernels, test_devices,
@@ -81,11 +82,17 @@ struct Gpu {
     stream: Stream,
 }
 
-fn each_gpu(mut test: impl FnMut(&Gpu)) {
+fn each_gpu(test: impl FnMut(&Gpu)) {
+    each_gpu_for(72, test);
+}
+
+/// The same with the tower loaded for heads of `head_dim` values, for which the check at load
+/// picks the kernel of the attention.
+fn each_gpu_for(head_dim: u32, mut test: impl FnMut(&Gpu)) {
     let Some(devices) = gpus() else { return };
     for device in devices {
         let kernels = Kernels::load(device).unwrap();
-        let tower = match TowerKernels::load(&kernels, 72) {
+        let tower = match TowerKernels::load(&kernels, head_dim) {
             Ok(tower) => tower,
             Err(e) => {
                 eprintln!("skipped on {}: {e}", device.info().name);
@@ -697,7 +704,12 @@ fn the_attention_matches_the_host() {
 /// with the rounded probabilities, and far from the one that rounds nothing or cuts.
 #[test]
 fn the_attention_rounds_the_probabilities_to_f16() {
-    let d = 72usize;
+    for d in [72, 128] {
+        rounds_the_probabilities(d);
+    }
+}
+
+fn rounds_the_probabilities(d: usize) {
     // The f16 value nearest `p` and the one at or below it, as the host's conversions see them.
     let rounded = |p: f64| f64::from(f16_to_f32(f32_to_f16(p as f32)));
     let cut = |p: f64| {
@@ -794,7 +806,7 @@ fn the_attention_rounds_the_probabilities_to_f16() {
     ];
     // The scale makes the scores' base-2 form the scores themselves.
     let scale = std::f32::consts::LN_2;
-    each_gpu(|gpu| {
+    each_gpu_for(d as u32, |gpu| {
         for c in &cases {
             let patches = c.scores.len();
             let heads = gpu.bytes(&c.raw);
@@ -830,14 +842,14 @@ fn the_attention_rounds_the_probabilities_to_f16() {
                     worst_cut = worst_cut.min(distance(&row, &c.cuts));
                 }
                 eprintln!(
-                    "{}{}, {}: {worst_rounded:.2e} from the rounded, at least {worst_uncut:.2e} \
+                    "{}{}, heads of {d}, {}: {worst_rounded:.2e} from the rounded, at least {worst_uncut:.2e} \
                      from the unrounded and {worst_cut:.2e} from the cut",
                     gpu.name(),
                     if on_tiles { " on tiles" } else { "" },
                     c.name
                 );
                 let (near, far_uncut, far_cut) = c.bounds;
-                let at = format!("{}, on tiles {on_tiles}", c.name);
+                let at = format!("heads of {d}, {}, on tiles {on_tiles}", c.name);
                 assert!(worst_rounded < near, "{at}: {worst_rounded:.2e}");
                 assert!(worst_uncut > far_uncut, "{at}: unrounded probabilities");
                 assert!(worst_cut > far_cut, "{at}: cut probabilities");
@@ -885,33 +897,46 @@ fn the_attention_kind_is_what_the_check_at_load_measured() {
 /// The attention in windows and with heads of 96 values (Muse Glimmer's tower), as on CUDA
 /// (`windows_attend_their_own_patches` there): each window's queries attend its keys only, its
 /// rows are written and no other, and the values are the host's f64 attention over the same f16
-/// rows. The kernels are loaded for heads of 96, so the check at load picks the kernel for them;
-/// both kernels are held to the host, the one on tiles and the one the device runs.
+/// rows. The kernels are loaded for heads of 96 and of 128 (pixtral's), so the check at load
+/// picks the kernel for them; both kernels are held to the host, the one on tiles and the one the device runs.
 #[test]
 fn windows_attend_their_own_patches() {
-    let Some(devices) = gpus() else { return };
-    for device in devices {
-        let kernels = Kernels::load(device).unwrap();
-        let tower = match TowerKernels::load(&kernels, 96) {
-            Ok(tower) => tower,
-            Err(e) => {
-                eprintln!("skipped on {}: {e}", device.info().name);
-                continue;
-            }
-        };
-        eprintln!("{}, heads of 96: {}", device.info().name, tower.attention_kind());
-        let stream = Stream::new(device).unwrap();
-        let gpu = Gpu { device: device.clone(), kernels, tower, stream };
-        let mut rng = Rng(31);
-        for (d, patches, windows) in [
-            // Windows of 1024 patches and a partial one at the edge, one not a multiple of a
-            // launch's 2048 queries, a workgroup's 64 or a chunk's 16 or 32 keys.
-            (96usize, 2301usize, vec![(0usize, 1024usize), (1024, 1024), (2048, 253)]),
+    // Windows of 1024 patches and a partial one at the edge, one not a multiple of a launch's
+    // 2048 queries, a workgroup's 64 or a chunk's 14, 16 or 32 keys; two windows of few patches,
+    // the rest of the image in none.
+    windows_of(
+        96,
+        &[
+            (96, 2301, vec![(0, 1024), (1024, 1024), (2048, 253)]),
             (96, 4100, vec![(0, 4100)]),
-            // Two windows of few patches, the rest of the image in none.
             (96, 700, vec![(0, 5), (5, 130)]),
             (72, 300, vec![(0, 77), (77, 223)]),
-        ] {
+        ],
+    );
+    // Pixtral: the whole image, on and off the same bounds.
+    windows_of(
+        128,
+        &[
+            (128, 1, vec![(0, 1)]),
+            (128, 64, vec![(0, 64)]),
+            (128, 448, vec![(0, 448)]),
+            (128, 4100, vec![(0, 4100)]),
+            (128, 300, vec![(0, 77), (77, 223)]),
+        ],
+    );
+}
+
+/// Heads of so many values, the image's patches, and its windows as (first patch, patches).
+type WindowCase = (usize, usize, Vec<(usize, usize)>);
+
+/// The cases of `windows_attend_their_own_patches` with the kernels
+/// loaded for heads of `head_dim` values.
+fn windows_of(head_dim: u32, cases: &[WindowCase]) {
+    each_gpu_for(head_dim, |gpu| {
+        eprintln!("{}, heads of {head_dim}: {}", gpu.name(), gpu.tower.attention_kind());
+        let mut rng = Rng(31);
+        for (d, patches, windows) in cases {
+            let (d, patches) = (*d, *patches);
             let n_head = 3usize;
             let shape =
                 HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
@@ -934,7 +959,7 @@ fn windows_attend_their_own_patches() {
             let covered: usize = windows.iter().map(|w| w.1).sum();
             for on_tiles in [false, true] {
                 let out = gpu.poisoned((patches * width * 4) as u64);
-                for &(first, count) in &windows {
+                for &(first, count) in windows {
                     unsafe {
                         let (first, count) = (first as u32, count as u32);
                         if on_tiles {
@@ -963,7 +988,7 @@ fn windows_attend_their_own_patches() {
                 }
                 let ours = gpu.read_f32(&out, patches * width);
                 let (mut diff, mut norm) = (0f64, 0f64);
-                for &(first, count) in &windows {
+                for &(first, count) in windows {
                     // Every query of a small window, a sample of a large one with its ends.
                     let sample: Vec<usize> = if count <= 256 {
                         (first..first + count).collect()
@@ -1019,7 +1044,7 @@ fn windows_attend_their_own_patches() {
             gpu.tower.attention_window(&gpu.stream, heads.ptr(), out.ptr(), shape, 4, 7, 0.1)
         };
         assert!(refused.is_err());
-    }
+    });
 }
 
 /// The place of patch `p` of a `pw` x `ph` grid in an order that is not the raster's (a fixed
@@ -1234,6 +1259,143 @@ fn glimmer_row_kernels_match_the_host() {
             }
             for p in (0..patches).filter(|p| *p < p0 || *p >= p0 + n_rows) {
                 assert!((0..pitch).all(|k| half_at(0, 0, p, k) == 0.0), "patch {p}");
+            }
+        }
+    });
+}
+
+/// The pixtral tower's row kernels against the host's twins (`ares_testing::tower`): the RMS norm
+/// and the SiLU gate in the f16 form of the tile kernels, with rows that are the product's
+/// inputs and rows padded to them, and the 2D rotation within an f16 step.
+#[test]
+fn pixtral_row_kernels_match_the_host() {
+    each_gpu(|gpu| {
+        let mut rng = Rng(67);
+        let check = |what: &str, ours: Vec<u8>, expect: &[f32], n: usize, pad: usize| {
+            let n_rows = expect.len() / pad;
+            let decoded = decode_act(&ours, pad, n_rows);
+            let again = convert(gpu, &decoded, pad, n_rows);
+            assert!(again == ours, "{what}: the form");
+            for (r, (out, expect)) in decoded.chunks(pad).zip(expect.chunks(pad)).enumerate() {
+                assert!(out[n..].iter().all(|v| *v == 0.0), "{what}: padding of row {r}");
+                let top = expect.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let half = 1.02 * 2f32.powi(top.max(1e-30).log2().floor() as i32 + 1 - 12);
+                for (i, (a, b)) in out.iter().zip(expect).enumerate() {
+                    // Half an f16 step below the row's power of two, and the f32 roundings.
+                    assert!((a - b).abs() <= half, "{what}: row {r} value {i}: {a} against {b}");
+                }
+            }
+        };
+
+        // The norm: the real width, a small one, and widths with padding; rows with an offset
+        // and one large value (the residual's look), a row of zeros and a tiny one.
+        for (n, pad, n_rows) in
+            [(2048usize, 2048usize, 9usize), (256, 256, 1), (1156, 1216, 5), (4, 64, 33)]
+        {
+            let mut x = rng.floats(n_rows * n, 3.0);
+            for (r, row) in x.chunks_mut(n).enumerate() {
+                match r % 5 {
+                    1 => row.iter_mut().for_each(|v| *v += 400.0),
+                    2 => row[r % n] = 6000.0,
+                    3 => row.fill(0.0),
+                    4 => row.iter_mut().for_each(|v| *v *= 1e-6),
+                    _ => {}
+                }
+            }
+            let weight = rng.floats(n, 2.0);
+            let bytes =
+                Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
+            let out = gpu.poisoned(bytes);
+            let (xb, wb) = (gpu.floats(&x), gpu.floats(&weight));
+            unsafe {
+                gpu.tower
+                    .rms_norm_f16(
+                        &gpu.stream,
+                        xb.ptr(),
+                        wb.ptr(),
+                        out.ptr(),
+                        n as u32,
+                        pad as u32,
+                        n_rows as u32,
+                        1e-5,
+                    )
+                    .unwrap();
+            }
+            let expect = rms_norm_f16_values(&x, &weight, n, pad, n_rows, 1e-5);
+            check(&format!("norm of {n}"), gpu.download(&out, bytes as usize), &expect, n, pad);
+        }
+
+        // The gate: the real width, one that is not a multiple of 4, and gates far out on both
+        // sides, where the exponential overflows or vanishes.
+        for (n, pad, n_rows) in [(6144usize, 6144usize, 5usize), (1023, 1088, 7), (3, 64, 2)] {
+            let mut gate = rng.floats(n_rows * n, 12.0);
+            gate[0] = -200.0;
+            gate[1] = 200.0;
+            let up = rng.floats(n_rows * n, 4.0);
+            let bytes =
+                Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
+            let out = gpu.poisoned(bytes);
+            let (gb, ub) = (gpu.floats(&gate), gpu.floats(&up));
+            unsafe {
+                gpu.tower
+                    .gate_f16(
+                        &gpu.stream,
+                        gb.ptr(),
+                        ub.ptr(),
+                        out.ptr(),
+                        n as u32,
+                        pad as u32,
+                        n_rows as u32,
+                    )
+                    .unwrap();
+            }
+            let expect = gate_f16_values(&gate, &up, n, pad, n_rows);
+            check(&format!("gate of {n}"), gpu.download(&out, bytes as usize), &expect, n, pad);
+        }
+
+        // The rotation: heads of 128 (the real tower's) and of 8, part of the patches of an
+        // image, at shuffled places of grids as wide as the largest image.
+        for (n_head, d, pw, ph, p0, n_rows) in [
+            (16usize, 128usize, 110usize, 3usize, 65usize, 131usize),
+            (2, 128, 7, 5, 0, 35),
+            (3, 8, 4, 4, 5, 9),
+        ] {
+            let patches = pw * ph;
+            let shape =
+                HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
+            let places = shuffled_places(pw, ph, &mut rng);
+            let flat: Vec<u32> = places.iter().flat_map(|&(x, y)| [x, y]).collect();
+            let planes = rng.floats(3 * n_rows * n_head * d, 2.0);
+            let (pos, qb) = (gpu.bytes(&u32_bytes(&flat)), gpu.floats(&planes));
+            let heads = gpu.bytes(&vec![0u8; shape.bytes() as usize]);
+            let (step, odd) = (10000f32.powf(-4.0 / d as f32), 10000f32.powf(-2.0 / d as f32));
+            unsafe {
+                gpu.tower
+                    .rotate_2d(
+                        &gpu.stream,
+                        qb.ptr(),
+                        heads.ptr(),
+                        pos.ptr(),
+                        shape,
+                        p0 as u32,
+                        n_rows as u32,
+                        step,
+                        odd,
+                    )
+                    .unwrap();
+            }
+            // Patches outside `p0 .. p0 + n_rows` and the padding stay zero, as in the twin.
+            let expect =
+                rotate_2d_values(&planes, &places, n_head, d, patches, p0, n_rows, step, odd);
+            let raw = gpu.download(&heads, shape.bytes() as usize);
+            for (i, (half, expect)) in raw.as_chunks::<2>().0.iter().zip(&expect).enumerate() {
+                // An f16 step, and the f32 roundings of values below 2 where the two products
+                // of a pair cancel; nothing where nothing is written.
+                let ours = f16_to_f32(u16::from_le_bytes(*half));
+                let ulp =
+                    f16_to_f32(f32_to_f16(expect.abs()) + 1) - f16_to_f32(f32_to_f16(expect.abs()));
+                let far = if *expect == 0.0 { 0.0 } else { ulp + 5e-7 };
+                assert!((ours - expect).abs() <= far, "heads of {d}: {i}: {ours} against {expect}");
             }
         }
     });

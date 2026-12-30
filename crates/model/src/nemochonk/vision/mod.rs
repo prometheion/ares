@@ -15,7 +15,6 @@
 pub mod config;
 pub mod device;
 pub mod image;
-pub mod kernels;
 pub mod plan;
 pub mod projector;
 pub mod reference;

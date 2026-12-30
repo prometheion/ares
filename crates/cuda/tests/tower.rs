@@ -15,6 +15,7 @@ use ares_cuda::{
     TowerKernels,
 };
 use ares_quant::{f16_to_f32, f32_to_f16};
+use ares_testing::tower::{gate_f16_values, rms_norm_f16_values, rotate_2d_values};
 use common::{Rng, download, gpus, read_f32, upload, upload_f32};
 
 mod common;
@@ -468,7 +469,7 @@ fn rotation_and_attention_match_the_host() {
     }
 }
 
-/// The attention in windows and with heads of 96 values (Muse Glimmer's tower): each window's
+/// The attention in windows and with heads of 96 values (Muse Glimmer's tower) and 128 (pixtral's): each window's
 /// queries attend its keys only, its rows are written and no other, and the values are the
 /// host's f64 attention over the same f16 rows within their rounding. The whole image as one
 /// window is what [`TowerKernels::attention`] computes.
@@ -487,6 +488,12 @@ fn windows_attend_their_own_patches() {
             // Two windows of few patches, the rest of the image in none.
             (96, 700, vec![(0, 5), (5, 130)]),
             (72, 300, vec![(0, 77), (77, 223)]),
+            // Pixtral: the whole image, on and off the bounds of 128 queries and 64 keys.
+            (128, 1, vec![(0, 1)]),
+            (128, 64, vec![(0, 64)]),
+            (128, 1024, vec![(0, 1024)]),
+            (128, 2301, vec![(0, 2301)]),
+            (128, 300, vec![(0, 77), (77, 223)]),
         ] {
             let n_head = 3usize;
             let shape =
@@ -813,6 +820,155 @@ fn glimmer_row_kernels_match_the_host() {
             // Patches outside `p0 .. p0 + n_rows` are not written.
             for p in (0..patches).filter(|p| *p < p0 || *p >= p0 + n_rows) {
                 assert!((0..pitch).all(|k| half_at(0, 0, p, k) == 0.0), "patch {p}");
+            }
+        }
+    }
+}
+
+/// The pixtral tower's row kernels against the host's twins (`ares_testing::tower`): the RMS norm
+/// and the SiLU gate in the f16 form of the tile kernels, with rows that are the product's
+/// inputs and rows padded to them, and the 2D rotation within an f16 step.
+#[test]
+fn pixtral_row_kernels_match_the_host() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = Kernels::load(device).unwrap();
+        let tower = TowerKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = Rng(67);
+        let check = |what: &str, ours: Vec<u8>, expect: &[f32], n: usize, pad: usize| {
+            let n_rows = expect.len() / pad;
+            let decoded = decode_act(&ours, pad, n_rows);
+            let again = convert(&kernels, &stream, &decoded, pad, n_rows);
+            assert_eq!(plain_zeros(again), plain_zeros(ours), "{what}: the form");
+            for (r, (out, expect)) in decoded.chunks(pad).zip(expect.chunks(pad)).enumerate() {
+                assert!(out[n..].iter().all(|v| *v == 0.0), "{what}: padding of row {r}");
+                let top = expect.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let half = 1.02 * 2f32.powi(top.max(1e-30).log2().floor() as i32 + 1 - 12);
+                for (i, (a, b)) in out.iter().zip(expect).enumerate() {
+                    // Half an f16 step below the row's power of two, and the f32 roundings.
+                    assert!((a - b).abs() <= half, "{what}: row {r} value {i}: {a} against {b}");
+                }
+            }
+        };
+
+        // The norm: the real width, a small one, and widths with padding; rows with an offset
+        // and one large value (the residual's look), a row of zeros and a tiny one.
+        for (n, pad, n_rows) in
+            [(2048usize, 2048usize, 9usize), (256, 256, 1), (1156, 1184, 5), (4, 32, 33)]
+        {
+            let mut x = rng.floats(n_rows * n, 3.0);
+            for (r, row) in x.chunks_mut(n).enumerate() {
+                match r % 5 {
+                    1 => row.iter_mut().for_each(|v| *v += 400.0),
+                    2 => row[r % n] = 6000.0,
+                    3 => row.fill(0.0),
+                    4 => row.iter_mut().for_each(|v| *v *= 1e-6),
+                    _ => {}
+                }
+            }
+            let weight = rng.floats(n, 2.0);
+            let bytes =
+                Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
+            let out = poisoned(device, bytes);
+            let (xb, wb) = (upload_f32(device, &x), upload_f32(device, &weight));
+            // SAFETY: the buffers have the sizes the launch reads and writes.
+            unsafe {
+                tower
+                    .rms_norm_f16(
+                        &stream,
+                        xb.ptr(),
+                        wb.ptr(),
+                        out.ptr(),
+                        n as u32,
+                        pad as u32,
+                        n_rows as u32,
+                        1e-5,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let expect = rms_norm_f16_values(&x, &weight, n, pad, n_rows, 1e-5);
+            check(&format!("norm of {n}"), download(&out, bytes as usize), &expect, n, pad);
+        }
+
+        // The gate: the real width, one that is not a multiple of 4, and gates far out on both
+        // sides, where the exponential overflows or vanishes.
+        for (n, pad, n_rows) in [(6144usize, 6144usize, 5usize), (1023, 1056, 7), (3, 32, 2)] {
+            let mut gate = rng.floats(n_rows * n, 12.0);
+            gate[0] = -200.0;
+            gate[1] = 200.0;
+            let up = rng.floats(n_rows * n, 4.0);
+            let bytes =
+                Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
+            let out = poisoned(device, bytes);
+            let (gb, ub) = (upload_f32(device, &gate), upload_f32(device, &up));
+            // SAFETY: as above.
+            unsafe {
+                tower
+                    .gate_f16(
+                        &stream,
+                        gb.ptr(),
+                        ub.ptr(),
+                        out.ptr(),
+                        n as u32,
+                        pad as u32,
+                        n_rows as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let expect = gate_f16_values(&gate, &up, n, pad, n_rows);
+            check(&format!("gate of {n}"), download(&out, bytes as usize), &expect, n, pad);
+        }
+
+        // The rotation: heads of 128 (the real tower's) and of 8, part of the patches of an
+        // image, at shuffled places of grids as wide as the largest image.
+        for (n_head, d, pw, ph, p0, n_rows) in [
+            (16usize, 128usize, 110usize, 3usize, 65usize, 131usize),
+            (2, 128, 7, 5, 0, 35),
+            (3, 8, 4, 4, 5, 9),
+        ] {
+            let patches = pw * ph;
+            let shape =
+                HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
+            let places = shuffled_places(pw, ph, &mut rng);
+            let flat: Vec<u32> = places.iter().flat_map(|&(x, y)| [x, y]).collect();
+            let planes = rng.floats(3 * n_rows * n_head * d, 2.0);
+            let (pos, qb) =
+                (common::upload(device, &common::u32_bytes(&flat)), upload_f32(device, &planes));
+            let heads = DeviceBuffer::new(device, shape.bytes()).unwrap();
+            heads.write(0, &vec![0u8; shape.bytes() as usize]).unwrap();
+            let (step, odd) = (10000f32.powf(-4.0 / d as f32), 10000f32.powf(-2.0 / d as f32));
+            // SAFETY: as above.
+            unsafe {
+                tower
+                    .rotate_2d(
+                        &stream,
+                        qb.ptr(),
+                        heads.ptr(),
+                        pos.ptr(),
+                        shape,
+                        p0 as u32,
+                        n_rows as u32,
+                        step,
+                        odd,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            // Patches outside `p0 .. p0 + n_rows` and the padding stay zero, as in the twin.
+            let expect =
+                rotate_2d_values(&planes, &places, n_head, d, patches, p0, n_rows, step, odd);
+            let raw = download(&heads, shape.bytes() as usize);
+            for (i, (half, expect)) in raw.as_chunks::<2>().0.iter().zip(&expect).enumerate() {
+                // An f16 step, and the f32 roundings of values below 2 where the two products
+                // of a pair cancel; nothing where nothing is written.
+                let ours = f16_to_f32(u16::from_le_bytes(*half));
+                let ulp =
+                    f16_to_f32(f32_to_f16(expect.abs()) + 1) - f16_to_f32(f32_to_f16(expect.abs()));
+                let far = if *expect == 0.0 { 0.0 } else { ulp + 5e-7 };
+                assert!((ours - expect).abs() <= far, "heads of {d}: {i}: {ours} against {expect}");
             }
         }
     }

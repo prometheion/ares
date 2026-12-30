@@ -2863,14 +2863,6 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
             )
         }?)
     }
-
-    fn missing(&self) -> Vec<&'static str> {
-        ares_vulkan::TowerKernels::missing(self)
-    }
-
-    fn attention_kernel_name(head_dim: u32) -> String {
-        format!("tower_attention_tile_d{head_dim} / tower_attention_cm_d{head_dim}")
-    }
 }
 
 fn vk_head_shape(s: crate::HeadShape) -> ares_vulkan::HeadShape {

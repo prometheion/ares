@@ -1,4 +1,4 @@
-//! The kernels of the image towers (`qwen3vl_merger`, `muse-glimmer-1.5`): what their passes
+//! The kernels of the image towers (`qwen3vl_merger`, `muse-glimmer-1.5`, `pixtral`): what their passes
 //! need besides the matrix products, which are the tile kernels of [`Kernels`]
 //! ([`Kernels::matmul`] over activations in the f16 form of
 //! [`Kernels::prepare_prefill_activations`]). The counterpart of
@@ -19,15 +19,13 @@
 //!   rotation of query and key from three separate products, and a gather of rows
 //!   (`shaders/tower_gelu_erf_f16.comp`, `tower_positions_at.comp`, `tower_rotate_planes.comp`,
 //!   `tower_gather.comp`). The layer norm that starts its residual is the shared kernels'.
-//! - for pixtral (not written yet): the RMS norm without bias that writes the next product's
-//!   f16 input (`tower_rms_norm_f16.comp`), the SiLU gate `silu(a) * b` as f16 activations
-//!   (`tower_gate_f16.comp`), the 2D rotation of this projector's order
-//!   (`tower_rotate_2d.comp`), and attention at 128 values a head
-//!   (`tower_attention_tile_d128`, `tower_attention_cm_d128`).
+//! - for pixtral: the RMS norm without bias that writes the next product's f16 input, the SiLU
+//!   gate `silu(gate) * up` written the same way, and the 2D rotation in this projector's order
+//!   (`shaders/tower_rms_norm_f16.comp`, `tower_gate_f16.comp`, `tower_rotate_2d.comp`).
 //!
 //! Qwen's patches are in the merger's order (the 2 x 2 groups row by row, inside a group (0,0),
-//! (0,1), (1,0), (1,1)); Muse Glimmer's in the order of its windows, with each patch's place in
-//! a buffer.
+//! (0,1), (1,0), (1,1)); Muse Glimmer's in the order of its windows and pixtral's line by
+//! line, with each patch's place in a buffer.
 //!
 //! # Against `ares_cuda::TowerKernels`
 //!
@@ -76,10 +74,11 @@ const ATTENTION_CHUNK: u32 = 2048;
 
 /// The head sizes the attention has a kernel for, and the names of the images of its two
 /// kernels: on tiles in shared memory, and on cooperative matrices. Qwen's towers have heads of
-/// 72 values, Muse Glimmer's of 96.
-const ATTENTION_HEADS: [(u32, &str, &str); 2] = [
+/// 72 values, Muse Glimmer's of 96, pixtral's of 128.
+const ATTENTION_HEADS: [(u32, &str, &str); 3] = [
     (72, "tower_attention_tile_d72", "tower_attention_cm_d72"),
     (96, "tower_attention_tile_d96", "tower_attention_cm_d96"),
+    (128, "tower_attention_tile_d128", "tower_attention_cm_d128"),
 ];
 
 /// The shared memory the attention on cooperative matrices takes for heads of `head_dim` values
@@ -93,12 +92,14 @@ const fn matrix_attention_shared_bytes(head_dim: u32) -> u32 {
 }
 
 /// The shared memory the attention on tiles takes for heads of `head_dim` values
-/// (`shaders/tower_attention_tile.glsl`: keys and values of 16 rows of the head's f32 values,
-/// and the 64 queries' f16 probabilities of a chunk in pairs). A test holds it to the compiled
-/// shaders.
+/// (`shaders/tower_attention_tile.glsl`: keys and values of a chunk's rows of the head's f32
+/// values, and the 64 queries' f16 probabilities of a chunk in pairs). A chunk has 16 keys, or
+/// the even number that fits 16 KiB. A test holds it to the compiled shaders.
 #[cfg(test)]
 const fn tile_attention_shared_bytes(head_dim: u32) -> u32 {
-    2 * 16 * head_dim * 4 + 16 / 2 * 64 * 4
+    let per_key = 2 * head_dim * 4 + 64 / 2 * 4;
+    let fit = 16 * 1024 / per_key / 2 * 2;
+    per_key * if fit < 16 { fit } else { 16 }
 }
 /// How far the attention on cooperative matrices may be from the one on tiles in the check at
 /// load (relative root of the summed squares): both sum the same f16 products in f32, so they
@@ -218,6 +219,9 @@ pub struct TowerKernels {
     positions_at: Arc<Lazy>,
     rotate_planes: Arc<Lazy>,
     gather: Arc<Lazy>,
+    rms_norm_f16: Arc<Lazy>,
+    gate_f16: Arc<Lazy>,
+    rotate_2d: Arc<Lazy>,
     /// The attention on tiles, by head size.
     attention: Vec<(u32, Arc<Lazy>)>,
     /// The attention on cooperative matrices, by head size (subgroups of exactly 32).
@@ -262,6 +266,9 @@ impl TowerKernels {
             positions_at: lazy("tower_positions_at")?,
             rotate_planes: lazy("tower_rotate_planes")?,
             gather: lazy("tower_gather")?,
+            rms_norm_f16: lazy("tower_rms_norm_f16")?,
+            gate_f16: lazy("tower_gate_f16")?,
+            rotate_2d: lazy("tower_rotate_2d")?,
             attention: ATTENTION_HEADS
                 .iter()
                 .map(|(d, tile, _)| Ok((*d, lazy(tile)?)))
@@ -388,11 +395,6 @@ impl TowerKernels {
         ATTENTION_HEADS.iter().any(|(d, ..)| *d == head_dim)
     }
 
-    /// The tower kernels of this build that are not written yet, by shader.
-    pub fn missing(&self) -> Vec<&'static str> {
-        vec!["tower_rms_norm_f16.comp", "tower_gate_f16.comp", "tower_rotate_2d.comp"]
-    }
-
     /// Makes the pipelines of every kernel now, so that no pass pays for a compilation.
     pub fn prepare(&self) -> Result<()> {
         let all = [
@@ -406,6 +408,9 @@ impl TowerKernels {
             &self.positions_at,
             &self.rotate_planes,
             &self.gather,
+            &self.rms_norm_f16,
+            &self.gate_f16,
+            &self.rotate_2d,
         ];
         for lazy in all {
             lazy.get()?;
@@ -869,8 +874,7 @@ impl TowerKernels {
 
     /// RMS normalisation of `n_rows` rows of `n` f32 values with `weight` (no bias), written
     /// as `n_rows` rows of `n_pad` f16 activations: see [`TowerKernels::rms_norm_f16`] in
-    /// `ares-gpu` for the exact arithmetic, padding, rounding and factor layout. The shader
-    /// `tower_rms_norm_f16.comp` is not written yet.
+    /// `ares-gpu` for the exact arithmetic, padding, rounding and factor layout.
     ///
     /// # Safety
     ///
@@ -887,7 +891,6 @@ impl TowerKernels {
         n_rows: u32,
         eps: f32,
     ) -> Result<()> {
-        let _ = (stream, x, weight, out, eps);
         if n == 0 || !n.is_multiple_of(4) || n_pad < n || !n_pad.is_multiple_of(4) {
             return Err(invalid(
                 "tower RMS norm",
@@ -899,15 +902,17 @@ impl TowerKernels {
         if n_rows == 0 {
             return Ok(());
         }
-        Err(invalid(
-            "tower RMS norm",
-            "the shader tower_rms_norm_f16.comp is not written yet".to_owned(),
-        ))
+        check_alignment("tower RMS norm input", x, 16)?;
+        check_alignment("tower RMS norm weight", weight, 16)?;
+        check_alignment("tower RMS norm output", out, 16)?;
+        let args = Args::new().ptr(x).ptr(weight).ptr(out).u32(n).u32(n_pad).u32(n_rows).f32(eps);
+        // SAFETY: the argument list matches tower_rms_norm_f16.comp; the ranges are the caller's
+        // guarantee.
+        unsafe { self.rms_norm_f16.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
     /// `silu(gate) * up` for `n_rows` rows of `n` values, written as f16 activations of `n_pad`
-    /// values per row: see [`TowerKernels::gate_f16`] in `ares-gpu`. The shader
-    /// `tower_gate_f16.comp` is not written yet.
+    /// values per row: see [`TowerKernels::gate_f16`] in `ares-gpu`.
     ///
     /// # Safety
     ///
@@ -923,7 +928,6 @@ impl TowerKernels {
         n_pad: u32,
         n_rows: u32,
     ) -> Result<()> {
-        let _ = (stream, gate, up, out);
         if n == 0 || n_pad < n || !n_pad.is_multiple_of(4) {
             return Err(invalid(
                 "tower gate",
@@ -933,12 +937,15 @@ impl TowerKernels {
         if n_rows == 0 {
             return Ok(());
         }
-        Err(invalid("tower gate", "the shader tower_gate_f16.comp is not written yet".to_owned()))
+        check_alignment("tower gate output", out, 16)?;
+        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n).u32(n_pad).u32(n_rows);
+        // SAFETY: the argument list matches tower_gate_f16.comp; the ranges are the caller's
+        // guarantee.
+        unsafe { self.gate_f16.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
     /// The pixtral 2D rotation and the f16 rows per head of query, key and value: see
-    /// [`TowerKernels::rotate_2d`] in `ares-gpu`. The shader `tower_rotate_2d.comp` is not
-    /// written yet.
+    /// [`TowerKernels::rotate_2d`] in `ares-gpu`.
     ///
     /// # Safety
     ///
@@ -956,7 +963,6 @@ impl TowerKernels {
         step: f32,
         odd: f32,
     ) -> Result<()> {
-        let _ = (stream, planes, heads, pos, step, odd);
         let pairs = shape.head_dim / 2;
         let fits = p0.checked_add(n_rows).is_some_and(|end| end <= shape.n_patches);
         if !shape.head_dim.is_multiple_of(4) || pairs > ROTATE_MAX_PAIRS || !fits {
@@ -974,10 +980,22 @@ impl TowerKernels {
         if n_rows == 0 {
             return Ok(());
         }
-        Err(invalid(
-            "tower rotation",
-            "the shader tower_rotate_2d.comp is not written yet".to_owned(),
-        ))
+        check_alignment("tower heads", heads, 4)?;
+        let args = Args::new()
+            .ptr(planes)
+            .ptr(heads)
+            .ptr(pos)
+            .u32(shape.n_head)
+            .u32(shape.head_dim)
+            .u32(shape.pitch())
+            .u32(shape.n_patches)
+            .u32(p0)
+            .u32(n_rows)
+            .f32(step)
+            .f32(odd);
+        // SAFETY: the argument list matches tower_rotate_2d.comp; the ranges are the caller's
+        // guarantee.
+        unsafe { self.rotate_2d.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
     /// Attention of every patch over every patch, head by head:
@@ -1077,10 +1095,7 @@ impl TowerKernels {
             return Err(invalid(
                 "tower attention",
                 format!(
-                    "heads of {} values have no kernel: tower_attention_tile_d{} and \
-                     tower_attention_cm_d{} are not written (it has one for {:?})",
-                    shape.head_dim,
-                    shape.head_dim,
+                    "heads of {} values have no kernel (there is one for {:?})",
                     shape.head_dim,
                     ATTENTION_HEADS.map(|(d, ..)| d)
                 ),
@@ -1283,11 +1298,13 @@ mod tests {
 
     /// The attention on tiles runs on every device, so its workgroup variables are within the 16
     /// KiB of shared memory Vulkan guarantees (the probabilities' read-back takes 2 KiB of the
-    /// 11 for heads of 72 values, of the 14 for heads of 96).
+    /// 11 for heads of 72 values, of the 14 for heads of 96); for heads of 128 a chunk of 14 keys
+    /// takes the place of 16.
     #[test]
     fn the_attention_on_tiles_fits_the_shared_memory_every_device_has() {
         assert_eq!(tile_attention_shared_bytes(72), 11264);
         assert_eq!(tile_attention_shared_bytes(96), 14336);
+        assert_eq!(tile_attention_shared_bytes(128), 16128);
         for (d, name, _) in ATTENTION_HEADS {
             let words = spirv_words(image(name).unwrap()).unwrap();
             let bytes = workgroup_bytes(&words);
@@ -1303,6 +1320,7 @@ mod tests {
     fn the_shared_memory_the_matrices_attention_needs_is_what_its_shader_declares() {
         assert_eq!(matrix_attention_shared_bytes(72), 25856);
         assert_eq!(matrix_attention_shared_bytes(96), 27904);
+        assert_eq!(matrix_attention_shared_bytes(128), 32000);
         for (d, _, name) in ATTENTION_HEADS {
             let words = spirv_words(image(name).unwrap()).unwrap();
             let bytes = workgroup_bytes(&words);

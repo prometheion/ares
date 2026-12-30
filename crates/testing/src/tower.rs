@@ -1,13 +1,12 @@
-//! CPU twins of the pixtral tower's missing kernels: what
-//! `ares_gpu::TowerKernels::rms_norm_f16`, `gate_f16` and `rotate_2d` compute, so that a
-//! kernel can be held to it (`crates/model/tests/nemochonk_vision.rs` holds these to the
-//! reference's stages). The arithmetic is that of the trait's doc comments: sums and
-//! products in `f32` in the order given there, values before the row's power-of-two scaling
-//! and f16 rounding (the kernel's output decoded is these values within that rounding).
+//! What the row kernels of the pixtral image tower compute, on the host: the twins of
+//! `ares_gpu::TowerKernels::rms_norm_f16`, `gate_f16` and `rotate_2d`. The kernel tests of both
+//! backends hold the kernels to them, and `crates/model/tests/nemochonk_vision.rs` holds them to
+//! the stages of the tower's reference. The arithmetic is that of the trait's comments in `f32`;
+//! the values are those before a row's scaling by its power of two and the rounding to f16.
 
 /// `rms_norm_f16`: `n_rows` rows of `n` values with `weight` (no bias), rows of `n_pad` values
-/// (padding zero), `n_pad >= n`. The sum of squares is taken in `f32` in increasing index
-/// order; `scale = 1 / sqrt(sum / n + eps)` in `f32`; each value is `(x[i] * scale) * weight[i]`.
+/// (padding zero), `n_pad >= n`. The sum of squares is taken in `f64` and
+/// rounded once; `scale = 1 / sqrt(sum / n + eps)` in `f32`; each value is `(x[i] * scale) * weight[i]`.
 pub fn rms_norm_f16_values(
     x: &[f32],
     weight: &[f32],
@@ -22,8 +21,8 @@ pub fn rms_norm_f16_values(
     let mut out = vec![0.0f32; n_rows * n_pad];
     for r in 0..n_rows {
         let row = &x[r * n..(r + 1) * n];
-        let sum = row.iter().fold(0.0f32, |sum, v| sum + v * v);
-        let scale = 1.0 / (sum / n as f32 + eps).sqrt();
+        let sum: f64 = row.iter().map(|v| f64::from(*v).powi(2)).sum();
+        let scale = 1.0 / ((sum / n as f64) as f32 + eps).sqrt();
         let dst = &mut out[r * n_pad..r * n_pad + n];
         for i in 0..n {
             dst[i] = row[i] * scale * weight[i];

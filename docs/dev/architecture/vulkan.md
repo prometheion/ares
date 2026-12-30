@@ -747,6 +747,12 @@ them, their bits.
   of three planes of query, key and value with their biases by the patch's column and row, and
   the gather of the patch rows into the merged rows. The tests hold them to CUDA's semantics as
   for Qwen's.
+- **Pixtral's tower** ([images.md](images.md#pixtrals-projector)) adds the attention for heads of
+  128 values (32 000 bytes of shared memory on matrices; on tiles a chunk has 14 keys instead of
+  16, 16 128 bytes, and the query stays in f16 pairs, since its values and the sums in `f32` are more
+  than the 256 registers of a thread: 3.7 ms instead of 5.8 on the RTX 4070 for the load's check) and three row kernels: the RMS norm without bias and the SiLU gate, each
+  writing f16 activations, and the rotation of three planes without biases by the patch's row and
+  column.
 - **Padding.** The weight kernels of this backend take inputs in steps of 64 values, CUDA's in
   steps of 32 (`Kernels::matmul_input_multiple`): `ffn_down` has 4304 inputs, so its rows are
   padded to 4352 here and 4320 there, and the plan of the tower's VRAM works the sizes out

@@ -174,12 +174,14 @@ const SOFT_DOUBLE: [&str; 4] =
 /// The attention of the image tower (`shaders/tower_attention_tile.glsl`): a template compiled
 /// per head size (`TOWER_D`), the name, the template and its definitions. `src/tower.rs` names
 /// them the same way. The head size is a build variant of the kernel: 72 is the Qwen3.8
-/// projectors', 96 Muse Glimmer's.
-const TOWER_ATTENTION: [(&str, &str, &[&str]); 4] = [
+/// projectors', 96 Muse Glimmer's, 128 pixtral's.
+const TOWER_ATTENTION: [(&str, &str, &[&str]); 6] = [
     ("tower_attention_tile_d72", "tower_attention_tile.glsl", &["-DTOWER_D=72"]),
     ("tower_attention_cm_d72", "tower_attention_cm.glsl", &["-DTOWER_D=72"]),
     ("tower_attention_tile_d96", "tower_attention_tile.glsl", &["-DTOWER_D=96"]),
     ("tower_attention_cm_d96", "tower_attention_cm.glsl", &["-DTOWER_D=96"]),
+    ("tower_attention_tile_d128", "tower_attention_tile.glsl", &["-DTOWER_D=128"]),
+    ("tower_attention_cm_d128", "tower_attention_cm.glsl", &["-DTOWER_D=128"]),
 ];
 
 /// The pairs a workgroup of the many-row expert kernels in narrow warps takes (`ER_RUN`;

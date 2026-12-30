@@ -1152,14 +1152,12 @@ fn the_projector_prepares_an_image_with_its_breaks_and_names_it() {
     assert_eq!(vram.vram_bytes(), vram.plan().image_bytes() + scratch.bytes);
 }
 
-/// The CPU twins of the missing kernels (`nemochonk::vision::kernels`): the RMS norm and the
+/// The CPU twins of the tower's own kernels (`ares_testing::tower`): the RMS norm and the
 /// gate match the reference's stages of block 0, the rotation matches its rotated query and
 /// key and its values, and the padding columns are zero.
 #[test]
 fn the_cpu_twins_of_the_missing_kernels_match_the_reference() {
-    use ares_model::nemochonk::vision::kernels::{
-        gate_f16_values, rms_norm_f16_values, rotate_2d_values,
-    };
+    use ares_testing::tower::{gate_f16_values, rms_norm_f16_values, rotate_2d_values};
     let gguf = open(Synthetic::small(7).bytes());
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();

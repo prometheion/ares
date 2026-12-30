@@ -198,8 +198,8 @@ fn groups(patches: u32) -> impl Iterator<Item = (u32, u32)> {
 }
 
 impl<B: Gpu> DeviceTower<B> {
-    /// Lays the weights of a projector out on `device` in `home`. Refused for a kernel that is
-    /// not written yet (naming it), a matrix whose type has no tile kernel, whose weights are
+    /// Lays the weights of a projector out on `device` in `home`. Refused for
+    /// a matrix whose type has no tile kernel, whose weights are
     /// beyond the range of f16, a head size the attention has no kernel for, or a width whose
     /// activations the pass cannot pad.
     pub fn load(
@@ -220,14 +220,10 @@ impl<B: Gpu> DeviceTower<B> {
         }
         let head_dim = config.head_dim() as u32;
         let tower = B::TowerKernels::load(device, kernels, head_dim)?;
-        let mut missing: Vec<String> = tower.missing().into_iter().map(str::to_owned).collect();
         if !B::TowerKernels::has_attention(head_dim) {
-            missing.push(B::TowerKernels::attention_kernel_name(head_dim));
-        }
-        if !missing.is_empty() {
             return Err(unsupported(
-                "the image tower",
-                format!("the kernels it needs are not written: {}", missing.join(", ")),
+                "the attention",
+                format!("heads of {head_dim} values have no kernel"),
             ));
         }
         let mut matrices: Vec<(String, GgmlType, &Matrix<'_>)> = Vec::new();

@@ -1,11 +1,12 @@
 // The attention of the image tower on cooperative matrices (the counterpart of CUDA's
 // `ares_tower_attention_*` on tensor cores, `kernels/tower_attention.cuh`; the fast variant
 // of `tower_attention_tile.glsl`, which has the same semantics, windows and push constants).
-// Compiled once per head size (`-DTOWER_D=72`, `tower_attention_cm_d72`; 96 for Muse Glimmer).
+// Compiled once per head size (`-DTOWER_D=72`, `tower_attention_cm_d72`; 96 for Muse Glimmer,
+// 128 for pixtral).
 //
 // The shape of FlashAttention 2 on 16 x 16 x 16 matrices of f16 with f32 sums: a workgroup of 4
 // subgroups of 32 holds 64 queries of one head, 16 to a subgroup, as five matrices of A in
-// registers (the head's 80 padded values are five slabs of 16, 96 six), and walks the keys in chunks of
+// registers (the head's 80 padded values are five slabs of 16, 96 six, 128 eight), and walks the keys in chunks of
 // 32 staged in shared memory as f16 rows. For a chunk, a subgroup
 // - forms S = Q K^T as two matrices of 16 x 16 (f32 sums of products of f16 operands, the same
 //   products the tile kernel sums, only in the order of the tensor cores),
@@ -14,8 +15,8 @@
 //   rounded, as CUDA's kernel does (see "The rounding" below),
 // - rescales the accumulators when a row's maximum rose (they are stored, scaled and loaded
 //   again; a row's maximum rises rarely after the first chunks, so most chunks skip this), and
-// - adds P V: the probabilities as matrices of A, the values as matrices of B, into five
-//   matrices of f32.
+// - adds P V: the probabilities as matrices of A, the values as matrices of B, into as
+//   many matrices of f32.
 // At the end the accumulators are divided by the sums and written as f32 rows of the tower's
 // width. Queries past the window's last patch are computed on zeros and not written; keys past
 // it are staged as zeros and left out of the softmax.

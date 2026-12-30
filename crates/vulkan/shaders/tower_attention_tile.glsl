@@ -3,17 +3,17 @@
 // every patch of the window, head by head, with no mask and no cache. A window is a range of
 // patches: the whole image (Qwen's towers), or one of the windows Muse Glimmer's sparse layers
 // attend in, which its patch order makes ranges. Compiled once per head size (`-DTOWER_D=72`,
-// `tower_attention_tile_d72`; 96 for Muse Glimmer).
+// `tower_attention_tile_d72`; 96 for Muse Glimmer, 128 for pixtral).
 //
 // The language models' attention reads stored pages and wants heads of a multiple of 32
-// values; the tower's heads have 72 and its keys are the image's patches, all present at once,
+// values; the towers' heads have 72, 96 or 128 and their keys are the image's patches, all present at once,
 // up to 16384 of them. This kernel is the one that needs nothing of the device but f16 values
-// in storage and 11 KiB of shared memory; the one on cooperative matrices
+// in storage and 11 to 16 KiB of shared memory; the one on cooperative matrices
 // (`tower_attention_cm.glsl`) is the fast one where the device has them.
 //
 // It has the semantics of the CUDA kernel, the shape of FlashAttention 2: a workgroup of 64
 // invocations holds 64 queries of one head, one each, in registers, and walks the keys in chunks
-// of 16 staged in shared memory as f32 (converted once per workgroup, not once per query):
+// of 16 (14 for heads of 128) staged in shared memory as f32 (converted once per workgroup, not once per query):
 // S = Q K^T with f32 sums of products of f16 operands (exact in f32, so only the order of the
 // sum differs from the tensor cores'), the softmax online in f32 in base 2 (the scores scaled by
 // scale * log2 e), the probabilities rounded to f16 and summed as rounded (see "The rounding"
@@ -43,7 +43,9 @@ const uint D = TOWER_D;
 const uint D4 = D / 4;                   // vec4s of a head's row
 const uint PITCH = (D + 15) / 16 * 16;   // halves of a stored row
 const uint QUERIES = 64;                 // one invocation each
-const uint KEYS = 16;                    // keys and values of a chunk
+// Keys and values of a chunk: 16, or the even number whose rows (f32) and probabilities fit the
+// 16 KiB of shared memory every device has (14 for heads of 128).
+const uint KEYS = min(16u, 16384u / (8 * D + 2 * QUERIES) / 2 * 2);
 const float MASKED = -1.0e30;
 
 layout(local_size_x = 64) in;
@@ -81,10 +83,21 @@ void main() {
     const uint64_t k_base = q_base + 2 * part;
     const uint64_t v_base = k_base + 2 * part;
 
+    // The query and the sums of the output as f32 are two registers a value, which for heads of
+    // 128 are more than the 256 of an NVIDIA or AMD thread: there the query stays in f16 pairs.
+#if TOWER_D > 96
+    uvec2 q2[D4];
+#else
     vec4 q4[D4];
+#endif
     vec4 o4[D4];
     [[unroll]] for (uint t = 0; t < D4; t++) {
-        q4[t] = q < pc.w_end ? load_quad(q_base + 2 * (uint64_t(q) * PITCH + 4 * t)) : vec4(0.0);
+        const uint64_t at = q_base + 2 * (uint64_t(q) * PITCH + 4 * t);
+#if TOWER_D > 96
+        q2[t] = q < pc.w_end ? HalfQuad(at).v[0] : uvec2(0u);
+#else
+        q4[t] = q < pc.w_end ? load_quad(at) : vec4(0.0);
+#endif
         o4[t] = vec4(0.0);
     }
     float m = MASKED;
@@ -110,12 +123,27 @@ void main() {
 
         float s[KEYS];
         float top = MASKED;
+#if TOWER_D > 96
+        [[unroll]] for (uint j = 0; j < KEYS; j++) {
+            s[j] = 0.0;
+        }
+        [[unroll]] for (uint t = 0; t < D4; t++) {
+            const vec4 part_q = vec4(unpackHalf2x16(q2[t].x), unpackHalf2x16(q2[t].y));
+            [[unroll]] for (uint j = 0; j < KEYS; j++) {
+                s[j] += dot(part_q, key_rows[j * D4 + t]);
+            }
+        }
+#else
         [[unroll]] for (uint j = 0; j < KEYS; j++) {
             float acc = 0.0;
             [[unroll]] for (uint t = 0; t < D4; t++) {
                 acc += dot(q4[t], key_rows[j * D4 + t]);
             }
-            s[j] = j < valid ? acc * pc.scale_log2 : MASKED;
+            s[j] = acc;
+        }
+#endif
+        [[unroll]] for (uint j = 0; j < KEYS; j++) {
+            s[j] = j < valid ? s[j] * pc.scale_log2 : MASKED;
             top = max(top, s[j]);
         }
         const float next = max(m, top);
