@@ -366,11 +366,17 @@ impl Drop for CancelGuard {
 async fn hand_over(
     lease: &Lease,
     id: RequestId,
+    structured: bool,
+    tool_names: Vec<String>,
     submit: impl FnOnce(&dyn Engine) -> Result<(), ares_api::EngineError> + Send + 'static,
 ) -> Result<CancelGuard, ApiError> {
-    let turn = SUBMISSIONS.acquire().await.expect("nothing closes it");
+    // The compile place comes before the turn, and both live in the blocking closure so that a
+    // client that leaves does not free them while the compile and tokenization still run.
+    let place = compile_place(structured).await;
+    let turn = SUBMISSIONS.clone().acquire_owned().await.expect("nothing closes it");
     let held = lease.clone();
     let (accepted, _held) = tokio::task::spawn_blocking(move || {
+        let _place = place;
         let _turn = turn;
         let engine = held.engine().clone();
         let accepted = submit(&*engine).map(|()| CancelGuard { engine, id, armed: true });
@@ -379,16 +385,35 @@ async fn hand_over(
     })
     .await
     .map_err(|e| ApiError::internal(format!("the submission of the request was lost: {e}")))?;
-    accepted.map_err(|e| ApiError::from_engine(&**lease.engine(), e))
+    accepted.map_err(|e| {
+        let e = crate::tools::compact_tool_error(&tool_names, e);
+        ApiError::from_engine(&**lease.engine(), e)
+    })
 }
 
 /// Turns to hand a request to the engine, far below the 512 threads of the
 /// pool: bodies, statistics and loads of models keep threads of the same pool,
 /// and a request waits for its turn without a thread (#402).
-static SUBMISSIONS: LazyLock<Semaphore> = LazyLock::new(|| {
+static SUBMISSIONS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     let processors = std::thread::available_parallelism().map_or(4, NonZero::get);
-    Semaphore::new((2 * processors).min(128))
+    Arc::new(Semaphore::new((2 * processors).min(128)))
 });
+
+/// The most grammars compiled at once in one process: a compile can take up to 797 MiB.
+const MOST_COMPILES: usize = 2;
+
+/// Compiling place for requests with a structure, taken inside [`hand_over`] before its turn of
+/// [`SUBMISSIONS`]; requests without a grammar never wait for it.
+static COMPILES: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MOST_COMPILES)));
+
+async fn compile_place(structured: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if structured {
+        Some(COMPILES.clone().acquire_owned().await.expect("nothing closes it"))
+    } else {
+        None
+    }
+}
 
 /// A request that the engine has accepted.
 /// How often a request that waits for its engine looks whether the engine
@@ -527,7 +552,9 @@ impl Run {
         buffer: usize,
         stop: Stop,
         log_text: bool,
+        tool_names: Vec<String>,
     ) -> Result<Self, ApiError> {
+        let structured = request.structure.is_some();
         let id = request.id;
         let model = request.model.clone();
         let seed = request.sampling.seed;
@@ -579,7 +606,7 @@ impl Run {
         };
         let submitted = tokio::select! {
             biased;
-            submitted = hand_over(lease, id, move |engine| engine.submit(request, sink)) => submitted,
+            submitted = hand_over(lease, id, structured, tool_names, move |engine| engine.submit(request, sink)) => submitted,
             // The task cancels what the engine still accepts.
             error = run.stop.raised() => return Err(error),
         };
@@ -1060,7 +1087,7 @@ impl DecisionRun {
 
         let guard = tokio::select! {
             biased;
-            guard = hand_over(lease, id, move |engine| engine.decide(request, sink)) => guard?,
+            guard = hand_over(lease, id, false, Vec::new(), move |engine| engine.decide(request, sink)) => guard?,
             // The task cancels what the engine still accepts.
             error = stop.raised() => return Err(error),
         };
@@ -1129,6 +1156,42 @@ mod tests {
         assert!(told.due(s(6.5), 0.6));
         assert!(told.due(s(16.5), 0.61), "after 10 s whatever it did");
         assert!(!told.due(s(30.0), 1.0), "the end is the request's own line");
+    }
+
+    #[tokio::test]
+    async fn compile_places_only_wait_requests_with_a_grammar_and_a_leaving_client_never_compiles()
+    {
+        let first = compile_place(true).await.expect("a free place");
+        let second = compile_place(true).await.expect("a second free place");
+        // A request without a grammar is answered at once while both places are taken.
+        let mut no_grammar = Box::pin(compile_place(false));
+        let answered = tokio::select! {
+            biased;
+            place = &mut no_grammar => place.is_none(),
+            _ = std::future::ready(()) => false,
+        };
+        assert!(answered, "a request without a grammar must not wait");
+        // A request with a grammar waits, and dropping its future (client leaving) leaves it
+        // uncompiled after the places are free again.
+        let compiled = Arc::new(AtomicBool::new(false));
+        let flag = compiled.clone();
+        let mut waiting = Box::pin(async move {
+            let _place = compile_place(true).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let still_waiting = tokio::select! {
+            biased;
+            _ = &mut waiting => false,
+            _ = std::future::ready(()) => true,
+        };
+        assert!(still_waiting, "the request with a grammar must wait while both places are taken");
+        drop(waiting);
+        drop(first);
+        drop(second);
+        assert!(!compiled.load(Ordering::SeqCst), "a client that left must never compile");
+        let again1 = compile_place(true).await.expect("a free place");
+        let again2 = compile_place(true).await.expect("another free place");
+        drop((again1, again2));
     }
 
     /// A reply's speed is in the log from its 100th token, at most once in 3 s

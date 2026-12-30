@@ -18,8 +18,8 @@ an interrupt (below).
 
 ## The engine
 
-`ares-grammar` wraps llguidance (MIT, crates.io, 1.9; `Cargo.toml` leaves out the thread pool of
-its C interface; it builds offline once fetched). It is an Earley parser over lexemes found by a
+`ares-grammar` wraps llguidance (MIT, 1.9, vendored and patched in `vendor/llguidance`; see its
+ARES.md; `Cargo.toml` leaves out its C interface's thread pool). It is an Earley parser over lexemes found by a
 lexer built on derivatives of regular expressions, and computes the mask by walking the
 vocabulary's trie.
 
@@ -221,8 +221,29 @@ text at 415 (`the_grammar_costs_what_the_mask_costs_per_step` in
   doubles, so an integer past 2^53 in `const` or `enum` would be written as another one; it
   negates integer bounds unchecked, so a `maximum` below the 64-bit integers would overflow the
   stack and end the server; and it follows every remainder of a `multipleOf` with no limit on its
-  first step, so together they may be at most 2^20 (without the decimal point). A `minimum` at or
-  below the smallest 64-bit integer is moved to the least bound the engine holds, 1024 above it.
+  first step, so together they may be at most 2^20 (without the decimal point), counting the
+  different values over all the tools and arguments of a request once. A `minimum` at or below
+  the smallest 64-bit integer is moved to the least bound the engine holds, 1024 above it.
+- Copies made by `allOf`, `$ref` beside keywords and merged `anyOf`/`oneOf` options, and patterns
+  merged into one string, are bounded inside the patched llguidance and the patched derivre
+  behind it (`vendor/llguidance/src/json`, `vendor/derivre/src/relevance.rs`, see their ARES.md):
+  copied schema bytes past 100 MiB (`max_copied_bytes` in `SchemaBuilderOptions`) and one `And`
+  derivative of merged patterns past 4096 branches are refused with a 400 that names schema
+  copies or schema patterns. Measured on 2026-12-30 under `prlimit --as=8589934592`: the
+  24-pattern tail shape is refused in 3 ms and 0.3 MiB (it took 2 GiB before), and merged
+  patterns such as `two_long` and 25 simple patterns compile; the worst input took 797 MiB and
+  4.9 s (300 tools of 700 chained definitions, refused after their grammar passed 500 000
+  symbols), and `bigreq.json` (200 000 required names) is refused in 0.1 s. Comparing
+  `patternProperties` costs the cube of the count in each object, 32 << 20 over one schema; 65,
+  80, 100 and 200 in one object compile, `pp64ref` and `pp64ref3000` are refused in about 1.7 s,
+  `ppall300` in about 1.9 s, while 64 in each of a thousand objects is refused as too many to
+  compare. An object with more than 21,845 required members is refused before ordering them, and
+  the sum over the tools of one request is not bounded by the patternProperties check.
+  At most two grammars compile at once in a process, also when clients leave: the server bridge
+  takes an async semaphore of two inside `hand_over` before its `SUBMISSIONS` turn, only for
+  requests with a structure, and holds both permits in the blocking closure until the compile
+  has ended and the prompt is tokenized. `CallRule::lark()` runs on a blocking thread (300 tools
+  took 94-167 ms in release).
 - `grammar` together with `json_schema` or `response_format` is a 400 (llama-server silently takes
   one).
 - If the engine fails mid-reply (it ran out of the fuel it gives a grammar, or the grammar allows

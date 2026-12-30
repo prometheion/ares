@@ -266,6 +266,14 @@ fn a_multiple_of_more_than_the_engine_can_follow_is_refused_by_name() {
         let message = refusal(&toy, &schema);
         assert!(message.contains("multipleOf"), "{message}");
     }
+    let message = refusal(
+        &toy,
+        &json!({"type": "object", "properties": {
+            "a": {"type": "integer", "multipleOf": 700_001},
+            "b": {"type": "integer", "multipleOf": 700_003},
+        }}),
+    );
+    assert!(message.contains("the multipleOf of the JSON schema add up to"), "{message}");
 }
 
 #[test]
@@ -372,4 +380,668 @@ fn a_grammar_of_more_symbols_than_the_engine_can_number_is_refused_by_name() {
     assert!(!accepts(&toy, &mut most, r#"{"a":1}"#));
     let mut most = toy.grammar(Source::Gbnf(&rules(20_000)));
     assert!(accepts(&toy, &mut most, "aaaz") && !accepts(&toy, &mut most, "aaa"));
+}
+
+/// Refuses a schema in the engine, with a message that names what is too large.
+fn refused(toy: &Toy, schema: &Value, what: &str) -> String {
+    match toy.compiler.compile(Source::JsonSchema(&schema.to_string())) {
+        Err(Error::Compile(message) | Error::Schema(message)) => {
+            assert!(message.contains("too large"), "{message}");
+            assert!(message.contains(what), "{message}");
+            message
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("the schema should not compile"),
+    }
+}
+
+fn doubling(count: usize, use_schema: impl Fn(&str) -> Value, leaf: Value) -> Value {
+    let mut defs = serde_json::Map::new();
+    for at in 0..count {
+        let definition = if at + 1 == count {
+            leaf.clone()
+        } else {
+            let next = format!("#/$defs/a{}", at + 1);
+            json!({
+                "type": "object",
+                "properties": {"x": use_schema(&next), "y": use_schema(&next)}
+            })
+        };
+        defs.insert(format!("a{at}"), definition);
+    }
+    json!({"$ref": "#/$defs/a0", "$defs": defs})
+}
+
+fn chain(count: usize, leaf: Value) -> Value {
+    let mut defs = serde_json::Map::new();
+    for at in 0..count {
+        let definition = if at + 1 == count {
+            leaf.clone()
+        } else {
+            let next = format!("#/$defs/a{}", at + 1);
+            json!({
+                "type": "object",
+                "properties": {"x": {"$ref": next, "type": "object"}}
+            })
+        };
+        defs.insert(format!("a{at}"), definition);
+    }
+    json!({"$ref": "#/$defs/a0", "$defs": defs})
+}
+
+fn pattern(i: usize) -> Value {
+    json!({"type": "string", "pattern": format!("^[ab]*a[ab]{{{i}}}$")})
+}
+
+#[test]
+fn the_patterns_row_of_the_issue_is_refused() {
+    let toy = toy();
+    let patterns: Vec<Value> = (0..300)
+        .map(|i| json!({"type": "string", "pattern": format!("^[ab]*a[ab]{{{i}}}$")}))
+        .collect();
+    refused(&toy, &json!({"allOf": patterns}), "patterns");
+    let modest: Vec<Value> = (1..=10)
+        .map(|i| json!({"type": "string", "pattern": format!("^[a-z]{{{i},}}$")}))
+        .collect();
+    let modest = json!({"allOf": modest});
+    assert!(accepts_json(&toy, &modest, "\"aaaaaaaaaa\""));
+    assert!(!accepts_json(&toy, &modest, "\"aaaaaaaaa\""));
+}
+
+#[test]
+fn patterns_merged_through_any_of_or_a_property_are_refused() {
+    let toy = toy();
+    let defs: serde_json::Map<_, _> = (1..=24).map(|i| (format!("p{i}"), pattern(i))).collect();
+    let through_any = json!({
+        "allOf": (1..=24).map(|i| json!({"anyOf": [{"$ref": format!("#/$defs/p{i}")}]})).collect::<Vec<_>>(),
+        "$defs": defs,
+    });
+    refused(&toy, &through_any, "patterns");
+    let defs: serde_json::Map<_, _> = (1..=24).map(|i| (format!("p{i}"), pattern(i))).collect();
+    let through_property = json!({
+        "allOf": (1..=24).map(|i| json!({"type": "object", "properties": {"x": {"$ref": format!("#/$defs/p{i}")}}})).collect::<Vec<_>>(),
+        "$defs": defs,
+    });
+    refused(&toy, &through_property, "patterns");
+}
+
+#[test]
+fn the_doubling_row_of_the_issue_and_any_of_nullable_not_are_refused() {
+    let toy = toy();
+    let row = doubling(22, |r| json!({"$ref": r, "type": "object"}), json!({"type": "object"}));
+    refused(&toy, &row, "copies");
+    let any = doubling(
+        22,
+        |r| json!({"anyOf": [{"$ref": r}, {"type": "null"}], "type": "object"}),
+        json!({"type": "object"}),
+    );
+    refused(&toy, &any, "copies");
+    let nullable =
+        doubling(21, |r| json!({"$ref": r, "nullable": true}), json!({"type": "object"}));
+    refused(&toy, &nullable, "copies");
+    let not =
+        doubling(20, |r| json!({"$ref": r, "not": {"type": "null"}}), json!({"type": "object"}));
+    refused(&toy, &not, "copies");
+    let modest = doubling(8, |r| json!({"$ref": r, "type": "object"}), json!({"type": "object"}));
+    assert!(accepts_json(&toy, &modest, "{}"));
+    assert!(!accepts_json(&toy, &modest, r#"{"x":1}"#));
+}
+
+#[test]
+fn the_chain_row_of_the_issue_and_walk_shapes_are_refused() {
+    let toy = toy();
+    let issued = chain(4000, json!({"type": "object"}));
+    refused(&toy, &issued, "copies");
+    let modest = chain(100, json!({"type": "object"}));
+    assert!(accepts_json(&toy, &modest, "{}"));
+    assert!(!accepts_json(&toy, &modest, r#"{"x":1}"#));
+    let leaf = json!({"type": "object", "properties": {"z": {"type": "string", "pattern": "^a$"}}});
+    let walk = doubling(20, |r| json!({"$ref": r, "type": "object"}), leaf.clone());
+    refused(&toy, &walk, "copies");
+    let long_walk = chain(4000, leaf);
+    refused(&toy, &long_walk, "copies");
+}
+
+/// An object whose required names make its Schema weight large without making it slow to use.
+fn big_required_object(count: usize) -> Value {
+    let required: Vec<Value> = (0..count).map(|i| json!(format!("r{i}"))).collect();
+    json!({"type": "object", "required": required})
+}
+
+fn narrow_object() -> Value {
+    json!({"type": "object", "maxProperties": 0})
+}
+
+fn optional_property(inner: Value) -> Value {
+    json!({"type": "object", "properties": {"p": inner}})
+}
+
+#[test]
+fn charge_one_of_options_left_is_bounded() {
+    let toy = toy();
+    let schema = optional_property(json!({
+        "oneOf": (0..500).map(|_| narrow_object()).collect::<Vec<_>>(),
+        "allOf": [big_required_object(6000)],
+    }));
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn charge_one_of_schema_left_is_bounded() {
+    let toy = toy();
+    let schema = optional_property(json!({
+        "allOf": [big_required_object(6000)],
+        "oneOf": (0..500).map(|_| narrow_object()).collect::<Vec<_>>(),
+    }));
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn charge_any_of_options_left_is_bounded() {
+    let toy = toy();
+    let schema = optional_property(json!({
+        "anyOf": (0..500).map(|_| narrow_object()).collect::<Vec<_>>(),
+        "allOf": [big_required_object(6000)],
+    }));
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn charge_any_of_schema_left_is_bounded() {
+    let toy = toy();
+    let schema = optional_property(json!({
+        "allOf": [big_required_object(6000)],
+        "anyOf": (0..500).map(|_| narrow_object()).collect::<Vec<_>>(),
+    }));
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn charge_object_property_copy_is_bounded() {
+    let toy = toy();
+    let properties: serde_json::Map<_, _> =
+        (0..500).map(|i| (format!("k{i}"), narrow_object())).collect();
+    let schema = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false,
+        "allOf": [{"type": "object", "additionalProperties": big_required_object(6000)}],
+    });
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn pattern_properties_are_charged_by_the_cube_of_their_count() {
+    let toy = toy();
+    let one = |i: usize| (format!("^x{i:03}-"), json!({"type": "string"}));
+    let many = |count: usize| -> Value {
+        let patterns: serde_json::Map<_, _> = (0..count).map(one).collect();
+        json!({"type": "object", "patternProperties": patterns})
+    };
+    for count in [65, 80, 100, 200] {
+        assert!(accepts_json(&toy, &many(count), "{}"), "{count} patterns compile");
+    }
+    let with_refs = |count: usize| -> Value {
+        let properties: serde_json::Map<_, _> = (0..count)
+            .map(|i| (format!("o{i}"), json!({"$ref": "#/$defs/o", "type": "object"})))
+            .collect();
+        let patterns: serde_json::Map<_, _> =
+            (0..64).map(|i| (format!("^x{i}-"), json!({"type": "string"}))).collect();
+        json!({
+            "type": "object",
+            "properties": properties,
+            "$defs": {"o": {"type": "object", "patternProperties": patterns}},
+        })
+    };
+    let ppall = json!({"allOf": (0..300).map(|i| {
+        let mut patterns = serde_json::Map::new();
+        patterns.insert(format!("^x{i:03}-"), json!({"type": "string"}));
+        json!({"type": "object", "patternProperties": patterns})
+    }).collect::<Vec<_>>()});
+    for schema in [with_refs(1000), with_refs(3000), ppall] {
+        let Err(Error::Compile(message)) =
+            toy.compiler.compile(Source::JsonSchema(&schema.to_string()))
+        else {
+            panic!(
+                "{:?} should pass the comparison budget",
+                schema.to_string().chars().take(80).collect::<String>()
+            )
+        };
+        assert!(message.contains("too many patternProperties to compare"), "{message}");
+    }
+}
+
+#[test]
+fn an_object_past_the_required_limit_is_refused_before_ordering() {
+    let toy = toy();
+    let required = |count: usize| -> Value {
+        let names: Vec<Value> = (0..count).map(|i| json!(format!("r{i}"))).collect();
+        json!({"type": "object", "properties": {}, "required": names})
+    };
+    let started = std::time::Instant::now();
+    let refused = toy.compiler.compile(Source::JsonSchema(&required(21_900).to_string()));
+    let Err(Error::Compile(message) | Error::Schema(message)) = refused else {
+        panic!("21,900 required members should be refused")
+    };
+    assert!(message.contains("required members"), "{message}");
+    assert!(started.elapsed().as_millis() < 1000, "{:?}", started.elapsed());
+    assert!(
+        toy.compiler.compile(Source::JsonSchema(&required(21_800).to_string())).is_ok(),
+        "21,800 required members compile"
+    );
+}
+
+#[test]
+fn charge_pattern_properties_additional_first_is_bounded() {
+    let toy = toy();
+    let patterns: serde_json::Map<_, _> =
+        (0..64).map(|i| (format!("^a{i:02}"), narrow_object())).collect();
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "patternProperties": patterns,
+        "allOf": [{"type": "object", "additionalProperties": big_required_object(40000)}],
+    });
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn charge_pattern_properties_additional_second_is_bounded() {
+    let toy = toy();
+    let patterns: serde_json::Map<_, _> =
+        (0..64).map(|i| (format!("^a{i:02}"), narrow_object())).collect();
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": big_required_object(40000),
+        "allOf": [{
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": patterns,
+        }],
+    });
+    refused(&toy, &schema, "copies");
+}
+
+#[test]
+fn large_additional_properties_pattern_properties_and_prefix_items_are_refused() {
+    let toy = toy();
+    let big = {
+        let props: serde_json::Map<_, _> =
+            (0..1000).map(|i| (format!("p{i}"), json!({"type": "boolean"}))).collect();
+        json!({"type": "object", "properties": props})
+    };
+    let names: serde_json::Map<_, _> = (0..5000).map(|i| (format!("q{i}"), json!({}))).collect();
+    let addl = json!({"allOf": [
+        {"type": "object", "additionalProperties": big},
+        {"type": "object", "properties": names},
+    ]});
+    refused(&toy, &addl, "copies");
+    let names: serde_json::Map<_, _> = (0..5000).map(|i| (format!("q{i}"), json!({}))).collect();
+    let patp = json!({
+        "type": "object",
+        "properties": names,
+        "patternProperties": {"^q": big},
+    });
+    refused(&toy, &patp, "copies");
+    let prefix: Vec<Value> = (0..5000).map(|_| json!({})).collect();
+    let prefx = json!({"allOf": [
+        {"type": "array", "items": big},
+        {"type": "array", "prefixItems": prefix},
+    ]});
+    refused(&toy, &prefx, "copies");
+}
+
+#[test]
+fn many_required_names_and_a_long_pattern_copied_many_times_are_refused() {
+    let toy = toy();
+    let required: Vec<Value> = (0..5000).map(|i| json!(format!("name{i}"))).collect();
+    let defs = json!({"b": {"type": "object", "required": required}});
+    let properties: serde_json::Map<_, _> = (0..8000)
+        .map(|i| (format!("q{i}"), json!({"$ref": "#/$defs/b", "type": "object"})))
+        .collect();
+    let req = json!({"type": "object", "properties": properties, "$defs": defs});
+    refused(&toy, &req, "copies");
+    let defs = json!({"b": {"type": "string", "pattern": "a".repeat(200_000)}});
+    let properties: serde_json::Map<_, _> = (0..8000)
+        .map(|i| (format!("q{i}"), json!({"$ref": "#/$defs/b", "type": "object"})))
+        .collect();
+    let longpat = json!({"type": "object", "properties": properties, "$defs": defs});
+    refused(&toy, &longpat, "copies");
+}
+
+/// The plain-kind shortcut in the four oneOf/anyOf arms must give the same result as
+/// intersecting each option today: compare every pair of representative Schema kinds against
+/// `allOf` of the pair, in both key orders for oneOf and anyOf.
+#[test]
+fn every_pair_of_schema_kinds_intersects_as_all_of() {
+    let toy = toy();
+    let kinds = vec![
+        ("null", json!({"type": "null"})),
+        ("any", json!({})),
+        ("false", json!(false)),
+        ("boolean", json!({"type": "boolean"})),
+        ("boolean true", json!({"const": true})),
+        ("boolean false", json!({"const": false})),
+        ("number", json!({"type": "number"})),
+        ("integer", json!({"type": "integer"})),
+        ("number const", json!({"const": 1})),
+        ("integer const", json!({"const": 2})),
+        ("string", json!({"type": "string"})),
+        ("string pattern", json!({"type": "string", "pattern": "^a+$"})),
+        ("string const", json!({"const": "x"})),
+        ("array", json!({"type": "array"})),
+        ("array const", json!({"const": [1]})),
+        ("object", json!({"type": "object"})),
+        ("object const", json!({"const": {"a": 1}})),
+    ];
+    let candidates = [
+        "null",
+        "true",
+        "false",
+        "0",
+        "1",
+        "2",
+        "1.5",
+        "\"x\"",
+        "\"y\"",
+        "\"aa\"",
+        "[]",
+        "[1]",
+        "{}",
+        r#"{"a":1}"#,
+    ];
+    let outcome =
+        |schema: &Value| match toy.compiler.compile(Source::JsonSchema(&schema.to_string())) {
+            Ok(grammar) => Ok(grammar),
+            Err(Error::Compile(message) | Error::Schema(message)) => Err(message),
+            Err(other) => panic!("{other:?}"),
+        };
+    for (name_a, a) in &kinds {
+        for (name_b, b) in &kinds {
+            let direct_ab = outcome(&json!({"allOf": [a, b]}));
+            let direct_ba = outcome(&json!({"allOf": [b, a]}));
+            let wrapped = [
+                (json!({"oneOf": [a, a], "allOf": [b]}), &direct_ab),
+                (json!({"allOf": [b], "oneOf": [a, a]}), &direct_ba),
+                (json!({"anyOf": [a, a], "allOf": [b]}), &direct_ab),
+                (json!({"allOf": [b], "anyOf": [a, a]}), &direct_ba),
+            ];
+            for (which, (schema, direct)) in wrapped.iter().enumerate() {
+                let got = outcome(schema);
+                match (direct, &got) {
+                    (Err(want), Err(have)) => {
+                        assert_eq!(want, have, "{name_a} x {name_b} arm {which}")
+                    }
+                    (Ok(want), Ok(have)) => {
+                        for text in candidates {
+                            let want_ok = accepts(&toy, &mut want.clone(), text);
+                            let have_ok = accepts(&toy, &mut have.clone(), text);
+                            assert_eq!(
+                                want_ok, have_ok,
+                                "{name_a} x {name_b} arm {which} on {text}"
+                            );
+                        }
+                    }
+                    _ => panic!(
+                        "{name_a} x {name_b} arm {which}: allOf={direct:?}, shortcut={got:?}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// `nullable` beside `$ref` became an anyOf over all types, and every option copied the ref
+/// target before the two plain kinds were thrown away as incompatible.
+#[test]
+fn openapi_nullable_refs_compile() {
+    let toy = toy();
+    let oapi = |k: usize, nullable: bool| -> Value {
+        let base = json!({
+            "type": "object",
+            "properties": (0..30).map(|j| {
+                (format!("meta{j}"), json!({"type": "string", "nullable": true}))
+            }).collect::<serde_json::Map<_, _>>(),
+            "required": ["meta0"],
+        });
+        let response = |q: usize| {
+            let props: serde_json::Map<_, _> = (0..20)
+                .map(|j| {
+                    let mut property = json!({"$ref": "#/$defs/Sub", "description": "s"});
+                    if nullable {
+                        property["nullable"] = json!(true);
+                    }
+                    (format!("r{q}_{j}"), property)
+                })
+                .collect();
+            json!({"allOf": [
+                {"$ref": "#/$defs/Base"},
+                {"$ref": "#/$defs/Mixin"},
+                {"type": "object", "properties": props},
+            ]})
+        };
+        let mut defs = serde_json::Map::new();
+        defs.insert("Base".into(), base);
+        defs.insert(
+            "Mixin".into(),
+            json!({
+                "type": "object",
+                "properties": (0..10).map(|j| {
+                    (format!("m{j}"), json!({"type": "string", "format": "date-time"}))
+                }).collect::<serde_json::Map<_, _>>(),
+            }),
+        );
+        defs.insert(
+            "Sub".into(),
+            json!({
+                "type": "object",
+                "properties": (0..25).map(|j| {
+                    (format!("s{j}"), json!({"type": ["string", "null"]}))
+                }).collect::<serde_json::Map<_, _>>(),
+            }),
+        );
+        for q in 0..k {
+            defs.insert(format!("R{q}"), response(q));
+        }
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "body": {
+                    "oneOf": (0..k).map(|q| json!({"$ref": format!("#/$defs/R{q}")})).collect::<Vec<_>>(),
+                    "discriminator": {"propertyName": "kind"},
+                },
+                "id": {"type": "string", "format": "uuid"},
+            },
+            "required": ["body"],
+        });
+        schema["$defs"] = Value::Object(defs);
+        schema
+    };
+    for k in [12, 16, 18, 20, 23] {
+        for nullable in [true, false] {
+            let schema = oapi(k, nullable);
+            assert!(
+                toy.compiler.compile(Source::JsonSchema(&schema.to_string())).is_ok(),
+                "oapi{k} nullable={nullable}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pattern_merge_past_the_derivative_branch_limit_is_refused_and_leaves_other_grammars_right() {
+    let toy = toy();
+    let tail =
+        |count: usize| -> Value { json!({"allOf": (1..=count).map(pattern).collect::<Vec<_>>()}) };
+    for schema in [
+        tail(15),
+        json!({"allOf": (1..=24).map(|i| {
+            json!({"type": "string", "pattern": format!("a.{{{i}}}$")})
+        }).collect::<Vec<_>>()}),
+        json!({"allOf": (1..=7).map(|i| {
+            let branches: Vec<String> = (0..14)
+                .map(|j| format!("[a-{}].{{{}}}", (b'a' + j + 1) as char, i + j))
+                .collect();
+            json!({"type": "string", "pattern": format!("(?:{})$", branches.join("|"))})
+        }).collect::<Vec<_>>()}),
+        json!({"type": "object", "properties": {"z": tail(15)}}),
+    ] {
+        let refused = toy.compiler.compile(Source::JsonSchema(&schema.to_string()));
+        let Err(Error::Compile(message)) = refused else {
+            panic!("{:.80} should be refused", schema.to_string())
+        };
+        assert!(message.contains("too many branches"), "{message}");
+    }
+    let lark = format!(
+        "T: {}\nstart: T\n",
+        (1..=15).map(|i| format!("/^[ab]*a[ab]{{{i}}}$/")).collect::<Vec<_>>().join(" & ")
+    );
+    let refused = toy.compiler.compile(Source::Lark(&lark));
+    let Err(Error::Compile(message)) = refused else {
+        panic!("the lexer's relevance check should refuse the merged token")
+    };
+    assert!(message.contains("relevance") || message.contains("too many branches"), "{message}");
+    // No public path reaches the derivre cache that saw this refusal (llguidance builds and
+    // drops it while checking the schema), so this compiles with fresh caches and checks only
+    // process-level state; `sym_deriv.clear()` is tested inside vendor/derivre.
+    let ok = json!({"type": "object", "properties": {
+        "x": {"type": "string", "pattern": "^[a-z]+$"},
+    }, "required": ["x"]});
+    assert!(accepts_json(&toy, &ok, r#"{"x":"abc"}"#));
+    assert!(!accepts_json(&toy, &ok, r#"{"x":"a1"}"#));
+}
+
+#[test]
+fn two_long_patterns_compile() {
+    let toy = toy();
+    let long =
+        format!("^({})$", (0..400).map(|i| format!("region-{i:03}")).collect::<Vec<_>>().join("|"));
+    let schema = json!({"allOf": [
+        {"type": "string", "pattern": long},
+        {"type": "string", "pattern": "^[a-z0-9-]+$"},
+    ]});
+    assert!(accepts_json(&toy, &schema, "\"region-001\""));
+    assert!(!accepts_json(&toy, &schema, "\"region_001\""));
+}
+
+#[test]
+fn the_harmless_schemas_compile() {
+    let toy = toy();
+    let nullable_objects = json!({"allOf": (0..16).map(|k| {
+        let props: serde_json::Map<_, _> = (0..5).map(|j| (format!("m{k}_{j}"), json!({"type": "string"}))).collect();
+        json!({"anyOf": [{"type": "object", "properties": props}, {"type": "null"}]})
+    }).collect::<Vec<_>>()});
+    assert!(accepts_json(&toy, &nullable_objects, "null"));
+    let pattern_properties = json!({"allOf": (0..25).map(|k| {
+        json!({
+            "type": "object",
+            "properties": {},
+            "patternProperties": {format!("^x{k}-"): {"type": "string", "pattern": "^[a-z]+$"}}
+        })
+    }).collect::<Vec<_>>()});
+    assert!(accepts_json(&toy, &pattern_properties, "{}"));
+    let simple = json!({"allOf": ("abcdefghijklmnopqrstuvwxy".chars().map(|c| {
+        json!({"type": "string", "pattern": format!("^[^{c}]*$")})
+    }).collect::<Vec<_>>())});
+    assert!(accepts_json(&toy, &simple, "\"123\""));
+    assert!(!accepts_json(&toy, &simple, "\"a\""));
+}
+
+/// A derivre regex whose transition relevance check passes the branch limit enters its error
+/// state and stays there instead of reading the shortened alphabet again.
+#[test]
+fn a_regex_that_errors_on_a_transition_stays_in_its_error_state() {
+    use llguidance::derivre::{RegexAst, RegexBuilder, StateID};
+    let mut builder = RegexBuilder::new();
+    let ast = RegexAst::And(
+        (1..=15)
+            .map(|i| {
+                RegexAst::Repeat(Box::new(RegexAst::Regex(format!("[ab]*a[ab]{{{i}}}"))), 0, 1)
+            })
+            .collect(),
+    );
+    let expr = builder.mk(&ast).expect("an expression");
+    let mut rx = builder.to_regex_limited(expr, 1_000_000).expect("a regex");
+    let initial = rx.initial_state();
+    assert_eq!(rx.transition(initial, b'a'), StateID::DEAD);
+    assert!(rx.alpha().has_error(), "the branch limit marks the regex");
+    assert_eq!(rx.transition(initial, b'b'), StateID::DEAD);
+    assert_eq!(rx.transition(initial, b'a'), StateID::DEAD);
+}
+
+/// Array merges that pad a missing `items` with `Any` charge every padded item.
+#[test]
+fn charge_array_prefix_padding_any_is_bounded() {
+    let toy = toy();
+    let base = optional_property(json!({
+        "oneOf": (0..500).map(|_| narrow_object()).collect::<Vec<_>>(),
+        "allOf": [big_required_object(4550)],
+    }));
+    let prefix: Vec<Value> = (0..20_000).map(|_| json!({})).collect();
+    let pad = json!({"allOf": [
+        {"type": "array", "prefixItems": prefix},
+        {"type": "array"},
+    ]});
+    let schema = json!({
+        "type": "object",
+        "properties": {"base": base, "pad": pad},
+    });
+    refused(&toy, &schema, "copies");
+}
+
+/// The first operand of an `And` derivative can already be past the branch limit; it is refused
+/// before it is paired with a second operand whose bytes do not overlap it.
+#[test]
+fn a_wide_first_operand_of_an_and_derivative_is_refused() {
+    use llguidance::derivre::RegexAst;
+    use llguidance::derivre::raw::RelevanceCache;
+    let mut branches = Vec::new();
+    for i in 0..4200u32 {
+        let first = 1 + (i % 70);
+        let mut second = 71 + (i / 70);
+        if second >= u32::from(b'z') {
+            second += 1;
+        }
+        let mut words = vec![0u32; 8];
+        words[(first / 32) as usize] |= 1 << (first % 32);
+        words[(second / 32) as usize] |= 1 << (second % 32);
+        let tail = vec![(i / 100) as u8 + 1, (i % 100) as u8 + 1];
+        branches
+            .push(RegexAst::Concat(vec![RegexAst::ByteSet(words), RegexAst::ByteLiteral(tail)]));
+    }
+    let ast = RegexAst::And(vec![RegexAst::Byte(b'z'), RegexAst::Or(branches)]);
+    let mut builder = llguidance::derivre::RegexBuilder::new();
+    let expr = builder.mk(&ast).expect("an expression");
+    let mut exprs = builder.into_exprset();
+    let mut cache = RelevanceCache::new();
+    let got = cache.is_non_empty_limited(&mut exprs, expr, 1_000_000);
+    assert!(got.is_err(), "the wide first operand is refused before pairing: {got:?}");
+}
+
+/// A containment check that ends on the branch limit is not remembered as a false answer.
+#[test]
+fn a_wide_containment_check_is_not_remembered_as_false() {
+    use llguidance::derivre::RegexAst;
+    use llguidance::derivre::raw::{DerivCache, RelevanceCache};
+    let tail =
+        RegexAst::And((1..=15).map(|i| RegexAst::Regex(format!("^[ab]*a[ab]{{{i}}}$"))).collect());
+    let small = RegexAst::Repeat(Box::new(tail), 2, 2);
+    let big = RegexAst::Repeat(Box::new(RegexAst::Regex("a".to_string())), 3, 3);
+    let mut builder = llguidance::derivre::RegexBuilder::new();
+    let small = builder.mk(&small).expect("a small expression");
+    let big = builder.mk(&big).expect("a big expression");
+    let mut exprs = builder.into_exprset();
+    let mut deriv = DerivCache::new();
+    let mut cache = RelevanceCache::new();
+    assert!(
+        cache
+            .is_contained_in_prefixes(&mut exprs, &mut deriv, small, big, 1_000_000, true)
+            .is_err()
+    );
+    assert!(
+        cache
+            .is_contained_in_prefixes(&mut exprs, &mut deriv, small, big, 1_000_000, true)
+            .is_err(),
+        "the branch-limit error was not cached as a false answer"
+    );
 }
