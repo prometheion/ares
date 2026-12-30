@@ -1,5 +1,7 @@
 # Experiments: Qwen4-35B-A3B
 
+**Verdict (2026-12-30):** Ares is not further from the exact answer than llama.cpp: at the 3345 answer tokens its prompt-wide mean KL is 0.0238 nats against llama.cpp's 0.0370 (0.64 times), its 99th percentile 0.378 against 0.570 (0.66 times), its equal-best share 96.47 % against 95.25 %, and its largest loss 3.30 nats against 7.56; the odd words are therefore the file's and this case is closed.
+
 Dated measurements of Qwen4-35B-A3B (`qwen4exp`, the architecture of Flash-Next at other
 sizes; how Ares runs it: "Qwen4-35B-A3B" in
 [`../architecture/flash-next.md`](../architecture/flash-next.md)). They are not kept
@@ -3033,26 +3035,28 @@ products in f16 where Strata multiplies int8. Played through the recorded step p
 (a simulation that gave 27.0 for main's 26.8 and 34.8 for Strata's 34.4), several waiting prompts in one pass would give
 about 34 turns a minute at four and at eight agents, and prompt kernels a quarter faster about 40 (#540, #541, #545).
 
-## Odd German words and Ares's greedy differences (2026-12-30)
+## Exact reference of the odd words (2026-12-30)
 
-Swift Q6_K, Ares bb838e5e (`nodraft.ini`, 20 greedy answers of `de-nodraft.txt`), judged by
-llama.cpp 50283ac0 on the same file, prompt and prefix tokens (`/tokenize`; 3345 answer tokens):
-ordinary positions, the first token of each of 11 odd spans, and all tokens of those spans.
+The Swift Q6_K CPU reference (`qwen4exp::reference`, exact arithmetic: f32 weights as the file
+decodes, no 8-bit rounding, K and V not quantised) read each of the 20 texts once as a whole
+(3345 answer tokens; 10 threads, `nice`; one text took 81 s, so all 20 ran). KL is truth ||
+engine over the truth's 64 tokens and the rest, with the engine's logprob of each truth
+token exact; loss is truth logprob(best) minus truth logprob(chosen).
 
-| Places | Tokens | llama.cpp ranks Ares's token first | Mean probability of Ares's token |
-| --- | ---: | ---: | ---: |
-| ordinary | 3308 | 3144 (95.0 %) | 0.868 |
-| odd spans, first token | 11 | 10 (90.9 %) | 0.593 |
-| odd spans, all tokens | 37 | 30 (81.1 %) | 0.631 |
-| all | 3345 | 3174 (94.9 %) | 0.865 |
+| Engine | mean KL | median | 99th pct | max | equal best | largest loss |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ares prompt-wide, CUDA, fast | 0.0238 | 0.00048 | 0.378 | 2.62 | 3227 (96.47 %) | 3.30 |
+| Ares decode-like, CUDA, fast | 0.0249 | 0.00050 | 0.393 | 3.16 | 3208 (95.90 %) | 4.51 |
+| Ares prompt-wide, `precision=exact` | 0.0149 | 0.00023 | 0.209 | 3.87 | 3253 (97.25 %) | 4.51 |
+| Ares decode-like, `precision=exact` | 0.0226 | 0.00051 | 0.357 | 2.56 | 3223 (96.35 %) | 3.30 |
+| Ares Vulkan decode-like | 0.0232 | 0.00049 | 0.389 | 1.72 | 3227 (96.47 %) | 6.09 |
+| llama.cpp 50283ac0 CPU | 0.0370 | 0.00096 | 0.570 | 2.56 | 3186 (95.25 %) | 7.56 |
+| reference, 8-bit roundings (all parts, 3 texts) | 0.0255 | 0.00039 | 0.281 | 2.16 | 515/528 (97.54 %) | 1.75 |
 
-- The odd spans of the 20 greedy answers: much, Glasfaders, Haushote, thus, Shockwave, the English
-  sentence of Windrad, corresponding, Drehzahlübertagung, 数据结构, Garraten, worbei.
-- In the free run's llama.cpp logits, ten of eleven odd first tokens rank first (p 0.37 to 0.95);
-  the exception is `corresponding` (rank 3, p 0.107; best ` well` p 0.532). Inside `Glasfaders`
-  llama.cpp prefers `fad` (p 0.625) to Ares's `f` (rank 14, p 0.0012), spelling `Glasfaden`.
-- Ordinary tokens have 5.0 % non-first ranks too, including margins over 4 nats. Switches on two
-  prompts did not bring a right token back consistently; reruns shift at near ties.
-- Forty answers per quant through Ares without drafts, odd word occurrences counted by hand from
-  the hapax word list (English sentences word by word): Q6_K 78, Q8_0 79, IQ3_XXS 29, UD-Q4_K_XL 28
-  (including one runaway span of 256 `产生` counted once; UD via Vulkan on the LLM host).
+- The 25 places over 1.5 nats: Ares prompt-wide picks truth's best token at 15/25, exact
+  prompt-wide at 18/25, Vulkan decode-like at 16/25 and llama.cpp at 13/25; the rounded
+  reference (3 texts) at 7/10. The 25 rows are in `/var/tmp/ares-german/handback.md`.
+- On the three rounded-reference texts (`02_Kühlschrank`, `03_Wärmepumpe`, `04_Glasfaserkabel`),
+  mean KL is Ares prompt-wide 0.0250, llama.cpp 0.0436, reference rounded 0.0255.
+- The switches and the earlier odd-span count remain in the history; this is the exact-answer
+  round, not a mend.
