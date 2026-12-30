@@ -13,35 +13,33 @@ Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
 - After the first release (section 2), in this order: #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), then #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware (in work by a contributor). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
-## 1. Before the first release: 0.1.0
+## 1. The first release: 0.1.0
 
-What is left:
-- **Fixes from the bug hunt:** pull request #567.
-- **The release** (#314), started by hand from `main` once these are in. It brings one server binary for Linux x86_64, which runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
-
-The measurements for the README (#314) set every engine up the same way: the 27B against llama.cpp, the 35B and Flash-Next against Strata, with one request, four agents at once, and the memory held. The release does not wait for all of them.
+It is out: one server binary for Linux x86_64, which runs on CUDA where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL. Its fixes land on `main` and come as 0.1.1, 0.1.2 and so on.
 
 ## 2. After the first release: 0.2.0
 
-The first release is 0.1.0. Fixes for it land on `main` and come as 0.1.1, 0.1.2 and so on. All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`). Work on that branch has begun.
+All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`). Work on that branch has begun.
 
-Three pieces, in this order, with one exception: the kernels' part of the profile (#545) starts right after the first release, beside the new models, since most kernels do not depend on them and every new model gains from it. The rest of the profile decides what all other speed work is about; bugs and features run beside them the whole time.
+Three pieces, in this order, with two exceptions. The kernels' part of the profile (#545) runs beside the new models, since most kernels do not depend on them and every new model gains from it. And the prompts of mixtures (#541) come between Mistral 5 Nano and DeepSeek-V4.1-Flash. The rest of the profile decides what all other speed work is about; bugs and features run beside them the whole time.
 
 ### 1. New models
 
-Both pipelines read a model's description, so a new model becomes a description and the few kinds of layers, experts and routers that it needs first. #411 Mistral 5 Nano is the first one on the general mixture pipeline, and in work. Its tool calls and its kind of sparse attention are on `dev/0.2`; its router comes next. Each model also gets defaults of its own: a context that fits what it costs in memory, and the sampling its maker recommends, which its file names. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Expert pruning comes with it, since most of that model's experts lie on the drive: opt-in, because it changes the answers, and with its loss measured. #566 Hy4.1-flash comes later, after the profile of the whole engine: it shares nearly all of its parts with these two.
+Both pipelines read a model's description, so a new model becomes a description and the few kinds of layers, experts and routers that it needs first. #411 Mistral 5 Nano is the first one on the general mixture pipeline, and in work: on `dev/0.2` it runs through the server, on CUDA and Vulkan, and drafts with its MTP block. Images, faster prompts and faster decode are next. Each model also gets defaults of its own: a context that fits what it costs in memory, and the sampling its maker recommends, which its file names. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it, after the prompts: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Expert pruning comes with it, since most of that model's experts lie on the drive: opt-in, because it changes the answers, and with its loss measured. #566 Hy4.1-flash comes later, after the profile of the whole engine: it shares nearly all of its parts with these two.
 
 ### 2. The profile (#451)
 
 **Kernels first, beside the new models (#545).** Each kernel is set beside its card's peak and beside the engine that does the same work fastest, on RTX 30, 40 and 50 cards first; Turing (#26) and AMD through HIP (#514) follow with testers who have such cards. Where another engine is clearly faster and its licence allows it (Strata, Basalt, Radiance, Caldera), its kernel is taken over first and improved after. It stays if the results are right and a whole step gets faster. In this order: prompts of dense models, the stream mixers of prompts, the experts' rows, attention in long prompts, steps of several rows.
 
+**Then the prompts of mixtures (#541), before DeepSeek-V4.1-Flash.** Where experts are missing in VRAM, other engines read prompts of the same or a like model two to four times as fast on several cards (#610 and our own runs). Each stage of a prompt is set beside the fastest engine on the same card, with its share of the time first, and what is better there is taken over where the licence allows it.
+
 **Then the whole engine, once the large new models run.** One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
 
 **It compares with other engines.** Each stage is set beside Strata, or llama.cpp where it is the faster one (on AMD Radiance and Caldera; Basalt on RTX 50 cards alone, once Ares has kernels made for them), and beside what the card's peak allows, so that it shows where time is lost and not only where it goes. What decides is the throughput of 2, 4 and 8 agents at once, where Ares is to be clearly ahead, then the speed for the RAM held; the speed of one request alone comes third.
 
-**It goes through six parts, in this order.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it. None is built before that, apart from the kernels and what the first release takes:
+**It goes through six parts, in this order.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it. None is built before that, apart from the kernels and the early round on prompts:
 1. #540, **several requests at once**, steps and the host;
-2. #541, **prompts of mixtures**, the decode right after them (#424: half speed in the first 300 tokens after a 32K prompt), and K and V beyond VRAM;
+2. #541, **prompts of mixtures**: what the early round left, the decode right after them (#424: half speed in the first 300 tokens after a 32K prompt), and K and V beyond VRAM;
 3. #542, **SSD streaming and little RAM**. The goal: half of a mixture's experts on the drive, and hardly any slowdown. A guess of the next experts trained once for each model is tried on recordings before that, as soon as Mistral 5 Nano runs: on the 35B, Flash-Next and Mistral. Weighed first there: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies;
 4. #543, **two and more cards**;
 5. #544, **drafting**;
