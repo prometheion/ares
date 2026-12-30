@@ -3090,60 +3090,60 @@ for tests that no server option reaches (weight products in f16, sums in f32).
 
 ## Longer windows (2026-12-30, branch `study/longer-windows`)
 
-Measured on the LLM host's RTX 5060 Ti 16 GB (the PC's cards were busy; this is #247's card), one card, `--context
-262144 --kv q8 --ram 24G --parallel 1`, release build 24dd04c9 (`ARES_CUDA_ARCHS=120`), greedy (`temperature` 0,
-thinking off, max 512 tokens), one exclusive hold a setup, two rounds in opposite order. Texts: code (write an LRU
-cache; edit a function), a regular JSON list, English and German prose, a tool call, and code behind 19 029 tokens.
-`UD-Q4_K_XL` is the main file, `IQ3_XXS` only for MTP 4 and 8; the n-gram drafter joins the block. `--draft-vocab` was
-`docs/user/draft-vocab/qwen35-general.txt` without its `# tokenizer:` line (same ids and merges; the fingerprint differs
-by the pre-tokenizer name, `qwen4` against `qwen35`). Why the default is 4: on two cards on 2026-11-15 the block's
-fourth link was accepted 7 times of 18 where the first three were accepted two times of three, and a rejected draft of a
-mixture costs what a token costs (`DRAFT_WINDOW`). This differs: one card, `--ram 24G`, IQ3_XXS and UD-Q4_K_XL, windows
-4, 6, 8, 512-token replies plus one 19 029-token prompt.
+Measured on the LLM host's RTX 5060 Ti 16 GB (the PC's cards were busy; this is #247's card), one card, `--context 262144 --kv q8 --ram 24G
+--parallel 1`, release build 24dd04c9 (`ARES_CUDA_ARCHS=120`), greedy (`temperature` 0, thinking off, max 512 tokens), one exclusive hold a
+setup, two rounds in opposite order; and on the PC's RTX 4070 with Swift IQ3_XXS, one round, loads 8 to 13. Texts: code (write an LRU cache;
+edit a function), a regular JSON list, English and German prose, a tool call, and code behind 19 029 tokens. On the host `UD-Q4_K_XL` is the
+main file, `IQ3_XXS` only for MTP 4 and 8; the n-gram drafter joins the block. `--draft-vocab` was
+`docs/user/draft-vocab/qwen35-general.txt` without its `# tokenizer:` line (same ids and merges; the fingerprint differs by the
+pre-tokenizer name, `qwen4` against `qwen35`). Why the default is 4: on two cards on 2026-11-15 the block's fourth link was accepted 7 times
+of 18 where the first three were accepted two times of three, and a rejected draft of a mixture costs what a token costs (`DRAFT_WINDOW`).
+This differs: one card, `--ram 24G`, UD-Q4_K_XL and IQ3_XXS, windows 4, 6, 8, 512-token replies plus one 19 029-token prompt.
 
-**RTX 5060 Ti, UD-Q4_K_XL**, tokens/s (mean of two rounds; every round wrote another text, below):
-
-| tokens/s | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| none | 77.8 | 78.8 | 78.4 | 77.4 | 87.7 | 60.5 | 58.4 |
-| MTP, window 4 | 122.9 | 125.2 | 139.9 | 78.5 | 84.1 | 76.1 | 86.2 |
-| MTP, window 6 | 123.1 | 132.0 | 135.8 | 77.6 | 83.0 | 78.9 | 98.0 |
-| MTP, window 8 | 121.6 | 127.1 | 140.0 | 76.0 | 84.5 | 76.2 | 98.9 |
-| MTP, window 8, draft list | 137.8 | 136.8 | 158.4 | 82.9 | 82.7 | 81.8 | 104.8 |
-
-**RTX 5060 Ti, IQ3_XXS**, tokens/s (mean of two rounds):
+**RTX 5060 Ti**, tokens/s (mean of two rounds; every round wrote another text, below):
 
 | tokens/s | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| MTP, window 4 | 158.3 | 158.2 | 198.4 | 106.8 | 105.5 | 113.2 | 101.6 |
-| MTP, window 8 | 149.2 | 147.4 | 192.5 | 98.7 | 101.3 | 115.7 | 111.8 |
+| UD-Q4_K_XL: none | 77.8 | 78.8 | 78.4 | 77.4 | 87.7 | 60.5 | 58.4 |
+| UD-Q4_K_XL: MTP 4 | 122.9 | 125.2 | 139.9 | 78.5 | 84.1 | 76.1 | 86.2 |
+| UD-Q4_K_XL: MTP 6 | 123.1 | 132.0 | 135.8 | 77.6 | 83.0 | 78.9 | 98.0 |
+| UD-Q4_K_XL: MTP 8 | 121.6 | 127.1 | 140.0 | 76.0 | 84.5 | 76.2 | 98.9 |
+| UD-Q4_K_XL: MTP 8 + list | 137.8 | 136.8 | 158.4 | 82.9 | 82.7 | 81.8 | 104.8 |
+| IQ3_XXS: MTP 4 | 158.3 | 158.2 | 198.4 | 106.8 | 105.5 | 113.2 | 101.6 |
+| IQ3_XXS: MTP 8 | 149.2 | 147.4 | 192.5 | 98.7 | 101.3 | 115.7 | 111.8 |
 
-- **Where drafts fail (EN and DE prose):** on UD-Q4_K_XL EN prose is 78.5, 77.6 and 76.0 tokens/s at windows 4, 6 and 8,
-  German 84.1, 83.0 and 84.5; tokens a step stay 1.4 to 1.9, accepted drafts 30 to 45 %, and the drafting step grows 5.2
-  to 5.8 ms while verifying stays 18.9 to 19.1 ms. On IQ3_XXS EN falls 106.8 to 98.7, German 105.5 to 101.3, tokens a
-  step 2.10 to 2.04 and 1.83 to 1.81, drafting 4.6 to 5.8 ms.
-- **A step's cost** (median of the texts): UD-Q4_K_XL MTP 4 drafts 5.2 ms and verifies 20.3 ms, 2.41 tokens a step, 24.7
-  ms a step, 76 % accepted; MTP 6: 6.6 + 22.2 ms, 3.48 tokens, 28.6 ms, 72 %; MTP 8: 8.0 + 24.6 ms, 3.67 tokens, 32.4
-  ms, 67 %; MTP 8 with the list: 4.6 + 24.5 ms, 3.60 tokens, 28.8 ms, 68 %. IQ3_XXS: MTP 4: 4.6 + 15.2 ms, 2.30 tokens,
-  19.7 ms, 81 %; MTP 8: 7.9 + 19.6 ms, 3.45 tokens, 27.3 ms, 71 %.
-- **Cut by the cap** (windows with window-1 drafts, all accepted): UD-Q4_K_XL code LRU 62 % of MTP-4 windows, 38 % of
-  MTP-6, 24 % of MTP-8 and 11 % with the list; prose 5 % and 2 % at MTP-4 then 0 % from MTP-6 on. IQ3_XXS code LRU 62 %
-  at MTP-4 against 12 % at MTP-8; prose 13 % and 9 % against 0 % and 0 %.
-- **Slots and buffers (plan lines):** with no drafter the plan's step buffers are 432 MiB and 5840 to 5920 expert slots;
-  with the MTP block 464 MiB and 5560 to 5640 slots at window 4, 6 or 8 (window 4 to 8 moves buffers by 0.1 MiB; slot
-  spread is load to load, from the near-page choice). A mixture reserves the 8 rows of a drafting step for any window up
-  to 8, so the wider window itself takes no more VRAM; the drafter does. With four requests at once, 594 MiB of step
-  buffers and 5320 to 5480 slots. IQ3_XXS with MTP: 464 MiB and 8240 to 8280 slots at 4 or 8.
-- **Four requests at once** (`--parallel 4`, four texts, UD-Q4_K_XL): total 159.5 tokens/s with MTP window 4 (4.45
-  tokens a step, 27.9 ms a step, 4.4 ms drafting) and 179.0 with window 8 (4.06 tokens a step, 22.7 ms a step, 5.1 ms
-  drafting); a step has at most 8 generating rows for all four sequences together.
-- **Texts parted:** on UD-Q4_K_XL 10 runs of a prompt gave 10 texts for five prompts, 7 for the JSON list and 3 for the
-  tool call; on IQ3_XXS 4 runs gave 4 texts for four prompts, 3 for the JSON list and 19k code, 1 for the tool call.
-- **DFlash2 was not measured.** On dev/0.2 the 35B's DFlash2 gets the mean of the streams instead of the mixed attention
-  input (#230, #247); lane tap's fix was not in a buildable branch before these runs. Whether #247 still holds after the
-  fix is not known: its setup was this card, UD-Q4_K_XL, `--ram 48G --context 65536`, two fresh 32k prompts, RadixArk's
-  DFlash2 in Q4: none 64.3/66.3 tokens/s, MTP 89.2/91.2, DFlash2 47.0/47.6, both 53.1/62.5, prompts 1492 against 1748.
-  Also not known: whether the cap should depend on the drafter (the block's drafting step grows 5.2 to 8.0 ms from
-  window 4 to 8 and is 4.6 ms with the list; DFlash2 makes all its drafts in one pass, and is untested), a second card,
-  Vulkan, AMD, more than four requests at once, contexts beyond 19 000 tokens. Whether the default changes is the
+**RTX 4070**, Swift IQ3_XXS, one round, tokens/s:
+
+| tokens/s | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MTP 4 | 159.5 | 168.3 | 175.7 | 115.0 | 114.2 | 125.4 | 135.2 |
+| MTP 8 | 146.7 | 155.0 | 196.7 | 106.1 | 116.7 | 141.9 | 140.1 |
+
+- **Where drafts fail (EN and DE prose):** on UD-Q4_K_XL EN prose is 78.5, 77.6 and 76.0 tokens/s at windows 4, 6 and 8, German 84.1, 83.0
+  and 84.5; tokens a step stay 1.4 to 1.9, accepted drafts 30 to 45 %, and the drafting step grows 5.2 to 5.8 ms while verifying stays 18.9
+  to 19.1 ms. On IQ3_XXS EN falls 106.8 to 98.7, German 105.5 to 101.3, tokens a step 2.10 to 2.04 and 1.83 to 1.81, drafting 4.6 to 5.8 ms.
+- **A step's cost** (median of the texts): UD-Q4_K_XL MTP 4 drafts 5.2 ms and verifies 20.3 ms, 2.41 tokens a step, 24.7 ms a step, 76 %
+  accepted; MTP 6: 6.6 + 22.2 ms, 3.48 tokens, 28.6 ms, 72 %; MTP 8: 8.0 + 24.6 ms, 3.67 tokens, 32.4 ms, 67 %; MTP 8 with the list: 4.6 +
+  24.5 ms, 3.60 tokens, 28.8 ms, 68 %. IQ3_XXS: MTP 4: 4.6 + 15.2 ms, 2.30 tokens, 19.7 ms, 81 %; MTP 8: 7.9 + 19.6 ms, 3.45 tokens, 27.3
+  ms, 71 %. On the 4070: MTP 4: 4.0 + 14.3 ms, 3.04 tokens, 18.1 ms, 80 %; MTP 8: 6.8 + 16.4 ms, 3.62 tokens, 23.0 ms, 77 %.
+- **Cut by the cap** (windows with window-1 drafts, all accepted): UD-Q4_K_XL code LRU 62 % of MTP-4 windows, 38 % of MTP-6, 24 % of MTP-8
+  and 11 % with the list; prose 5 % and 2 % at MTP-4 then 0 % from MTP-6 on. IQ3_XXS code LRU 62 % at MTP-4 against 12 % at MTP-8; prose 13
+  % and 9 % against 0 % and 0 %. On the 4070 code LRU 64 % of MTP-4 windows against 0 % at MTP-8; prose 14 % and 7 % against 0 %.
+- **Slots and buffers (plan lines):** on the host with no drafter the plan's step buffers are 432 MiB and 5840 to 5920 expert slots; with
+  the MTP block 464 MiB and 5560 to 5640 slots at window 4, 6 or 8 (window 4 to 8 moves buffers by 0.1 MiB; slot spread is load to load,
+  from the near-page choice). A mixture reserves the 8 rows of a drafting step for any window up to 8, so the wider window itself takes no
+  more VRAM; the drafter does. With four requests at once, 594 MiB of step buffers and 5320 to 5480 slots. IQ3_XXS with MTP: 464 MiB and
+  8240 to 8280 slots at 4 or 8. On the 4070 (Swift IQ3_XXS): 469 MiB and 6320 slots at window 4, 469.8 MiB and 6760 at window 8.
+- **Four requests at once** (`--parallel 4`, four texts, UD-Q4_K_XL): total 159.5 tokens/s with MTP window 4 (4.45 tokens a step, 27.9 ms a
+  step, 4.4 ms drafting) and 179.0 with window 8 (4.06 tokens a step, 22.7 ms a step, 5.1 ms drafting); a step has at most 8 generating rows
+  for all four sequences together.
+- **Texts parted:** on the host UD-Q4_K_XL 10 runs of a prompt gave 10 texts for five prompts, 7 for the JSON list and 3 for the tool call;
+  on IQ3_XXS 4 runs gave 4 texts for four prompts, 3 for the JSON list and 19k code and 1 for the tool call; on the 4070 the paired MTP-4
+  and MTP-8 replies parted for six of the seven texts (the tool call was the same).
+- **DFlash2 was not measured.** On dev/0.2 the 35B's DFlash2 gets the mean of the streams instead of the mixed attention input (#230, #247);
+  lane tap's fix was not in a buildable branch before these runs. Whether #247 still holds after the fix is not known: its setup was this
+  card, UD-Q4_K_XL, `--ram 48G --context 65536`, two fresh 32k prompts, RadixArk's DFlash2 in Q4: none 64.3/66.3 tokens/s, MTP 89.2/91.2,
+  DFlash2 47.0/47.6, both 53.1/62.5, prompts 1492 against 1748. Also not known: whether the cap should depend on the drafter (the block's
+  drafting step grows 5.2 to 8.0 ms from window 4 to 8 and is 4.6 ms with the list; DFlash2 makes all its drafts in one pass, and is
+  untested), a second card, Vulkan, AMD, more than four requests at once, contexts beyond 19 000 tokens. Whether the default changes is the
   coordinator's decision.
