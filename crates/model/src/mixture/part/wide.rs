@@ -711,10 +711,10 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The first stage of the routed experts of a wide step in the part's `i`-th layer with
-    /// experts. A part that routes runs the router and leaves the picks with the host (the board);
-    /// every part with the shared expert computes it. The experts themselves run in
-    /// [`Part::experts_round`].
-    pub(super) fn moe_wide(
+    /// experts: a part that routes runs the router and leaves the picks with the host (the board).
+    /// The shared expert follows ([`Part::shared_wide`]), which a worker has computed here; the
+    /// experts themselves run in [`Part::experts_round`].
+    pub(super) fn route_wide(
         &mut self,
         env: &StepEnv<'_, B>,
         i: usize,
@@ -723,12 +723,15 @@ impl<B: MixtureGpu> Part<B> {
         let stream = env.stream;
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
-        // What the router and the experts read, and what the shared expert does.
-        let (m, half) = (self.router_rows(i, rows, w.early.is_some()), self.at(s.m));
+        // What the router and the experts read.
+        let m = self.router_rows(i, rows, w.early.is_some());
         let tile = B::ExpertRowKernels::tile_for(&w.shape, rows);
         let wide =
             self.wide_state.as_mut().ok_or_else(|| invalid("a wide step without wide state"))?;
         wide.layer = Some(Layer { index: i, tile, rounds: 0, folded: false });
+        // The rows of the micro-batch before may still be on their way to the host from where this
+        // one's go.
+        self.await_cpu_act(stream)?;
         // SAFETY: scratch and weights of this part, sized for the most rows; the mixed
         // input is the fused read's.
         unsafe {
@@ -814,8 +817,29 @@ impl<B: MixtureGpu> Part<B> {
                 self.board.copies_enqueued(i, &self.side)?;
                 self.enqueue_wide_prediction(stream, i, m, rows)?;
             }
-            self.mark(stream, Phase::Experts)?;
-            if w.early.is_some() {
+        }
+        self.mark(stream, Phase::Experts)
+    }
+
+    /// The shared expert of a wide step in the part's `i`-th layer with experts, on a part that routes
+    /// ([`Part::route_wide`], which ran before, or in a pass before the layer's mixers): its output, or
+    /// zeros without one, is what the experts' is added to.
+    pub(super) fn shared_wide(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        i: usize,
+        w: &MoeW,
+    ) -> Result<(), ModelError> {
+        if self.role == Role::Worker {
+            return Ok(());
+        }
+        let (stream, rows, s) = (env.stream, env.record.dims().n_rows, self.f.s);
+        // Where the router read in front of the mixer, the half's input is the shared expert's alone.
+        let early = w.early.is_some();
+        let half = if early { self.at(s.m) } else { self.router_rows(i, rows, false) };
+        // SAFETY: as in `route_wide`.
+        unsafe {
+            if early {
                 // The f16 form of the half's input goes where that of the router's rows was.
                 self.prepare_rows(stream, half, rows)?;
             }
@@ -876,6 +900,15 @@ impl<B: MixtureGpu> Part<B> {
         }
         wide.act_copied.record(&self.side)?;
         wide.act_pending = true;
+        Ok(())
+    }
+
+    /// What is enqueued on `stream` next waits for the copy of the mixed input that was enqueued last
+    /// ([`Part::cpu_act`]): the next micro-batch of a pass writes its own where that lies.
+    pub(super) fn await_cpu_act(&self, stream: &B::Stream) -> Result<(), ModelError> {
+        if let Some(wide) = self.wide_state.as_ref().filter(|wide| wide.act_pending) {
+            stream.wait_event(&wide.act_copied)?;
+        }
         Ok(())
     }
 

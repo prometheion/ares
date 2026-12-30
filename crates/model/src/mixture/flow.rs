@@ -1356,6 +1356,26 @@ impl<B: MixtureGpu> Flow<B> {
         Ok(())
     }
 
+    /// Takes the steps of `misses`, the experts of `layer` on the part of `turn`, that do not wait. Returns
+    /// whether they are computed.
+    pub(super) fn advance(
+        &self,
+        layer: usize,
+        turn: &mut Turn<'_, '_, B>,
+        misses: &mut Misses<B>,
+    ) -> Result<bool, ModelError> {
+        // A part that does not route waits for the picks of the part that does, which have
+        // reached the host once that part has enqueued the layer; the picks of a pass come with
+        // the pass.
+        let routing = turn.routing;
+        let mixer = routing.mixer.filter(|_| !turn.pass);
+        let routed = mixer.is_none_or(|mixer| self.enqueued[mixer].load(Ordering::Acquire) > layer);
+        let owned = |expert: u32| routing.owns(layer, expert);
+        let progress =
+            misses.advance(turn.part, turn.env, &mut self.lock_feed(), routed, &owned)?;
+        Ok(progress == Progress::Done)
+    }
+
     /// Serves the store until each of `misses`, one for each of `turns`, has brought and
     /// computed what its part misses of `layer`.
     pub(super) fn complete(
@@ -1369,23 +1389,7 @@ impl<B: MixtureGpu> Flow<B> {
         loop {
             let mut done = true;
             for (misses, turn) in misses.iter_mut().zip(turns.iter_mut()) {
-                // A part that does not route waits for the picks of the part that does,
-                // which have reached the host once that part has enqueued the layer; the
-                // picks of a pass come with the pass.
-                let routed = turn.pass
-                    || turn
-                        .routing
-                        .mixer
-                        .is_none_or(|mixer| self.enqueued[mixer].load(Ordering::Acquire) > layer);
-                let routing = turn.routing;
-                let progress = misses.advance(
-                    turn.part,
-                    turn.env,
-                    &mut self.lock_feed(),
-                    routed,
-                    &|expert| routing.owns(layer, expert),
-                )?;
-                done &= progress == Progress::Done;
+                done &= self.advance(layer, turn, misses)?;
             }
             if done {
                 return Ok(());

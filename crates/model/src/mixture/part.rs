@@ -3341,6 +3341,8 @@ impl<B: MixtureGpu> Part<B> {
         });
         // Router and experts that read the streams as they are here.
         let early = layer.ffn.moe().and_then(|moe| moe.early).zip(self.moe_of(i));
+        // In a pass they may have, for every micro-batch, before this one's mixer.
+        let early = early.filter(|_| !self.has_routed(i));
         let early = early.map(|(read, k)| (read, self.router_rows(k, rows, true)));
         let (inj, m) = (self.at(s.inj_a), self.at(s.m));
         self.read(stream, &attn_mixer, write, Some(inj), m, early, push, rows)?;
@@ -3377,7 +3379,9 @@ impl<B: MixtureGpu> Part<B> {
         let moe = self.moe_of(i);
         // Where router and experts have rows of their own already, it is the shared expert's.
         let m = match moe {
-            Some(moe) if early.is_none() => self.router_rows(moe, rows, false),
+            Some(moe) if early.is_none() && !self.has_routed(i) => {
+                self.router_rows(moe, rows, false)
+            }
             _ => self.at(s.m),
         };
         let write = self.take_write();
@@ -3637,7 +3641,10 @@ impl<B: MixtureGpu> Part<B> {
         // The layer's number among those with experts, by which everything behind the router goes.
         let k = self.moe_of(i).ok_or_else(|| invalid("a router in a layer without experts"))?;
         if Self::is_wide(rows) {
-            return self.moe_wide(env, k, w);
+            if !self.has_routed(i) {
+                self.route_wide(env, k, w)?;
+            }
+            return self.shared_wide(env, k, w);
         }
         let s = self.f.s;
         let at = self.expert_at[k];

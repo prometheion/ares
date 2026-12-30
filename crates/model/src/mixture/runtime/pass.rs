@@ -1197,6 +1197,28 @@ impl<B: MixtureGpu> MixtureDevice<B> {
         }
     }
 
+    /// The routers of the part's `moe`-th layer with experts have run for every micro-batch of the running
+    /// group: the picks go to the host, from the part that routes.
+    fn picks_to_host(
+        &self,
+        stream: &B::Stream,
+        run: &PassRun<B>,
+        moe: usize,
+    ) -> Result<(), ModelError> {
+        self.part.pass_routed(stream, moe)?;
+        if self.routing.mixer.is_none() {
+            let (host, copied) = run.picks.target();
+            // SAFETY: the buffer holds the picks of the group's rows. The copies run
+            // behind this layer's routers, which the device runs once the worker has
+            // sent its output of the layer before: until then the buffer holds that
+            // layer's picks, and no thread reads them any more (`SpanPicks`).
+            unsafe { self.part.pass_record_to_host(moe, host, copied)? };
+            run.picks.mark(moe);
+        }
+        self.flow.mark_enqueued(self.index, moe + 1);
+        Ok(())
+    }
+
     /// Runs the step as the pass `key` (the step's segments, tokens and wanted rows are in
     /// `self`), after everything a step does before its rows: from its start, or where it
     /// was paused. Pauses it between two micro-batches when the engine is asked something
@@ -1295,6 +1317,31 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                 if ngram_at == Some(i) && run.next == group.micro.start {
                     self.fetch_rows(&mut run)?;
                 }
+                // The step of all the pass's rows, for the layer's experts.
+                macro_rules! span {
+                    () => {
+                        StepEnv {
+                            trees: &[],
+                            tree_parents: &[],
+                            stream,
+                            record: &run.span,
+                            segments: &run.segments,
+                            token,
+                            tokens: &run.tokens,
+                            ngram: None,
+                            inbound: None,
+                            xbase: 0,
+                            pools: step.pages,
+                            replay: &self.inputs.replay,
+                        }
+                    };
+                }
+                // Where router and experts read in front of the mixer, the routers of every
+                // micro-batch run first: the link and the CPU then work while the device computes
+                // the mixers, on what the picks name. From there to its experts' end the layer is
+                // not paused.
+                let routes_first = !shared && self.part.routes_first(i);
+                let mut early: Option<(usize, Misses<B>)> = None;
                 while run.next < group.micro.end {
                     let m = run.next;
                     let piece = i as u64 * micro_n + m as u64;
@@ -1308,7 +1355,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                             || step.asks.load(Ordering::Acquire) as u32 != asked;
                         let paused = self.flow.pass_paused.load(Ordering::Acquire)
                             || (ran > 0 && asked_or_budget);
-                        if paused {
+                        if paused && early.is_none() {
                             return self.pause_pass(run, step);
                         }
                         if self.flow.worker_lag == Some(WorkerLag::BetweenLooks) {
@@ -1317,6 +1364,42 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                             })?;
                         }
                         self.flow.pass_go.store(piece + 1, Ordering::Release);
+                    }
+                    if let Some(moe) =
+                        self.part.moe_of(i).filter(|_| routes_first && early.is_none())
+                    {
+                        debug_assert_eq!(m, group.micro.start, "a layer that is not paused inside");
+                        for m in group.micro.clone() {
+                            let micro = &run.micro[m];
+                            let env = StepEnv {
+                                trees: &[],
+                                tree_parents: &[],
+                                stream,
+                                record: &micro.record,
+                                segments: &micro.segments,
+                                token,
+                                tokens: &micro.tokens,
+                                ngram: None,
+                                inbound: None,
+                                xbase: 0,
+                                pools: step.pages,
+                                replay: &micro.replay,
+                            };
+                            self.part.pass_route(&env, i, m)?;
+                            self.flow.pump()?;
+                        }
+                        self.picks_to_host(stream, &run, moe)?;
+                        let misses = begin_experts(
+                            &mut self.part,
+                            &self.flow,
+                            self.index,
+                            &span!(),
+                            moe,
+                            &group,
+                            &self.routing,
+                            &run.picks,
+                        )?;
+                        early = Some((moe, misses));
                     }
                     let layer_no = self.part.layer_range().start + i;
                     let xbase = if shared {
@@ -1353,7 +1436,33 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                         pools: step.pages,
                         replay: &micro.replay,
                     };
-                    self.wait_for_the_inbox()?;
+                    match &mut early {
+                        // The wait for the inbox serves the layer's experts too.
+                        Some((moe, misses)) => {
+                            let began = Instant::now();
+                            loop {
+                                let read = match self.part.pass_inbox_read() {
+                                    Some(read) => read.is_done()?,
+                                    None => true,
+                                };
+                                let mut turn = Turn {
+                                    part: &mut self.part,
+                                    index: self.index,
+                                    env: &span!(),
+                                    routing: &self.routing,
+                                    pass: true,
+                                };
+                                self.flow.advance(*moe, &mut turn, misses)?;
+                                self.flow.pump()?;
+                                if read {
+                                    break;
+                                }
+                                self.flow.check(began, "the device read a micro-batch's inbox")?;
+                                std::hint::spin_loop();
+                            }
+                        }
+                        None => self.wait_for_the_inbox()?,
+                    }
                     // Both devices on every layer: a worker has one buffer for the rows the mixer
                     // sends it. From the second layer on the mixer first waits for the worker's
                     // output of the layer before, which comes behind the worker's read of the
@@ -1423,8 +1532,11 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     // "The inbox by the cores").
                     // A layer without experts guesses those of the next that has some, so that
                     // the drive goes on.
-                    let guess =
-                        self.part.next_moe(i).filter(|k| run.guessed.is_none_or(|g| g < *k));
+                    // A layer whose routers ran first needs none.
+                    let guess = self
+                        .part
+                        .next_moe(i)
+                        .filter(|k| early.is_none() && run.guessed.is_none_or(|g| g < *k));
                     if let Some(k) = guess.filter(|_| run.next == group.micro.start + ahead) {
                         run.guessed = Some(k);
                         self.flow.guess_layer(self.index, k, group.rows, &self.routing)?;
@@ -1451,42 +1563,33 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                 };
                 // Every micro-batch of the group has routed: the picks of its rows go to the
                 // host, and the layer's experts run for all of them.
-                self.part.pass_routed(stream, moe)?;
-                if !follows {
-                    let (host, copied) = run.picks.target();
-                    // SAFETY: the buffer holds the picks of the group's rows. The copies run
-                    // behind this layer's routers, which the device runs once the worker has
-                    // sent its output of the layer before: until then the buffer holds that
-                    // layer's picks, and no thread reads them any more (`SpanPicks`).
-                    unsafe { self.part.pass_record_to_host(moe, host, copied)? };
-                    run.picks.mark(moe);
-                }
-                self.flow.mark_enqueued(self.index, moe + 1);
-                let env = StepEnv {
-                    trees: &[],
-                    tree_parents: &[],
-                    stream,
-                    record: &run.span,
-                    segments: &run.segments,
-                    token,
-                    tokens: &run.tokens,
-                    ngram: None,
-                    inbound: None,
-                    xbase: 0,
-                    pools: step.pages,
-                    replay: &self.inputs.replay,
+                let misses = match early.take() {
+                    Some((_, misses)) => misses,
+                    None => {
+                        self.picks_to_host(stream, &run, moe)?;
+                        begin_experts(
+                            &mut self.part,
+                            &self.flow,
+                            self.index,
+                            &span!(),
+                            moe,
+                            &group,
+                            &self.routing,
+                            &run.picks,
+                        )?
+                    }
                 };
-                let found = pass_experts(
-                    &mut self.part,
-                    &self.flow,
-                    self.index,
-                    &env,
-                    moe,
-                    group.first,
-                    group.rows,
-                    &self.routing,
-                    &run.picks,
-                )?;
+                let mut turns = [Turn {
+                    part: &mut self.part,
+                    index: self.index,
+                    env: &span!(),
+                    routing: &self.routing,
+                    pass: true,
+                }];
+                let mut layers = [misses];
+                let what = "the experts of a layer of a pass were brought";
+                self.flow.complete(moe, &mut turns, &mut layers, what)?;
+                let found = layers[0].stats();
                 self.flow.pump()?;
                 if let Some(began) = layer_began
                     && self.by_layers
@@ -1773,46 +1876,29 @@ impl<B: MixtureGpu> MixtureDevice<B> {
     }
 }
 
-/// The routed experts of the `layer`-th layer with experts of `part` (the `index`-th) for all rows
-/// of a pass, whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store
-/// until they are computed. Returns what the layer found and waited for.
+/// Begins the routed experts of the `layer`-th layer with experts of `part` (the `index`-th) for the
+/// rows of `group`, whose picks reach the host in `picks`: [`Misses`] over the rows (`env` is the step
+/// of all of them), which [`Flow::advance`] and [`Flow::complete`] take on.
 #[allow(clippy::too_many_arguments)]
-fn pass_experts<B: MixtureGpu>(
+fn begin_experts<B: MixtureGpu>(
     part: &mut Part<B>,
     flow: &Flow<B>,
     index: usize,
     env: &StepEnv<'_, B>,
     layer: usize,
-    first: u32,
-    rows: u32,
+    group: &PassGroup,
     routing: &Routing,
     picks: &Arc<SpanPicks<B>>,
-) -> Result<WideStats, ModelError> {
+) -> Result<Misses<B>, ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
     if let Some(lag) = flow.worker_lag.filter(|_| relay) {
         flow.hold_worker(lag, layer, part.n_moes(), picks)?;
     }
-    let misses = {
-        let feed = flow.lock_feed();
-        let owned = |expert: u32| routing.owns(layer, expert);
-        Misses::begin_pass(
-            part,
-            env,
-            &feed,
-            index,
-            layer,
-            first,
-            rows,
-            picks.clone(),
-            relay,
-            &owned,
-        )?
-    };
-    let mut turns = [Turn { part, index, env, routing, pass: true }];
-    let mut layers = [misses];
-    flow.complete(layer, &mut turns, &mut layers, "the experts of a layer of a pass were brought")?;
-    Ok(layers[0].stats())
+    let feed = flow.lock_feed();
+    let owned = |expert: u32| routing.owns(layer, expert);
+    let (first, rows, picks) = (group.first, group.rows, picks.clone());
+    Ok(Misses::begin_pass(part, env, &feed, index, layer, first, rows, picks, relay, &owned)?)
 }
 
 #[cfg(test)]

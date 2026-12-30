@@ -513,6 +513,8 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     /// The layer (of the part) whose far slots the copy in the loan holds, and up to which
     /// slot it is up to date ([`Part::pass_stage`]).
     staged: Option<(usize, u32)>,
+    /// The layer whose routers have run in front of its mixers ([`Part::pass_route`]).
+    routed: Option<usize>,
 }
 
 /// The page-locked bytes the plans of a pass are written to, in turn: the plans of 8192 rows of
@@ -661,6 +663,7 @@ impl<B: MixtureGpu> Part<B> {
             plans,
             active: true,
             staged: None,
+            routed: None,
         });
         self.pending = None;
         self.flipped = false;
@@ -681,6 +684,7 @@ impl<B: MixtureGpu> Part<B> {
             state.at.far_stage = None;
             state.active = false;
             state.staged = None;
+            state.routed = None;
         }
         self.pending = None;
         self.on_loan = false;
@@ -777,6 +781,7 @@ impl<B: MixtureGpu> Part<B> {
         if state.group != group {
             state.group = group;
             state.staged = None;
+            state.routed = None;
         }
         Ok(())
     }
@@ -879,22 +884,59 @@ impl<B: MixtureGpu> Part<B> {
         result
     }
 
-    /// Makes micro-batch `m` the running one: sends its inbox (with the embeddings of its
-    /// tokens when `embed`) and points the scratch's kept ranges at its rows.
-    fn pass_enter(
+    /// Whether router and experts of the part's layer `i` read the streams in front of its mixer, and a
+    /// pass can so run them for every micro-batch before any mixer ([`Part::pass_route`]): not at
+    /// the layer whose rows start from their embeddings, nor where the n-gram block changes the
+    /// streams first.
+    pub fn routes_first(&self, i: usize) -> bool {
+        self.w.layers.get(i).is_some_and(|layer| {
+            let early = layer.ffn.moe().is_some_and(|moe| moe.early.is_some());
+            early && layer.ngram.is_none() && !(self.first && i == 0)
+        })
+    }
+
+    /// The router of layer `i` for micro-batch `m` of a pass (`env`: its rows as a step of their
+    /// own), where the layer routes in front of its mixer ([`Part::routes_first`]): writes the
+    /// pending output of the layer before to the rows' streams, reads them, leaves the picks in the
+    /// chunk's record and the experts' input in the chunk's. The host so has the picks of all rows while the
+    /// device computes the layer's mixers, which [`Part::pass_layer`] enqueues then without this.
+    pub fn pass_route(
         &mut self,
         env: &StepEnv<'_, B>,
+        i: usize,
         m: usize,
-        plan: &mut MicroPlan<B>,
-        embed: bool,
     ) -> Result<(), ModelError> {
         self.check(env)?;
-        let stream = env.stream;
-        let dims = env.record.dims();
-        let n = dims.n_rows;
+        let (stream, rows) = (env.stream, env.record.dims().n_rows);
+        let layer = *self.w.layers.get(i).ok_or_else(|| invalid("no such layer"))?;
+        let k = self.moe_of(i).ok_or_else(|| invalid("a router in a layer without experts"))?;
+        let moe = layer.ffn.moe().ok_or_else(|| invalid("a layer without experts"))?;
+        let early = moe.early.ok_or_else(|| invalid("a router that reads behind its mixer"))?;
+        self.pass_point(rows, m)?;
+        let (write, _) = self.take_write();
+        let to = self.router_rows(k, rows, true);
+        let result = match self.fixed_step(stream, write, &[(early, to)], rows) {
+            Ok(()) => self.route_wide(env, k, moe),
+            Err(error) => Err(error),
+        };
+        if let Some(state) = &mut self.pass {
+            state.redirects.clear();
+            state.running = None;
+            state.routed = Some(i);
+        }
+        result
+    }
+
+    /// Whether the routers of layer `i` have run for every micro-batch of the running pass.
+    pub(super) fn has_routed(&self, i: usize) -> bool {
+        self.pass.as_ref().is_some_and(|p| p.active && p.routed == Some(i))
+    }
+
+    /// Points the scratch's kept ranges at the `n` rows of micro-batch `m`, which runs from here to
+    /// [`Part::pass_leave`], and takes its pending output up.
+    fn pass_point(&mut self, n: u32, m: usize) -> Result<(), ModelError> {
         let (wide, n_embd, hc) = (u64::from(self.wide), u64::from(self.n), u64::from(self.hc));
         let s = self.f.s;
-        let ib = self.f.inbox;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         let start = *state.starts.get(m).ok_or_else(|| invalid(format!("no micro-batch {m}")))?;
         let &(chunk, row0, rows) =
@@ -916,6 +958,26 @@ impl<B: MixtureGpu> Part<B> {
         }
         state.redirects.push((s.out, u64::from(n) * n_embd * 4, c.out.offset(row * n_embd * 4)));
         state.running = Some(m);
+        self.pending = state.pending[m].take();
+        self.flipped = false;
+        Ok(())
+    }
+
+    /// Makes micro-batch `m` the running one: sends its inbox (with the embeddings of its
+    /// tokens when `embed`) and points the scratch's kept ranges at its rows.
+    fn pass_enter(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        m: usize,
+        plan: &mut MicroPlan<B>,
+        embed: bool,
+    ) -> Result<(), ModelError> {
+        self.check(env)?;
+        let stream = env.stream;
+        let ib = self.f.inbox;
+        self.pass_point(env.record.dims().n_rows, m)?;
+        self.await_cpu_act(stream)?;
+        let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         // The next buffer of the ring, once the device has read what it held.
         let k = state.ring_at;
         state.ring_at = (k + 1) % state.ring.len();
@@ -923,8 +985,6 @@ impl<B: MixtureGpu> Part<B> {
         state.ring[k].2.synchronize()?;
         let host = state.ring[k].0.as_mut_ptr();
         let mapped = state.ring[k].1;
-        self.pending = state.pending[m].take();
-        self.flipped = false;
         std::mem::swap(&mut self.plan, &mut plan.0);
         // The record, and the plan with its hands where the part attends.
         let record = env.record.as_bytes();
