@@ -619,22 +619,15 @@ fn format_value(out: &mut minijinja::Output, _state: &State, value: &Value) -> R
     std::fmt::Write::write_str(out, &text).map_err(|_| Error::from(ErrorKind::WriteFailure))
 }
 
-/// A number as llama.cpp's `{{ n }}` writes it. Integers in decimal; floats with
-/// six decimals and the trailing zeros cut, keeping one.
+/// A number as Python and llama.cpp write it: integers in decimal, other
+/// numbers with all the digits that read back as the same value.
 fn number_text(value: &Value) -> Result<String, Error> {
     if value.is_integer() {
         return Ok(value.to_string());
     }
     let f =
         f64::try_from(value.clone()).map_err(|_| unsupported("a number out of range".into()))?;
-    let mut text = format!("{f:.6}");
-    while text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.push('0');
-    }
-    Ok(text)
+    Ok(float_repr(f))
 }
 
 /// White space as Python's `str.isspace()` has it, which is what `strip` and `|trim` cut
@@ -673,7 +666,7 @@ fn strip_bytes(text: &str, left: bool, right: bool, chars: Option<&str>) -> Resu
 }
 
 /// `|trim`. Other values than strings are turned into text first, the way
-/// llama.cpp writes them in a template (a float with six decimals, cut).
+/// llama.cpp writes them in a template.
 fn trim(value: &Value) -> Result<Value, Error> {
     let text = match value.kind() {
         ValueKind::String | ValueKind::Undefined | ValueKind::Bool | ValueKind::None => {
