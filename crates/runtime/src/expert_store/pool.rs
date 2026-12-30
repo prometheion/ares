@@ -588,11 +588,6 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.tell_floors();
     }
 
-    /// The store's seat in the pool, once it has joined one.
-    pub fn pool_seat(&self) -> Option<&Arc<PoolSeat>> {
-        self.seat.as_ref().map(|(seat, _)| seat)
-    }
-
     /// The store's slot classes: one per pool of each tier, the devices named by `ordinals`.
     pub fn slot_classes(&self, ordinals: &[u32]) -> Vec<SlotClass> {
         let place = |d: usize| Place::Device(ordinals.get(d).copied().unwrap_or(d as u32));

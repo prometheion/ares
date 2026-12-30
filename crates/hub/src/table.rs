@@ -196,11 +196,6 @@ impl Quant {
             TableChoice::Elsewhere => self.body().iter().collect(),
         }
     }
-
-    /// Whether it is one of unsloth's dynamic quants, the ones Ares recommends from.
-    pub fn is_dynamic(&self) -> bool {
-        self.name.starts_with("UD-")
-    }
 }
 
 /// Which n-gram table a load takes of a quant ([`Quant::files_with`]).

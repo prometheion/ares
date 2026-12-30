@@ -28,9 +28,8 @@
 //!   can end a longer wait: CUDA's bound would hold the device for minutes, until the driver
 //!   resets it (a TDR after 2 s on Windows, a job timeout and a lost device on amdgpu), instead
 //!   of leaving NaN in the rows. A caller hands these kernels a record whose missing experts
-//!   were uploaded or claimed before the launch was submitted; a longer wait
-//!   ([`ExpertKernels::with_max_polls`]) is for a route that can deliver during the launch,
-//!   once one is measured to work.
+//!   were uploaded or claimed before the launch was submitted; a route that can deliver during
+//!   the launch would need a longer wait, once one is measured to work.
 //! - The router's selection is one workgroup of 1024 invocations; the device must run that many.
 //!
 //! The plain data ([`ExpertShape`], [`RouteRecord`], [`HostShare`], ...) are twins of
@@ -63,10 +62,10 @@ pub const EXPERT_MAX_K: u32 = 16;
 pub const EXPERT_MAX_POLLS: u32 = 0xF000_0000;
 
 /// How often a workgroup polls for an expert that has no slot, and the down kernel for the
-/// host's sums, before it gives up and leaves NaN in the rows that wanted it, unless
-/// [`ExpertKernels::with_max_polls`] says otherwise: once. Nothing can write the slot table or
-/// the host share while a kernel runs on Vulkan (the module docs), so what a launch can see is
-/// there at its first read; one poll still reads the host's claim of the group.
+/// host's sums, before it gives up and leaves NaN in the rows that wanted it: once. Nothing can
+/// write the slot table or the host share while a kernel runs on Vulkan (the module docs), so
+/// what a launch can see is there at its first read; one poll still reads the host's claim of
+/// the group.
 pub const EXPERT_DEFAULT_POLLS: u32 = 1;
 
 /// The values of a row that an activation scale covers.
@@ -675,17 +674,10 @@ impl ExpertKernels {
         crate::module::make_all(&self.device, &all)
     }
 
-    /// The most times a workgroup polls for a missing expert or the host's sums
-    /// ([`EXPERT_DEFAULT_POLLS`] unless [`ExpertKernels::with_max_polls`] said otherwise).
+    /// The most times a workgroup polls for a missing expert or the host's sums:
+    /// [`EXPERT_DEFAULT_POLLS`].
     pub fn max_polls(&self) -> u32 {
         self.max_polls
-    }
-
-    /// These kernels with another bound on the polls of the wait for a missing expert: for a
-    /// route that can write the slot table or the host share while a kernel runs (a mapped BAR,
-    /// a second queue; none is measured to work yet), where CUDA's [`EXPERT_MAX_POLLS`] may fit.
-    pub fn with_max_polls(&self, polls: u32) -> Self {
-        Self { max_polls: polls, ..self.clone() }
     }
 
     /// How the kernels run layers of `shape` on this device: what [`ExpertKernels::measure`]

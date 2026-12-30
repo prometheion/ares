@@ -564,16 +564,12 @@ extension on the RTX cards:
 
 | Family | Shaders | Types | Rows |
 | --- | --- | --- | --- |
-| Decode kernels, file layout | `mmvq_<type>.comp`, `mmvf_<type>.comp` (a shader per activation-row count 1 to 8, `-DARES_NB`) | all 28 | up to 8 |
+| Decode kernels, file layout | `mmvq_<type>` (written by `build.rs` from a table), `mmvf_<type>.comp` (a shader per activation-row count 1 to 8, `-DARES_NB`) | all 28 | up to 8 |
 | Device layout | `mml_repack.glsl` (rearranges into `ares_quant::layout`'s bytes), `mml_near.glsl`, `mml_wide.glsl` (per type and shape) | the twelve of CUDA's device layout | every count, from one row |
-| Tiles on cooperative matrices, file layout | `mm_f_<type>`, `mm_h_<type>` (f16 paths with f32 / f16 sums: `mm_f16_core.glsl` and the decoders `mmd_<type>.glsl`); the int8 path for Q4_K only (`mm_q4_K.comp`) | every type | many |
+| Tiles on cooperative matrices, file layout | `mm_f_<type>`, `mm_h_<type>` (from a table of `build.rs` too; f16 paths with f32 / f16 sums: `mm_f16_core.glsl` and the decoders `mmd_<type>.glsl`); the int8 path for Q4_K only (`mm_q4_K.comp`) | every type | many |
 | Tiles in shared memory, file layout | `mm_tf_<type>`, `mm_th_<type>` (generated from `mm_tile_head.glsl` and `mm_tile_core.glsl`) | all with a decoder | many, devices without cooperative matrices |
 | Exact products | `mmvx.glsl` with `weight_value.glsl` | all 28 | few (see below) |
 
-- The Q4_K decode kernel is restructured, not a port: a warp reads one block with consecutive
-  weight and activation loads, a workgroup computes four output rows. (A straight port of CUDA's
-  first layout was several times slower on both backends; the layout, not the backend, was the
-  problem.)
 - **One upload format serves both backends**: the device layout is rearranged by a shader into the
   same bytes as CUDA's, tested byte for byte against `ares_quant::layout`.
 - The device layout's kernels use a table per device from a measurement at load, with CUDA's API
@@ -914,7 +910,7 @@ wait, so:
 
 - **The kernels poll once by default** (`EXPERT_DEFAULT_POLLS`): a group not there at launch is
   NaN in the rows that picked it, as on CUDA after its bound. CUDA's bound (`EXPERT_MAX_POLLS`,
-  about 4e9 polls) would hold the device until the driver resets it. `with_max_polls` is for a
+  about 4e9 polls) would hold the device until the driver resets it. A longer wait would be for a
   route that can deliver during a launch, once one is measured to work.
 - **The step hands over the misses before the launch** (#214, `ares_vulkan::Handoff`,
   `ares_gpu::Device::expert_handoff`):

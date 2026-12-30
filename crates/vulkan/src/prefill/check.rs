@@ -264,7 +264,7 @@ pub(crate) fn check_f16(
             .u32(N_OUT as u32)
             .u32(N_ROWS as u32)
             .u32(group_of(N_IN as u32, n_bt));
-        // SAFETY: `y` holds N_ROWS * N_OUT values; the argument list matches mm_{f,h}_q4_K.comp,
+        // SAFETY: `y` holds N_ROWS * N_OUT values; the argument list matches mm_{f,h}_q4_K,
         // and the buffers hold the matrix, the converted activations and the result of the
         // problem's shape.
         unsafe {

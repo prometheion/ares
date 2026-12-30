@@ -1,8 +1,8 @@
 // The rate of the tensor cores through VK_KHR_cooperative_matrix: a subgroup multiplies
 // matrices of the shape CM_M x CM_K by CM_K x CM_N into a CM_M x CM_N accumulator, in a
 // loop on registers only (no memory traffic), eight independent accumulators to cover the
-// latency. The example `vk_coop_rate` times it. A wrapper file defines the shape and the
-// element types.
+// latency. The load times two shapes of it (`measure_full_rate`). A wrapper file defines the
+// shape and the element types.
 
 #pragma use_vulkan_memory_model
 #extension GL_KHR_cooperative_matrix : require

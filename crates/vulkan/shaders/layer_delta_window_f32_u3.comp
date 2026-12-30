@@ -1,7 +1,0 @@
-#version 450
-#define DELTA_WINDOW 1
-#define DELTA_F16 0
-#define DELTA_UPDATES 3
-#define DELTA_DV 64
-#define DELTA_TC 4
-#include "layer_delta.glsl"

@@ -136,7 +136,6 @@ version = "0.1.0"
 dependencies = [
  "ares-core",
  "ares-gguf",
- "ares-model",
  "libc",
  "rustls",
  "sha2 0.10.9",
@@ -201,7 +200,6 @@ dependencies = [
  "ares-quant",
  "ares-sampler",
  "ares-sched",
- "ares-server",
  "ares-state",
  "ares-store",
  "ares-vulkan",
@@ -209,7 +207,6 @@ dependencies = [
  "libc",
  "serde_json",
  "thiserror",
- "tokio",
 ]
 
 [[package]]

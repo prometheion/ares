@@ -3,8 +3,9 @@
 //! 17408 x 5120 matrix (the FFN of Qwen3.8-27B) times `rows` activation rows by each path,
 //! 10 launches in a row between two events, over copies of the matrix that together are
 //! larger than any L2 cache. The number to watch is TOPS (2 * n_out * n_in * rows per second)
-//! against what the tensor cores can do (`vk_coop_rate`: 231 for int8, 130 for f16 with f16
-//! accumulation and 65 with f32 accumulation on an RTX 4070; 107 / 56 / 28 on an RTX 3060).
+//! against what the tensor cores can do (`vk_coop_rate`, now in the history: 231 for int8, 130
+//! for f16 with f16 accumulation and 65 with f32 accumulation on an RTX 4070; 107 / 56 / 28 on
+//! an RTX 3060).
 //! The decode kernels are timed for comparison (launches of 8 rows).
 //!
 //! ```sh

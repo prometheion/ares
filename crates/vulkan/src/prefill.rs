@@ -45,7 +45,7 @@ macro_rules! spv {
 
 static MM_Q4_K: &[u8] = spv!("mm_q4_K");
 
-/// The types with an f16 prefill kernel for the file's layout (`mm_{f,h}_<name>.comp`), the
+/// The types with an f16 prefill kernel for the file's layout (`mm_{f,h}_<name>`, from the table of `build.rs`), the
 /// shader name, and the alignment in bytes the decoder needs of the matrix (its widest
 /// load). The decoder of a type is `shaders/mmd_<name>.glsl`; adding a type is writing one.
 pub(crate) const GENERIC: [(GgmlType, &str, u64); 28] = [
@@ -91,7 +91,7 @@ const TILE_SHARED_BYTES: u32 = 2 * 2 * TILE * 36 * 4 + 16 * 32 * 4;
 /// Which kernels compute the f16 paths of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefillKernels {
-    /// On cooperative matrices (`mm_{f,h}_<type>.comp`): [`PrefillPath::F16`] and
+    /// On cooperative matrices (`mm_{f,h}_<type>`): [`PrefillPath::F16`] and
     /// [`PrefillPath::F16Flush`].
     Cooperative,
     /// On tiles in shared memory, which every invocation multiplies with fused multiply-adds,
@@ -722,7 +722,7 @@ impl Prefill {
             .u32(n_rows)
             .u32(group)
             .f32(w.factor);
-        // SAFETY: the argument list matches mm_{f,h}_<type>.comp; the ranges are the caller's.
+        // SAFETY: the argument list matches mm_{f,h}_<type>; the ranges are the caller's.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
     }
 
@@ -803,11 +803,10 @@ fn check_register_operand(device: &Device) -> Result<bool> {
     }))
 }
 
-/// Times a loop of f16 products on the tensor cores (`coop_rate_*.comp`, the same loop
-/// `vk_coop_rate` times) with f16 and with f32 accumulation, and says whether the second is
-/// within a third of the speed of the first. A warm-up of a few milliseconds lets the clocks
-/// of an idle card rise first; then the two alternate and the best of each counts. About 40
-/// ms at load.
+/// Times a loop of f16 products on the tensor cores (`coop_rate_*.comp`) with f16 and with f32
+/// accumulation, and says whether the second is within a third of the speed of the first. A
+/// warm-up of a few milliseconds lets the clocks of an idle card rise first; then the two
+/// alternate and the best of each counts. About 40 ms at load.
 fn measure_full_rate(device: &Device) -> Result<bool> {
     let stream = Stream::new(device)?;
     let sink = DeviceBuffer::new(device, 1 << 20)?;

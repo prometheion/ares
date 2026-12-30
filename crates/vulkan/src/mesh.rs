@@ -746,13 +746,6 @@ impl Mesh {
         self.push_values
     }
 
-    /// Sets the size up to which sums go through the push kernels (at most
-    /// [`Mesh::push_values`]); 0 sends every sum through the copy engine. For
-    /// measuring where the two cross.
-    pub fn set_push_limit(&self, values: u32) {
-        self.push_limit.store(values.min(self.push_values), Ordering::Relaxed);
-    }
-
     /// The devices of the mesh, in the order the mesh was made with.
     pub fn devices(&self) -> impl Iterator<Item = &Device> {
         self.members.iter().map(|m| &m.device)

@@ -392,19 +392,6 @@ impl StepRecord {
         }
     }
 
-    /// Writes the tree table rows of a tree segment (parent row and traversal
-    /// step word per row).
-    pub fn set_tree_rows(&mut self, first_row: u32, parents: &[i32], steps: &[u32]) {
-        assert_eq!(parents.len(), steps.len(), "a parent and a step per tree row");
-        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
-        assert!(off_tree != 0, "the record has no tree table");
-        for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
-            let at = off_tree + (first_row as usize + i) * 8;
-            self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
-            self.bytes[at + 4..at + 8].copy_from_slice(&step.to_le_bytes());
-        }
-    }
-
     /// The parent row of tree row `i` (`-1` for the root of a segment).
     pub fn tree_parent(&self, i: u32) -> i32 {
         let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;

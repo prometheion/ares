@@ -183,12 +183,6 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.vram_pieces.at_floor.get_mut(device)
     }
 
-    /// Whether the tier holds more on some device than it may.
-    pub fn vram_over(&self) -> bool {
-        (0..self.devices.len())
-            .any(|d| !self.vram_at_floor(d) && self.vram_elastic(d).0 > self.vram_target(d))
-    }
-
     /// Tells `f` of every shrink of the VRAM tier that gave up a piece.
     pub fn on_vram_shrink(&mut self, f: Box<dyn FnMut(VramShrink) + Send>) {
         self.on_vram_shrink = Some(f);

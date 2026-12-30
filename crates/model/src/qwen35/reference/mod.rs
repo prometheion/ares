@@ -85,18 +85,6 @@ impl SequenceState {
         self.position
     }
 
-    /// Rounds the delta-rule matrices of every recurrent block to `storage` and
-    /// back, once: what saving the state as a checkpoint in that format and
-    /// resuming from it does.
-    pub fn round_delta(&mut self, config: &Config, storage: StateStorage) {
-        let r = &config.recurrent;
-        for layer in &mut self.layers {
-            if let LayerState::Recurrent { delta, .. } = layer {
-                storage.round(delta, r.head_v_dim, r.head_k_dim);
-            }
-        }
-    }
-
     /// The convolution window of a recurrent block: per channel the last
     /// `conv_kernel - 1` inputs of the convolution, oldest first. `None` for an
     /// attention block.
@@ -250,7 +238,6 @@ pub struct Reference<'a, 'g> {
     config: &'a Config,
     weights: &'a Weights<'g>,
     threads: usize,
-    storage: StateStorage,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -258,20 +245,13 @@ impl<'a, 'g> Reference<'a, 'g> {
     /// many threads as the machine has.
     pub fn new(config: &'a Config, weights: &'a Weights<'g>) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self { config, weights, threads, storage: StateStorage::F32 }
+        Self { config, weights, threads }
     }
 
     /// Uses `threads` threads for the large multiplications and the heads. The
     /// result does not depend on the number.
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);
-        self
-    }
-
-    /// Holds the delta-rule matrices in `storage` between commits (default
-    /// `F32`): after a commit advanced them they are rounded to that format.
-    pub fn state_storage(mut self, storage: StateStorage) -> Self {
-        self.storage = storage;
         self
     }
 
@@ -439,7 +419,6 @@ impl<'a, 'g> Reference<'a, 'g> {
                     conv_advance(conv, kk, qkv, cd, accepted);
                     for t in 0..accepted {
                         blocks::advance_delta(r, delta, q, k, v, g, beta, t);
-                        self.storage.round(delta, r.head_v_dim, r.head_k_dim);
                     }
                 }
                 _ => unreachable!("the window was run on a state of this configuration"),

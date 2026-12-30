@@ -14,7 +14,7 @@
 //   matrix element in row g + 8 r, column 2 t + h + 8 c.
 // (The registers of an `mma` A fragment hold the same elements in the order r, c: element
 // pairs (g, 2t), (g + 8, 2t), (g, 2t + 8), (g + 8, 2t + 8). Vulkan on NVIDIA orders them
-// (g, 2t), (g, 2t + 8), (g + 8, 2t), (g + 8, 2t + 8), as `vk_coop_layout` shows.)
+// (g, 2t), (g, 2t + 8), (g + 8, 2t), (g + 8, 2t + 8).)
 // The specification leaves the order to the implementation, so the kernel sets the
 // elements by that rule to row * 16 + column, multiplies by the identity and writes the
 // product: the host checks that it is the matrix it meant. One subgroup.
