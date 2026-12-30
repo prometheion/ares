@@ -106,7 +106,7 @@ pub use device::{CudaSlots, SlotDevice, SlotMemory, Slots, VRAM_PIECE};
 pub use elastic::RamShrink;
 use elastic::{Layout, Pieces};
 pub use fill::{FillOrder, FillPace, FillStats, FillTier, TierFill};
-pub use hybrid::{CostModel, ExpertTypes, Miss, Serve, WideCpu, WidePick};
+pub use hybrid::{CostModel, ExpertTypes, Miss, Serve, WideCpu, WidePick, WideSums};
 pub use near::{ExpertNeighbours, NEAR_FORMAT, Near};
 pub(crate) use pool::worth_past;
 pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, Worth, divide};

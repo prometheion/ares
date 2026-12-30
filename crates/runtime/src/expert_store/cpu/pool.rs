@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{CpuError, Features, LayerJob, MEASURED, Team, ThreadSpeed, thread_speed};
+use super::{CpuError, Features, LayerJob, MEASURED, RowsJob, Team, ThreadSpeed, thread_speed};
 
 /// The logical CPUs this process may run on, by kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,8 +164,31 @@ impl Placement {
     }
 }
 
+/// A job the workers take tasks from.
+#[derive(Clone)]
+enum Job {
+    Layer(Arc<LayerJob>),
+    Rows(Arc<RowsJob>),
+}
+
+impl Job {
+    fn is_claimed(&self) -> bool {
+        match self {
+            Job::Layer(job) => job.is_claimed(),
+            Job::Rows(job) => job.is_claimed(),
+        }
+    }
+
+    fn work_in(&self, team: Option<&Team>) {
+        match self {
+            Job::Layer(job) => job.work_in(team),
+            Job::Rows(job) => job.work(),
+        }
+    }
+}
+
 struct Shared {
-    queue: Mutex<VecDeque<Arc<LayerJob>>>,
+    queue: Mutex<VecDeque<Job>>,
     /// Jobs in the queue: lets an idle worker look without the lock.
     queued: AtomicUsize,
     stop: AtomicBool,
@@ -180,7 +203,7 @@ struct Shared {
 
 impl Shared {
     /// The oldest job that still has tasks to claim.
-    fn take(&self) -> Option<Arc<LayerJob>> {
+    fn take(&self) -> Option<Job> {
         if self.queued.load(Ordering::SeqCst) == 0 {
             return None;
         }
@@ -342,6 +365,15 @@ impl CpuPool {
     /// Hands `job` to the workers. The caller follows it with
     /// [`LayerJob::is_done`]; it may also call [`LayerJob::work`] itself.
     pub fn submit(&self, job: Arc<LayerJob>) {
+        self.post(Job::Layer(job));
+    }
+
+    /// [`CpuPool::submit`] for a job of many rows.
+    pub fn submit_rows(&self, job: Arc<RowsJob>) {
+        self.post(Job::Rows(job));
+    }
+
+    fn post(&self, job: Job) {
         if job.is_claimed() {
             return;
         }

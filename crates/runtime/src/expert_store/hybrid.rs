@@ -41,7 +41,9 @@ use ares_core::GgmlType;
 use ares_cuda::{ExpertShape, RouteGroup};
 use ares_weights::{SPARE_WORTH, Start, Swap, SwapRule, Want};
 
-use super::cpu::{CpuExpert, CpuPool, ExpertFactors, LayerJob, MAX_ROWS, act_bytes};
+use super::cpu::{
+    CpuExpert, CpuPool, ExpertFactors, LayerJob, MAX_ROWS, RowsJob, WideExpert, act_bytes,
+};
 use super::mean::Mean;
 use super::{
     DeviceOp, ExpertStore, Phase, READ_MS_GUESS, SlotDevice, Source, StoreError, WAITED_CPU,
@@ -50,7 +52,7 @@ use super::{
 
 mod wide;
 
-pub use wide::{WideCpu, WidePick};
+pub use wide::{WideCpu, WidePick, WideSums};
 
 /// How the store serves an expert a step needs that is in no slot.
 ///
@@ -108,6 +110,62 @@ pub struct Miss {
     pub staged: bool,
 }
 
+/// The time of the CPU's part of layers of wide steps as so much for an expert (its bytes come from
+/// memory once) and so much for each of its pairs: the least squares of the relative errors of what was measured,
+/// the newer the heavier.
+#[derive(Clone, Copy, Debug, Default)]
+struct WideFit {
+    /// Sums of the products of experts, pairs and one, each over the time measured.
+    experts2: f64,
+    both: f64,
+    pairs2: f64,
+    experts1: f64,
+    pairs1: f64,
+}
+
+impl WideFit {
+    /// What a sample weighs when the next one comes.
+    const KEEP: f64 = 0.95;
+
+    fn add(&mut self, experts: f64, pairs: f64, time: f64) {
+        if time <= 0.0 {
+            return;
+        }
+        let (e, p) = (experts / time, pairs / time);
+        for (sum, new) in [
+            (&mut self.experts2, e * e),
+            (&mut self.both, e * p),
+            (&mut self.pairs2, p * p),
+            (&mut self.experts1, e),
+            (&mut self.pairs1, p),
+        ] {
+            *sum = *sum * Self::KEEP + new;
+        }
+    }
+
+    /// The time of an expert and of a pair, neither below zero; `None` before anything was
+    /// measured.
+    fn price(&self) -> Option<(f64, f64)> {
+        if self.pairs2 <= 0.0 {
+            return None;
+        }
+        let of_pairs = (0.0, self.pairs1 / self.pairs2);
+        let whole = self.experts2 * self.pairs2;
+        let apart = whole - self.both * self.both;
+        if apart <= 1e-6 * whole {
+            // Every sample had as many pairs an expert: they say one price.
+            return Some(of_pairs);
+        }
+        let expert = (self.experts1 * self.pairs2 - self.pairs1 * self.both) / apart;
+        let pair = (self.pairs1 * self.experts2 - self.experts1 * self.both) / apart;
+        Some(match (expert > 0.0, pair > 0.0) {
+            (true, true) => (expert, pair),
+            (false, _) => of_pairs,
+            (true, false) => (self.experts1 / self.experts2, 0.0),
+        })
+    }
+}
+
 /// What the split between CPU and link is decided from: measured times only.
 #[derive(Clone, Debug)]
 pub struct CostModel {
@@ -115,10 +173,10 @@ pub struct CostModel {
     /// layer's experts and by size class, from the creation of the job to its
     /// last task. An entry per pair of types that was timed.
     cpu: Vec<(ExpertTypes, [Mean; SIZES])>,
-    /// Seconds per pair of the CPU's part of a layer of a wide step, by the
-    /// types of the layer's experts: from the creation of its first job to
-    /// the end of its last (`hybrid/wide.rs`).
-    wide: Vec<(ExpertTypes, Mean)>,
+    /// What the CPU's part of a layer of a wide step takes, by the types of
+    /// the layer's experts: from the creation of its first job to the end of
+    /// its last (`hybrid/wide.rs`).
+    wide: Vec<(ExpertTypes, WideFit)>,
     /// Seconds a byte of an expert takes on a device's upload stream, by the device's clock
     /// ([`SlotDevice::uploaded`]). By the byte, because the experts of a model's layers differ
     /// in size (0.7 to 1.8 MB in the 35B's IQ3_XXS).
@@ -137,29 +195,31 @@ impl CostModel {
         }
     }
 
-    /// The CPU's part of a layer of a wide step, `pairs` pairs of a layer
+    /// The CPU's part of a layer of a wide step, `experts` experts with `pairs` pairs of a layer
     /// whose experts have the types `types`, took `time`.
-    pub fn record_wide(&mut self, types: ExpertTypes, pairs: usize, time: Duration) {
+    pub fn record_wide(
+        &mut self,
+        types: ExpertTypes,
+        experts: usize,
+        pairs: usize,
+        time: Duration,
+    ) {
         if pairs == 0 {
             return;
         }
         let at = self.wide.iter().position(|(t, _)| *t == types).unwrap_or_else(|| {
-            self.wide.push((types, Mean::default()));
+            self.wide.push((types, WideFit::default()));
             self.wide.len() - 1
         });
-        self.wide[at].1.add(time.as_secs_f64() / pairs as f64);
+        self.wide[at].1.add(experts as f64, pairs as f64, time.as_secs_f64());
     }
 
-    /// The expected time of the CPU's part of a layer of a wide step of
+    /// The expected time of the CPU's part of a layer of a wide step of `experts` experts with
     /// `pairs` pairs. Before one was timed: as long as that many jobs of one
     /// pair each, the dearest pairs the CPU has; `None` before those were.
-    pub fn wide_time(&self, types: ExpertTypes, pairs: usize) -> Option<f64> {
-        let per_pair = match self.wide.iter().find(|(t, _)| *t == types) {
-            Some((_, mean)) => mean.get(),
-            None => None,
-        };
-        match per_pair {
-            Some(per_pair) => Some(per_pair * pairs as f64),
+    pub fn wide_time(&self, types: ExpertTypes, experts: usize, pairs: usize) -> Option<f64> {
+        match self.wide.iter().find_map(|(t, fit)| (*t == types).then(|| fit.price())?) {
+            Some((expert, pair)) => Some(expert * experts as f64 + pair * pairs as f64),
             None => Some(self.job_time(types, 1)? * pairs as f64),
         }
     }
@@ -235,14 +295,14 @@ impl CostModel {
         misses: &[Miss],
         queued: usize,
     ) -> Vec<bool> {
-        self.split_by(|pairs| self.job_time(types, pairs), link, misses, queued)
+        self.split_by(|_, pairs| self.job_time(types, pairs), link, misses, queued)
     }
 
-    /// [`CostModel::split`] with the CPU's time for a number of pairs given
-    /// by `cpu_time` (`None`: never timed).
+    /// [`CostModel::split`] with the CPU's time for a number of experts and of their pairs
+    /// given by `cpu_time` (`None`: never timed).
     pub fn split_by(
         &self,
-        cpu_time: impl Fn(usize) -> Option<f64>,
+        cpu_time: impl Fn(usize, usize) -> Option<f64>,
         (device, bytes): (usize, u64),
         misses: &[Miss],
         queued: usize,
@@ -253,9 +313,6 @@ impl CostModel {
             let (a, b) = (&misses[*a], &misses[*b]);
             b.pairs.cmp(&a.pairs).then(b.heat.total_cmp(&a.heat))
         });
-        let pairs = |on_cpu: &[bool]| -> usize {
-            misses.iter().zip(on_cpu).filter(|(_, c)| **c).map(|(m, _)| m.pairs as usize).sum()
-        };
         let Some(upload) = self.upload_time(device, bytes) else {
             // Never timed: one upload tells.
             if let Some(first) = order.first() {
@@ -263,7 +320,7 @@ impl CostModel {
             }
             return on_cpu;
         };
-        if cpu_time(1).is_none() {
+        if cpu_time(1, 1).is_none() {
             // The CPU was never timed for these types: it gets one expert, the
             // one that costs it least, and the link the rest.
             let cheapest = order.last().copied();
@@ -274,17 +331,20 @@ impl CostModel {
         }
         // The host's copies into staging come before their uploads (nothing before one was timed).
         let copy = self.copy.or(0.0) * bytes as f64;
-        let end = |on_cpu: &[bool], uploads: usize| -> f64 {
-            let cpu = cpu_time(pairs(on_cpu)).unwrap_or(0.0);
-            let copies = misses.iter().zip(on_cpu).filter(|(m, cpu)| m.staged && !**cpu).count();
+        // What the CPU has left, and the copies, as one expert after the other goes up.
+        let (mut experts, mut copies) = (misses.len(), 0);
+        let mut pairs: usize = misses.iter().map(|m| m.pairs as usize).sum();
+        let end = |experts: usize, pairs: usize, uploads: usize, copies: usize| -> f64 {
+            let cpu = if experts == 0 { 0.0 } else { cpu_time(experts, pairs).unwrap_or(0.0) };
             let link = if uploads == 0 { 0.0 } else { (queued + uploads) as f64 * upload };
             cpu.max(link + copies as f64 * copy)
         };
-        let mut best = (end(&on_cpu, 0), 0);
-        let mut trial = on_cpu.clone();
+        let mut best = (end(experts, pairs, 0, 0), 0);
         for (n, i) in order.iter().enumerate() {
-            trial[*i] = false;
-            let t = end(&trial, n + 1);
+            experts -= 1;
+            pairs -= misses[*i].pairs as usize;
+            copies += usize::from(misses[*i].staged);
+            let t = end(experts, pairs, n + 1, copies);
             if t < best.0 {
                 best = (t, n + 1);
             }
@@ -1363,6 +1423,63 @@ fn calibrate(
                 if let (true, Some(time)) = (round >= 2, job.elapsed()) {
                     model.record_job(types, rows, time);
                 }
+            }
+        }
+        if RowsJob::takes(pool.features(), shape) {
+            calibrate_wide(pool, shape, &experts, model)?;
+        }
+    }
+    Ok(())
+}
+
+/// Times jobs of many rows ([`RowsJob`]) of experts with few rows and with many, from which
+/// the cost model has a price for an expert and one for a pair.
+fn calibrate_wide(
+    pool: &CpuPool,
+    shape: &ExpertShape,
+    experts: &[[Vec<u8>; 3]],
+    model: &mut CostModel,
+) -> Result<(), StoreError> {
+    let plan = |what: String| StoreError::Plan(format!("calibration: {what}"));
+    let n_in = shape.n_embd as usize;
+    let n_rows = 64;
+    let x: Vec<f32> = (0..n_rows * n_in).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
+    let act = super::cpu::quantize_activations(&x, n_in);
+    // The matrices take turns, so that each is read from memory again.
+    let tasks = 4 * pool.workers().max(1);
+    for rows in [1u32, 32] {
+        let rows: Vec<(u32, f32)> = (0..rows).map(|row| (row, 0.1)).collect();
+        let list: Vec<WideExpert<'_>> = (0..tasks)
+            .map(|i| &experts[i % experts.len()])
+            .map(|m| WideExpert {
+                gate: m[0].as_ptr(),
+                up: m[1].as_ptr(),
+                down: m[2].as_ptr(),
+                rows: &rows,
+                factors: [1.0; 3],
+            })
+            .collect();
+        for round in 0..3 {
+            // SAFETY: the matrices have the sizes of the shape; they and the activations outlive
+            // the job, which is waited for below.
+            let job = unsafe {
+                RowsJob::new(pool.features(), shape, n_rows, &act, &list, pool.workers())
+            };
+            let job = Arc::new(job.map_err(|e| plan(e.to_string()))?);
+            pool.submit_rows(Arc::clone(&job));
+            let ended = loop {
+                if let Some(ended) = job.ended() {
+                    break ended;
+                }
+                if job.created().elapsed() > Duration::from_secs(30) {
+                    return Err(plan("the workers do not finish a job".into()));
+                }
+                std::hint::spin_loop();
+            };
+            if round > 0 {
+                let types = (shape.gate_ty, shape.down_ty);
+                let time = ended.saturating_duration_since(job.created());
+                model.record_wide(types, tasks, tasks * rows.len(), time);
             }
         }
     }

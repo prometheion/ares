@@ -858,7 +858,7 @@ impl Frame {
             s.hidden_rows = take!(expert_shape.rows_hidden_bytes(whole));
             s.experts_f16 = take!(expert_shape.rows_activation_bytes(whole));
             s.experts_sum = take!(expert_shape.rows_sum_bytes(whole));
-            s.cpu_sums = take!(u64::from(opts.wide_cpu_rows()) * width * 4);
+            s.cpu_sums = take!(u64::from(wide::sums_rows(opts.wide_cpu_rows(width))) * width * 4);
         }
         // A wide step on lent VRAM: every row of a prompt reads the cells of its
         // own pick, so a layer's K and V beyond VRAM are copied to VRAM once for
@@ -950,7 +950,7 @@ impl Frame {
             wide_ids_bytes: wide_ahead
                 * (4 * u64::from(expert_shape.top_k) * u64::from(wide_rows)).next_multiple_of(64),
             wide_cpu_host: if opts.max_rows > MAX_BATCH {
-                wide::cpu_host_bytes(width, opts.wide_cpu_rows())
+                wide::cpu_host_bytes(width, opts.wide_cpu_rows(width))
             } else {
                 0
             },

@@ -13,7 +13,7 @@
 //! its bytes from memory as the engine's jobs do from the RAM tier.
 //!
 //! ```sh
-//! cargo run --release -p ares-runtime --example expert_cpu_types -- [workers] [pairs|layers|alone]
+//! cargo run --release -p ares-runtime --example expert_cpu_types -- [workers] [pairs|layers|alone|rows]
 //! ```
 //!
 //! Without a number the workers are placed as the engine places them; with one, that many
@@ -22,7 +22,9 @@
 //! runs the job's tasks itself; its time over the job's bytes is the kernels' rate). With
 //! `layers` only the third part runs: jobs of several experts of UD-Q3_K_XL's most common
 //! pair, as a layer of a decode step has them. With `alone` no pool is made: the pairs of the
-//! files on the calling thread only.
+//! files on the calling thread only. With `rows` jobs of a wide step: a hundred experts of
+//! Mistral 5 Nano with 1 to 256 rows each, in one job of many rows (`RowsJob`) and in the pieces of
+//! eight a job of a decode step's kernels takes.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +32,8 @@ use std::time::{Duration, Instant};
 use ares_core::{Activation, GgmlType};
 use ares_cuda::{ExpertForm, ExpertShape};
 use ares_runtime::expert_store::cpu::{
-    CpuExpert, CpuPool, Features, LayerJob, MAX_ROWS, Placement, Topology, quantize_activations,
+    CpuExpert, CpuPool, Features, LayerJob, MAX_ROWS, Placement, RowsExpert, RowsJob, Topology,
+    WideExpert, quantize_activations,
 };
 
 /// Bytes of a matrix of `ty` that vary and decode to finite values of moderate size, as the
@@ -265,6 +268,96 @@ fn alone() -> Result<(), String> {
     Ok(())
 }
 
+/// A layer of a wide step on the pool: `experts` experts of Mistral 5 Nano that `rows` rows use each.
+fn wide_rows(pool: &CpuPool) -> Result<(), String> {
+    let shape = timed_pairs().iter().find(|(name, _)| name.contains("Mistral")).ok_or("shape")?.1;
+    let n_in = shape.n_embd as usize;
+    let (gate, down) = (shape.pair_bytes().ok_or("size")?, shape.down_bytes().ok_or("size")?);
+    let experts: Vec<[Vec<u8>; 3]> = (0..100)
+        .map(|e| {
+            [
+                fill(shape.gate_ty, gate as usize, e),
+                fill(shape.gate_ty, gate as usize, e + 8),
+                fill(shape.down_ty, down as usize, e + 16),
+            ]
+        })
+        .collect();
+    println!(
+        "| rows an expert | many rows, us an expert | us a pair | in eights, us an expert | us a pair |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: |");
+    let n_rows = 1024usize;
+    // Small values with a few large ones, so that most hidden values are not above zero.
+    let x: Vec<f32> =
+        (0..n_rows * n_in).map(|i| (((i * 7919) ^ (i >> 5)) % 255) as f32 / 64.0 - 2.4).collect();
+    let act = quantize_activations(&x, n_in);
+    for rows in [1usize, 2, 4, 8, 16, 32, 64, 128, 256] {
+        let picks: Vec<Vec<(u32, f32)>> = (0..experts.len())
+            .map(|e| (0..rows).map(|r| (((r * 3 + e * 11) % n_rows) as u32, 0.1)).collect())
+            .collect();
+        let (mut wide, mut narrow) = (Vec::new(), Vec::new());
+        for round in 0..12 {
+            let list: Vec<WideExpert<'_>> = experts
+                .iter()
+                .zip(&picks)
+                .map(|(m, rows)| WideExpert {
+                    gate: m[0].as_ptr(),
+                    up: m[1].as_ptr(),
+                    down: m[2].as_ptr(),
+                    rows,
+                    factors: [1.0; 3],
+                })
+                .collect();
+            let began = Instant::now();
+            // SAFETY: the matrices and the activations are whole and outlive the job.
+            let job = unsafe {
+                RowsJob::new(pool.features(), &shape, n_rows, &act, &list, pool.workers())
+            };
+            let job = Arc::new(job.map_err(|e| e.to_string())?);
+            pool.submit_rows(Arc::clone(&job));
+            while !job.is_done() {
+                std::hint::spin_loop();
+            }
+            if round >= 4 {
+                wide.push(began.elapsed().as_secs_f64() * 1e6);
+            }
+            if round >= 6 || rows > 32 {
+                continue;
+            }
+            let pieces: Vec<RowsExpert> = list
+                .iter()
+                .flat_map(|e| {
+                    e.rows.chunks(MAX_ROWS).map(|rows| RowsExpert {
+                        gate: e.gate,
+                        up: e.up,
+                        down: e.down,
+                        rows: rows.to_vec(),
+                        factors: [1.0; 3],
+                    })
+                })
+                .collect();
+            let began = Instant::now();
+            // SAFETY: as above.
+            let job =
+                unsafe { LayerJob::with_rows(pool.features(), &shape, n_rows, &act, &pieces) };
+            let job = Arc::new(job.map_err(|e| e.to_string())?);
+            pool.submit(Arc::clone(&job));
+            while !job.is_done() {
+                std::hint::spin_loop();
+            }
+            narrow.push(began.elapsed().as_secs_f64() * 1e6);
+        }
+        let of = |times: &mut Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            let expert = times.get(times.len() / 2).copied().unwrap_or(f64::NAN) / 100.0;
+            (expert, expert / rows as f64)
+        };
+        let ((a, b), (c, d)) = (of(&mut wide), of(&mut narrow));
+        println!("| {rows} | {a:.1} | {b:.2} | {c:.1} | {d:.2} |");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "alone") {
@@ -279,6 +372,9 @@ fn main() -> Result<(), String> {
     println!("{} workers, {:?}; load average {}", pool.workers(), pool.features(), load.trim());
     if args.iter().any(|a| a == "layers") {
         return layers(&pool);
+    }
+    if args.iter().any(|a| a == "rows") {
+        return wide_rows(&pool);
     }
     if !args.iter().any(|a| a == "pairs") {
         every_type(&pool)?;

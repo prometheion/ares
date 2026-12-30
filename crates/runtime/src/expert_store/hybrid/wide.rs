@@ -11,12 +11,14 @@
 //! time per pair of this work, which is measured apart from the decode steps' jobs: its jobs
 //! are packed differently). Transit brings the others; the layer ends when both have.
 //!
-//! The CPU's part of a layer is one job ([`LayerJob::with_rows`]) over the rows that picked
-//! one of its experts: its tasks are small (32 hidden values of an expert, 64 values of its
-//! down product), so every worker takes part. A kernel reads at most [`MAX_ROWS`] rows of an
-//! expert at a time, so an expert that more rows picked is given to the job in pieces of
-//! that many, and read once for each; in a step of a few rows that is rare, and the cost
-//! model learns what it costs.
+//! The CPU's part of a layer is one job over the rows that picked one of its experts. Where the types
+//! have kernels for many rows it is a [`RowsJob`], which reads an expert once whatever number of
+//! rows picked it, so its price is one for the expert and one for each of its rows, and the CPU takes
+//! part in steps of any width. Of the other types it is a [`LayerJob::with_rows`], whose
+//! tasks are small (32 hidden values of an expert, 64 values of its down product): a kernel there reads at
+//! most [`MAX_ROWS`] rows of an expert at a time, so an expert that more rows picked is given to the
+//! job in pieces of that many, and read once for each; in a step of a few rows that is rare, and
+//! the cost model learns what it costs.
 //!
 //! The arithmetic is the decode steps' CPU half: the int8 codes of the rows' mixed input
 //! and the device's sums per block of 32 (`cpu/mod.rs`).
@@ -27,7 +29,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::super::cpu::{LayerJob, MAX_ROWS, RowsExpert, act_bytes};
+use super::super::cpu::{LayerJob, MAX_ROWS, RowsExpert, RowsJob, WideExpert, act_bytes};
 use super::super::{ExpertStore, SlotDevice, StoreError};
 use super::{Miss, Serve};
 
@@ -39,14 +41,40 @@ pub struct WidePick {
     pub rows: Vec<(u32, f32)>,
 }
 
-/// The CPU's jobs for a layer of a wide step ([`ExpertStore::wide_cpu`]). The experts stay
+/// The job of the CPU's part of a layer.
+#[derive(Debug)]
+enum Job {
+    /// Its rows are those of the step.
+    Rows(Arc<RowsJob>),
+    /// The job, with the rows of the step that its rows are.
+    Layer(Arc<LayerJob>, Vec<u32>),
+}
+
+impl Job {
+    fn is_done(&self) -> bool {
+        match self {
+            Job::Rows(job) => job.is_done(),
+            Job::Layer(job, _) => job.is_done(),
+        }
+    }
+
+    /// When it was made and when it ended, and what its threads spent in it.
+    fn times(&self) -> (Instant, Option<Instant>, std::time::Duration) {
+        match self {
+            Job::Rows(job) => (job.created(), job.ended(), job.busy()),
+            Job::Layer(job, _) => (job.created(), job.ended(), job.busy()),
+        }
+    }
+}
+
+/// The CPU's job for a layer of a wide step ([`ExpertStore::wide_cpu`]). The experts stay
 /// in their RAM slots until [`ExpertStore::wide_cpu_end`]; dropped without that, they stay
-/// there for good.
+/// there for good, and the drop waits until the job has run, which reads them and the step's
+/// activations.
 #[derive(Debug)]
 pub struct WideCpu {
     layer: usize,
-    /// Each job with the rows of the step that its rows are.
-    jobs: Vec<(Arc<LayerJob>, Vec<u32>)>,
+    job: Option<Job>,
     held: Vec<u32>,
     pairs: usize,
     rows: Range<u32>,
@@ -54,12 +82,12 @@ pub struct WideCpu {
 }
 
 impl WideCpu {
-    /// Whether every job has run.
+    /// Whether the job has run.
     pub fn is_done(&self) -> bool {
-        self.jobs.iter().all(|(job, _)| job.is_done())
+        self.job.as_ref().is_none_or(Job::is_done)
     }
 
-    /// The rows of the step whose sums the jobs compute: from the first that picked one of
+    /// The rows of the step whose sums the job computes: from the first that picked one of
     /// the experts to the last.
     pub fn rows(&self) -> Range<u32> {
         self.rows.clone()
@@ -73,10 +101,43 @@ impl WideCpu {
     pub fn pairs(&self) -> usize {
         self.pairs
     }
+}
 
-    /// The jobs the experts were packed into.
-    pub fn jobs(&self) -> usize {
-        self.jobs.len()
+impl Drop for WideCpu {
+    fn drop(&mut self) {
+        while !self.is_done() {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// What the CPU computed of a layer of a wide step: `n_embd` values for each of
+/// [`WideSums::rows`].
+#[derive(Debug)]
+pub struct WideSums {
+    rows: Range<u32>,
+    sums: Sums,
+}
+
+#[derive(Debug)]
+enum Sums {
+    /// The job that holds them, and where the rows' begin and end.
+    Job(Arc<RowsJob>, Range<usize>),
+    Own(Vec<f32>),
+}
+
+impl WideSums {
+    /// The rows of the step the sums are for.
+    pub fn rows(&self) -> Range<u32> {
+        self.rows.clone()
+    }
+
+    /// Their values.
+    pub fn values(&self) -> &[f32] {
+        match &self.sums {
+            Sums::Job(job, range) => &job.sums().unwrap_or(&[])[range.clone()],
+            Sums::Own(values) => values,
+        }
     }
 }
 
@@ -135,18 +196,22 @@ impl<D: SlotDevice> ExpertStore<D> {
         let model = &hybrid.model;
         let link = (device, self.layers[layer].expert_bytes());
         let split =
-            model.split_by(|pairs| model.wide_time(types, pairs), link, &candidates, others);
+            model.split_by(|n, pairs| model.wide_time(types, n, pairs), link, &candidates, others);
         for (i, cpu) in able.iter().zip(split) {
             on_cpu[*i] = cpu;
         }
         on_cpu
     }
 
-    /// Starts the CPU's jobs for `picks` of `layer` of a wide step of `n_rows` rows whose
+    /// Starts the CPU's job for `picks` of `layer` of a wide step of `n_rows` rows whose
     /// mixed input is `act` (the first [`act_bytes`] bytes of the step's int8 activations).
     /// Every pick must be in the RAM tier ([`ExpertStore::wide_split`] says which are); it is
     /// held in its slot until [`ExpertStore::wide_cpu_end`].
-    pub fn wide_cpu(
+    ///
+    /// # Safety
+    ///
+    /// `act` must stay valid and unchanged until [`WideCpu::is_done`] or until the job is dropped.
+    pub unsafe fn wide_cpu(
         &mut self,
         layer: usize,
         n_rows: usize,
@@ -175,43 +240,67 @@ impl<D: SlotDevice> ExpertStore<D> {
                 pick.expert, pick.rows
             )));
         }
-        // The rows that picked one of the experts, and each expert's in pieces a kernel
-        // takes, by their places among those rows.
-        let mut rows: Vec<u32> =
-            picks.iter().flat_map(|p| p.rows.iter().map(|(r, _)| *r)).collect();
-        rows.sort_unstable();
-        rows.dedup();
-        let job_act = gather(act, n, n_rows, &rows);
-        let mut experts = Vec::with_capacity(picks.len());
-        for pick in picks {
-            let at = self.cpu_expert(layer, pick.expert, 0, [0.0; MAX_ROWS])?;
-            for piece in pick.rows.chunks(MAX_ROWS) {
-                experts.push(RowsExpert {
+        let at: Vec<_> = picks
+            .iter()
+            .map(|pick| self.cpu_expert(layer, pick.expert, 0, [0.0; MAX_ROWS]))
+            .collect::<Result<_, _>>()?;
+        let failed = |e: super::super::cpu::CpuError| StoreError::Plan(e.to_string());
+        let job = if RowsJob::takes(hybrid.pool.features(), &shape) {
+            let experts: Vec<WideExpert<'_>> = picks
+                .iter()
+                .zip(&at)
+                .map(|(pick, at)| WideExpert {
                     gate: at.gate,
                     up: at.up,
                     down: at.down,
+                    rows: &pick.rows,
                     factors: at.factors,
-                    rows: piece
-                        .iter()
-                        .map(|(row, w)| (rows.binary_search(row).expect("a row") as u32, *w))
-                        .collect(),
-                });
+                })
+                .collect();
+            let (features, workers) = (hybrid.pool.features(), hybrid.pool.workers());
+            // SAFETY: the matrices are whole experts of the layer's shape in their RAM slots,
+            // which are held until `wide_cpu_end`, after the job has run; the activations are the
+            // caller's guarantee.
+            let job = unsafe { RowsJob::new(features, &shape, n_rows, act, &experts, workers) };
+            Job::Rows(Arc::new(job.map_err(failed)?))
+        } else {
+            // The rows that picked one of the experts, and each expert's in pieces a kernel
+            // takes, by their places among those rows.
+            let mut rows: Vec<u32> =
+                picks.iter().flat_map(|p| p.rows.iter().map(|(r, _)| *r)).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            let job_act = gather(act, n, n_rows, &rows);
+            let mut experts = Vec::with_capacity(picks.len());
+            for (pick, at) in picks.iter().zip(&at) {
+                for piece in pick.rows.chunks(MAX_ROWS) {
+                    experts.push(RowsExpert {
+                        gate: at.gate,
+                        up: at.up,
+                        down: at.down,
+                        factors: at.factors,
+                        rows: piece
+                            .iter()
+                            .map(|(row, w)| (rows.binary_search(row).expect("a row") as u32, *w))
+                            .collect(),
+                    });
+                }
             }
-        }
+            // SAFETY: as above; the job copies its activations.
+            let job = unsafe {
+                LayerJob::with_rows(hybrid.pool.features(), &shape, rows.len(), &job_act, &experts)
+            };
+            Job::Layer(Arc::new(job.map_err(failed)?), rows)
+        };
         for pick in picks {
             self.ram.sets[layer].hold(pick.expert);
         }
         let held: Vec<u32> = picks.iter().map(|pick| pick.expert).collect();
         let hybrid = self.hybrid.as_ref().ok_or_else(|| StoreError::Plan("no CPU half".into()))?;
-        // SAFETY: the matrices are whole experts of the layer's shape in their RAM slots,
-        // which are held until `wide_cpu_end`, after the job has run.
-        let job = unsafe {
-            LayerJob::with_rows(hybrid.pool.features(), &shape, rows.len(), &job_act, &experts)
+        match &job {
+            Job::Rows(job) => hybrid.pool.submit_rows(Arc::clone(job)),
+            Job::Layer(job, _) => hybrid.pool.submit(Arc::clone(job)),
         }
-        .map_err(|e| StoreError::Plan(e.to_string()))?;
-        let job = Arc::new(job);
-        hybrid.pool.submit(Arc::clone(&job));
-        let started = vec![(job, rows)];
         let pairs = picks.iter().map(|pick| pick.rows.len()).sum();
         let rows = match (
             picks.iter().filter_map(|pick| pick.rows.first()).map(|(row, _)| *row).min(),
@@ -222,44 +311,31 @@ impl<D: SlotDevice> ExpertStore<D> {
         };
         self.stats.cpu_experts += picks.len() as u64;
         self.stats.cpu_pairs += pairs as u64;
-        Ok(WideCpu { layer, jobs: started, held, pairs, rows, since })
+        Ok(WideCpu { layer, job: Some(job), held, pairs, rows, since })
     }
 
-    /// Ends the CPU's part `cpu` of a layer of a wide step, whose jobs have all run: adds
-    /// their sums into `sums` (the rows of [`WideCpu::rows`], `n_embd` values each), lets
+    /// Ends the CPU's part `cpu` of a layer of a wide step, whose job has run: gives its sums, lets
     /// the experts go from their RAM slots and times the work for the cost model.
-    pub fn wide_cpu_end(&mut self, cpu: WideCpu, sums: &mut [f32]) -> Result<(), StoreError> {
+    pub fn wide_cpu_end(&mut self, mut cpu: WideCpu) -> Result<WideSums, StoreError> {
         let Some(hybrid) = self.hybrid.as_mut() else {
             return Err(StoreError::Plan("no CPU half".into()));
         };
-        if !cpu.is_done() {
-            return Err(StoreError::Plan("the CPU's jobs of a wide step have not run".into()));
-        }
+        let job = match cpu.job.take() {
+            Some(job) if job.is_done() => job,
+            job => {
+                cpu.job = job;
+                return Err(StoreError::Plan("the CPU's job of a wide step has not run".into()));
+            }
+        };
         let shape = hybrid.shapes[cpu.layer];
         let n = shape.n_embd as usize;
-        let first = cpu.rows.start as usize;
-        if sums.len() != cpu.rows.len() * n {
-            return Err(StoreError::Plan(format!(
-                "{} sums for {} rows of {n}",
-                sums.len(),
-                cpu.rows.len()
-            )));
-        }
-        for (job, rows) in &cpu.jobs {
-            let part = job.sums().expect("the job has run");
-            for (j, row) in rows.iter().enumerate() {
-                let to = (*row as usize - first) * n;
-                let into = &mut sums[to..to + n];
-                into.iter_mut().zip(&part[j * n..(j + 1) * n]).for_each(|(s, p)| *s += p);
-            }
-            self.stats.cpu_jobs += 1;
-            self.stats.cpu_busy_ms += job.busy().as_secs_f64() * 1e3;
-        }
-        let begun = cpu.jobs.iter().map(|(job, _)| job.created()).min();
-        let ended = cpu.jobs.iter().filter_map(|(job, _)| job.ended()).max();
-        if let (Some(begun), Some(ended)) = (begun, ended) {
+        let (begun, ended, busy) = job.times();
+        self.stats.cpu_jobs += 1;
+        self.stats.cpu_busy_ms += busy.as_secs_f64() * 1e3;
+        if let Some(ended) = ended {
             let types = (shape.gate_ty, shape.down_ty);
-            hybrid.model.record_wide(types, cpu.pairs, ended.saturating_duration_since(begun));
+            let time = ended.saturating_duration_since(begun);
+            hybrid.model.record_wide(types, cpu.held.len(), cpu.pairs, time);
             let ms = |at: Instant| at.saturating_duration_since(cpu.since).as_secs_f32() * 1e3;
             self.stats.cpu_start_ms.push(ms(begun));
             self.stats.cpu_done_ms.push(ms(ended));
@@ -268,7 +344,20 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.ram.sets[cpu.layer].release(*expert);
         }
         self.stats.cpu_ms.push(cpu.since.elapsed().as_secs_f32() * 1e3);
-        Ok(())
+        let (first, last) = (cpu.rows.start as usize, cpu.rows.end as usize);
+        let sums = match job {
+            Job::Rows(job) => Sums::Job(job, first * n..last * n),
+            Job::Layer(job, rows) => {
+                let part = job.sums().expect("the job has run");
+                let mut sums = vec![0.0f32; (last - first) * n];
+                for (j, row) in rows.iter().enumerate() {
+                    let to = (*row as usize - first) * n;
+                    sums[to..to + n].copy_from_slice(&part[j * n..(j + 1) * n]);
+                }
+                Sums::Own(sums)
+            }
+        };
+        Ok(WideSums { rows: cpu.rows.clone(), sums })
     }
 }
 

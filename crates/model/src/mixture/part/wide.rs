@@ -56,16 +56,26 @@ use ares_gpu::Cuda;
 /// Address tables alive at once: the round being computed and the one prepared next.
 pub(super) const ROUNDS: u64 = 2;
 
-/// The most rows of a wide step in which the CPU may compute misses, by default
-/// ([`Options::cpu_rows`]). The CPU takes experts that few rows picked; in a step of more
-/// rows than this few experts are, and the buffers grow with the rows.
-pub(crate) const CPU_ROWS: u32 = 2048;
+/// The most page-locked bytes for the activations of a wide step as the CPU reads them: they
+/// decide how many rows a step may have in which the CPU computes misses ([`Options::wide_cpu_rows`]),
+/// 32 768 rows of 768 values.
+pub(crate) const CPU_ACT_BYTES: u64 = 32 << 20;
+
+/// The most rows whose sums the CPU gives back in one piece: the page-locked buffer holds two
+/// pieces, the device one.
+const SUMS_ROWS: u32 = 1024;
+
+/// The rows of a piece of sums in steps in which the CPU takes part up to `cpu_rows` rows.
+pub(super) fn sums_rows(cpu_rows: u32) -> u32 {
+    cpu_rows.min(SUMS_ROWS)
+}
 
 /// Page-locked bytes for the CPU's part of wide steps of up to `rows` rows of `n` values:
-/// the rows' activations as the CPU reads them (int8 codes and their scales) and their sums.
+/// the rows' activations as the CPU reads them (int8 codes and their scales) and two pieces of their
+/// sums.
 pub(super) fn cpu_host_bytes(n: u64, rows: u32) -> u64 {
     let act = ares_runtime::expert_store::cpu::act_bytes(n as usize, rows as usize) as u64;
-    act.next_multiple_of(64) + u64::from(rows) * n * 4
+    act.next_multiple_of(64) + 2 * u64::from(sums_rows(rows)) * n * 4
 }
 
 /// Bytes of the record of a wide step: a header, then the ids and the weights of the picks.
@@ -140,17 +150,20 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     joins: Vec<B::Event>,
     /// The CPU's part of wide steps of up to `cpu_rows` rows (0: none): the mixed input of
     /// a layer's rows as the CPU reads it, copied when the layer is enqueued, and the sums
-    /// the host gives back, in page-locked memory; the events behind the copies.
+    /// the host gives back, in two pieces of `sums_rows` rows that take turns, in page-locked
+    /// memory; the events behind the copies.
     cpu_rows: u32,
+    sums_rows: u32,
     host_act: B::PinnedBuffer,
     host_sums: B::PinnedBuffer,
     act_ready: B::Event,
     act_copied: B::Event,
-    sums_copied: B::Event,
-    /// A copy of the mixed input was enqueued for the layer being computed, and sums were
-    /// copied since the host last wrote them.
+    sums_copied: [B::Event; 2],
+    /// A copy of the mixed input was enqueued for the layer being computed; which of the two
+    /// pieces is written next, and whether each was copied since the host last wrote it.
     act_pending: bool,
-    sums_pending: bool,
+    sums_half: usize,
+    sums_pending: [bool; 2],
 }
 
 /// Streams the chunks of a float product are spread over.
@@ -258,7 +271,8 @@ impl<B: MixtureGpu> State<B> {
             w.layers.iter().flat_map(LayerW::stream_mixers).map(|mixer| mixer.down.n_in).max();
         let float_width =
             float_width(streams.is_some(), u64::from(streams.unwrap_or(0)), u64::from(n));
-        let cpu_rows = opts.wide_cpu_rows();
+        let cpu_rows = opts.wide_cpu_rows(width as u64);
+        let sums_rows = sums_rows(cpu_rows);
         let act_bytes = ares_runtime::expert_store::cpu::act_bytes(width, cpu_rows as usize);
         Ok(Self {
             precision: opts.precision,
@@ -267,12 +281,17 @@ impl<B: MixtureGpu> State<B> {
             int8,
             cpu_rows,
             host_act: B::PinnedBuffer::new(device, act_bytes.max(16))?,
-            host_sums: B::PinnedBuffer::new(device, (cpu_rows as usize * width * 4).max(16))?,
+            sums_rows,
+            host_sums: B::PinnedBuffer::new(
+                device,
+                (2 * sums_rows as usize * width * 4).max(16),
+            )?,
             act_ready: B::Event::new(device)?,
             act_copied: B::Event::new(device)?,
-            sums_copied: B::Event::new(device)?,
+            sums_copied: [B::Event::new(device)?, B::Event::new(device)?],
             act_pending: false,
-            sums_pending: false,
+            sums_half: 0,
+            sums_pending: [false; 2],
             kernels: rows,
             float_width,
             staging: B::PinnedBuffer::new(device, (frame.addr_stage as usize * layers).max(16))?,
@@ -888,14 +907,14 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Adds `sums`, what the CPU computed for the rows from `first` on of the wide step (a
     /// whole number of rows), to the rows' fixed-point sums of the layer being computed,
-    /// behind the rounds enqueued so far. `Ok(false)`: the sums of a layer before are still
-    /// on their way from page-locked memory; ask again.
+    /// behind the rounds enqueued so far: as many of them as the page-locked buffer of the sums
+    /// holds. Returns how many rows; 0: the sums before are still on their way from that buffer; ask again.
     pub fn add_cpu_sums(
         &mut self,
         env: &StepEnv<'_, B>,
         first: u32,
         sums: &[f32],
-    ) -> Result<bool, ModelError> {
+    ) -> Result<u32, ModelError> {
         let stream = env.stream;
         let s = self.f.s;
         let n = self.width as usize;
@@ -910,24 +929,25 @@ impl<B: MixtureGpu> Part<B> {
         // In a pass the rows' sums lie in its chunks.
         let chunks = self.pass_sums();
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
-        if wide.sums_pending && !wide.sums_copied.is_done()? {
-            return Ok(false);
+        // The half of the page-locked buffer that was filled before the last one.
+        let half = wide.sums_half;
+        if wide.sums_pending[half] && !wide.sums_copied[half].is_done()? {
+            return Ok(0);
         }
+        if !sums.len().is_multiple_of(n) || first as usize + sums.len() / n > rows {
+            return Err(invalid(format!("{} sums from row {first} of {rows}", sums.len())));
+        }
+        let most = wide.sums_rows.max(1) as usize;
+        let sums = &sums[..sums.len().min(most * n)];
         let values = sums.len();
-        if !values.is_multiple_of(n)
-            || values > wide.cpu_rows as usize * n
-            || first as usize + values / n > rows
-        {
-            return Err(invalid(format!("{values} sums from row {first} of {rows}")));
-        }
-        // SAFETY: the page-locked buffer and the device's hold `cpu_rows` rows, and the copy
-        // that read the page-locked one before has run; the sums hold the step's rows (a
+        // SAFETY: a half of the page-locked buffer and the device's hold `sums_rows` rows, and the copy
+        // that read this half before has run; the sums hold the step's rows (a
         // chunk of a pass its own).
         unsafe {
-            let host = wide.host_sums.as_mut_ptr();
+            let host = wide.host_sums.as_mut_ptr().add(half * most * n * 4);
             std::ptr::copy_nonoverlapping(sums.as_ptr().cast::<u8>(), host, values * 4);
             stream.copy_from_host(device_sums, host, values * 4)?;
-            wide.sums_copied.record(stream)?;
+            wide.sums_copied[half].record(stream)?;
             let end = first + (values / n) as u32;
             match chunks {
                 Some(chunks) => {
@@ -951,9 +971,10 @@ impl<B: MixtureGpu> Part<B> {
                 }
             }
         }
-        wide.sums_pending = true;
+        wide.sums_pending[half] = true;
+        wide.sums_half = 1 - half;
         self.mark(stream, Phase::Experts)?;
-        Ok(true)
+        Ok((values / n) as u32)
     }
 
     /// The address of slot `slot` of the pool of the experts of the part's `i`-th layer that has

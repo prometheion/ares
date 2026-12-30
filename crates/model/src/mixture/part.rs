@@ -202,9 +202,9 @@ pub struct Options {
     /// come in that order. `None`: row `r` is token `r`.
     pub head_order: Option<Arc<[u32]>>,
     /// The most rows of a wide step in which the CPU computes experts that the step misses
-    /// and that few rows picked (`wide.rs`); a wider step brings every miss through transit.
+    /// (`wide.rs`), those that few rows picked first; a wider step brings every miss through transit.
     /// The part keeps the buffers for it: the sums on the device, and the rows' activations
-    /// and the sums in page-locked memory.
+    /// and the sums in page-locked memory, which bound the rows too ([`Options::wide_cpu_rows`]).
     pub cpu_rows: u32,
     /// The most rows of a prompt the part reads layer by layer (`part/pass.rs`); 0 for none.
     /// The buffers of the CPU's share are sized for passes of up to [`Options::cpu_rows`] rows
@@ -288,7 +288,7 @@ impl Default for Options {
             prune: None,
             predict: 2,
             head_order: None,
-            cpu_rows: wide::CPU_ROWS,
+            cpu_rows: u32::MAX,
             pass_rows: 0,
             drafter_bytes: 0,
             mtp_block: None,
@@ -301,12 +301,15 @@ impl Default for Options {
 
 impl Options {
     /// The most rows of a wide step or a pass in which the CPU takes part
-    /// ([`Options::cpu_rows`]): none with [`Precision::Exact`], whose wide steps multiply the
+    /// ([`Options::cpu_rows`]), where the experts read rows of `width` values: as many as
+    /// [`wide::CPU_ACT_BYTES`] hold, and none with [`Precision::Exact`], whose wide steps multiply the
     /// experts' f16 rows, where the CPU's are 8-bit.
-    pub fn wide_cpu_rows(&self) -> u32 {
+    pub fn wide_cpu_rows(&self, width: u64) -> u32 {
+        // A byte a value, and a scale and a sum for 32 of them.
+        let held = wide::CPU_ACT_BYTES / (width + width / 4).max(1);
         match self.precision {
             Precision::Exact => 0,
-            _ => self.cpu_rows.min(self.max_rows.max(self.pass_rows)),
+            _ => self.cpu_rows.min(self.max_rows.max(self.pass_rows)).min(held as u32),
         }
     }
 

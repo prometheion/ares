@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ares_runtime::SequenceFault;
-use ares_runtime::expert_store::{WideCpu, WidePick};
+use ares_runtime::expert_store::{WideCpu, WidePick, WideSums};
 
 use super::Error;
 use super::board::Board;
@@ -263,10 +263,10 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     computed: usize,
     begun: Instant,
     stats: WideStats,
-    /// The CPU's part: its jobs; their sums with the first row they are for, until the part
-    /// takes them; and when the rounds ended.
+    /// The CPU's part: its job; its sums, until the part has taken them, with how many rows of them it
+    /// has; and when the rounds ended.
     cpu: Option<WideCpu>,
-    cpu_sums: Option<(u32, Vec<f32>)>,
+    cpu_sums: Option<(WideSums, u32)>,
     rounds_ended: Option<Instant>,
 }
 
@@ -469,8 +469,10 @@ impl<B: MixtureGpu> Misses<B> {
                         let counts = part.picked_counts(self.layer, self.rows, record);
                         let picks = self.split_for_cpu(feed, record, &counts);
                         if !picks.is_empty() {
-                            let cpu =
-                                feed.store.wide_cpu(self.at, self.rows as usize, act, &picks)?;
+                            let rows = self.rows as usize;
+                            // SAFETY: the part's copy of the rows' input is not written before the
+                            // next layer is enqueued, after this one's end or the drop of `self`.
+                            let cpu = unsafe { feed.store.wide_cpu(self.at, rows, act, &picks)? };
                             self.cpu = Some(cpu);
                         }
                     }
@@ -704,15 +706,18 @@ impl<B: MixtureGpu> Misses<B> {
     ) -> Result<bool, Error> {
         if self.cpu.as_ref().is_some_and(WideCpu::is_done) {
             let cpu = self.cpu.take().expect("the CPU's part");
-            let rows = cpu.rows();
-            let n = feed.layout().shapes[self.at].n_embd as usize;
-            let mut sums = vec![0.0f32; rows.len() * n];
-            feed.store.wide_cpu_end(cpu, &mut sums)?;
-            self.cpu_sums = Some((rows.start, sums));
+            self.cpu_sums = Some((feed.store.wide_cpu_end(cpu)?, 0));
         }
-        if let Some((first, sums)) = &self.cpu_sums {
-            if !part.add_cpu_sums(env, *first, sums)? {
-                return Ok(false);
+        if let Some((sums, taken)) = &mut self.cpu_sums {
+            let (rows, values) = (sums.rows(), sums.values());
+            let n = feed.layout().shapes[self.at].n_embd as usize;
+            while rows.start + *taken < rows.end {
+                let left = &values[*taken as usize * n..];
+                let some = part.add_cpu_sums(env, rows.start + *taken, left)?;
+                if some == 0 {
+                    return Ok(false);
+                }
+                *taken += some;
             }
             self.cpu_sums = None;
         }

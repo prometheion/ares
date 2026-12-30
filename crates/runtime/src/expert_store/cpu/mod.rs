@@ -29,7 +29,9 @@
 //! decoded path of `kernels.rs`), which is slower and gives the same sums.
 
 mod kernels;
+mod panels;
 mod pool;
+mod rows;
 mod tables;
 #[cfg(test)]
 mod test_rig;
@@ -43,6 +45,7 @@ use ares_quant::act;
 
 use kernels::{Activations, DownExpert, DownKind, GateKind, Hidden, Order, RowIn, Values};
 pub use pool::{CpuPool, Placement, Topology};
+pub use rows::{RowsJob, WideExpert};
 use tables::Lanes16;
 
 /// The most rows of a step that can share an expert in one job: the rows of
