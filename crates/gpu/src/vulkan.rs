@@ -2779,6 +2779,98 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
             )
         }?)
     }
+
+    unsafe fn rms_norm_f16(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::rms_norm_f16`,
+        // which the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::rms_norm_f16(
+                self,
+                stream,
+                vk(x),
+                vk(weight),
+                vk(out),
+                n,
+                n_pad,
+                n_rows,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn gate_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::gate_f16`, which
+        // the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::gate_f16(
+                self,
+                stream,
+                vk(gate),
+                vk(up),
+                vk(out),
+                n,
+                n_pad,
+                n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn rotate_2d(
+        &self,
+        stream: &Stream,
+        planes: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: crate::HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+        odd: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::rotate_2d`, which
+        // the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::rotate_2d(
+                self,
+                stream,
+                vk(planes),
+                vk(heads),
+                vk(pos),
+                vk_head_shape(shape),
+                p0,
+                n_rows,
+                step,
+                odd,
+            )
+        }?)
+    }
+
+    fn missing(&self) -> Vec<&'static str> {
+        ares_vulkan::TowerKernels::missing(self)
+    }
+
+    fn attention_kernel_name(head_dim: u32) -> String {
+        format!("tower_attention_tile_d{head_dim} / tower_attention_cm_d{head_dim}")
+    }
 }
 
 fn vk_head_shape(s: crate::HeadShape) -> ares_vulkan::HeadShape {

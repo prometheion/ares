@@ -17,7 +17,12 @@
 //! - for Muse Glimmer (`kernels/tower_glimmer.cuh`): the layer norm in place
 //!   that starts its residual, the exact (erf) GELU, the learned positions at
 //!   each patch's place, the 2D rotation of query and key from three separate
-//!   products, and a gather of rows.
+//!   products, and a gather of rows;
+//! - for pixtral (`kernels/tower_pixtral.cuh`, not written yet): the RMS norm
+//!   without bias that writes the next product's f16 input, the SiLU gate
+//!   `silu(a) * b` written as f16 activations, and the 2D rotation of this
+//!   projector's order; its attention kernel at 128 values a head is missing
+//!   too.
 //!
 //! Qwen's patches are in the merger's order (the 2 x 2 groups row by row,
 //! inside a group (0,0), (0,1), (1,0), (1,1)); Muse Glimmer's in the order of
@@ -126,6 +131,9 @@ pub struct TowerKernels {
     positions_at: Function,
     rotate_planes: Function,
     gather: Function,
+    rms_norm_f16: Option<Function>,
+    gate_f16: Option<Function>,
+    rotate_2d: Option<Function>,
     attention: Vec<(u32, Function)>,
 }
 
@@ -150,6 +158,9 @@ impl TowerKernels {
             positions_at: module.function("ares_tower_positions_at")?,
             rotate_planes: module.function("ares_tower_rotate_planes")?,
             gather: module.function("ares_tower_gather")?,
+            rms_norm_f16: module.function("ares_tower_rms_norm_f16").ok(),
+            gate_f16: module.function("ares_tower_gate_f16").ok(),
+            rotate_2d: module.function("ares_tower_rotate_2d").ok(),
             attention: ATTENTION_HEADS
                 .iter()
                 .map(|(d, name)| Ok((*d, module.function(name)?)))
@@ -165,6 +176,21 @@ impl TowerKernels {
     /// values.
     pub fn has_attention(head_dim: u32) -> bool {
         ATTENTION_HEADS.iter().any(|(d, _)| *d == head_dim)
+    }
+
+    /// The tower kernels of this build that are not written yet, by CUDA symbol.
+    pub fn missing(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.rms_norm_f16.is_none() {
+            names.push("ares_tower_rms_norm_f16");
+        }
+        if self.gate_f16.is_none() {
+            names.push("ares_tower_gate_f16");
+        }
+        if self.rotate_2d.is_none() {
+            names.push("ares_tower_rotate_2d");
+        }
+        names
     }
 
     fn row_shared(&self, what: &'static str, function: &Function, floats: u32) -> Result<u32> {
@@ -608,6 +634,149 @@ impl TowerKernels {
         unsafe { self.gather.launch(stream, [blocks, 1, 1], [VALUE_THREADS, 1, 1], 0, args) }
     }
 
+    /// RMS normalisation of `n_rows` rows of `n` f32 values with `weight` (no bias), written
+    /// as `n_rows` rows of `n_pad` f16 activations: see [`TowerKernels::rms_norm_f16`] in
+    /// `ares-gpu` for the exact arithmetic, padding, rounding and factor layout.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::rms_norm_f16`] in `ares-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rms_norm_f16(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let Some(function) = &self.rms_norm_f16 else {
+            return Err(invalid(
+                "tower RMS norm",
+                "the kernel ares_tower_rms_norm_f16 is not written yet".to_owned(),
+            ));
+        };
+        if n == 0 || !n.is_multiple_of(4) || n_pad < n || !n_pad.is_multiple_of(4) {
+            return Err(invalid(
+                "tower RMS norm",
+                format!(
+                    "rows of {n} values padded to {n_pad}: n and n_pad multiples of 4, n_pad >= n"
+                ),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let shared = self.row_shared("tower RMS norm", function, n_pad)?;
+        let args = Args::new().ptr(x).ptr(weight).ptr(out).u32(n).u32(n_pad).u32(n_rows).f32(eps);
+        // SAFETY: the argument list matches ares_tower_rms_norm_f16; the ranges are the caller's
+        // guarantee.
+        unsafe { function.launch(stream, [n_rows, 1, 1], [ROW_THREADS, 1, 1], shared, args) }
+    }
+
+    /// `silu(gate) * up` for `n_rows` rows of `n` values, written as f16 activations of `n_pad`
+    /// values per row: see [`TowerKernels::gate_f16`] in `ares-gpu` for the exact arithmetic,
+    /// padding, rounding and factor layout.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::gate_f16`] in `ares-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gate_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        let Some(function) = &self.gate_f16 else {
+            return Err(invalid(
+                "tower gate",
+                "the kernel ares_tower_gate_f16 is not written yet".to_owned(),
+            ));
+        };
+        if n == 0 || n_pad < n || !n_pad.is_multiple_of(4) {
+            return Err(invalid(
+                "tower gate",
+                format!("rows of {n} values padded to {n_pad}: n_pad a multiple of 4, n_pad >= n"),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let shared = self.row_shared("tower gate", function, n_pad)?;
+        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n).u32(n_pad).u32(n_rows);
+        // SAFETY: the argument list matches ares_tower_gate_f16; the ranges are the caller's
+        // guarantee.
+        unsafe { function.launch(stream, [n_rows, 1, 1], [ROW_THREADS, 1, 1], shared, args) }
+    }
+
+    /// The pixtral 2D rotation and the f16 rows per head of query, key and value: see
+    /// [`TowerKernels::rotate_2d`] in `ares-gpu` for the exact arithmetic, order of the angles,
+    /// padding and rounding.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::rotate_2d`] in `ares-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rotate_2d(
+        &self,
+        stream: &Stream,
+        planes: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+        odd: f32,
+    ) -> Result<()> {
+        let Some(function) = &self.rotate_2d else {
+            return Err(invalid(
+                "tower rotation",
+                "the kernel ares_tower_rotate_2d is not written yet".to_owned(),
+            ));
+        };
+        let pairs = shape.head_dim / 2;
+        let fits = p0.checked_add(n_rows).is_some_and(|end| end <= shape.n_patches);
+        if !shape.head_dim.is_multiple_of(4) || pairs > ROTATE_MAX_PAIRS || !fits {
+            return Err(invalid(
+                "tower rotation",
+                format!(
+                    "patches {p0} .. {p0} + {n_rows} of {} with heads of {} values (a multiple \
+                     of 4, at most {})",
+                    shape.n_patches,
+                    shape.head_dim,
+                    2 * ROTATE_MAX_PAIRS
+                ),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(planes)
+            .ptr(heads)
+            .ptr(pos)
+            .u32(shape.n_head)
+            .u32(shape.head_dim)
+            .u32(shape.pitch())
+            .u32(shape.n_patches)
+            .u32(p0)
+            .u32(n_rows)
+            .f32(step)
+            .f32(odd);
+        // SAFETY: the argument list matches ares_tower_rotate_2d; the ranges are the caller's
+        // guarantee.
+        unsafe { function.launch(stream, [n_rows, 1, 1], [ROTATE_THREADS, 1, 1], 0, args) }
+    }
+
     /// Attention of every patch over every patch, head by head:
     /// `out[p][h * d ..] = sum_j softmax_j(q_p . k_j * scale) v_j` from `heads`
     /// in the form of [`HeadShape::bytes`], written as rows of `shape.width()`
@@ -662,7 +831,9 @@ impl TowerKernels {
             return Err(invalid(
                 "tower attention",
                 format!(
-                    "heads of {} values have no kernel (it has one for {:?})",
+                    "heads of {} values have no kernel: ares_tower_attention_d{} is not written \
+                     (it has one for {:?})",
+                    shape.head_dim,
                     shape.head_dim,
                     ATTENTION_HEADS.map(|(d, _)| d)
                 ),

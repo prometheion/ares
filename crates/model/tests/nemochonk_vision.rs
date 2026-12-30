@@ -1151,3 +1151,88 @@ fn the_projector_prepares_an_image_with_its_breaks_and_names_it() {
     assert_eq!(vram.pinned_bytes(), 0);
     assert_eq!(vram.vram_bytes(), vram.plan().image_bytes() + scratch.bytes);
 }
+
+/// The CPU twins of the missing kernels (`nemochonk::vision::kernels`): the RMS norm and the
+/// gate match the reference's stages of block 0, the rotation matches its rotated query and
+/// key and its values, and the padding columns are zero.
+#[test]
+fn the_cpu_twins_of_the_missing_kernels_match_the_reference() {
+    use ares_model::nemochonk::vision::kernels::{
+        gate_f16_values, rms_norm_f16_values, rotate_2d_values,
+    };
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w);
+    let p = pixels(12, 12, 5); // 4 x 4 patches of 3 x 3: 2 x 2 merged cells
+    let (stages, _) = trace(&r, &p, 12, 12);
+    let (e, ff) = (c.n_embd, c.n_ff);
+    let (n, n_pad) = (16usize, e + 8);
+
+    let close = |got: &[f32], want: &[f32], what: &str| {
+        let top = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (*a - *b).abs() <= top * 1e-4 + 1e-5,
+                "{what} {i}: {a} against {b} (top {top})"
+            );
+        }
+    };
+
+    // ln1 of block 0: RMS norm of PreNorm, rows of n_embd with padding zero.
+    let pre = stage(&stages, Stage::PreNorm);
+    let normed = rms_norm_f16_values(pre, &w.blocks[0].ln1, e, n_pad, n, c.eps);
+    let want = stage(&stages, Stage::Ln1(0));
+    for row in 0..n {
+        let got = &normed[row * n_pad..row * n_pad + e];
+        close(got, &want[row * e..(row + 1) * e], "rms norm");
+        assert!(normed[row * n_pad + e..(row + 1) * n_pad].iter().all(|v| *v == 0.0));
+    }
+    // In place: the same values when the padding is none.
+    let exact = rms_norm_f16_values(pre, &w.blocks[0].ln1, e, e, n, c.eps);
+    close(&exact[..n * e], want, "rms norm exact");
+
+    // Hidden of block 0: silu(gate) * up of two products of Ln2, rows of n_ff with padding zero.
+    let ln2 = stage(&stages, Stage::Ln2(0));
+    let gate = ares_model::reference::matmul(1, &w.blocks[0].gate, ln2, n);
+    let up = ares_model::reference::matmul(1, &w.blocks[0].up, ln2, n);
+    let hidden_pad = ff + 8;
+    let hidden = gate_f16_values(&gate, &up, ff, hidden_pad, n);
+    let want = stage(&stages, Stage::Hidden(0));
+    for row in 0..n {
+        close(
+            &hidden[row * hidden_pad..row * hidden_pad + ff],
+            &want[row * ff..(row + 1) * ff],
+            "gate",
+        );
+        assert!(hidden[row * hidden_pad + ff..(row + 1) * hidden_pad].iter().all(|v| *v == 0.0));
+    }
+    assert_eq!(hidden, gate_f16_values(&gate, &up, ff, hidden_pad, n));
+
+    // Rotation of block 0: q, k, v products of Ln1, rotated by the patch's place.
+    let ln1 = stage(&stages, Stage::Ln1(0));
+    let q = ares_model::reference::matmul(1, &w.blocks[0].q, ln1, n);
+    let k = ares_model::reference::matmul(1, &w.blocks[0].k, ln1, n);
+    let v = ares_model::reference::matmul(1, &w.blocks[0].v, ln1, n);
+    let planes: Vec<f32> = q.iter().chain(&k).chain(&v).copied().collect();
+    let (_, order) = patch_rows(&c, &pixels(12, 12, 5), 12, 12).unwrap();
+    assert_eq!(order.places.len(), n);
+    let (d, n_head) = (c.head_dim(), c.n_head);
+    let step = c.rope_base.powf(-2.0 / (d / 2) as f32);
+    let odd = c.rope_base.powf(-2.0 / d as f32);
+    let heads = rotate_2d_values(&planes, &order.places, n_head, d, n, 0, n, step, odd);
+    let pitch = d.next_multiple_of(16);
+    for (part, which) in
+        [(0, Stage::QueryRotated(0)), (1, Stage::KeyRotated(0)), (2, Stage::Value(0))]
+    {
+        let want = stage(&stages, which);
+        for p in 0..n {
+            for head in 0..n_head {
+                let at = ((part * n_head + head) * n + p) * pitch;
+                let want_row = &want[p * e + head * d..p * e + (head + 1) * d];
+                close(&heads[at..at + d], want_row, "rotation");
+                assert!(heads[at + d..at + pitch].iter().all(|v| *v == 0.0), "rotation padding");
+            }
+        }
+    }
+}

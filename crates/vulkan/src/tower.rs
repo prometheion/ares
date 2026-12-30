@@ -19,6 +19,11 @@
 //!   rotation of query and key from three separate products, and a gather of rows
 //!   (`shaders/tower_gelu_erf_f16.comp`, `tower_positions_at.comp`, `tower_rotate_planes.comp`,
 //!   `tower_gather.comp`). The layer norm that starts its residual is the shared kernels'.
+//! - for pixtral (not written yet): the RMS norm without bias that writes the next product's
+//!   f16 input (`tower_rms_norm_f16.comp`), the SiLU gate `silu(a) * b` as f16 activations
+//!   (`tower_gate_f16.comp`), the 2D rotation of this projector's order
+//!   (`tower_rotate_2d.comp`), and attention at 128 values a head
+//!   (`tower_attention_tile_d128`, `tower_attention_cm_d128`).
 //!
 //! Qwen's patches are in the merger's order (the 2 x 2 groups row by row, inside a group (0,0),
 //! (0,1), (1,0), (1,1)); Muse Glimmer's in the order of its windows, with each patch's place in
@@ -381,6 +386,11 @@ impl TowerKernels {
     /// Whether [`TowerKernels::attention`] has a kernel for heads of `head_dim` values.
     pub fn has_attention(head_dim: u32) -> bool {
         ATTENTION_HEADS.iter().any(|(d, ..)| *d == head_dim)
+    }
+
+    /// The tower kernels of this build that are not written yet, by shader.
+    pub fn missing(&self) -> Vec<&'static str> {
+        vec!["tower_rms_norm_f16.comp", "tower_gate_f16.comp", "tower_rotate_2d.comp"]
     }
 
     /// Makes the pipelines of every kernel now, so that no pass pays for a compilation.
@@ -857,6 +867,119 @@ impl TowerKernels {
         unsafe { self.gather.get()?.launch(stream, self.grid(groups as u32), args) }
     }
 
+    /// RMS normalisation of `n_rows` rows of `n` f32 values with `weight` (no bias), written
+    /// as `n_rows` rows of `n_pad` f16 activations: see [`TowerKernels::rms_norm_f16`] in
+    /// `ares-gpu` for the exact arithmetic, padding, rounding and factor layout. The shader
+    /// `tower_rms_norm_f16.comp` is not written yet.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::rms_norm_f16`] in `ares-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rms_norm_f16(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (stream, x, weight, out, eps);
+        if n == 0 || !n.is_multiple_of(4) || n_pad < n || !n_pad.is_multiple_of(4) {
+            return Err(invalid(
+                "tower RMS norm",
+                format!(
+                    "rows of {n} values padded to {n_pad}: n and n_pad multiples of 4, n_pad >= n"
+                ),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        Err(invalid(
+            "tower RMS norm",
+            "the shader tower_rms_norm_f16.comp is not written yet".to_owned(),
+        ))
+    }
+
+    /// `silu(gate) * up` for `n_rows` rows of `n` values, written as f16 activations of `n_pad`
+    /// values per row: see [`TowerKernels::gate_f16`] in `ares-gpu`. The shader
+    /// `tower_gate_f16.comp` is not written yet.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::gate_f16`] in `ares-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gate_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        let _ = (stream, gate, up, out);
+        if n == 0 || n_pad < n || !n_pad.is_multiple_of(4) {
+            return Err(invalid(
+                "tower gate",
+                format!("rows of {n} values padded to {n_pad}: n_pad a multiple of 4, n_pad >= n"),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        Err(invalid("tower gate", "the shader tower_gate_f16.comp is not written yet".to_owned()))
+    }
+
+    /// The pixtral 2D rotation and the f16 rows per head of query, key and value: see
+    /// [`TowerKernels::rotate_2d`] in `ares-gpu`. The shader `tower_rotate_2d.comp` is not
+    /// written yet.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::rotate_2d`] in `ares-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rotate_2d(
+        &self,
+        stream: &Stream,
+        planes: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+        odd: f32,
+    ) -> Result<()> {
+        let _ = (stream, planes, heads, pos, step, odd);
+        let pairs = shape.head_dim / 2;
+        let fits = p0.checked_add(n_rows).is_some_and(|end| end <= shape.n_patches);
+        if !shape.head_dim.is_multiple_of(4) || pairs > ROTATE_MAX_PAIRS || !fits {
+            return Err(invalid(
+                "tower rotation",
+                format!(
+                    "patches {p0} .. {p0} + {n_rows} of {} with heads of {} values (a multiple \
+                     of 4, at most {})",
+                    shape.n_patches,
+                    shape.head_dim,
+                    2 * ROTATE_MAX_PAIRS
+                ),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        Err(invalid(
+            "tower rotation",
+            "the shader tower_rotate_2d.comp is not written yet".to_owned(),
+        ))
+    }
+
     /// Attention of every patch over every patch, head by head:
     /// `out[p][h * d ..] = sum_j softmax_j(q_p . k_j * scale) v_j` from `heads` in the form of
     /// [`HeadShape::bytes`], written as rows of `shape.width()` f32 values. Products of f16
@@ -954,7 +1077,10 @@ impl TowerKernels {
             return Err(invalid(
                 "tower attention",
                 format!(
-                    "heads of {} values have no kernel (it has one for {:?})",
+                    "heads of {} values have no kernel: tower_attention_tile_d{} and \
+                     tower_attention_cm_d{} are not written (it has one for {:?})",
+                    shape.head_dim,
+                    shape.head_dim,
                     shape.head_dim,
                     ATTENTION_HEADS.map(|(d, ..)| d)
                 ),
