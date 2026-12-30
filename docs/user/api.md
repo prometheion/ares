@@ -404,7 +404,9 @@ dropped, and no EXIF orientation or color profile is applied, as in llama.cpp.
 An image has at most 16384 pixels a side and 64 megapixels, within the 64 MiB of
 a body; one request carries at most 64 images and 256 MiB of decoded RGB pixels
 together. Remote URLs are not fetched. One image becomes at most
-`--image-max-tokens` tokens; a larger one is shrunk.
+`--image-max-tokens` tokens, and with Mistral 5 Nano one more at the end of each of its lines but
+the last; a larger one is shrunk. Pictures that do not fit the context together are refused before
+one of them is prepared.
 
 Video is not read. A `video_url` or `input_video` part (llama-server's names) is refused with a
 400 that names the part and says why: its frames would have to be decoded, and no video decoder

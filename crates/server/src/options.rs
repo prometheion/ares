@@ -749,7 +749,7 @@ pub const OPTIONS: &[Opt] = &[
         "--mmproj",
         "<FILE or NAME>",
         "The projector the model reads images through: the mmproj GGUF of its image tower \
-         beside the model file, or the name of a model by name whose official projector is in \
+         beside the model file, or the name of a model by name whose image projector is in \
          Ares's table (Mistral 5 Nano's, fetched into --models-dir). Images come in requests as \
          data URLs (image_url, Anthropic image blocks, input_image); remote URLs are not fetched \
          [default: none, images are refused]",
@@ -760,15 +760,16 @@ pub const OPTIONS: &[Opt] = &[
         "<ram|vram>",
         "Where the projector's weights stay between images: ram, page-locked inside --ram \
          and uploaded block by block for every new image, or vram, which the context gives \
-         up (about 0.9 GiB) [default: ram]",
+         up (about 0.9 GiB for Qwen's, 3.1 GiB for Mistral 5 Nano's) [default: ram]",
     ),
     Opt::model(
         "--image-max-tokens",
         "<ROWS>",
         "The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to \
-         fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's \
-         projector) [default: the projector's, as llama.cpp: 4096 for Qwen's, 1024 for Muse \
-         Glimmer's, 3025 merged cells for Pixtral's]",
+         fit. Mistral 5 Nano's have a token more at the end of each line but the last, which \
+         comes on top. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for \
+         Qwen's projector) [default: the projector's: 4096 for Qwen's and 1024 for Muse \
+         Glimmer's, as llama.cpp, and 3025 for Mistral 5 Nano's, where llama.cpp stops at 2116]",
     ),
     Opt::model(
         "--chat-var",

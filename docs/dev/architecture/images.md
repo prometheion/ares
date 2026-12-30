@@ -293,8 +293,8 @@ the next multiple of patch times merge (28). By itself llama.cpp caps an image a
 (`mtmd-model.h:297-300`), where 1540 x 1540 becomes 1288 x 1288; Ares keeps the maker's 3025 and
 gives 1540 x 1540. The resize is
 llama.cpp's OpenCV bicubic (`mtmd-image.cpp:37-93`): `a = -0.75`, four clamped taps in `f32`, no
-clipping, then `/ 255`, followed by `(value - mean) / std`. The projector keeps these pixels as
-`f32` to the tower's inputs, as llama.cpp does, where the other two kinds resize to bytes: rounded
+clipping, then `/ 255`, followed by `(value - mean) / std`. The projector takes these pixels as
+`f32` into the tower, as llama.cpp does, where the other two kinds resize to bytes: rounded
 to bytes and cut to their range, a photo's rows were 0.146 from the exact ones and a text's 0.036
 (relative root of the squared differences, the real file at 308 x 308), where llama.cpp's CPU
 roundings carry them 0.050 and 0.058. Patches come in raster order, each
@@ -313,7 +313,7 @@ of `crate::vision::placed`, as the other towers:
 | --- | --- |
 | Products | the tile kernels' f16 path. The patch matrix (588 inputs) gets zero columns to the backend's step: 608 on CUDA, 640 on Vulkan. `mm.patch_merger`'s columns are permuted at load so that a merged row is the four patch rows side by side (device column `s * 2048 + c` is the file's `c * 4 + s`), as Muse Glimmer's `mm.0`. |
 | Row kernels | the RMS norm without bias that writes the next product's f16 input (`rms_norm_f16`); `silu(gate) * up` written the same way (`gate_f16`); the rotation of query and key from three products without biases (`rotate_2d`: neighbouring pairs, the first half by the row, the second by the column times the odd factor, angles built by multiplying on in `f32`); `v.pre_ln`, `v.post_ln` and `mm.input_norm` in place on the residual (`Kernels::rms_norm_f32`); the residual (`Kernels::add_to_f32`); Muse Glimmer's `gather` for the merged rows and for the output rows, among which `place` has put the break row; Qwen's tanh GELU with a bias of zeros. |
-| Attention | Qwen's kernel in a variant for heads of 128 values, once over the image. CUDA: 69632 bytes of shared memory a block; Vulkan: 16128 on tiles, whose chunks have 14 keys there instead of 16 to stay within the 16 KiB every device has, and 32000 on cooperative matrices, chosen at load by timing as for Qwen's. |
+| Attention | Qwen's kernel in a variant for heads of 128 values, once over the image. CUDA: 69632 bytes of shared memory a block, and 65536, all a Turing card has, without the gap between the rows there (a load that needs more than the card has is refused); Vulkan: 16128 on tiles, whose chunks have 14 keys there instead of 16 to stay within the 16 KiB every device has, and 32000 on cooperative matrices, chosen at load by timing as for Qwen's. |
 
 The exact inputs, outputs, padding and rounding of the kernels are in `crates/gpu/src/tower.rs`. The
 kernel tests of both backends hold the three row kernels to the host's twins in
@@ -420,19 +420,31 @@ An image goes from a request to the rows of a step through five places, each wit
 
 **2. The model** (`ares-model::chat`, `qwen3vl::Projector`) writes the prompt as `mtmd` does.
 
-- A private-use character stands for each image while the chat template renders; the text is cut
-  there and each piece is tokenized with its special tokens. An image becomes its projector's
+- A mark stands for each image while the chat template renders: `<__media_`, a private-use character
+  and the image's number, `__>`, the form of llama-server's media marker, by which a template may
+  look for images in a text (`chat::image_mark`). The one in Mistral 5 Nano's GGUF does: the one
+  picture of a user's turn that comes last goes to the turn's front, and no blank line comes before
+  a picture. The number says which image a mark is, since that template also writes the results of
+  tools in the order of their calls. The text is cut at the marks and each piece is tokenized with
+  its special tokens. An image becomes its projector's
   markers: Qwen's `<|vision_start|>`, one `<|image_pad|>` per row, `<|vision_end|>`; Pixtral's
   `[IMG]` for each merged cell of a line, `[IMG_BREAK]` between two lines (`nx * ny + ny - 1` rows
   in all, break rows included) and `[IMG_END]` as a token after it, with no opening marker
   (`vision::PIXTRAL_MARKERS`).
+- The rows of all images are counted by the size rule against the context before one is prepared.
 - The projector resizes it by the size rule (`--image-max-tokens`, 8 to 4096 rows, 4096 by
   default; 3025 merged cells for Pixtral's, up to 3079 rows with its break rows) and names it: the
-  SHA-256 of the projector file's identity, the resized size and the pixels.
+  SHA-256 of the projector file's identity, the resized size and the pixels. Pixtral's `f32` pixels
+  would be four times the bytes of a picture it hardly enlarges (27 MiB instead of 6.7 for 1540 x
+  1540), in memory `--ram` does not count, so the picture stays as it came, shared with the request, and
+  the first unit of its tower job resizes it, over at most eight threads; one that shrinks to less
+  than its own bytes is kept resized (`ares_runtime::Pixels`).
 - Counting a prompt (`count_tokens`, `/tokenize`) takes the rows from the size rule without
   resizing, break rows included.
 - Conversation boundaries ([sequence-state.md](sequence-state.md#where-the-parts-of-a-conversation-end))
-  are found on a rendering with one pad per image and moved behind the rows.
+  are found on a rendering with one pad per image and moved behind the rows. The marks of a message's
+  start and end lie inside those of its images too, so that a template that asks how a text starts or
+  ends still finds the picture; the message starts at the first and ends at the last of them.
 
 **3. The conductor** (`ares-runtime`, "Images" in its module documentation) keeps each request's
 images (`ImageSpan`, `Spans`) and its cells' names.

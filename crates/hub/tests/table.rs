@@ -78,8 +78,8 @@ fn every_entry_is_a_pinned_file() {
     );
 }
 
-/// Mistral 5 Nano's official image projector is unsloth's BF16 file in the model's repository: the
-/// tile kernels take BF16, and ggml-org's Q8_0 is smaller but not the makers' file.
+/// Mistral 5 Nano's image projector is the BF16 file beside unsloth's quants, in the repository the
+/// table names for the model.
 #[test]
 fn mistral_5_nano_names_its_bf16_projector() {
     let model = table::named("mistral-5-nano").unwrap();
