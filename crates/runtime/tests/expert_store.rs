@@ -1707,6 +1707,34 @@ mod hybrid {
         priced(&rig, 2e9);
     }
 
+    /// What a guess has brought into a transit slot is the device's, though every miss would be
+    /// the CPU's: a pass guesses the hottest experts of a layer, and its record then splits the misses.
+    #[test]
+    fn what_a_guess_has_brought_stays_with_the_device() {
+        let mut rig = transit_rig(Serve::Cpu);
+        fast_link(&mut rig);
+        let mut fill = rig.store.plan_listed_fill(&[(0, vec![1, 2, 3, 4, 7, 8])], FillOrder::File);
+        while !fill.is_done() {
+            rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+            rig.until("filled", |store| store.is_quiet() && store.device(0).waiting() == 0);
+        }
+        let held: Vec<u32> = (0..EXPERTS)
+            .filter(|e| rig.store.in_ram(0, *e) && !rig.store.in_vram(0, *e))
+            .take(2)
+            .collect();
+        let [guessed, other] = held[..] else { panic!("two experts in RAM alone: {held:?}") };
+        rig.store.begin_step().unwrap();
+        let misses = [(guessed, 1), (other, 1)];
+        assert_eq!(rig.store.wide_split(0, &misses), [true, true]);
+        rig.store.transit_guess(0, &[guessed], None).unwrap();
+        assert_eq!(rig.store.wide_split(0, &misses), [false, true], "on its way");
+        rig.until("arrived", |store| store.device(0).waiting() == 0 && store.is_quiet());
+        assert_eq!(rig.store.wide_split(0, &misses), [false, true], "there");
+        rig.store.transit_forget(0).unwrap();
+        assert_eq!(rig.store.wide_split(0, &misses), [true, true], "let go");
+        rig.store.end_step().unwrap();
+    }
+
     #[test]
     fn the_cost_model_serves_a_miss_one_way_or_the_other() {
         let mut rig = rig(4, 4, Serve::Measured);
