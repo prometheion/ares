@@ -29,7 +29,7 @@
 use ares_cuda::Segment;
 use ares_gpu::{
     CommitSet, DevicePtr, ENTRY_CELLS, Gpu, IndexNorm, IndexerKernels, IndexerShape, KeyFormat,
-    ListedRow, SELECT_MAX_BLOCKS, SelectionRule, StepDims,
+    ListedRow, MAX_BATCH, SELECT_MAX_BLOCKS, SelectionRule, StepDims,
 };
 use ares_runtime::ModelError;
 
@@ -147,6 +147,8 @@ pub(crate) struct Selection {
     pub rows: u32,
     /// The blocks of the longest sequence a row may see.
     pub max_blocks: u32,
+    /// The cells the buffer of scores was made for, as [`Indexer::scores_bytes`] was told.
+    pub cells: u32,
     /// Where the lists are handed over to: the hand-over records and the plan's items.
     pub hands: DevicePtr,
     pub items: DevicePtr,
@@ -192,6 +194,14 @@ impl Indexer {
     /// `cells` cells, in `layers` attention layers that keep their scores apart.
     pub fn scores_bytes(&self, rows: u64, layers: u64, cells: u32) -> u64 {
         rows.min(u64::from(score_rows(self.shape.block))) * layers * self.max_blocks(cells) * 4
+    }
+
+    /// The rows whose scores fit the buffer made for sequences of up to `cells` cells
+    /// ([`Indexer::scores_bytes`]) at once, where the longest one has `max_blocks` blocks now.
+    fn rows_at_once(&self, max_blocks: u32, cells: u32) -> u32 {
+        let least = score_rows(self.shape.block);
+        let room = u64::from(least) * self.max_blocks(cells) / u64::from(max_blocks.max(1));
+        u32::try_from(room).unwrap_or(u32::MAX).max(least)
     }
 
     /// The key table's entry of a page whose page-table entry is `entry`: the keys of every
@@ -308,25 +318,27 @@ impl Indexer {
         s: &Selection,
     ) -> Result<(), ModelError> {
         let cap = self.list_cap();
+        let at_once = self.rows_at_once(s.max_blocks, s.cells);
+        // The rows of a step of many are scored by the kernels for many, whatever a launch
+        // has of them: a row's scores are the same however a prompt is cut into such steps.
+        let many = s.rows > MAX_BATCH;
         let mut row0 = 0;
         // SAFETY: the caller's.
         unsafe {
             while row0 < s.rows {
-                let n = score_rows(self.shape.block).min(s.rows - row0);
-                kernels.block_scores(
-                    stream,
-                    self.shape,
-                    self.keys,
-                    s.plan_rows,
-                    s.u,
-                    s.weights,
-                    s.keys.table,
-                    s.keys.pool,
-                    s.scores,
-                    row0,
-                    n,
-                    s.max_blocks,
-                )?;
+                let n = at_once.min(s.rows - row0);
+                let (shape, keys, weights, table) = (self.shape, self.keys, s.weights, s.keys);
+                let (rows, scores, u) = (s.plan_rows, s.scores, s.u);
+                let (table, pool, blocks) = (table.table, table.pool, s.max_blocks);
+                if many {
+                    kernels.block_scores_of_many(
+                        stream, shape, keys, rows, u, weights, table, pool, scores, row0, n, blocks,
+                    )?;
+                } else {
+                    kernels.block_scores(
+                        stream, shape, keys, rows, u, weights, table, pool, scores, row0, n, blocks,
+                    )?;
+                }
                 kernels.select(
                     stream,
                     self.shape,
@@ -380,5 +392,11 @@ mod tests {
         let of = |block| Indexer { shape: IndexerShape { block, ..ix.shape }, ..ix };
         assert_eq!(of(4).scores_bytes(4096, 1, cells), 256 * 65_536 * 4);
         assert_eq!(of(1).scores_bytes(4096, 1, cells), 64 * 262_144 * 4);
+        // A shorter sequence has more rows in them.
+        let single = of(1);
+        assert_eq!(single.rows_at_once(cells, cells), 64);
+        assert_eq!(single.rows_at_once(12_000, cells), 1398);
+        assert!(1398 * 12_000 * 4 <= single.scores_bytes(4096, 1, cells));
+        assert_eq!(of(4).rows_at_once(1, 4), 256);
     }
 }

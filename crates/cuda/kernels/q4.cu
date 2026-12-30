@@ -11,6 +11,7 @@
 #include "layer_math.cuh"
 #include "q4_mixer.cuh"
 #include "q4_indexer.cuh"
+#include "q4_scores.cuh"
 #include "q4_select.cuh"
 #include "q4_ngram.cuh"
 #include "q4_fused.cuh"

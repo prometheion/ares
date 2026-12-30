@@ -2941,6 +2941,79 @@ fn weighted_heads_score_with_their_signs() {
                         );
                     }
                 }
+                // The kernels for a step of many rows round the queries to f16, and give a row
+                // the same bits whatever rows are beside it.
+                let many = |row0: usize, rows: usize, weights: Option<ares_cuda::DevicePtr>| {
+                    let scores = gpu.empty(rows as u64 * u64::from(stride) * 4);
+                    scores.write(0, &vec![0xC3; rows * stride as usize * 4]).unwrap();
+                    let began = std::time::Instant::now();
+                    unsafe {
+                        gpu.q4
+                            .block_scores_of_many(
+                                &gpu.stream,
+                                shape,
+                                format,
+                                rows_b.ptr(),
+                                u_b.ptr(),
+                                weights,
+                                table_b.ptr(),
+                                pool_b.ptr(),
+                                scores.ptr(),
+                                row0 as u32,
+                                rows as u32,
+                                stride,
+                            )
+                            .unwrap();
+                    }
+                    gpu.stream.synchronize().unwrap();
+                    (scores, began.elapsed().as_secs_f64() * 1e3)
+                };
+                let (many_b, _) = many(before, n, Some(weights_b.ptr()));
+                let ms = (0..5)
+                    .map(|_| many(before, n, Some(weights_b.ptr())).1)
+                    .fold(f64::INFINITY, f64::min);
+                gpu.stream.synchronize().unwrap();
+                let few = (0..5)
+                    .map(|_| {
+                        let began = std::time::Instant::now();
+                        let _scores = run(before, n);
+                        gpu.stream.synchronize().unwrap();
+                        began.elapsed().as_secs_f64() * 1e3
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let of_many = gpu.read(&many_b, n * stride as usize);
+                let plain = gpu.read(&many(before, n, None).0, n * stride as usize);
+                let untouched = f32::from_bits(0xC3C3_C3C3).to_bits();
+                let mut worst_of_many = 0.0f64;
+                for i in 0..n {
+                    let (seq, pos) = of(before + i);
+                    let len = (pos + 1) / block as usize;
+                    let row = &of_many[i * stride as usize..][..stride as usize];
+                    assert!(row[len..].iter().all(|s| s.to_bits() == untouched), "past the row");
+                    let largest = row[..len].iter().fold(0.0f32, |a, s| a.max(s.abs()));
+                    let at = before + i;
+                    let (ur, wr) = (&u[at * ih * id..][..ih * id], &weights[at * ih..][..ih]);
+                    let top =
+                        plain[i * stride as usize..][..len].iter().fold(0.0f32, |a, s| a.max(*s));
+                    for j in (0..len).step_by(len / 100).chain([len - 1]) {
+                        let want = cell_score(ur, Some(wr), key_of(seq, j));
+                        let off = (f64::from(row[j]) - want).abs() / f64::from(largest);
+                        let one = cell_score(ur, None, key_of(seq, j));
+                        let other = (f64::from(plain[i * stride as usize + j]) - one).abs();
+                        worst_of_many = worst_of_many.max(off).max(other / f64::from(top));
+                    }
+                    if i % 7 == 3 {
+                        let alone = gpu.read(&many(at, 1, Some(weights_b.ptr())).0, len);
+                        assert!(
+                            row.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{ih} x {id}, {cells} cells: row {i} of {n} is another alone"
+                        );
+                    }
+                }
+                eprintln!(
+                    "    for many rows: off by {worst_of_many:.1e}, {ms:.2} ms, for few {few:.2}"
+                );
+                assert!(worst_of_many < 5e-4, "{worst_of_many}");
                 let share = 100.0 * negative as f64 / seen as f64;
                 eprintln!(
                     "    {ih} x {id}, {cells} cells, {format:?}, {n} rows: off by {worst:.1e}, \

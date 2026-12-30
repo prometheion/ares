@@ -332,6 +332,7 @@ impl<B: Gpu> Part<B> {
             counts: self.at(self.s.counts),
             rows: env.dims.n_rows,
             max_blocks: listed.max_blocks,
+            cells: self.table_stride.saturating_mul(ENTRY_CELLS),
             hands: listed.hands,
             items: listed.items,
         };

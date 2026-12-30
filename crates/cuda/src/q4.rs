@@ -88,7 +88,7 @@ use ares_core::ggml_type::ALL_TYPES;
 
 use crate::attention::{AttnItem, AttnRow, ENTRY_CELLS};
 use crate::device::Device;
-use crate::error::{Result, check_align, invalid};
+use crate::error::{Error, Result, check_align, invalid};
 use crate::kernels::types;
 use crate::layers::{CommitSet, StepDims};
 use crate::memory::{DeviceBuffer, DevicePtr};
@@ -132,6 +132,13 @@ pub const SELECT_MAX_BLOCKS: u32 = 1 << 21;
 pub const SELECT_MAX_PICKS: u32 = 4096;
 /// The rows of a thread block of the block scores (`Q4_SCORE_ROWS`, `Q4_WIDE_MAX_ROWS`).
 const SCORE_ROWS: u32 = 4;
+/// The rows of a thread block of the block scores on the tensor cores, and the keys it takes at a time
+/// (`Q4_TILE_ROWS`, `Q4_TILE_KEYS`).
+const SCORE_TILE_ROWS: u32 = 32;
+const SCORE_TILE_KEYS: u32 = 32;
+/// The shared memory of such a block (`Q4_TILE_SMEM`): its rows' queries, two times its keys, and
+/// five words a row.
+const SCORE_TILE_SHARED: u32 = 49_792;
 /// The shared memory the wider block scores stage the queries of their rows in, at most.
 const SCORE_WIDE_SHARED: u32 = 32 << 10;
 /// The block scores of a launch (rows times blocks) past which the wider ones are scored for
@@ -478,6 +485,9 @@ pub struct Q4Kernels {
     block_scores_weighted: Function,
     block_scores_row_weighted: Function,
     block_scores_wide_weighted: Function,
+    /// The block scores of a prompt's rows on the tensor cores, plain and with weights
+    /// (`kernels/q4_scores.cuh`); none where they are not built.
+    tile_scores: Option<[Function; 2]>,
     select: Function,
     select_many: Function,
     select_chunks: Function,
@@ -553,6 +563,7 @@ impl Q4Kernels {
             block_scores_weighted: module.function("ares_q4_block_scores_weighted")?,
             block_scores_row_weighted: module.function("ares_q4_block_scores_row_weighted")?,
             block_scores_wide_weighted: module.function("ares_q4_block_scores_wide_weighted")?,
+            tile_scores: Self::load_tile_scores(&module)?,
             select: module.function("ares_q4_select")?,
             select_many: module.function("ares_q4_select_many")?,
             select_chunks: module.function("ares_q4_select_chunks")?,
@@ -588,6 +599,20 @@ impl Q4Kernels {
             route_recv: module.function("ares_q4_route_recv")?,
             relay: module.function("ares_q4_relay")?,
         })
+    }
+
+    /// The block scores on the tensor cores, plain and weighted, where the module has them.
+    fn load_tile_scores(module: &Module) -> Result<Option<[Function; 2]>> {
+        let load = |name| {
+            let function = module.function(name)?;
+            function.allow_dynamic_shared(SCORE_TILE_SHARED)?;
+            Ok(function)
+        };
+        match load("ares_q4_tile_scores") {
+            Ok(plain) => Ok(Some([plain, load("ares_q4_tile_scores_weighted")?])),
+            Err(Error::NoSuchKernel(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The device the kernels are loaded on.
@@ -1353,6 +1378,73 @@ impl Q4Kernels {
             // SAFETY: the argument list matches ares_q4_block_scores and its forms.
             unsafe { function.launch(stream, grid, [256, 1, 1], 0, args) }
         }
+    }
+
+    /// [`Q4Kernels::block_scores`] for the rows of a step of more than
+    /// [`MAX_BATCH`](crate::MAX_BATCH) rows, however few of them a launch has: on the tensor cores where the keys are
+    /// f16 and the shape is one they take (up to 4 heads of up to 128 values), 32 rows from one
+    /// read of each key. A row's scores do not depend on the rows beside it, and are not
+    /// the bits [`Q4Kernels::block_scores`] gives it: its queries are rounded to f16.
+    ///
+    /// # Safety
+    ///
+    /// As [`Q4Kernels::block_scores`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn block_scores_of_many(
+        &self,
+        stream: &Stream,
+        shape: IndexerShape,
+        format: KeyFormat,
+        attn_rows: DevicePtr,
+        u: DevicePtr,
+        weights: Option<DevicePtr>,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+        scores: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        max_blocks: u32,
+    ) -> Result<()> {
+        shape.check()?;
+        let takes = format == KeyFormat::F16
+            && shape.n_head <= 4
+            && shape.key_dim <= 128
+            && shape.key_dim.is_multiple_of(16);
+        let Some(functions) = self.tile_scores.as_ref().filter(|_| takes) else {
+            // SAFETY: the caller's guarantees.
+            return unsafe {
+                self.block_scores(
+                    stream, shape, format, attn_rows, u, weights, key_table, key_pool, scores,
+                    row0, n_rows, max_blocks,
+                )
+            };
+        };
+        if n_rows == 0 || max_blocks == 0 {
+            return Ok(());
+        }
+        let groups = n_rows.div_ceil(SCORE_TILE_ROWS);
+        // Twice the thread blocks the device holds at once, two a multiprocessor; a block reads its
+        // rows' queries first, which a few hundred keys pay for.
+        let wanted = 4 * self.device.info().multiprocessors;
+        let span = max_blocks.div_ceil((wanted / groups).max(1)).max(256);
+        let span = span.next_multiple_of(SCORE_TILE_KEYS);
+        let args = Args::new()
+            .ptr(attn_rows)
+            .ptr(u)
+            .ptr(weights.unwrap_or(DevicePtr::NULL))
+            .ptr(key_table)
+            .ptr(key_pool)
+            .ptr(scores)
+            .u64(shape.config(format))
+            .u32(row0)
+            .u32(n_rows)
+            .u32(max_blocks)
+            .u32(span)
+            .u32(shape.dense_limit());
+        let grid = [max_blocks.div_ceil(span), groups, 1];
+        let function = &functions[usize::from(weights.is_some())];
+        // SAFETY: the argument list matches ares_q4_tile_scores and its weighted form.
+        unsafe { function.launch(stream, grid, [128, 1, 1], SCORE_TILE_SHARED, args) }
     }
 
     /// The cells the rows `row0 .. row0 + n_rows` attend to, as two ascending

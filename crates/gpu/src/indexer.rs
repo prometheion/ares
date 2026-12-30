@@ -68,6 +68,31 @@ pub trait IndexerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized 
         n_rows: u32,
         max_blocks: u32,
     ) -> Result<()>;
+    /// `ares_cuda::Q4Kernels::block_scores_of_many`: the scores of the rows of a step of many. A
+    /// backend without kernels for them takes its others.
+    unsafe fn block_scores_of_many(
+        &self,
+        stream: &B::Stream,
+        shape: IndexerShape,
+        format: KeyFormat,
+        attn_rows: DevicePtr,
+        u: DevicePtr,
+        weights: Option<DevicePtr>,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+        scores: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        max_blocks: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantees.
+        unsafe {
+            self.block_scores(
+                stream, shape, format, attn_rows, u, weights, key_table, key_pool, scores, row0,
+                n_rows, max_blocks,
+            )
+        }
+    }
     unsafe fn select(
         &self,
         stream: &B::Stream,

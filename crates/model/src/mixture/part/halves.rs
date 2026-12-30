@@ -449,6 +449,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
             counts: self.at(s.counts),
             rows: env.record.dims().n_rows,
             max_blocks: step_plan.max_blocks,
+            cells: self.opts.cells,
             hands: self.inbox_at(ib.hands_at(u64::from(env.record.dims().n_rows))),
             items: base.offset(items),
         };
