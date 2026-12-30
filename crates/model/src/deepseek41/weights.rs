@@ -9,6 +9,7 @@
 //! blocks, borrowed from the mapped file, and the experts and the Engram table
 //! are views too. Only the small vectors are decoded to `f32` once.
 
+use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
 use crate::deepseek41::config::Config;
@@ -165,7 +166,18 @@ impl<'g> Weights<'g> {
                         e.table_rows
                     ),
                 })?;
-                table.optional_matrix("per_layer_token_embd.weight", e.row_dim, rows)?
+                let name = "per_layer_token_embd.weight";
+                if let Some(info) = table.find(name, &[e.row_dim as u64, rows as u64])?
+                    && info.ty == GgmlType::F8_E4M3
+                {
+                    return Err(Error::Inconsistent {
+                        what: format!(
+                            "{name} has type 43 (F8_E4M3): the model's MXFP8 table stores block \
+                             scales beside the codes, which this reader does not take"
+                        ),
+                    });
+                }
+                table.optional_matrix(name, e.row_dim, rows)?
             }
             None => None,
         };

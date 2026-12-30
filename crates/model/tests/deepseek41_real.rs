@@ -7,6 +7,7 @@
 //!   cargo test -p ares-model --test deepseek41_real -- --nocapture
 //! ```
 
+use ares_core::GgmlType;
 use ares_gguf::Gguf;
 use ares_model::deepseek41::{Config, Gating};
 
@@ -103,4 +104,32 @@ fn the_real_part_one_header_loads_as_described() {
     assert_eq!(d.noise_token_id, 128_799);
     assert_eq!(d.target_layers, [37, 38, 39]);
     assert_eq!((d.markov_rank, d.expert_count, d.expert_used_count), (256, 128, 3));
+}
+
+#[test]
+fn the_engram_lookup_matches_the_study_vectors() {
+    let Some(path) = std::env::var_os("ARES_TEST_DEEPSEEK41") else {
+        eprintln!("skipped: set ARES_TEST_DEEPSEEK41 to the first part's GGUF header");
+        return;
+    };
+    let gguf = Gguf::open_alone(&path).expect("the header opens alone");
+    let c = Config::from_gguf(&gguf).expect("config");
+    let lookup = c.lookup(GgmlType::Q8_0).expect("the Engram lookup");
+    assert_eq!(lookup.layers.iter().map(|l| l.layer).collect::<Vec<_>>(), [1, 14]);
+    assert_eq!(lookup.n_heads(), 24);
+    assert_eq!(lookup.rows_per_token(), 48);
+    let layer1 = 0;
+    let layer14 = 1;
+
+    let single = lookup.rows_of(layer1, 11, &[]);
+    assert_eq!(&single[..4], &[5935489, 27383162, 35151319, 49297276]);
+    assert_eq!(single[23], 376233586);
+
+    let after = [11, 22, 33];
+    let first = lookup.rows_of(layer1, 44, &after);
+    assert_eq!(&first[..4], &[3057966, 30651080, 44796572, 61963654]);
+    assert_eq!(first[23], 377270028);
+    let second = lookup.rows_of(layer14, 44, &after);
+    assert_eq!(&second[..4], &[392922644, 412122504, 419165521, 434530089]);
+    assert_eq!(second[23], 757301463);
 }

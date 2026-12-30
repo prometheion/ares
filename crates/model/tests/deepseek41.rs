@@ -8,8 +8,10 @@ use std::path::PathBuf;
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::deepseek41::Error;
+use ares_model::deepseek41::reference::{EngramToken, engram_hash};
 use ares_model::deepseek41::{Config, Gating, Weights};
 use ares_model::files::FileError;
+use ares_model::pipeline::shape::{HashedTokens, Lookup};
 
 type Entries = Vec<(String, Val)>;
 
@@ -961,6 +963,7 @@ fn a_made_up_file_without_engram_or_dspark_loads() {
     let gguf = open_bytes("tiny-plain", &model.bytes());
     let c = Config::from_gguf(&gguf).expect("config");
     assert!(c.engram.is_none() && c.dspark.is_none());
+    assert!(c.lookup(GgmlType::F32).is_none());
     assert!(c.layers.iter().all(|l| !l.engram));
     let w = Weights::load(&gguf, &c).expect("weights");
     assert!(w.engram_table.is_none());
@@ -1109,12 +1112,7 @@ fn the_made_up_files_keys_have_the_real_headers_kinds() {
 #[test]
 fn the_matrices_load_in_other_types_on_the_golden_shapes() {
     let base = golden_tensors();
-    for (name, ty) in [
-        ("f16", GgmlType::F16),
-        ("q8_0", GgmlType::Q8_0),
-        ("q4_k", GgmlType::Q4_K),
-        ("f8_e4m3", GgmlType::F8_E4M3),
-    ] {
+    for (name, ty) in [("f16", GgmlType::F16), ("q8_0", GgmlType::Q8_0), ("q4_k", GgmlType::Q4_K)] {
         let mut tensors = base.clone();
         for tensor in &mut tensors {
             if tensor.dims.len() >= 2 {
@@ -1130,5 +1128,150 @@ fn the_matrices_load_in_other_types_on_the_golden_shapes() {
         let gguf = hollow(&real_header(), &tensors);
         let config = Config::from_gguf(&gguf).unwrap_or_else(|e| panic!("{name}: {e}"));
         Weights::load(&gguf, &config).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    // F8_E4M3 loads for every matrix but the Engram table, which is refused below.
+    let mut tensors = base;
+    for tensor in &mut tensors {
+        if tensor.dims.len() >= 2 && tensor.name != "per_layer_token_embd.weight" {
+            let ty = GgmlType::F8_E4M3;
+            assert!(
+                tensor.dims[0].is_multiple_of(u64::from(ty.block_values())),
+                "{} has {} values a row, not a whole {ty:?} block",
+                tensor.name,
+                tensor.dims[0]
+            );
+            tensor.ty = ty;
+        }
+    }
+    let gguf = hollow(&real_header(), &tensors);
+    let config = Config::from_gguf(&gguf).expect("config");
+    Weights::load(&gguf, &config).expect("F8_E4M3 matrices load");
+}
+
+#[test]
+fn the_mxfp8_table_type_is_refused_by_name() {
+    let mut tensors = golden_tensors();
+    let table =
+        tensors.iter_mut().find(|t| t.name == "per_layer_token_embd.weight").expect("the table");
+    table.ty = GgmlType::F8_E4M3;
+    let gguf = hollow(&real_header(), &tensors);
+    let config = Config::from_gguf(&gguf).expect("config");
+    let error = Weights::load(&gguf, &config).expect_err("type 43 is not read as MXFP8");
+    assert!(matches!(&error, Error::Inconsistent { .. }), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("per_layer_token_embd.weight"), "{text}");
+    assert!(text.contains("F8_E4M3") && text.contains("43"), "{text}");
+    assert!(text.contains("MXFP8"), "{text}");
+}
+
+/// Parses the golden Engram hash rows of the made-up model.
+fn engram_golden_cases() -> Vec<(usize, usize, Vec<EngramToken>, Vec<u64>)> {
+    let text = include_str!("golden/deepseek41-engram.txt");
+    let lines: Vec<&str> =
+        text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).collect();
+    let mut cases = Vec::new();
+    for chunk in lines.as_chunks::<3>().0 {
+        let header: Vec<&str> = chunk[0].split_whitespace().collect();
+        assert_eq!(header[0], "case");
+        let layer: usize = header[1].parse().unwrap();
+        let position: usize = header[2].parse().unwrap();
+        let tokens: Vec<&str> = chunk[1].split_whitespace().collect();
+        assert_eq!(tokens[0], "tokens");
+        let window = tokens[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| EngramToken { id: pair[0].parse().unwrap(), image: pair[1] != "0" })
+            .collect();
+        let rows: Vec<&str> = chunk[2].split_whitespace().collect();
+        assert_eq!(rows[0], "rows");
+        let rows = rows[1..].iter().map(|word| word.parse().unwrap()).collect();
+        cases.push((layer, position, window, rows));
+    }
+    assert_eq!(lines.len(), cases.len() * 3, "the golden file has three lines a case");
+    cases
+}
+
+#[test]
+fn the_lookup_hash_matches_the_reference_on_random_windows() {
+    use ares_model::deepseek41::synthetic::Synthetic;
+    let gguf = open_bytes("lookup-random", &Synthetic::tiny(1).bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let e = config.engram.as_ref().expect("Engram");
+    let lookup = config.lookup(GgmlType::F32).expect("lookup");
+    assert_eq!(lookup.layers.iter().map(|l| l.layer).collect::<Vec<_>>(), e.layers);
+    assert_eq!(lookup.n_heads(), e.cols());
+    assert_eq!(lookup.rows_per_token(), e.layers.len() * e.cols());
+    assert_eq!(lookup.conv_kernel, 1);
+    assert_eq!(lookup.history(), 0);
+    assert_eq!(lookup.image_token, Lookup::NO_TOKEN);
+    assert_eq!(lookup.row_dim, e.row_dim);
+    assert_eq!(lookup.table_rows, e.table_rows);
+    match &lookup.tokens {
+        HashedTokens::Mapped { map, pad } => {
+            assert_eq!(map.as_ref(), e.token_map.as_slice());
+            assert_eq!(pad, &e.pad_token);
+        }
+        HashedTokens::Plain { .. } => panic!("the deepseek41 table is mapped"),
+    }
+    let mut state = 0x1234_5678_9abc_def1u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let token_map_len = e.token_map.len() as u32;
+    let (mut images, mut outside) = (0, 0);
+    for case in 0..400 {
+        let mut window = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let image = next() % 5 == 0;
+            let raw = next();
+            let id = match next() % 5 == 0 {
+                true => token_map_len + (raw % 128) as u32,
+                false => raw as u32 % token_map_len,
+            };
+            if image {
+                images += 1;
+            } else if id >= token_map_len {
+                outside += 1;
+            }
+            window.push(EngramToken { id, image });
+        }
+        let mapped: Vec<u32> = window
+            .iter()
+            .map(|token| if token.image { Lookup::NO_TOKEN } else { token.id })
+            .collect();
+        for position in 0..=8usize {
+            for (at, &layer) in e.layers.iter().enumerate() {
+                let want = engram_hash(e, layer, position, &window[..=position]);
+                let got = lookup.rows_of(at, mapped[position], &mapped[..position]);
+                assert_eq!(got, want, "case {case}, layer {layer}, position {position}");
+            }
+        }
+    }
+    assert!(images > 0 && outside > 0, "{images} images, {outside} outside ids");
+}
+
+#[test]
+fn the_lookup_hash_matches_the_llama_cpp_golden_rows() {
+    use ares_model::deepseek41::synthetic::Synthetic;
+    let gguf = open_bytes("lookup-golden", &Synthetic::tiny(1).bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let e = config.engram.as_ref().expect("Engram");
+    let lookup = config.lookup(GgmlType::F32).expect("lookup");
+    let cases = engram_golden_cases();
+    assert!(cases.len() >= 10);
+    for (i, (layer, _position, tokens, want)) in cases.iter().enumerate() {
+        let at = lookup.layers.iter().position(|l| l.layer == *layer).expect("an Engram layer");
+        let mapped: Vec<u32> = tokens
+            .iter()
+            .map(|token| if token.image { Lookup::NO_TOKEN } else { token.id })
+            .collect();
+        let (&current, before) = mapped.split_last().expect("a current token");
+        let got = lookup.rows_of(at, current, before);
+        assert_eq!(got.len(), e.cols(), "case {i}");
+        assert_eq!(&got, want, "case {i}, layer {layer}");
     }
 }

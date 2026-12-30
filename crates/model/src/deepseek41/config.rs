@@ -6,10 +6,14 @@
 //! its source layers and whether it applies Engram; the clamps, the Engram
 //! table and the DSpark block are described as the file gives them.
 
+use std::sync::Arc;
+
+use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
 use crate::deepseek41::error::{Error, Result};
 use crate::files::{FileError, Keys, MAX_BLOCKS};
+use crate::pipeline::shape::{HashedTokens, Lookup, LookupLayer};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "deepseek41";
@@ -623,6 +627,40 @@ impl Config {
             layers,
             engram,
             dspark,
+        })
+    }
+
+    /// The n-gram table hash of the model as the mixture pipeline describes it, with the
+    /// table's stored type `ty`: one mapped layer per Engram layer and no convolution. `None`
+    /// when the file describes no Engram. The configuration's checks already hold.
+    pub fn lookup(&self, ty: GgmlType) -> Option<Lookup> {
+        let e = self.engram.as_ref()?;
+        let cols = e.cols();
+        let layers = e
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(at, &layer)| LookupLayer {
+                layer,
+                multipliers: e.multipliers[at * e.ngram_size..(at + 1) * e.ngram_size].to_vec(),
+                head_vocab: e.head_vocab_sizes[at * cols..(at + 1) * cols].to_vec(),
+                head_offset: e.head_offsets[at * cols..(at + 1) * cols].to_vec(),
+            })
+            .collect();
+        Some(Lookup {
+            ngram_size: e.ngram_size,
+            heads_per_ngram: e.heads_per_ngram,
+            conv_kernel: 1,
+            image_token: Lookup::NO_TOKEN,
+            row_dim: e.row_dim,
+            layers,
+            tokens: HashedTokens::Mapped {
+                map: Arc::from(e.token_map.as_slice()),
+                pad: e.pad_token,
+            },
+            table_rows: e.table_rows,
+            table_type: ty,
+            table_factor: 1.0,
         })
     }
 

@@ -410,14 +410,17 @@ The table is a file of its own, the same for every quant, so a user can mix (G `
 
 **A trap:** the MXFP8 file says type 43, which llama.cpp uses for plain E4M3 without a scale. Newer
 llama.cpp refuses it, older read it wrong without an error (G `engram/README.md`). Ares knows type 43
-as plain E4M3 (`GgmlType::F8_E4M3`) and decodes it row by row, without the MXFP8 block scales, so it
-would read that table wrong as the older llama.cpp did, until a row decoder for MXFP8 is written.
+as plain E4M3 (`GgmlType::F8_E4M3`) and decodes it row by row, without the MXFP8 block scales; the
+deepseek41 weight table refuses that type for the Engram table by name, until a row decoder for MXFP8
+is written.
 
 - **Ares today.** Rows by the last tokens, read ahead, a row cache, a gate with the same formula
   (`crates/model/src/mixture/ngram.rs`, `crates/gpu/src/ngram.rs`).
-- **New.** More than one layer (`crates/model/src/qwen4exp/config.rs:202` takes exactly one), the token map,
-  four tokens back, no convolution (`crates/cuda/src/q4.rs:400` asks for 2 taps or more), rows that do not
-  add up to the width (`:393`), one weight in place of two norms, a table in a file of its own.
+- **New.** The block on the device: four tokens back, no convolution (`crates/cuda/src/q4.rs:400` asks
+  for 2 taps or more), rows that do not add up to the width (`:393`), one weight in place of two norms,
+  and its kernels; several layers and a token map in the mixture pipeline (still refused by
+  `Shape::check_mixture`); a table in a file of its own; a table type for MXFP8 (a scale and 32 codes)
+  beside plain type 43.
 - **Shared with.** Qwen4-35B-A3B. A list of n-gram layers with an optional map and convolution covers
   both.
 
@@ -984,6 +987,14 @@ tensors. The header corrected or completed these points of the study:
 | 10 | DSpark: heads, block, confidence into the draft policy, requantized experts | Maya's `dspark_ref.py`; tokens equal with and without; A B A B |
 | 11 | Images | R `vision.py` on the CPU |
 | 12 | Two cards; Vulkan complete; `ares setup`, recommended sampling, features and models pages | the tests above on each placement |
+
+**The host half of step 4c stands built.** `Lookup` describes a list of n-gram layers with a hash each,
+plain or mapped tokens and no convolution where `conv_kernel` is 1; `NgramFeed` finds, reads, reads ahead,
+saves and settles the rows of all of them in `[token][layer][head]` order; `deepseek41::Config::lookup`
+gives the model's `Lookup`, held to the CPU reference and to `golden/deepseek41-engram.txt`, and the
+weight table refuses type 43 (F8_E4M3) for the MXFP8 table by name. What is left of 4c: the kernels, the
+block on the device, and a table type for MXFP8 (scale and 32 codes); `Shape::check_mixture` still
+refuses several layers, a token map or a table without a convolution until the block runs on the device.
 
 **Step 3 stands built** in `crates/model/src/deepseek41/reference/`: the CPU reference of sections 3.1 to
 3.4 and 3.6, the norms, the final mix and the output head, the attention block with its window ring, shared
