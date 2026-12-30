@@ -1119,7 +1119,13 @@ fn the_projector_prepares_an_image_with_its_breaks_and_names_it() {
     assert_eq!((image.width, image.height, image.nx, image.ny), (12, 12, 2, 2));
     assert_eq!(image.rows(), 5, "two lines of two cells and one break row");
     assert!(image.breaks);
-    assert_eq!(image.pixels, rgb);
+    let floats = |pixels: &[u8]| -> Vec<f32> {
+        pixels.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    };
+    assert_eq!(
+        floats(&image.pixels),
+        rgb.iter().map(|v| f32::from(*v) / 255.0).collect::<Vec<_>>()
+    );
     assert_eq!(image.positions, ares_runtime::ImagePositions::Sequential);
     let again = projector.prepare(&rgb, 12, 12).unwrap();
     assert_eq!(again.name, image.name);
@@ -1128,6 +1134,11 @@ fn the_projector_prepares_an_image_with_its_breaks_and_names_it() {
     let resized = projector.prepare(&big, 40, 30).unwrap();
     assert_eq!((resized.width, resized.height, resized.nx, resized.ny), (36, 30, 6, 5));
     assert_eq!(resized.rows(), 6 * 5 + 4);
+    // The resized pixels are the resize's own values, unrounded and past 0 and 1 where the
+    // filter overshoots.
+    let pixels = floats(&resized.pixels);
+    assert_eq!(pixels, ares_model::nemochonk::vision::image::resize(&big, 40, 30, 36, 30));
+    assert!(pixels.iter().any(|v| *v < 0.0) && pixels.iter().any(|v| *v > 1.0));
     assert_ne!(resized.name, image.name);
     assert!(projector.prepare(&rgb[1..], 12, 12).is_err());
     // A limit below the longest side cuts the grid to that many cells.

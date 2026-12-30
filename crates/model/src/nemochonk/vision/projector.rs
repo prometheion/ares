@@ -174,7 +174,9 @@ impl Projector {
     }
 
     /// An image of `width` x `height` RGB pixels as the tower takes it: resized by the size rule
-    /// with llama.cpp's OpenCV bicubic filter and named. Its rows take consecutive positions in
+    /// with llama.cpp's OpenCV bicubic filter and named. The resized pixels stay `f32`, neither
+    /// rounded to bytes nor cut to their range, as llama.cpp keeps them for this projector: the
+    /// tower is sensitive to it (`docs/dev/architecture/images.md`). Its rows take consecutive positions in
     /// the sequence ([`ImagePositions::Sequential`]), and a break row stands between its lines.
     pub fn prepare(&self, rgb: &[u8], width: u32, height: u32) -> Result<ImageInput> {
         let (w, h) = (width as usize, height as usize);
@@ -186,14 +188,8 @@ impl Projector {
             });
         }
         let (tw, th) = target_size_with_limit(&self.config, self.max_cells, w, h)?;
-        let pixels: Vec<u8> = if (tw, th) == (w, h) {
-            rgb.to_vec()
-        } else {
-            resize(rgb, w, h, tw, th)
-                .iter()
-                .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
-                .collect()
-        };
+        let pixels: Vec<u8> =
+            resize(rgb, w, h, tw, th).iter().flat_map(|v| v.to_le_bytes()).collect();
         let align = self.config.align();
         let mut digest = Sha256::new();
         digest.update(b"ares image 1\0");
@@ -251,8 +247,8 @@ impl<B: Gpu> TowerAt<B> {
         let config = self.tower.config().clone();
         let grid = (2 * image.nx, 2 * image.ny);
         if job.units.start == 0 {
-            let scaled: Vec<f32> = image.pixels.iter().map(|v| f32::from(*v) / 255.0).collect();
-            let pixels = normalize(&config, &scaled);
+            let pixels = image.pixels.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
+            let pixels = normalize(&config, &pixels.collect::<Vec<f32>>());
             let (rows, order) =
                 patch_rows(&config, &pixels, image.width as usize, image.height as usize)
                     .map_err(failed)?;

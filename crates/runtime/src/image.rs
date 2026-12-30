@@ -49,8 +49,9 @@ pub enum ImagePositions {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImageInput {
     pub name: ImageName,
-    /// The resized image: `width * height` pixels of three bytes (red, green,
-    /// blue), row by row.
+    /// The resized image: `width * height` pixels of red, green and blue, row by
+    /// row, in the form its projector's tower reads: a byte a value, or a
+    /// little-endian `f32` (Mistral 5 Nano's, whose resize rounds nothing).
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
