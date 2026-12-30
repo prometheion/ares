@@ -3036,15 +3036,22 @@ about 34 turns a minute at four and at eight agents, and prompt kernels a quarte
 ## Odd German words: Ares and llama.cpp against the exact answer (2026-12-30)
 
 German answers of this model now and then hold an odd word. Measured against exact arithmetic
-on the same file, Ares is nearer to the exact answer than llama.cpp's CPU path (mean KL 0.024
-nats against 0.037), so the odd words are no sign of a fault in Ares' arithmetic. The 8-bit
-roundings do have a part in them: with them, the reference itself is as far off as Ares.
+on the same file, Ares is on average nearer to the exact answer than llama.cpp's CPU path
+(mean KL 0.024 to 0.025 nats against 0.037), so the odd words are no sign of a fault in Ares'
+arithmetic. The 8-bit roundings may have a part in them: on three of the texts the reference
+with these roundings is as far off as Ares.
 
-The Swift Q6_K CPU reference (`qwen4exp::reference`, exact arithmetic: f32 weights as the file
-decodes, no 8-bit rounding, K and V not quantised) read each of the 20 texts once as a whole
-(3345 answer tokens; 10 threads, `nice`; one text took 81 s, so all 20 ran). KL is truth ||
-engine over the truth's 64 tokens and the rest, with the engine's logprob of each truth
-token exact; loss is truth logprob(best) minus truth logprob(chosen).
+The texts are Ares' own greedy answers to 20 German questions (3345 tokens), from the file of
+the variant Swift at Q6_K. Every engine got the same token ids and was scored at each position
+of the answers. The exact answer comes from the CPU reference (`qwen4exp::reference`): f32
+weights as the file decodes, no 8-bit rounding, K and V not quantised. KL is taken from the
+exact answer to the engine, over the exact answer's 64 likeliest tokens and one lump for the
+rest. The loss is how much less likely the engine's first choice is than the best token, in
+nats by the exact answer.
+
+"Prompt-wide" reads each prefix as a fresh prompt; "decode-like" reads the prompt once and then
+one token a step, as a reply is written. Ares kept K and V in q8. `precision=exact` is a setting
+for tests that no server option reaches (weight products in f16, sums in f32).
 
 | Engine | mean KL | median | 99th pct | max | equal best | largest loss |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3056,10 +3063,17 @@ token exact; loss is truth logprob(best) minus truth logprob(chosen).
 | llama.cpp 50283ac0 CPU | 0.0370 | 0.00096 | 0.570 | 2.56 | 3186 (95.25 %) | 7.56 |
 | reference, 8-bit roundings (all parts, 3 texts) | 0.0255 | 0.00039 | 0.281 | 2.16 | 515/528 (97.54 %) | 1.75 |
 
-- At the 25 places where the token in Ares' answer was more than 1.5 nats behind llama.cpp's
-  first choice, Ares prompt-wide picks the exact answer's token at 15, with `precision=exact` at 18, on
-  Vulkan (decode-like) at 16, llama.cpp at 13; the rounded reference at 7 of its 10.
-- On the rounded reference's three texts the mean KL is 0.0250 for Ares prompt-wide, 0.0255
-  for the rounded reference and 0.0436 for llama.cpp.
-- llama.cpp ran on its CPU path in chunks of 64; chunks of 512 changed some of its picks. Its
-  CUDA path was not measured against the exact answer.
+- Over the texts, Ares prompt-wide minus llama.cpp is -0.013 nats of mean KL (95 % interval
+  -0.017 to -0.009, resampled by text). Single tokens can be worse in Ares: its largest KL is
+  2.62 to 3.16 in the default setting on CUDA, llama.cpp's 2.56.
+- `precision=exact` brings prompt-wide clearly nearer (0.0238 to 0.0149), decode-like hardly
+  (0.0249 to 0.0226, within the noise). Why the two differ was not looked into.
+- The three texts of the rounded reference were picked because they hold the most odd places.
+  There the mean KL is 0.0250 for Ares prompt-wide, 0.0255 for the rounded reference and 0.0436
+  for llama.cpp. The seven roundings were switched on together, not one at a time.
+- An earlier run of llama.cpp on the GPUs put the token of Ares' answer more than 1.5 nats
+  behind its own first choice at 25 places. At these, the exact answer's best token is the
+  first choice of Ares prompt-wide at 15, with `precision=exact` at 18, on Vulkan at 16 and of
+  llama.cpp's CPU path at 13. So few places are no ranking.
+- llama.cpp ran on its CPU path in chunks of 64 tokens. On one text, chunks of 512 (its default)
+  changed 9 of 158 first choices; the KL of that shape and of its CUDA path was not measured.
