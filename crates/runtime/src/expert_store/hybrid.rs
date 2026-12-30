@@ -1528,6 +1528,41 @@ mod tests {
         assert_eq!(m.split(FAST, LINK, &mixed, 0), vec![true, false, true]);
     }
 
+    /// The CPU's part of a wide step costs so much for an expert and so much for a row of it: two
+    /// jobs of other shares tell both, and the split then gives it the experts few rows picked
+    /// though all rows together would keep it longer.
+    #[test]
+    fn a_wide_step_is_priced_by_its_experts_and_their_rows() {
+        let mut m = model(100e-6, 500e-6);
+        // Before any was timed: as many jobs of one pair.
+        assert_eq!(m.wide_time(FAST, 10, 200), Some(200.0 * 100e-6));
+        let time =
+            |experts: f64, pairs: f64| Duration::from_secs_f64(50e-6 * experts + 4e-6 * pairs);
+        m.record_wide(FAST, 100, 100, time(100.0, 100.0));
+        // One share of pairs says one price for them.
+        assert!((m.wide_time(FAST, 7, 100).unwrap() - 5.4e-3).abs() < 1e-6);
+        m.record_wide(FAST, 100, 3200, time(100.0, 3200.0));
+        m.record_wide(FAST, 40, 3000, time(40.0, 3000.0));
+        for (experts, pairs) in [(1, 1), (300, 9000), (10, 5000)] {
+            let want = time(experts as f64, pairs as f64).as_secs_f64();
+            assert!((m.wide_time(FAST, experts, pairs).unwrap() / want - 1.0).abs() < 1e-3);
+        }
+        // Ten experts of 1000 rows (4050 us each) and ninety of ten (90 us each): the wide ones go up in
+        // 5 ms, and the CPU has the others in 8.1; one more upload would end sooner still.
+        let misses: Vec<Miss> =
+            (0..100).map(|i| miss(if i < 10 { 1000 } else { 10 }, 1.0)).collect();
+        let split = m.split_by(|n, pairs| m.wide_time(FAST, n, pairs), LINK, &misses, 0);
+        assert!(split[..10].iter().all(|cpu| !cpu));
+        let uploads = split.iter().filter(|cpu| !**cpu).count();
+        assert_eq!(uploads, 15, "500 us each against 90 us less for the CPU");
+        // No sample may make a price fall below zero.
+        let mut fit = WideFit::default();
+        fit.add(1.0, 100.0, 1.0);
+        fit.add(50.0, 100.0, 0.5);
+        let (expert, pair) = fit.price().unwrap();
+        assert!(expert >= 0.0 && pair > 0.0);
+    }
+
     #[test]
     fn an_upload_is_priced_by_the_bytes_of_its_experts() {
         // 150 us for an expert of 1 MiB: one of a layer of half that size takes 75.
