@@ -1707,10 +1707,10 @@ mod hybrid {
         priced(&rig, 2e9);
     }
 
-    /// What a guess has brought into a transit slot is the device's, though every miss would be
-    /// the CPU's: a pass guesses the hottest experts of a layer, and its record then splits the misses.
+    /// A guess does not take an expert from the CPU, neither on its way nor there: else each guess
+    /// looks right, the store guesses more, and short prompts wait for the link.
     #[test]
-    fn what_a_guess_has_brought_stays_with_the_device() {
+    fn a_guess_does_not_take_an_expert_from_the_cpu() {
         let mut rig = transit_rig(Serve::Cpu);
         fast_link(&mut rig);
         let mut fill = rig.store.plan_listed_fill(&[(0, vec![1, 2, 3, 4, 7, 8])], FillOrder::File);
@@ -1727,11 +1727,10 @@ mod hybrid {
         let misses = [(guessed, 1), (other, 1)];
         assert_eq!(rig.store.wide_split(0, &misses), [true, true]);
         rig.store.transit_guess(0, &[guessed], None).unwrap();
-        assert_eq!(rig.store.wide_split(0, &misses), [false, true], "on its way");
+        assert_eq!(rig.store.wide_split(0, &misses), [true, true], "on its way");
         rig.until("arrived", |store| store.device(0).waiting() == 0 && store.is_quiet());
-        assert_eq!(rig.store.wide_split(0, &misses), [false, true], "there");
+        assert_eq!(rig.store.wide_split(0, &misses), [true, true], "there");
         rig.store.transit_forget(0).unwrap();
-        assert_eq!(rig.store.wide_split(0, &misses), [true, true], "let go");
         rig.store.end_step().unwrap();
     }
 

@@ -479,16 +479,6 @@ impl<D: SlotDevice> ExpertStore<D> {
             .count()
     }
 
-    /// Whether `expert` of `layer` is in a transit slot or on its way into one: `Some(true)` when it
-    /// has arrived. A guess can have brought it before a record names it.
-    pub(super) fn transit_has(&self, layer: usize, expert: u32) -> Option<bool> {
-        match self.transit.entries.get(&(layer, expert)).filter(|entry| !entry.dropped)?.state {
-            State::Uploading { .. } => Some(false),
-            State::Ready { .. } | State::Taken { .. } => Some(true),
-            _ => None,
-        }
-    }
-
     /// Experts of `layer` a record named that are on their way now: being read from the
     /// file or uploaded. The others that have not arrived wait for a staging or a transit
     /// slot, which only a release gives them.

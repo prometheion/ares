@@ -161,8 +161,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// Which of the misses of `layer` in a wide step the CPU computes: `misses` are the
     /// experts with no slot and the number of rows that picked each. Only experts in the RAM
     /// tier can go to the CPU; the cost model splits those between the CPU and the link,
-    /// behind the uploads of the others (which transit brings from the file, or a guess has begun),
-    /// and keeps an
+    /// behind the uploads of the others (which transit brings from the file), and keeps an
     /// expert beyond the range of f16 ([`ExpertStore::beyond_range`]) on the CPU, which computes
     /// it as stored. None without a CPU half or when every miss is streamed
     /// ([`Serve::Stream`]); every one it can take with [`Serve::Cpu`].
@@ -173,13 +172,10 @@ impl<D: SlotDevice> ExpertStore<D> {
             return on_cpu;
         }
         let ram = &self.ram.sets[layer];
-        // What a guess has brought stays with the device; one still on its way is ahead of the
-        // others on the link.
-        let guessed: Vec<Option<bool>> =
-            misses.iter().map(|(expert, _)| self.transit_has(layer, *expert)).collect();
-        let able: Vec<usize> = (0..misses.len())
-            .filter(|i| guessed[*i].is_none() && ram.contains(misses[*i].0))
-            .collect();
+        // One that a guess has brought or has on its way is split like any other. Kept from the CPU
+        // (2026-12-30), such experts made every guess look right, so the store guessed more, and a
+        // step of 40 to 300 rows waited for those uploads: a third slower on Mistral 5 Nano.
+        let able: Vec<usize> = (0..misses.len()).filter(|i| ram.contains(misses[*i].0)).collect();
         if hybrid.serve == Serve::Cpu {
             able.iter().for_each(|i| on_cpu[*i] = true);
             return on_cpu;
@@ -199,8 +195,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         let shape = hybrid.shapes[layer];
         let types = (shape.gate_ty, shape.down_ty);
         let device = self.layers[layer].device;
-        let arrived = guessed.iter().filter(|there| **there == Some(true)).count();
-        let others = misses.len() - able.len() - arrived;
+        let others = misses.len() - able.len();
         let model = &hybrid.model;
         let link = (device, self.layers[layer].expert_bytes());
         let split =

@@ -87,7 +87,8 @@ newest token of every generating sequence riding along), runs every layer at tha
     link by the cost model (`CostModel::split_by`: the fewest rows to the CPU, behind the uploads of
     misses only the file holds). What the CPU takes is so much for an expert, whose bytes come from
     memory once, and so much for each of its rows; both prices are fitted to the last layers' times
-    (`WideFit`). An expert a guess has brought to the device stays there.
+    (`WideFit`). An expert a guess has brought to transit is split like any other: kept from the CPU, such
+    experts make every guess look right, and short prompts wait for the uploads of more and more of them.
   - The CPU computes its share in one job over the rows that picked them, the experts
     held in their RAM slots: a `RowsJob` where the types have kernels for many rows, else a
     `LayerJob::with_rows`, which reads an expert again for every eight rows
