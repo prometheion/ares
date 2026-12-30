@@ -683,6 +683,22 @@ per 32 values, as the device does:
   gate and up pieces, so memory-bound down runs beside core-bound gate and up. The parts of an
   output chunk are added in the order of the experts: **the sums do not depend on which worker
   ran what.**
+- **Many rows of an expert** (`RowsJob` in `cpu/rows.rs`, `cpu/panels.rs`) are the job of a wide step or a
+  pass, for the types of 32 values a block (`Block32`), Q4_K and Q5_K on both sides. A worker takes a whole expert with
+  up to 128 of its rows. It decodes 64 rows of a matrix at a time into a *panel* and multiplies it
+  with every row of activations.
+  - In a panel the codes lie in the order of the products: 4 values of 64 rows side by side, so that one
+    broadcast of 4 activation codes meets eight registers of weights and no sum is added up across a
+    register. Sums over 32 values are exact integers, as everywhere.
+  - The unsigned side of `dpbusd` is the activation's code plus 128; 128 times the panel's sums is taken
+    off. Hidden values of a squared ReLU are not negative and nine of ten are zero in Mistral 5 Nano: they go in as
+    they are, and four zeros side by side are passed over.
+  - Eight rows of the matrix are decoded side by side, and the bytes of the next eight are fetched
+    ahead: the memory is the limit up to some sixteen rows of an expert.
+  - Without AVX-VNNI pairs of products add up in 16 bits, which Q8_0's and IQ4_NL's codes do not fit:
+    those types stay with the decode steps' kernels in pieces of eight rows.
+  - The outputs are added to the rows' sums in the order of the tasks, by whichever worker has nothing before it
+    to wait for: the bits do not depend on who ran what here either.
 - CPU and device agree to rounding, not to the bit (the float additions run in another order).
 - Whether a miss goes to the CPU or over the link is the store's cost model (`CostModel`, per pair
   of types, measured): [experts.md](experts.md). Nothing names a type as slow.

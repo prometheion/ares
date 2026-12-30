@@ -23,7 +23,7 @@ use std::arch::x86_64::*;
 
 use ares_core::GgmlType;
 
-use super::kernels::{Block32, block32_minimum, decode_block32};
+use super::kernels::{Block32, block32_minimum, decode_block32, f16_at, scale_min_k4};
 use super::tables::Tables;
 
 /// Rows of the matrix in a panel.
@@ -31,6 +31,8 @@ pub(super) const PANEL_ROWS: usize = 64;
 /// Values in a block, and bytes of a block of a panel.
 const BLOCK: usize = 32;
 const BLOCK_BYTES: usize = PANEL_ROWS * BLOCK;
+/// Rows of activations a panel is multiplied with at a time: their sums take 8 KiB.
+const ROWS_AT_ONCE: usize = 32;
 
 /// Memory on a 64-byte boundary that a thread keeps between tasks.
 #[derive(Debug, Default)]
@@ -58,25 +60,148 @@ impl<T: Copy + Default> Aligned<T> {
 
 /// The types a [`Panel`] is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PanelKind(Block32);
+pub(super) enum PanelKind {
+    Block32(Block32),
+    /// The K-quants of 256 values a block with a scale and a minimum for every 32.
+    Q4K,
+    Q5K,
+}
 
 impl PanelKind {
     /// The kind of a matrix of `ty`, where a panel can hold it and this CPU multiplies it: without
     /// AVX-VNNI pairs of products are summed in 16 bits, which holds codes of up to 64.
     pub(super) fn of(ty: GgmlType, vnni: bool) -> Option<Self> {
-        let kind = Block32::of(ty)?;
-        let wide = matches!(kind, Block32::Q8_0 | Block32::Iq4Nl);
-        (vnni || !wide).then_some(Self(kind))
+        let kind = match ty {
+            GgmlType::Q4_K => Self::Q4K,
+            GgmlType::Q5_K => Self::Q5K,
+            ty => Self::Block32(Block32::of(ty)?),
+        };
+        let wide = matches!(kind, Self::Block32(Block32::Q8_0 | Block32::Iq4Nl));
+        (vnni || !wide).then_some(kind)
     }
 
-    /// Bytes of `values` values of a row.
+    /// Bytes of `values` values of a row, whole blocks.
     pub(super) fn row_bytes(self, values: usize) -> usize {
-        values / BLOCK * self.0.ty().block_bytes() as usize
+        match self {
+            Self::Block32(kind) => values / BLOCK * kind.ty().block_bytes() as usize,
+            Self::Q4K => values / 256 * Q4K::BYTES,
+            Self::Q5K => values / 256 * Q5K::BYTES,
+        }
+    }
+}
+
+/// How the blocks of 32 values of a row of the matrix are read.
+trait Weights {
+    /// Whether a block has a minimum: the products need the sums of the activations' codes.
+    const MINIMUM: bool;
+
+    /// Block `b` of the row at `row`: its codes in the order of the values, the scale and the
+    /// minimum.
+    ///
+    /// # Safety
+    ///
+    /// The row must have the block, and the CPU AVX2, FMA and F16C.
+    unsafe fn block(t: &Tables, row: *const u8, b: usize) -> (__m256i, f32, f32);
+
+    /// The byte of a row where the bytes of block `b` begin, about: what a prefetch asks for.
+    fn at(b: usize) -> usize;
+}
+
+/// The kind of [`Block32`] of number `K`.
+struct Of<const K: u8>;
+
+impl<const K: u8> Of<K> {
+    #[inline(always)]
+    fn bytes() -> usize {
+        Block32::ALL[usize::from(K)].ty().block_bytes() as usize
+    }
+}
+
+impl<const K: u8> Weights for Of<K> {
+    const MINIMUM: bool = block32_minimum(Block32::ALL[K as usize]);
+
+    #[inline(always)]
+    unsafe fn block(t: &Tables, row: *const u8, b: usize) -> (__m256i, f32, f32) {
+        // SAFETY: the caller's guarantees.
+        unsafe { decode_block32::<K>(t, row.add(b * Self::bytes())) }
     }
 
-    /// Whether a block has a minimum: the products need the sums of the activations' codes.
-    fn minimum(self) -> bool {
-        block32_minimum(self.0)
+    #[inline(always)]
+    fn at(b: usize) -> usize {
+        b * Self::bytes()
+    }
+}
+
+/// `{ f16 d; f16 dmin; u8 scales[12]; (Q5_K: u8 qh[32];) u8 qs[128] }`: eight blocks of 32 codes, block
+/// `2 k` in the low nibbles of bytes `32 k ..` and `2 k + 1` in the high ones (Q5_K: plus 16 where
+/// the block's bit of `qh` is set). A weight is `d s q - dmin m`.
+///
+/// # Safety
+///
+/// As [`Weights::block`]; `HIGH` says Q5_K, `bytes` the bytes of a block of 256.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn k_block<const HIGH: bool>(row: *const u8, b: usize, bytes: usize) -> (__m256i, f32, f32) {
+    let k = b % 8;
+    let low = _mm256_set1_epi8(0x0f);
+    // SAFETY: the bytes of the block of 256 that holds block `b`.
+    unsafe {
+        let from = row.add(b / 8 * bytes);
+        let (d, least) = (f16_at(from), f16_at(from.add(2)));
+        let packed = from.add(4).cast::<[u8; 12]>().read_unaligned();
+        let (scale, minimum) = scale_min_k4(k, &packed);
+        let qs = from.add(if HIGH { 48 } else { 16 } + 32 * (k / 2));
+        let pairs = _mm256_loadu_si256(qs.cast());
+        let shifted = if k % 2 == 1 { _mm256_srli_epi16::<4>(pairs) } else { pairs };
+        let mut codes = _mm256_and_si256(shifted, low);
+        if HIGH {
+            let high = _mm256_loadu_si256(from.add(16).cast());
+            let bit = _mm256_srl_epi16(high, _mm_cvtsi32_si128(k as i32));
+            let bit = _mm256_and_si256(bit, _mm256_set1_epi8(1));
+            codes = _mm256_or_si256(codes, _mm256_slli_epi16::<4>(bit));
+        }
+        (codes, d * f32::from(scale), -least * f32::from(minimum))
+    }
+}
+
+struct Q4K;
+struct Q5K;
+
+impl Q4K {
+    const BYTES: usize = 144;
+}
+
+impl Q5K {
+    const BYTES: usize = 176;
+}
+
+impl Weights for Q4K {
+    const MINIMUM: bool = true;
+
+    #[inline(always)]
+    unsafe fn block(_: &Tables, row: *const u8, b: usize) -> (__m256i, f32, f32) {
+        // SAFETY: the caller's guarantees.
+        unsafe { k_block::<false>(row, b, Self::BYTES) }
+    }
+
+    #[inline(always)]
+    fn at(b: usize) -> usize {
+        b * Self::BYTES / 8
+    }
+}
+
+impl Weights for Q5K {
+    const MINIMUM: bool = true;
+
+    #[inline(always)]
+    unsafe fn block(_: &Tables, row: *const u8, b: usize) -> (__m256i, f32, f32) {
+        // SAFETY: the caller's guarantees.
+        unsafe { k_block::<true>(row, b, Self::BYTES) }
+    }
+
+    #[inline(always)]
+    fn at(b: usize) -> usize {
+        b * Self::BYTES / 8
     }
 }
 
@@ -104,13 +229,11 @@ pub(super) struct Rows {
 #[derive(Debug, Default)]
 pub(super) struct Panel {
     codes: Aligned<u8>,
-    /// Per block, a value for each row: the scale, the minimum, and 128 times the sum of the
-    /// codes, negated.
+    /// Per block, a value for each row: the scale, the minimum where the kind has one, and 128
+    /// times the sum of the codes, negated, where the panel was decoded with offsets.
     scales: Aligned<f32>,
     minimums: Aligned<f32>,
     offsets: Aligned<i32>,
-    /// Eight rows of the matrix, decoded and not in order yet.
-    rows: Aligned<u8>,
     blocks: usize,
     minimum: bool,
 }
@@ -154,47 +277,55 @@ fn transpose(r: [__m256i; 8]) -> [__m256i; 8] {
 
 impl Panel {
     /// Decodes `rows` rows (at most [`PANEL_ROWS`]; the others are zero) of `values` values of
-    /// `kind` into the panel: row `j` starts at `row(j)`.
+    /// `kind` into the panel: row `j` starts at `row(j)`, which is asked for rows a little past the
+    /// last one too, whose bytes are fetched for the next panel and not read. Without `offsets`
+    /// the panel is for [`Codes::Sparse`] alone.
     ///
     /// # Safety
     ///
-    /// The CPU must have AVX2, FMA and F16C, and every `row(j)` address `values` values, whole
-    /// blocks of the kind.
+    /// The CPU must have AVX2, FMA and F16C, and every `row(j)` below `rows` address `values`
+    /// values, whole blocks of the kind.
     pub(super) unsafe fn decode(
         &mut self,
         t: &Tables,
         kind: PanelKind,
         rows: usize,
         values: usize,
+        offsets: bool,
         row: impl Fn(usize) -> *const u8,
     ) {
-        macro_rules! kinds {
-            ($($kind:path),*) => {
-                match kind.0 {
-                    // SAFETY: the caller's guarantees.
-                    $($kind => unsafe { self.fill::<{ $kind.number() }>(t, rows, values, row) },)*
+        macro_rules! fill {
+            ($weights:ty) => {
+                // SAFETY: the caller's guarantees.
+                unsafe {
+                    if offsets {
+                        self.fill::<$weights, true>(t, rows, values, row);
+                    } else {
+                        self.fill::<$weights, false>(t, rows, values, row);
+                    }
                 }
             };
         }
-        kinds!(
-            Block32::Q4_0,
-            Block32::Q4_1,
-            Block32::Q5_0,
-            Block32::Q5_1,
-            Block32::Q8_0,
-            Block32::Iq4Nl,
-            Block32::Mxfp4
-        );
-        self.minimum = kind.minimum();
+        match kind {
+            PanelKind::Block32(Block32::Q4_0) => fill!(Of<{ Block32::Q4_0.number() }>),
+            PanelKind::Block32(Block32::Q4_1) => fill!(Of<{ Block32::Q4_1.number() }>),
+            PanelKind::Block32(Block32::Q5_0) => fill!(Of<{ Block32::Q5_0.number() }>),
+            PanelKind::Block32(Block32::Q5_1) => fill!(Of<{ Block32::Q5_1.number() }>),
+            PanelKind::Block32(Block32::Q8_0) => fill!(Of<{ Block32::Q8_0.number() }>),
+            PanelKind::Block32(Block32::Iq4Nl) => fill!(Of<{ Block32::Iq4Nl.number() }>),
+            PanelKind::Block32(Block32::Mxfp4) => fill!(Of<{ Block32::Mxfp4.number() }>),
+            PanelKind::Q4K => fill!(Q4K),
+            PanelKind::Q5K => fill!(Q5K),
+        }
     }
 
-    /// [`Panel::decode`] for the kind of number `K`.
+    /// [`Panel::decode`] for weights read as `W` says.
     ///
     /// # Safety
     ///
     /// As [`Panel::decode`].
     #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn fill<const K: u8>(
+    unsafe fn fill<W: Weights, const OFFSETS: bool>(
         &mut self,
         t: &Tables,
         n_rows: usize,
@@ -202,53 +333,53 @@ impl Panel {
         row: impl Fn(usize) -> *const u8,
     ) {
         let blocks = values / BLOCK;
-        let block_bytes = Block32::ALL[usize::from(K)].ty().block_bytes() as usize;
         self.blocks = blocks;
+        self.minimum = W::MINIMUM;
         let codes = self.codes.room(blocks * BLOCK_BYTES);
         let scales = self.scales.room(blocks * PANEL_ROWS);
         let minimums = self.minimums.room(blocks * PANEL_ROWS);
         let offsets = self.offsets.room(blocks * PANEL_ROWS);
-        let decoded = self.rows.room(8 * blocks * BLOCK);
         let (ones, wide) = (_mm256_set1_epi8(1), _mm256_set1_epi16(1));
         for part in 0..PANEL_ROWS / 8 {
-            // SAFETY: rows and blocks inside what the caller vouches for, and inside the panel's
-            // own arrays as they were sized above.
-            unsafe {
-                for j in 0..8 {
-                    let (at, to) = (8 * part + j, decoded.add(j * blocks * BLOCK));
-                    if at >= n_rows {
-                        std::ptr::write_bytes(to, 0, blocks * BLOCK);
-                        for b in 0..blocks {
-                            *scales.add(b * PANEL_ROWS + at) = 0.0;
-                            *minimums.add(b * PANEL_ROWS + at) = 0.0;
-                            *offsets.add(b * PANEL_ROWS + at) = 0;
+            let from: [*const u8; 8] = std::array::from_fn(|j| row(8 * part + j));
+            // Eight rows are read side by side, which the CPU does not foresee: those of the next part
+            // are asked for while these are decoded.
+            let next: [*const u8; 8] = std::array::from_fn(|j| row(8 * part + 8 + j));
+            for b in 0..blocks {
+                let mut block = [_mm256_setzero_si256(); 8];
+                // SAFETY: rows and blocks inside what the caller vouches for, and inside the panel's
+                // own arrays as they were sized above; a prefetch may have any address.
+                unsafe {
+                    // A line of 64 bytes once.
+                    let ahead = b == 0 || W::at(b) / 64 != W::at(b - 1) / 64;
+                    for j in 0..8 {
+                        let (at, mut d, mut m) = (8 * part + j, 0.0, 0.0);
+                        if ahead {
+                            _mm_prefetch::<_MM_HINT_T0>(next[j].wrapping_add(W::at(b)).cast());
                         }
-                        continue;
-                    }
-                    let from = row(at);
-                    for b in 0..blocks {
-                        let (block, d, m) = decode_block32::<K>(t, from.add(b * block_bytes));
-                        _mm256_store_si256(to.add(b * BLOCK).cast(), block);
+                        if at < n_rows {
+                            (block[j], d, m) = W::block(t, from[j], b);
+                        }
                         *scales.add(b * PANEL_ROWS + at) = d;
-                        *minimums.add(b * PANEL_ROWS + at) = m;
-                        // The sum of the codes: ones times signed bytes, in pairs, in fours.
-                        let sum = _mm256_madd_epi16(_mm256_maddubs_epi16(ones, block), wide);
-                        let sum = _mm_add_epi32(
-                            _mm256_castsi256_si128(sum),
-                            _mm256_extracti128_si256::<1>(sum),
-                        );
-                        let sum = _mm_add_epi32(sum, _mm_shuffle_epi32::<0b01_00_11_10>(sum));
-                        let sum = _mm_add_epi32(sum, _mm_shuffle_epi32::<0b10_11_00_01>(sum));
-                        *offsets.add(b * PANEL_ROWS + at) = -128 * _mm_cvtsi128_si32(sum);
+                        if W::MINIMUM {
+                            *minimums.add(b * PANEL_ROWS + at) = m;
+                        }
                     }
-                }
-                for b in 0..blocks {
-                    let block: [__m256i; 8] = std::array::from_fn(|j| {
-                        _mm256_load_si256(decoded.add((j * blocks + b) * BLOCK).cast())
-                    });
+                    let mut sums = _mm256_setzero_si256();
                     for (group, codes_of) in transpose(block).into_iter().enumerate() {
                         let to = codes.add(b * BLOCK_BYTES + group * 256 + part * 32);
                         _mm256_store_si256(to.cast(), codes_of);
+                        if OFFSETS {
+                            // Ones times signed bytes, in pairs, in fours: a sum for each row.
+                            let pairs = _mm256_maddubs_epi16(ones, codes_of);
+                            sums = _mm256_add_epi32(sums, _mm256_madd_epi16(pairs, wide));
+                        }
+                    }
+                    if OFFSETS {
+                        // 128 times each, negated.
+                        let less =
+                            _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32::<7>(sums));
+                        _mm256_store_si256(offsets.add(b * PANEL_ROWS + 8 * part).cast(), less);
                     }
                 }
             }
@@ -263,6 +394,29 @@ impl Panel {
     /// values as the panel has columns, `sums` address [`PANEL_ROWS`] values for each on a 32-byte
     /// boundary, and codes said to be [`Codes::Sparse`] must not be negative.
     pub(super) unsafe fn multiply(&self, vnni: bool, codes: Codes, rows: Rows, sums: *mut f32) {
+        // A block of the panel meets every row before the next block does: as many rows at a time as
+        // leave their sums in the first cache.
+        for first in (0..rows.n).step_by(ROWS_AT_ONCE) {
+            // SAFETY: a part of the caller's rows and of their sums.
+            unsafe {
+                let rows = Rows {
+                    codes: rows.codes.add(first * rows.stride),
+                    scales: rows.scales.add(first * (rows.stride / BLOCK)),
+                    sums: rows.sums.add(first * (rows.stride / BLOCK)),
+                    n: ROWS_AT_ONCE.min(rows.n - first),
+                    ..rows
+                };
+                self.multiply_some(vnni, codes, rows, sums.add(first * PANEL_ROWS));
+            }
+        }
+    }
+
+    /// [`Panel::multiply`] for some of the rows.
+    ///
+    /// # Safety
+    ///
+    /// As [`Panel::multiply`].
+    unsafe fn multiply_some(&self, vnni: bool, codes: Codes, rows: Rows, sums: *mut f32) {
         // SAFETY: the caller's guarantees.
         unsafe {
             match (vnni, codes, self.minimum) {

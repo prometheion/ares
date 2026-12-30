@@ -28,8 +28,12 @@ use super::{CpuError, Features, Scratch, act_bytes, tables};
 const TASK_ROWS: usize = 128;
 /// The fewest rows an expert is cut into, where the job has few experts for its workers.
 const LEAST_ROWS: usize = 16;
-/// Hidden values that are computed, and multiplied by down, at a time.
+/// Hidden values that are computed, and multiplied by down, at a time: for few rows down is best
+/// read in whole rows, one behind the other in memory; for more than [`SLICED_FROM`] rows the
+/// hidden values of a slice have to stay in the core's cache.
 const SLICE: usize = 1024;
+const WHOLE: usize = 4096;
+const SLICED_FROM: usize = 64;
 
 /// One expert of a [`RowsJob`]: where its three matrices are, in the file's bytes, and the rows of
 /// the step that use it, with their weights.
@@ -309,22 +313,17 @@ impl RowsJob {
         let gated = self.activation.has_gate();
         let sums = bench.sums.room(n * PANEL_ROWS);
         let gate_sums = bench.gate_sums.room(n * PANEL_ROWS);
-        let slice = SLICE.min(self.n_ff);
+        let slice = if n > SLICED_FROM { SLICE } else { WHOLE }.min(self.n_ff);
         let hidden = bench.hidden.room(n * slice);
         let hidden_scales = bench.hidden_scales.room(n * slice / 32);
         let hidden_sums = bench.hidden_sums.room(n * slice / 32);
         let pair_bytes = self.pair.row_bytes(n_in);
         let half = if gated { self.n_ff } else { self.n_ff / 2 };
         // Row `j` of up: without a gate its first half lies in the place of gate.
-        let up_row = |j: usize| {
-            // SAFETY: a row of the matrices of the shape.
-            unsafe {
-                match gated {
-                    true => task.up.add(j * pair_bytes),
-                    false if j < half => task.gate.add(j * pair_bytes),
-                    false => task.up.add((j - half) * pair_bytes),
-                }
-            }
+        let up_row = |j: usize| match gated {
+            true => task.up.wrapping_add(j * pair_bytes),
+            false if j < half => task.gate.wrapping_add(j * pair_bytes),
+            false => task.up.wrapping_add((j - half) * pair_bytes),
         };
         let codes_of = if gated { Codes::Offset } else { Codes::Sparse };
         let down_bytes = self.down.row_bytes(self.n_ff);
@@ -335,13 +334,13 @@ impl RowsJob {
                 // SAFETY: rows of the matrices, and the buffers' sizes above.
                 unsafe {
                     let multiply = |panel: &mut Panel, row: &dyn Fn(usize) -> *const u8, to| {
-                        panel.decode(t, self.pair, count, n_in, row);
+                        panel.decode(t, self.pair, count, n_in, true, row);
                         std::ptr::write_bytes(to, 0, n * PANEL_ROWS);
                         panel.multiply(self.vnni, Codes::Offset, act, to);
                     };
                     multiply(&mut bench.panel, &|j| up_row(first + at + j), sums);
                     if gated {
-                        let row = |j: usize| task.gate.add((first + at + j) * pair_bytes);
+                        let row = |j: usize| task.gate.wrapping_add((first + at + j) * pair_bytes);
                         multiply(&mut bench.panel, &row, gate_sums);
                     }
                     for r in 0..n {
@@ -373,8 +372,8 @@ impl RowsJob {
                 let count = PANEL_ROWS.min(n_in - at);
                 // SAFETY: as above; the output holds `n_in` values for each row.
                 unsafe {
-                    let row = |j: usize| task.down.add((at + j) * down_bytes + skip);
-                    bench.panel.decode(t, self.down, count, width, row);
+                    let row = |j: usize| task.down.wrapping_add((at + j) * down_bytes + skip);
+                    bench.panel.decode(t, self.down, count, width, gated, row);
                     std::ptr::write_bytes(sums, 0, n * PANEL_ROWS);
                     bench.panel.multiply(self.vnni, codes_of, rows, sums);
                     for r in 0..n {
@@ -431,7 +430,8 @@ fn sum_of(codes: __m256i) -> i32 {
 }
 
 /// e to the power of every value, good to two units in the last place between -87 and 88 and held to
-/// those ends beyond them (the polynomial of Cephes, Stephen L. Moshier).
+/// those ends beyond them: 2 to a whole power times e to a rest of at most half of ln 2, `1 + x + x^2
+/// p(x)` with a polynomial fitted at Chebyshev's points.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn exp(x: __m256) -> __m256 {
@@ -440,8 +440,8 @@ fn exp(x: __m256) -> __m256 {
     let n = _mm256_floor_ps(_mm256_fmadd_ps(x, set(std::f32::consts::LOG2_E), set(0.5)));
     let x = _mm256_fnmadd_ps(n, set(0.693_359_4), x);
     let x = _mm256_fnmadd_ps(n, set(-2.121_944_4e-4), x);
-    let mut y = set(1.987_569_1e-4);
-    for c in [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_1e-1] {
+    let mut y = set(1.989_928e-4);
+    for c in [1.393_364_3e-3, 8.333_298e-3, 4.166_646_7e-2, 1.666_666_7e-1, 0.5] {
         y = _mm256_fmadd_ps(y, x, set(c));
     }
     let y = _mm256_add_ps(_mm256_fmadd_ps(y, _mm256_mul_ps(x, x), x), set(1.0));
@@ -449,14 +449,15 @@ fn exp(x: __m256) -> __m256 {
     _mm256_mul_ps(y, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(power)))
 }
 
-/// The hyperbolic tangent of values that are not negative (Cephes, as [`exp`]).
+/// The hyperbolic tangent of values that are not negative: `x + x^3 p(x^2)` with a polynomial fitted as
+/// [`exp`]'s below 0.625, and by [`exp`] above.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn tanh(x: __m256) -> __m256 {
     let set = _mm256_set1_ps;
     let z = _mm256_mul_ps(x, x);
-    let mut y = set(-5.704_988_7e-3);
-    for c in [2.063_908_9e-2, -5.373_971_6e-2, 1.333_144_2e-1, -3.333_328_2e-1] {
+    let mut y = set(-6.104_948_5e-3);
+    for c in [2.100_364_1e-2, -5.385_25e-2, 1.333_278_3e-1, -3.333_332_8e-1] {
         y = _mm256_fmadd_ps(y, z, set(c));
     }
     let small = _mm256_fmadd_ps(_mm256_mul_ps(y, z), x, x);
@@ -562,7 +563,7 @@ mod tests {
     use super::super::{CpuExpert, LayerJob, MAX_ROWS, quantize_activations};
     use super::*;
 
-    const TYPES: [GgmlType; 7] = [
+    const TYPES: [GgmlType; 9] = [
         GgmlType::Q4_0,
         GgmlType::Q4_1,
         GgmlType::Q5_0,
@@ -570,13 +571,20 @@ mod tests {
         GgmlType::Q8_0,
         GgmlType::IQ4_NL,
         GgmlType::MXFP4,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
     ];
 
     /// A job of three experts, of 150, 7 and 1 of 160 rows, on several threads, against the decode
     /// steps' jobs of the same rows and, for the row that picked the last, exact arithmetic.
     fn check(gate_ty: GgmlType, down_ty: GgmlType, activation: Activation, features: Features) {
         let mut rng = Rng(77 ^ gate_ty as u64);
-        let (n_in, n_ff, n_rows) = (160, 1216, 160u32);
+        // Whole blocks of 256 for the K-quants, and for the others neither whole panels nor whole
+        // slices.
+        let wide = |ty| matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K);
+        let (n_in, n_ff) =
+            (if wide(gate_ty) { 256 } else { 160 }, if wide(down_ty) { 1280 } else { 1216 });
+        let n_rows = 160u32;
         let shape = ExpertShape {
             n_embd: n_in as u32,
             n_ff,
@@ -694,8 +702,8 @@ mod tests {
                 for activation in [Activation::PLAIN, Activation::SwiGlu { clamp: Some(0.5) }, bent]
                 {
                     let shape = ExpertShape {
-                        n_embd: 160,
-                        n_ff: 1216,
+                        n_embd: 256,
+                        n_ff: 1280,
                         n_experts: 16,
                         top_k: 2,
                         gate_ty: gate,

@@ -351,7 +351,7 @@ unsafe fn decode_iq1_m_loads(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
 /// `at` must address two readable bytes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn f16_at(at: *const u8) -> f32 {
+pub(super) unsafe fn f16_at(at: *const u8) -> f32 {
     // SAFETY: the caller's guarantee.
     let bits = unsafe { at.cast::<u16>().read_unaligned() };
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(bits))))
@@ -452,7 +452,7 @@ unsafe fn decode_iq3_xxs_loads(t: &Tables, blk: *const u8, ib: usize) -> Decoded
 /// `qs` must address 16 readable bytes.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn nibbles(qs: *const u8) -> __m256i {
+pub(super) unsafe fn nibbles(qs: *const u8) -> __m256i {
     // SAFETY: the caller's guarantee.
     let q = unsafe { _mm_loadu_si128(qs.cast()) };
     let both = _mm256_set_m128i(_mm_srli_epi16::<4>(q), q);
@@ -678,7 +678,7 @@ iq1_gate_up_row!(gate_up_row_iq1_m_loads, decode_iq1_m_loads);
 /// The 6-bit scale and minimum of group `j` (0..8) of a Q4_K or Q5_K block
 /// from its 12 packed bytes (ggml's `get_scale_min_k4`).
 #[inline]
-fn scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
+pub(super) fn scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
