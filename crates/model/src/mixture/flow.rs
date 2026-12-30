@@ -973,7 +973,7 @@ impl<B: MixtureGpu> Flow<B> {
                 if ngram.is_done() {
                     let waited = started.elapsed().saturating_sub(served);
                     self.host.rows.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
-                    return Ok(ngram.rows()?);
+                    return Ok(ngram.rows(0)?);
                 }
             }
             self.check(started, "rows of the n-gram table were read")?;

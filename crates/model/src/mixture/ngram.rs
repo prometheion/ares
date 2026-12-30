@@ -32,7 +32,7 @@ pub(super) fn most_bytes(ngram: Option<&Lookup>, cache: usize, tokens: u32) -> u
     let Some(g) = ngram else { return 0 };
     let row_bytes = g.table_type.bytes_for(g.row_dim as u64).unwrap_or(0) as usize;
     let tokens = (1 + AHEAD_KEPT) * tokens as usize + waiting_tokens(tokens);
-    let rows = tokens * g.n_heads();
+    let rows = tokens * g.rows_per_token();
     let gathers = 1 + AHEAD_KEPT + WAITING_KEPT;
     RowReader::most_bytes(row_bytes, cache, gathers, rows) + rows as u64 * 8
 }
@@ -90,7 +90,9 @@ struct Hint {
 fn rows_behind(ngram: &Lookup, before: &[u32], tokens: &[u32], out: &mut Vec<u64>) {
     let mut before = before.to_vec();
     for &token in tokens {
-        out.extend(ngram.rows_of(0, token, &before));
+        for at in 0..ngram.layers.len() {
+            ngram.rows_of_into(at, token, &before, out);
+        }
         before.push(token);
     }
 }
@@ -344,7 +346,9 @@ impl NgramFeed {
             } else {
                 sequence.recent.clone()
             };
-            out.extend(ngram.rows_of(0, token, &context));
+            for at in 0..ngram.layers.len() {
+                ngram.rows_of_into(at, token, &context, out);
+            }
             before.push(context);
         }
         Ok(())
@@ -455,13 +459,13 @@ impl NgramFeed {
         };
         let waiting = self.ahead.iter().filter(|ahead| ahead.waits.is_some());
         let (kept, held) = waiting.fold((0, 0), |(n, rows), a| (n + 1, rows + a.rows.len()));
-        let room = self.waiting.saturating_sub(held.div_ceil(ngram.n_heads().max(1)));
+        let room = self.waiting.saturating_sub(held.div_ceil(ngram.rows_per_token().max(1)));
         let tokens = &tokens[..tokens.len().min(room)];
         if tokens.is_empty() || kept == WAITING_KEPT {
             return Ok(());
         }
         let recent = &before[before.len().saturating_sub(ngram.ngram_size.saturating_sub(1))..];
-        let mut rows = Vec::with_capacity(tokens.len() * ngram.n_heads());
+        let mut rows = Vec::with_capacity(tokens.len() * ngram.rows_per_token());
         rows_behind(ngram, recent, tokens, &mut rows);
         let mut gather = RowGather::new();
         self.reads += 1;
@@ -579,17 +583,41 @@ impl NgramFeed {
         self.gather.is_done() && self.rest.is_done()
     }
 
-    /// The rows of the step, in head order, once they have arrived.
-    pub(super) fn rows(&self) -> Result<Vec<u8>, Error> {
+    /// The rows of the layer at `at` for all tokens of the step, in token and head order, once
+    /// they have arrived. The step's requested rows are in `[token][layer][head]` order; this
+    /// copies one layer out of them by stride. With one layer the copy is the whole step.
+    pub(super) fn rows(&self, at: usize) -> Result<Vec<u8>, Error> {
         let failed = |error| Error::invalid(format!("reading rows of the n-gram table: {error}"));
         self.gather.result().map_err(failed)?;
         self.rest.result().map_err(failed)?;
         let (rows, rest) = (self.gather.rows(), self.rest.rows());
         let each = rows.len().checked_div(self.gather.n_rows()).unwrap_or(0);
         let head = &rows[..self.asked * each];
-        let mut out = Vec::with_capacity(head.len() + rest.len());
-        out.extend_from_slice(head);
-        out.extend_from_slice(rest);
+        if self.ngram.as_ref().is_none_or(|g| g.layers.len() <= 1) {
+            let mut out = Vec::with_capacity(head.len() + rest.len());
+            out.extend_from_slice(head);
+            out.extend_from_slice(rest);
+            return Ok(out);
+        }
+        let ngram = self.ngram.as_ref().expect("a table with several layers");
+        let step_rows = ngram.rows_per_token();
+        let layer_rows = ngram.n_heads();
+        let total = self.asked + self.rest.n_rows();
+        let tokens = total / step_rows;
+        let mut out = Vec::with_capacity(tokens * layer_rows * each);
+        for token in 0..tokens {
+            let first = token * step_rows + at * layer_rows;
+            for row in first..first + layer_rows {
+                let source = match row < self.asked {
+                    true => &rows[row * each..(row + 1) * each],
+                    false => {
+                        let rest_row = row - self.asked;
+                        &rest[rest_row * each..(rest_row + 1) * each]
+                    }
+                };
+                out.extend_from_slice(source);
+            }
+        }
         Ok(out)
     }
 
@@ -696,7 +724,10 @@ impl NgramFeed {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::pipeline::shape::{HashedTokens, LookupLayer};
 
     /// A feed of `slots` sequences without a table: what it knows of the sequences alone.
     fn feed(slots: usize) -> NgramFeed {
@@ -781,16 +812,88 @@ mod tests {
         (feed, shape)
     }
 
-    fn wait(feed: &mut NgramFeed) -> Vec<u8> {
+    fn wait_done(feed: &mut NgramFeed) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             feed.poll();
             if feed.is_done() {
-                return feed.rows().unwrap().to_vec();
+                return;
             }
             assert!(std::time::Instant::now() < deadline, "the rows do not arrive");
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
+    }
+
+    fn wait(feed: &mut NgramFeed) -> Vec<u8> {
+        wait_done(feed);
+        feed.rows(0).unwrap().to_vec()
+    }
+
+    fn two_layer_lookup(shape: &Shape) -> Lookup {
+        let table = shape.lookup.as_ref().expect("the synthetic table");
+        Lookup {
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            conv_kernel: 1,
+            image_token: Lookup::NO_TOKEN,
+            row_dim: table.row_dim,
+            layers: vec![
+                LookupLayer {
+                    layer: 1,
+                    multipliers: vec![3, 5, 7],
+                    head_vocab: vec![17, 19, 23, 29],
+                    head_offset: vec![0, 17, 36, 59],
+                },
+                LookupLayer {
+                    layer: 4,
+                    multipliers: vec![11, 13, 17],
+                    head_vocab: vec![31, 37, 41, 43],
+                    head_offset: vec![88, 119, 156, 197],
+                },
+            ],
+            tokens: HashedTokens::Mapped { map: Arc::from((0..8u32).collect::<Vec<_>>()), pad: 2 },
+            table_rows: table.table_rows,
+            table_type: table.table_type,
+            table_factor: table.table_factor,
+        }
+    }
+
+    fn feed_with_two_layers(name: &str) -> (NgramFeed, Lookup, Vec<Vec<u8>>) {
+        static FEEDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = format!("ngram-two-{name}-{}-{number}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let (_, mut shape) = super::super::describe(&gguf).unwrap();
+        let lookup = two_layer_lookup(&shape);
+        shape.lookup = Some(lookup.clone());
+        let info = gguf.tensor(Lookup::TABLE).unwrap();
+        let data = gguf.data(info);
+        let row_bytes = lookup.table_type.bytes_for(lookup.row_dim as u64).unwrap() as usize;
+        assert_eq!(data.len(), row_bytes * lookup.table_rows as usize);
+        let table = data.chunks_exact(row_bytes).map(|row| row.to_vec()).collect::<Vec<Vec<u8>>>();
+        let feed = NgramFeed::open(&gguf, &shape, 0, 96, 2, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        (feed, lookup, table)
+    }
+
+    fn expected_layer_rows(
+        lookup: &Lookup,
+        table: &[Vec<u8>],
+        at: usize,
+        recent: &[u32],
+        tokens: &[u32],
+    ) -> Vec<u8> {
+        let mut before = recent.to_vec();
+        let mut out = Vec::new();
+        for &token in tokens {
+            for row in lookup.rows_of(at, token, &before) {
+                out.extend_from_slice(&table[row as usize]);
+            }
+            before.push(token);
+        }
+        out
     }
 
     /// The rows of a step after `first`, read as it asks, without a hint.
@@ -803,6 +906,149 @@ mod tests {
         assert!(plain.begin_sequence(0, first.len() as u32).unwrap().is_none());
         plain.ask(&[(0, step)]).unwrap();
         wait(&mut plain)
+    }
+
+    /// The bytes of each layer of a two-layer mapped table come out token by token, layer by
+    /// layer, for a step of two sequences.
+    #[test]
+    fn two_layers_give_each_layers_rows_for_a_step_of_two_sequences() {
+        let (mut feed, lookup, table) = feed_with_two_layers("two-step");
+        let recent0 = [1u32, 2];
+        let recent1 = [3u32];
+        feed.advance(0, &recent0);
+        feed.advance(1, &recent1);
+        let tokens0 = [4u32, 5, 6];
+        let tokens1 = [7u32, 0];
+        feed.ask(&[(0, &tokens0), (1, &tokens1)]).unwrap();
+        wait_done(&mut feed);
+        for at in 0..2 {
+            let mut want = expected_layer_rows(&lookup, &table, at, &recent0, &tokens0);
+            want.extend(expected_layer_rows(&lookup, &table, at, &recent1, &tokens1));
+            assert_eq!(feed.rows(at).unwrap(), want, "layer {at}");
+        }
+        assert_ne!(feed.rows(0).unwrap(), feed.rows(1).unwrap());
+    }
+
+    /// A read ahead for fewer or more tokens is a prefix of the step's rows only in token-outer
+    /// order; each layer's bytes are the same with and without it.
+    #[test]
+    fn two_layers_find_a_read_ahead_as_a_prefix_in_token_order() {
+        let first = [1u32, 0, 2, 3];
+        let next = [4u32, 5, 6, 7, 1, 2, 3, 0];
+        for (hinted, asked) in [(next.len(), next.len()), (next.len(), 4), (4, next.len())] {
+            let (mut feed, lookup, table) = feed_with_two_layers("two-ahead");
+            assert!(feed.begin_sequence(0, 0).unwrap().is_none());
+            feed.ask(&[(0, &first)]).unwrap();
+            feed.advance(0, &first);
+            wait_done(&mut feed);
+            feed.hint(0, first.len() as u32, next[..hinted].to_vec());
+            feed.read_hint().unwrap();
+            assert_eq!(feed.ahead.len(), 1);
+            let reads = feed.reads;
+            feed.ask(&[(0, &next[..asked])]).unwrap();
+            assert!(feed.ahead.is_empty());
+            let own = u64::from(asked > hinted);
+            assert_eq!(feed.reads, reads + own, "hinted {hinted}, asked {asked}");
+            assert_eq!(
+                feed.rest.n_rows(),
+                (asked - hinted.min(asked)) * lookup.rows_per_token(),
+                "hinted {hinted}, asked {asked}"
+            );
+            wait_done(&mut feed);
+            for at in 0..2 {
+                let want = expected_layer_rows(&lookup, &table, at, &first, &next[..asked]);
+                assert_eq!(
+                    feed.rows(at).unwrap(),
+                    want,
+                    "layer {at}, hinted {hinted}, asked {asked}"
+                );
+            }
+        }
+    }
+
+    /// A two-layer mapped table reads the rows of a tree window by each node's path and settles
+    /// the accepted path.
+    #[test]
+    fn two_layers_read_a_tree_windows_rows_and_settle_its_path() {
+        let tokens = [1u32, 2, 3, 4];
+        let parents = [-1i32, 0, 0, 1];
+        let contexts: [&[u32]; 4] = [&[], &[1], &[1], &[1, 2]];
+        let (mut feed, lookup, table) = feed_with_two_layers("two-tree");
+        feed.ask_parts(&[(0, &tokens, Some(&parents))]).unwrap();
+        wait_done(&mut feed);
+        for at in 0..2 {
+            let mut want = Vec::new();
+            for (&token, context) in tokens.iter().zip(contexts) {
+                for row in lookup.rows_of(at, token, context) {
+                    want.extend_from_slice(&table[row as usize]);
+                }
+            }
+            assert_eq!(feed.rows(at).unwrap(), want, "layer {at}");
+        }
+        feed.hold_tree(0, 10, &tokens);
+        feed.settle_with_paths(&[2], &[Some(&[10, 12])]).unwrap();
+        assert_eq!(feed.position(0), 2);
+        assert_eq!(feed.sequences[0].recent, vec![1, 3]);
+    }
+
+    /// A rejected draft window leaves no trace in a two-layer mapped feed.
+    #[test]
+    fn a_rejected_window_leaves_no_trace_with_two_layers() {
+        let (mut feed, lookup, table) = feed_with_two_layers("two-reject");
+        let window = [1u32, 2, 3, 4];
+        feed.ask(&[(0, &window)]).unwrap();
+        wait_done(&mut feed);
+        feed.hold(0, &window);
+        feed.settle(&[1]).unwrap();
+        assert_eq!(feed.position(0), 1);
+        assert_eq!(feed.sequences[0].recent, vec![1]);
+        let next = [5u32, 6];
+        feed.ask(&[(0, &next)]).unwrap();
+        wait_done(&mut feed);
+        for at in 0..2 {
+            let want = expected_layer_rows(&lookup, &table, at, &[1], &next);
+            assert_eq!(feed.rows(at).unwrap(), want, "layer {at}");
+        }
+    }
+
+    /// `most_bytes` counts the table rows of every layer; checkpoints still keep only the
+    /// last tokens, so their bytes do not change with the layer count.
+    #[test]
+    fn most_bytes_counts_every_layer_and_checkpoints_do_not() {
+        let base = Lookup {
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            conv_kernel: 4,
+            image_token: 0,
+            row_dim: 128,
+            layers: vec![LookupLayer {
+                layer: 1,
+                multipliers: vec![1, 2, 3],
+                head_vocab: vec![10_000_000; 16],
+                head_offset: (0..16).map(|h| h * 10_000_000).collect(),
+            }],
+            tokens: HashedTokens::Plain { cut: 0 },
+            table_rows: 160_000_000,
+            table_type: ares_core::GgmlType::Q8_0,
+            table_factor: 1.0,
+        };
+        let double = Lookup {
+            layers: vec![
+                base.layers[0].clone(),
+                LookupLayer { layer: 2, ..base.layers[0].clone() },
+            ],
+            ..base.clone()
+        };
+        assert_eq!(double.rows_per_token(), 2 * base.rows_per_token());
+        assert_eq!(saved_bytes(Some(&double)), saved_bytes(Some(&base)));
+        let (cache, tokens) = (16 << 20, 32u32);
+        let row_bytes = double.table_type.bytes_for(double.row_dim as u64).unwrap() as usize;
+        let token_rows = (1 + AHEAD_KEPT) * tokens as usize + waiting_tokens(tokens);
+        let gathers = 1 + AHEAD_KEPT + WAITING_KEPT;
+        let rows = token_rows * double.rows_per_token();
+        let want = RowReader::most_bytes(row_bytes, cache, gathers, rows) + rows as u64 * 8;
+        assert_eq!(most_bytes(Some(&double), cache, tokens), want);
+        assert!(most_bytes(Some(&double), cache, tokens) > most_bytes(Some(&base), cache, tokens));
     }
 
     /// The rows of a prompt's next step, said before the step before is handed over, are read
@@ -881,8 +1127,9 @@ mod tests {
         let shape = crate::qwen4exp::synthetic::Shape::small();
         let tokens = shape.tokens(96, 7);
         let waiting = |feed: &NgramFeed| -> Vec<(u32, usize)> {
-            let heads = feed.ngram.as_ref().unwrap().n_heads();
-            let kept = feed.ahead.iter().filter_map(|a| Some((a.waits?.0, a.rows.len() / heads)));
+            let per_token = feed.ngram.as_ref().unwrap().rows_per_token();
+            let kept =
+                feed.ahead.iter().filter_map(|a| Some((a.waits?.0, a.rows.len() / per_token)));
             kept.collect()
         };
         // Room for 96 tokens together.
