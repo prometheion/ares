@@ -2,6 +2,8 @@
 
 An inventory at 2026-12-30 of the timing measurements, analyses and trials of prompt and agent-run work in Ares and the engines beside it. No measurement here is new. Each item cites a page and lines, or an issue; the page lines are those at commit `25466151`, and the branch `nemochonk/prompts`, with its review and a design note on it, is outside the repository: what is used of them stands in this page. Entries marked † come from branch `nemochonk/prompts` and were made while that branch had the early-routing fault: it dropped the routed experts of later micro-batches on models with `Experts::early`, and its review asks for the answers on the real file and one A B A B of the table's lengths after the mend (the branch's review). Issue #543 has no readable content. Where sources differ, both stand in section 7.
 
+**How far to trust it.** A second reader looked up 60 numbers, the large ones first: 8 were wrong and 6 meant something else, and all of these are corrected. The others were copied once. Look a number up in its source before a decision rests on it.
+
 ## 1. The gap
 
 Comparisons of prompts and agent runs with another engine on the same card, newest first. Factor is Ares divided by the other engine's number. For rates (tok/s, turns a minute) a factor below 1 means Ares is slower; for times (seconds to a first token or to finish) a factor below 1 means Ares is faster. Where a row consists of several pairs, the factor is the range of the matched pairs. Rows that later work has overtaken say so in the last column.
