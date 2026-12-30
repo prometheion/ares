@@ -48,6 +48,9 @@ pub struct Named {
     /// for a load without `--drafters`, which measures whether it drafts. A drafter without a
     /// licence is not named here (RadixArk's of Qwen4 35B-A3B).
     pub dflash: Option<Single>,
+    /// The model's official image projector, fetched when `--mmproj` names this model at the
+    /// model's source; none where the table fetches no projector.
+    pub mmproj: Option<Single>,
     /// The n-gram table of the model in other precisions, files of their own: any quant takes
     /// one of them in place of its own table (`--ngram-table`). Empty where the model has none
     /// or no quant keeps the table apart ([`Quant::table`]).

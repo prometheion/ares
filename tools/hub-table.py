@@ -127,6 +127,9 @@ MODELS = [
         "mtp": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
         "mtp_by_default": True,
         "dflash": None,
+        # The official image projector in the model's repository: its tile kernels take F32, F16
+        # and BF16, so the BF16 file is used (ggml-org's Q8_0 is smaller but not the makers').
+        "mmproj": "mmproj-BF16.gguf",
         "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ssm_a.weight"],
         "family_quant": "UD-Q4_K_XL",
         # No quant in BF16.
@@ -474,6 +477,17 @@ def model(entry, keep, written):
                    f"\"{dflash_repository}\",\n                revision: \"{dflash_revision}\","
                    f"\n            }},")
         out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
+                   + ",\n        }),")
+    if entry.get("mmproj") is None:
+        out.append("        mmproj: None,")
+    else:
+        mmproj = entry["mmproj"]
+        if mmproj not in listed:
+            raise SystemExit(f"{entry['name']}: {mmproj} is not at {revision}")
+        out.append("        mmproj: Some(Single {")
+        out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
+                   f"                revision: \"{revision}\",\n            }},")
+        out.append("            file: " + rust_file(12, mmproj, *listed[mmproj]).lstrip()
                    + ",\n        }),")
     def norm_lines(norms, pad):
         for name, sha in norms:

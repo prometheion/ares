@@ -15,6 +15,7 @@ fn every_file() -> Vec<(&'static Named, &'static File)> {
         quants
             .chain(model.mtp.iter().map(|mtp| &mtp.file))
             .chain(model.dflash.as_ref().map(|dflash| &dflash.file))
+            .chain(model.mmproj.as_ref().map(|mmproj| &mmproj.file))
             .map(move |file| (model, file))
             .collect::<Vec<_>>()
     };
@@ -37,8 +38,9 @@ fn every_entry_is_a_pinned_file() {
     }
     for model in table::models() {
         let dflash = model.dflash.as_ref().map(|dflash| &dflash.source);
+        let mp = model.mmproj.as_ref().map(|mmproj| &mmproj.source);
         let mtp = model.mtp.as_ref().map(|mtp| &mtp.source);
-        for source in [&model.source].into_iter().chain(mtp).chain(dflash) {
+        for source in [&model.source].into_iter().chain(mtp).chain(dflash).chain(mp) {
             assert!(hex(source.revision, 40), "{}", source.revision);
             assert_eq!(source.repository.split('/').count(), 2, "{}", source.repository);
         }
@@ -74,6 +76,25 @@ fn every_entry_is_a_pinned_file() {
         muse.dflash.as_ref().map(|d| d.file.path),
         Some("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
     );
+}
+
+/// Mistral 5 Nano's official image projector is unsloth's BF16 file in the model's repository: the
+/// tile kernels take BF16, and ggml-org's Q8_0 is smaller but not the makers' file.
+#[test]
+fn mistral_5_nano_names_its_bf16_projector() {
+    let model = table::named("mistral-5-nano").unwrap();
+    let mmproj = model.mmproj.as_ref().expect("Mistral 5 Nano has an image projector");
+    assert_eq!(mmproj.source, model.source);
+    assert_eq!(mmproj.file.path, "mmproj-BF16.gguf");
+    assert_eq!(mmproj.file.bytes, 3_375_479_264);
+    assert_eq!(
+        mmproj.file.sha256,
+        "6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b"
+    );
+    assert!(mmproj.file.older.is_empty());
+    for other in table::models().iter().filter(|other| other.name != model.name) {
+        assert!(other.mmproj.is_none(), "{}", other.name);
+    }
 }
 
 /// Qwen4 35B-A3B's quants and MTP block are unsloth's of 2026-12-07, and the quants of the revision
@@ -140,6 +161,7 @@ fn an_older_block_is_told_by_its_norm() {
         mtp_by_default: true,
         older_mtp: vec![Norm { tensor: "blk.40.nextn.enorm.weight", sha256: older.leak() }].leak(),
         dflash: None,
+        mmproj: None,
         tables: &[],
         family: &[],
         shape: "",
@@ -287,6 +309,7 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         mtp_by_default: true,
         older_mtp: &[],
         dflash: Some(single()),
+        mmproj: None,
         tables: &[],
         family: vec![
             set(b"the last norm", b"the first norm"),

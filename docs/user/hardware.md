@@ -99,7 +99,7 @@ much as one that finished. The whole list of what to run, and what to send back,
 | Model | On Vulkan |
 | --- | --- |
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano (text; run on one NVIDIA card) | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
+| Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano (text; run on one NVIDIA card) | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` for Flash-Next and Qwen4 35B-A3B (the tower runs on one device, chosen as on CUDA); Mistral 5 Nano's images are not yet served |
 
 **Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
 235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS

@@ -365,6 +365,7 @@ pub(super) static MODELS: &[Named] = &[
                 older: &[],
             },
         }),
+        mmproj: None,
         family: &[
             &[
                 Norm {
@@ -851,6 +852,7 @@ pub(super) static MODELS: &[Named] = &[
                 older: &[],
             },
         }),
+        mmproj: None,
         family: &[
             &[
                 Norm {
@@ -1403,6 +1405,7 @@ pub(super) static MODELS: &[Named] = &[
         }),
         mtp_by_default: true,
         dflash: None,
+        mmproj: None,
         family: &[
             &[
                 Norm {
@@ -1649,6 +1652,7 @@ pub(super) static MODELS: &[Named] = &[
                 older: &[],
             },
         }),
+        mmproj: None,
         family: &[
             &[
                 Norm {
@@ -1810,6 +1814,18 @@ pub(super) static MODELS: &[Named] = &[
         }),
         mtp_by_default: true,
         dflash: None,
+        mmproj: Some(Single {
+            source: Source {
+                repository: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+                revision: "230bd63684ec5070de38c6feecec8ce2767de429",
+            },
+            file: File {
+                path: "mmproj-BF16.gguf",
+                bytes: 3375479264,
+                sha256: "6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b",
+                older: &[],
+            },
+        }),
         family: &[
             &[
                 Norm {

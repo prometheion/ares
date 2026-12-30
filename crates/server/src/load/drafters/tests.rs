@@ -91,6 +91,7 @@ fn world_with(name: &str, mtp_by_default: bool, dflash: Option<&[u8]>) -> World 
         mtp_by_default,
         older_mtp: &[],
         dflash: dflash.map(|data| single("dflash.gguf", data)),
+        mmproj: None,
         tables: &[],
         family: &[],
         shape: "",
@@ -1139,6 +1140,7 @@ fn a_named_model_without_an_mtp_block_refuses_mtp_and_points_at_its_dflash() {
             older_mtp: &[],
             dflash: dflash
                 .then(|| Single { source: SOURCE, file: file_of("dflash.gguf", b"not a drafter") }),
+            mmproj: None,
             tables: &[],
             family: &[],
             shape: "",
@@ -1665,6 +1667,7 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
         mtp_by_default: true,
         older_mtp: older_mtp.leak(),
         dflash: None,
+        mmproj: None,
         tables: &[],
         family: &[],
         shape: "",

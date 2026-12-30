@@ -747,11 +747,12 @@ pub const OPTIONS: &[Opt] = &[
     ),
     Opt::model(
         "--mmproj",
-        "<FILE>",
+        "<FILE or NAME>",
         "The projector the model reads images through: the mmproj GGUF of its image tower \
-         beside the model file. Images come in requests as data URLs (image_url, Anthropic \
-         image blocks, input_image); remote URLs are not fetched [default: none, images are \
-         refused]",
+         beside the model file, or the name of a model by name whose official projector is in \
+         Ares's table (Mistral 5 Nano's, fetched into --models-dir). Images come in requests as \
+         data URLs (image_url, Anthropic image blocks, input_image); remote URLs are not fetched \
+         [default: none, images are refused]",
     )
     .heading("Images."),
     Opt::model(
@@ -767,7 +768,7 @@ pub const OPTIONS: &[Opt] = &[
         "The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to \
          fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's \
          projector) [default: the projector's, as llama.cpp: 4096 for Qwen's, 1024 for Muse \
-         Glimmer's]",
+         Glimmer's, 3025 merged cells for Pixtral's]",
     ),
     Opt::model(
         "--chat-var",

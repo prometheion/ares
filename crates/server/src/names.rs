@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ares_hub::{Dir, Kept, Named, Quant, TableChoice, table};
+use ares_hub::{Dir, Kept, Named, Quant, Single, TableChoice, table};
 
 use crate::defaults::Conflict;
 use crate::load::{LoadError, refuse};
@@ -124,9 +124,35 @@ pub(crate) fn quant(
     }
 }
 
+/// The model and its official projector that `--mmproj` names by model name, or `None` when
+/// `--mmproj` names a file.
+pub(crate) fn named_mmproj(
+    options: &LoadOptions,
+) -> Result<Option<(&'static Named, &'static Single)>, LoadError> {
+    let Some(path) = &options.mmproj else { return Ok(None) };
+    let Some(text) = path.to_str() else { return Ok(None) };
+    let named = options
+        .named
+        .filter(|named| named.name.eq_ignore_ascii_case(text))
+        .or_else(|| table::named(text));
+    let Some(named) = named else { return Ok(None) };
+    match &named.mmproj {
+        Some(single) => Ok(Some((named, single))),
+        None => Err(refuse(format!(
+            "--mmproj {text}: the table has no image projector of {}; name the file",
+            named.title
+        ))),
+    }
+}
+
 /// What of a model by name is still to be fetched or checked, in words; `None` for a model by path,
 /// one whose files are ready, and one that cannot be fetched either (which the load then says).
 pub(crate) fn missing(options: &LoadOptions) -> Option<String> {
+    model_missing(options).or_else(|| projector_missing(options))
+}
+
+/// What of the model by name's files is still to be fetched or checked.
+pub(crate) fn model_missing(options: &LoadOptions) -> Option<String> {
     let named = options.named?;
     let dir = dir(options).ok()?;
     match quant(options, named, &dir).ok()? {
@@ -151,36 +177,66 @@ pub(crate) fn missing(options: &LoadOptions) -> Option<String> {
     }
 }
 
+/// The official projector `--mmproj` names by model name, where it is still to be fetched or
+/// checked.
+fn projector_missing(options: &LoadOptions) -> Option<String> {
+    let (named, single) = named_mmproj(options).ok()??;
+    let dir = dir(options).ok()?;
+    if dir.kept(&single.source, &single.file) == Kept::Ready {
+        return None;
+    }
+    Some(format!(
+        "{}'s projector {} ({} of {})",
+        named.title,
+        single.file.path,
+        ares_core::units::Bytes(single.file.bytes),
+        single.source.repository
+    ))
+}
+
 /// `options` with the path of the model by name they ask for. Refuses, with the files to place by
 /// hand, what is not there.
 pub(crate) fn resolve(options: &LoadOptions) -> Result<LoadOptions, LoadError> {
-    let Some(named) = options.named else { return Ok(options.clone()) };
-    let dir = dir(options)?;
-    let Some(quant) = quant(options, named, &dir)? else {
-        return Err(refuse(format!(
-            "{} is not downloaded yet: name a quant with --quant ({}), or let the server fetch \
-             the one it recommends",
-            named.name,
-            named.quant_names()
-        )));
-    };
-    let choice = table_choice(options, named);
-    let files = quant.files_with(choice);
-    let absent = files.iter().find(|file| dir.kept(&named.source, file) != Kept::Ready);
-    if let Some(file) = absent {
-        return Err(refuse(format!(
-            "{} {} is not downloaded: {} is not there, or was not checked yet",
-            named.name,
-            quant.name,
-            dir.path(&named.source, file).display()
-        )));
-    }
     let mut resolved = options.clone();
-    resolved.model = dir.first(named, quant);
-    if let TableChoice::Listed(table) = choice {
-        resolved.ngram_table = Some(NgramTable::File(dir.path(&named.source, &table.file)));
+    if let Some(named) = options.named {
+        let dir = dir(options)?;
+        let Some(quant) = quant(options, named, &dir)? else {
+            return Err(refuse(format!(
+                "{} is not downloaded yet: name a quant with --quant ({}), or let the server fetch \
+                 the one it recommends",
+                named.name,
+                named.quant_names()
+            )));
+        };
+        let choice = table_choice(options, named);
+        let files = quant.files_with(choice);
+        let absent = files.iter().find(|file| dir.kept(&named.source, file) != Kept::Ready);
+        if let Some(file) = absent {
+            return Err(refuse(format!(
+                "{} {} is not downloaded: {} is not there, or was not checked yet",
+                named.name,
+                quant.name,
+                dir.path(&named.source, file).display()
+            )));
+        }
+        resolved.model = dir.first(named, quant);
+        if let TableChoice::Listed(table) = choice {
+            resolved.ngram_table = Some(NgramTable::File(dir.path(&named.source, &table.file)));
+        }
+        resolved.name.get_or_insert_with(|| named.name.to_owned());
     }
-    resolved.name.get_or_insert_with(|| named.name.to_owned());
+    if let Some((named, single)) = named_mmproj(options)? {
+        let dir = dir(options)?;
+        let path = dir.path(&single.source, &single.file);
+        if dir.kept(&single.source, &single.file) != Kept::Ready {
+            return Err(refuse(format!(
+                "--mmproj {} is not downloaded: {} is not there, or was not checked yet",
+                named.name,
+                path.display()
+            )));
+        }
+        resolved.mmproj = Some(path);
+    }
     Ok(resolved)
 }
 
@@ -311,6 +367,36 @@ mod tests {
         let load = options(&[("--model", "/m.gguf")]).load;
         assert_eq!(missing(&load), None);
         assert_eq!(resolve(&load).unwrap(), load);
+    }
+
+    #[test]
+    fn a_projector_by_name_is_the_table_s_file_of_a_model_that_has_one() {
+        let root = std::env::temp_dir().join(format!("ares-names-mmproj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let text = root.to_str().unwrap().to_owned();
+        let load = options(&[
+            ("--model", "mistral-5-nano"),
+            ("--mmproj", "mistral-5-nano"),
+            ("--models-dir", &text),
+        ])
+        .load;
+        let (named, single) = named_mmproj(&load).unwrap().unwrap();
+        assert_eq!(named.name, "mistral-5-nano");
+        assert_eq!(single.file.path, "mmproj-BF16.gguf");
+        assert_eq!(single.file.bytes, 3_375_479_264);
+        // A model whose projector the table does not fetch is refused by name.
+        let no = options(&[
+            ("--model", "qwen3.8-27b"),
+            ("--mmproj", "qwen3.8-27b"),
+            ("--models-dir", &text),
+        ])
+        .load;
+        let error = named_mmproj(&no).unwrap_err().to_string();
+        assert!(error.contains("no image projector of Qwen3.8 27B"), "{error}");
+        // A path is no name: it is left to the load.
+        let file = options(&[("--mmproj", &format!("{text}/mmproj.gguf"))]).load;
+        assert_eq!(named_mmproj(&file).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

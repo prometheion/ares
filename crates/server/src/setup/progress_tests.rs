@@ -135,6 +135,7 @@ fn fetch_the_drafter(
         mtp_by_default: true,
         older_mtp: &[],
         dflash: (acts.len() == 2).then(|| single("dflash.gguf", &block)),
+        mmproj: None,
         tables: &[],
         family: &[],
         shape: "",

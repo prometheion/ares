@@ -304,8 +304,33 @@ pub(super) fn lora_check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadE
 #[cfg(test)]
 mod tests {
     use ares_gguf::GgufBuilder;
+    use ares_model::nemochonk::vision::synthetic::Synthetic;
 
     use super::*;
+
+    /// A pixtral projector opens with the cells `--image-max-tokens` allows and the rows its
+    /// break rows add, and is refused for another model's width.
+    #[test]
+    fn a_pixtral_projector_opens_with_its_cells_and_the_model_width() {
+        let dir = crate::load::hub_server::scratch("pixtral-projector");
+        let synthetic = Synthetic::small(7);
+        let path = dir.join("mmproj.gguf");
+        synthetic.write(&path).unwrap();
+        let options = LoadOptions {
+            mmproj: Some(path),
+            backend: Some(Backend::Cuda),
+            ..LoadOptions::new("model.gguf")
+        };
+        let n_out = synthetic.shape.n_out;
+        let projector = open_projector(&options, n_out).unwrap().unwrap();
+        assert_eq!(projector.kind(), vision::Kind::Pixtral);
+        assert_eq!(projector.rows(), (1, 41));
+        let limited = LoadOptions { image_max_tokens: Some(8), ..options.clone() };
+        let projector = open_projector(&limited, n_out).unwrap().unwrap();
+        assert_eq!(projector.rows(), (1, 13));
+        let error = open_projector(&options, 99).unwrap_err().to_string();
+        assert!(error.contains("it is another model's projector"), "{error}");
+    }
 
     /// The refusal of a file that is no drafter, for a model with an MTP block and one without.
     #[test]

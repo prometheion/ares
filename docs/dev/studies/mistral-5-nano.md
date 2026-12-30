@@ -656,7 +656,9 @@ Steps 5, 6 and 7 do not depend on each other. Step 3 depends on nothing.
 **Step 12's CPU part is built.** `crates/model/src/nemochonk/vision` holds the pixtral projector's
 description, its weight table, the image's sizes, patches, positions, merge and row breaks, a
 made-up projector and the CPU reference; `crates/model/tests/nemochonk_vision.rs` and
-`nemochonk_vision_real.rs` test them. It is not wired into the server. Its CPU reference was
+`nemochonk_vision_real.rs` test them. It is wired into `vision::Projector`, the server and the
+mixture pipeline's rows; its device pass is written against `TowerKernels`, whose missing kernels
+a load names, so it is not served until they are written. Its CPU reference was
 compared with llama.cpp 50283ac0 on the CPU (only the projector file, no language model):
 
 | Picture | Size (both) | Pixels | Rows, order, breaks | Row rel. RMS mean / median / worst |

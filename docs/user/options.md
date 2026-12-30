@@ -182,9 +182,9 @@ conversation is long, and every turn sends all of it again.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--mmproj <FILE>` | The projector the model reads images through: the `mmproj` GGUF of its image tower. Images come in requests as data URLs; remote URLs are not fetched. | none: images are refused |
+| `--mmproj <FILE or NAME>` | The projector the model reads images through: the `mmproj` GGUF of its image tower, or the name of a model by name whose official projector is in Ares's table (Mistral 5 Nano's `mmproj-BF16.gguf`, fetched into `--models-dir`). Images come in requests as data URLs; remote URLs are not fetched. | none: images are refused |
 | `--mmproj-weights <ram\|vram>` | Where the projector's weights stay between images: `ram` (page-locked inside `--ram`, uploaded block by block for every new image) or `vram` (the weights stay on the device, and the context gives them up: about 0.9 GiB for Qwen3.8's projector, 1.75 GiB for Muse Glimmer's Q4_K_M and 3.8 GiB for its BF16, the scratch at 1024 rows included). Only with `--mmproj`. | `ram` |
-| `--image-max-tokens <ROWS>` | The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's projector; Muse Glimmer's tower with its weights in RAM holds 267 MiB at 1024 and 525 MiB at 4096). Only with `--mmproj`. | the projector's, as llama.cpp: `4096` for Qwen's, `1024` for Muse Glimmer's |
+| `--image-max-tokens <ROWS>` | The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's projector; Muse Glimmer's tower with its weights in RAM holds 267 MiB at 1024 and 525 MiB at 4096). Only with `--mmproj`. | the projector's, as llama.cpp: `4096` for Qwen's, `1024` for Muse Glimmer's, `3025` merged cells for Pixtral's |
 
 ## LoRA adapters
 
