@@ -61,5 +61,11 @@ name = "qwen4exp_run"
 # Its tests (the analysis of `--divergence`) run with the crate's.
 test = true
 
+[[example]]
+name = "qwen4exp_predict"
+path = "examples/qwen4exp_predict.rs"
+# Its export test runs with the crate's.
+test = true
+
 [lints]
 workspace = true

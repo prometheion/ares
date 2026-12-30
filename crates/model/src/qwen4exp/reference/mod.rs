@@ -728,6 +728,34 @@ impl<'a, 'g> Reference<'a, 'g> {
         out
     }
 
+    /// The residual behind the shared expert of `layer`, without the routed experts:
+    /// `r`, the residual that enters the layer's second half (`n` rows of `D` values),
+    /// with the shared expert written back through the layer's second mixer as the
+    /// layer's own write does.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `layer` is out of range, `r` is not `n` rows, or the layer has a
+    /// dense feed-forward part.
+    pub fn after_shared(&self, layer: usize, r: &[f32], n: usize) -> Vec<f32> {
+        assert!(layer < self.config.n_layer, "the model has {} layers", self.config.n_layer);
+        assert_eq!(r.len(), n * self.config.wide(), "r must be {n} rows of the residual");
+        let weights = &self.weights.layers[layer];
+        let (m, inj) = self.read(&weights.ffn_mixer, r, n);
+        let (shared, gates) = self.shared(weights.moe(), &m, n);
+        let n_embd = self.config.n_embd;
+        let mut out = vec![0.0f32; n * n_embd];
+        for (t, &sh) in gates.iter().enumerate() {
+            let row = t * n_embd..(t + 1) * n_embd;
+            for i in 0..n_embd {
+                out[row.start + i] = (f64::from(sh) * f64::from(shared[row.start + i])) as f32;
+            }
+        }
+        let mut out_residual = r.to_vec();
+        self.write(&mut out_residual, &out, &inj, n);
+        out_residual
+    }
+
     /// The residual behind the n-gram block of `layer`, if it has one: `r`,
     /// the residual of `tokens` entering the layer from `state` (`n` rows of
     /// `D` values), with the block's output added; `None` in a layer without
@@ -1353,26 +1381,34 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
         }
 
-        // The shared expert on every row, added with its scalar gate.
+        let (shared, gates) = self.shared(w, m, n);
+        let mut out = vec![0.0f32; n * n_embd];
+        for t in 0..n {
+            let row = t * n_embd..(t + 1) * n_embd;
+            pieces::moe_combine(
+                &routed[t * k * n_embd..(t + 1) * k * n_embd],
+                &routing.weights[t * k..(t + 1) * k],
+                &shared[row.clone()],
+                gates[t],
+                &mut out[row],
+            );
+        }
+        (out, routing)
+    }
+
+    /// The shared expert of `w` on `n` rows `m` (`[n, N]`): its output on every row
+    /// (`[n, N]`) and its scalar gate per row.
+    fn shared(&self, w: &Moe<'_>, m: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
         let gate = self.product(RoundedPart::Shared, &w.shared_gate, m, n);
         let up = self.product(RoundedPart::Shared, &w.shared_up, m, n);
         let mut act = vec![0.0f32; gate.len()];
         pieces::expert_act(&gate, &up, &mut act);
         let shared = self.product(RoundedPart::Shared, &w.shared_down, &act, n);
-
-        let mut out = vec![0.0f32; n * n_embd];
-        for t in 0..n {
-            let row = t * n_embd..(t + 1) * n_embd;
-            let sh = pieces::shared_gate(&w.shared_gate_inp, &m[row.clone()]);
-            pieces::moe_combine(
-                &routed[t * k * n_embd..(t + 1) * k * n_embd],
-                &routing.weights[t * k..(t + 1) * k],
-                &shared[row.clone()],
-                sh,
-                &mut out[row],
-            );
-        }
-        (out, routing)
+        let n_embd = self.config.n_embd;
+        let gates = (0..n)
+            .map(|t| pieces::shared_gate(&w.shared_gate_inp, &m[t * n_embd..(t + 1) * n_embd]))
+            .collect();
+        (shared, gates)
     }
 }
 
