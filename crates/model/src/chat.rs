@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ares_api::{ChatFormat, EngineError, ModelCard, Prompt, Role, ThinkingFormat};
 use ares_api::{Json, Tool};
 use ares_runtime::{Boundary, EncodedPrompt, ImageInput, ImageSpan, Vision};
-use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
+use ares_tokenizer::{ChatOptions, ControlTexts, EncodeOptions, Message, Tokenizer};
 
 use crate::vision::{Markers, Projector, QWEN3VL_MARKERS};
 
@@ -35,8 +35,10 @@ pub(crate) struct ModelText {
     /// The control tokens of the tags `format` names (Qwen4's thinking and tool call tags):
     /// written into a reply as their text, which the front end reads them by.
     preserved: Vec<u32>,
-    /// The control tokens that count as such in an answer sent back ([`history_tags`]).
+    /// The tags of the format that count as tokens in an answer sent back, for the
+    /// template without tools and with tools.
     history: Vec<u32>,
+    history_tools: Vec<u32>,
 }
 
 impl ModelText {
@@ -49,7 +51,8 @@ impl ModelText {
         let chat = ChatOptions::default();
         let format = chat_format(&tokenizer, &chat);
         let preserved = preserved_tags(&tokenizer, &format);
-        let history = history_tags(&tokenizer, &format);
+        let history = history_tags_for(&tokenizer, &format, &chat, false);
+        let history_tools = history_tags_for(&tokenizer, &format, &chat, true);
         Self {
             name,
             context,
@@ -61,6 +64,7 @@ impl ModelText {
             width,
             preserved,
             history,
+            history_tools,
         }
     }
 
@@ -69,7 +73,8 @@ impl ModelText {
     pub(crate) fn set_chat_options(&mut self, options: ChatOptions) {
         self.format = chat_format(&self.tokenizer, &options);
         self.preserved = preserved_tags(&self.tokenizer, &self.format);
-        self.history = history_tags(&self.tokenizer, &self.format);
+        self.history = history_tags_for(&self.tokenizer, &self.format, &options, false);
+        self.history_tools = history_tags_for(&self.tokenizer, &self.format, &options, true);
         self.chat = options;
     }
 
@@ -114,11 +119,18 @@ impl ModelText {
         self.tokenizer.is_end_of_generation(token)
     }
 
+    fn history(&self, prompt: &Prompt) -> &[u32] {
+        match prompt {
+            Prompt::Chat { tools, .. } if !tools.is_empty() => &self.history_tools,
+            _ => &self.history,
+        }
+    }
+
     pub(crate) fn encode(&self, prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
         encode_prompt(
             &self.tokenizer,
             &self.chat,
-            Some(&self.history),
+            Some(self.history(prompt)),
             self.projector(),
             prompt,
             false,
@@ -133,7 +145,7 @@ impl ModelText {
         encode_prompt(
             &self.tokenizer,
             &self.chat,
-            Some(&self.history),
+            Some(self.history(prompt)),
             self.projector(),
             prompt,
             true,
@@ -285,6 +297,7 @@ fn tokens_with_images(
     images: &[(u32, Option<Arc<ImageInput>>)],
     markers: Markers,
     plain_breaks: &[usize],
+    guarded: &ControlTexts,
 ) -> Result<WithImages, EngineError> {
     let id = |text: &str| {
         tokenizer.special_token_id(text).ok_or_else(|| {
@@ -314,7 +327,7 @@ fn tokens_with_images(
         let mut piece = if local_breaks.is_empty() {
             tokenizer.encode(piece, options)
         } else {
-            tokenizer.encode_with_plain_breaks(piece, options, &local_breaks)
+            tokenizer.encode_with_plain_breaks(piece, options, &local_breaks, guarded)
         };
         if i == 0 {
             without_added_bos(tokenizer, &mut piece);
@@ -437,21 +450,21 @@ fn choose_break_char(
         })
 }
 
-// Where and how a control token spelled in outside text is kept from becoming one.
+// Where and how a guarded token spelled in outside text is kept from becoming one.
 //
-// A break is placed before the last character of every spelling of a control token,
+// A break is placed before the last character of every spelling of a guarded token,
 // and wherever a template can join text into one: at the start of a trimmed core
 // that is a proper suffix of a token, at the end of a trimmed core that is a
 // proper prefix of a token, and at the end of a whole trimmed core that is a
 // middle part whose missing ends hold no letter or digit. Trimming uses the
 // template's own white space (`is_template_space`), as its `trim` filter does.
 //
-// The rule's aim is that every control token found in the rendered text lies wholly
-// in text the template wrote. A control token that touches an outside
+// The rule's aim is that every guarded token found in the rendered text lies wholly
+// in text the template wrote. A guarded token that touches an outside
 // string crosses a break, which lies strictly inside it; the tokenizer cuts no
-// control or unknown token that spans a gap, so only whole tokens the template
-// wrote remain. User-defined tokens are cut as before. The rule covers templates that
-// write outside text whole or trimmed.
+// guarded token that spans a gap, so only whole tokens the template
+// wrote remain. An unguarded user-defined token is cut as before. The rule covers
+// templates that write outside text whole or trimmed.
 
 /// Takes out the break characters of a rendering and returns the places in the
 /// remaining text where they stood.
@@ -581,16 +594,40 @@ fn apply_json_positions(
     }
 }
 
-/// The assistant's text and reasoning are broken with every control token except the tags a
-/// reply keeps (`preserved_tags`), which were tokens when the model wrote them. A reply leaves
-/// out every other control token, so a spelling in the history was generated as plain tokens;
-/// reading it so also matches the prompt cache. In a format of channels none is kept.
-fn history_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
+/// The assistant's text and reasoning are broken with every guarded token except the
+/// tokens a reply keeps (`history_tags`), which were tokens when the model wrote them.
+/// These are the guarded user-defined tokens, which a reply always writes, and the control
+/// tokens that are tags of the format (`preserved_tags`). A spelling in history of
+/// any other guarded token was generated as plain tokens; reading it so also matches
+/// the prompt cache. In a format of channels none is kept.
+fn history_tags(tokenizer: &Tokenizer, format: &ChatFormat, guarded: &ControlTexts) -> Vec<u32> {
     // A channel's markers are the template's to write, in an answer too.
-    match format.thinking.as_ref().is_some_and(|thinking| thinking.channels.is_some()) {
-        true => Vec::new(),
-        false => preserved_tags(tokenizer, format),
+    if format.thinking.as_ref().is_some_and(|thinking| thinking.channels.is_some()) {
+        return Vec::new();
     }
+    let mut ids = preserved_tags(tokenizer, format);
+    for &id in guarded.ids() {
+        if tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::UserDefined) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn history_tags_for(
+    tokenizer: &Tokenizer,
+    format: &ChatFormat,
+    chat: &ChatOptions,
+    tools: bool,
+) -> Vec<u32> {
+    let probe = [Tool::new("probe")];
+    let probe: &[Tool] = if tools { &probe[..] } else { &[] };
+    let empty = ControlTexts::default();
+    let guarded =
+        tokenizer.chat_template(probe, chat).ok().map_or(&empty, |template| template.guarded());
+    history_tags(tokenizer, format, guarded)
 }
 
 /// The places of the breaks in the assistant's text or reasoning, but for the tags of
@@ -598,23 +635,24 @@ fn history_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
 fn assistant_positions(
     tokenizer: &Tokenizer,
     chat: &ChatOptions,
+    guarded: &ControlTexts,
     text: &str,
     preserved: &mut Option<Vec<u32>>,
 ) -> Vec<usize> {
     if let Some(kept) = preserved.as_deref() {
-        return tokenizer.control_break_positions(text, kept);
+        return tokenizer.control_break_positions(text, kept, guarded);
     }
-    let quick = tokenizer.control_break_positions(text, &[]);
+    let quick = tokenizer.control_break_positions(text, &[], guarded);
     if quick.is_empty() {
         return quick;
     }
-    let kept = history_tags(tokenizer, &chat_format(tokenizer, chat));
+    let kept = history_tags(tokenizer, &chat_format(tokenizer, chat), guarded);
     let empty = kept.is_empty();
     *preserved = Some(kept);
     if empty {
         return quick;
     }
-    tokenizer.control_break_positions(text, preserved.as_deref().expect("set above"))
+    tokenizer.control_break_positions(text, preserved.as_deref().expect("set above"), guarded)
 }
 
 fn encode_prompt(
@@ -671,6 +709,10 @@ fn encode_prompt(
                     .collect::<Result<_, EngineError>>()?
             };
             let mut options = with_variables(chat, variables);
+            let guarded = tokenizer.chat_template(tools, &options).ok().map_or_else(
+                || Arc::new(ControlTexts::default()),
+                |template| template.guarded_arc(),
+            );
             let mut preserved = preserved_arg.map(<[u32]>::to_vec);
             let mut ch: Option<char> = None;
             let mut changed = false;
@@ -690,12 +732,17 @@ fn encode_prompt(
                 message.tool_call_id = m.tool_call_id.clone().unwrap_or_default();
                 message.reasoning_content = m.reasoning_content.clone().unwrap_or_default();
                 if m.role == Role::Assistant {
-                    // A reply leaves out every control token except its format's preserved
-                    // tags (`ModelText::piece`), so a spelling in history was generated as
-                    // plain tokens; breaking it also matches the prompt cache. Preserved tags
-                    // were tokens when it wrote them.
-                    let positions =
-                        assistant_positions(tokenizer, chat, &message.content, &mut preserved);
+                    // A reply keeps every guarded user-defined token as its text and the
+                    // control tokens that are tags of its format (`history_tags`); every
+                    // other guarded token in history was generated as plain tokens.
+                    // Breaking it also matches the prompt cache.
+                    let positions = assistant_positions(
+                        tokenizer,
+                        chat,
+                        &guarded,
+                        &message.content,
+                        &mut preserved,
+                    );
                     changed |= apply_breaks(
                         tokenizer,
                         &options,
@@ -708,6 +755,7 @@ fn encode_prompt(
                     let positions = assistant_positions(
                         tokenizer,
                         chat,
+                        &guarded,
                         &message.reasoning_content,
                         &mut preserved,
                     );
@@ -721,7 +769,8 @@ fn encode_prompt(
                         &positions,
                     )?;
                 } else {
-                    let positions = tokenizer.control_break_positions(&message.content, &[]);
+                    let positions =
+                        tokenizer.control_break_positions(&message.content, &[], &guarded);
                     changed |= apply_breaks(
                         tokenizer,
                         &options,
@@ -731,8 +780,11 @@ fn encode_prompt(
                         &mut message.content,
                         &positions,
                     )?;
-                    let positions =
-                        tokenizer.control_break_positions(&message.reasoning_content, &[]);
+                    let positions = tokenizer.control_break_positions(
+                        &message.reasoning_content,
+                        &[],
+                        &guarded,
+                    );
                     changed |= apply_breaks(
                         tokenizer,
                         &options,
@@ -744,7 +796,7 @@ fn encode_prompt(
                     )?;
                 }
                 for text in [&mut message.name, &mut message.tool_call_id] {
-                    let positions = tokenizer.control_break_positions(text, &[]);
+                    let positions = tokenizer.control_break_positions(text, &[], &guarded);
                     changed |= apply_breaks(
                         tokenizer, &options, messages, tools, &mut ch, text, &positions,
                     )?;
@@ -753,7 +805,8 @@ fn encode_prompt(
                 if m.role == Role::Assistant {
                     for call in &mut message.tool_calls {
                         // The template writes a call's tags itself: none is kept here.
-                        let positions = tokenizer.control_break_positions(&call.name, &[]);
+                        let positions =
+                            tokenizer.control_break_positions(&call.name, &[], &guarded);
                         changed |= apply_breaks(
                             tokenizer,
                             &options,
@@ -764,7 +817,7 @@ fn encode_prompt(
                             &positions,
                         )?;
                         if let Some(id) = &mut call.id {
-                            let positions = tokenizer.control_break_positions(id, &[]);
+                            let positions = tokenizer.control_break_positions(id, &[], &guarded);
                             changed |= apply_breaks(
                                 tokenizer, &options, messages, tools, &mut ch, id, &positions,
                             )?;
@@ -772,7 +825,7 @@ fn encode_prompt(
                         let mut plan = Vec::new();
                         let any = {
                             let mut positions =
-                                |text: &str| tokenizer.control_break_positions(text, &[]);
+                                |text: &str| tokenizer.control_break_positions(text, &[], &guarded);
                             scan_json_positions(&call.arguments, &mut plan, &mut positions)
                         };
                         if any {
@@ -787,11 +840,13 @@ fn encode_prompt(
                 prepared_messages.push(message);
             }
             for (index, tool) in tools.iter().enumerate() {
-                let name = tokenizer.control_break_positions(&tool.name, &[]);
-                let description = tokenizer.control_break_positions(&tool.description, &[]);
+                let name = tokenizer.control_break_positions(&tool.name, &[], &guarded);
+                let description =
+                    tokenizer.control_break_positions(&tool.description, &[], &guarded);
                 let mut plan = Vec::new();
                 let any_params = {
-                    let mut positions = |text: &str| tokenizer.control_break_positions(text, &[]);
+                    let mut positions =
+                        |text: &str| tokenizer.control_break_positions(text, &[], &guarded);
                     scan_json_positions(&tool.parameters, &mut plan, &mut positions)
                 };
                 if name.is_empty() && description.is_empty() && !any_params {
@@ -809,7 +864,8 @@ fn encode_prompt(
             }
             let mut plan = Vec::new();
             let any_variables = {
-                let mut positions = |text: &str| tokenizer.control_break_positions(text, &[]);
+                let mut positions =
+                    |text: &str| tokenizer.control_break_positions(text, &[], &guarded);
                 let mut any = false;
                 for (_, value) in &options.variables {
                     any |= scan_json_positions(value, &mut plan, &mut positions);
@@ -825,12 +881,13 @@ fn encode_prompt(
             }
             let tools: &[Tool] = tools_owned.as_deref().unwrap_or(tools);
             let messages = prepared_messages;
+            let break_char = ch;
             let render_raw = |messages: Vec<Message>| {
                 if *continue_final {
-                    continued(tokenizer, messages, tools, options.clone())
+                    continued(tokenizer, messages, tools, options.clone(), break_char)
                 } else {
                     tokenizer
-                        .render_chat(&messages, tools, &options)
+                        .render_chat_with_break(&messages, tools, &options, break_char)
                         .map_err(|e| EngineError::InvalidRequest(format!("chat template: {e}")))
                 }
             };
@@ -845,7 +902,8 @@ fn encode_prompt(
                 let raw = render_raw(messages.clone())?;
                 let (text, plain_breaks) = clean(raw);
                 let marks = projector.expect("images need one, checked above").markers();
-                let encoded = tokens_with_images(tokenizer, &text, &images, marks, &plain_breaks)?;
+                let encoded =
+                    tokens_with_images(tokenizer, &text, &images, marks, &plain_breaks, &guarded)?;
                 if !with_boundaries {
                     return Ok(EncodedPrompt {
                         tokens: encoded.tokens,
@@ -886,7 +944,7 @@ fn encode_prompt(
                 let mut tokens = if plain_breaks.is_empty() {
                     tokenizer.encode(text, special)
                 } else {
-                    tokenizer.encode_with_plain_breaks(text, special, plain_breaks)
+                    tokenizer.encode_with_plain_breaks(text, special, plain_breaks, &guarded)
                 };
                 without_added_bos(tokenizer, &mut tokens);
                 tokens
@@ -1037,6 +1095,7 @@ fn continued(
     mut messages: Vec<Message>,
     tools: &[Tool],
     mut options: ChatOptions,
+    break_char: Option<char>,
 ) -> Result<String, EngineError> {
     let invalid = |what: &str| EngineError::InvalidRequest(what.to_owned());
     if !messages.last().is_some_and(|m| m.role == "assistant") {
@@ -1057,7 +1116,7 @@ fn continued(
     }
     options.add_generation_prompt = false;
     let text = tokenizer
-        .render_chat(&messages, tools, &options)
+        .render_chat_with_break(&messages, tools, &options, break_char)
         .map_err(|e| EngineError::InvalidRequest(format!("chat template: {e}")))?;
     let mut marks = text.match_indices(MARK);
     match (marks.next(), marks.next()) {
@@ -1072,12 +1131,8 @@ fn continued(
     }
 }
 
-/// The tokens of the tags in `format` (the thinking's opening and closing tags, the tags of a
-/// tool call) that are control tokens, which a reply would leave out of its text: llama.cpp's
-/// "preserved tokens". Qwen4's vocabulary makes `<think>`, `</think>`, `<tool_call>` and
-/// `</tool_call>` control tokens, where Qwen3.5's makes them user defined ones, which a reply
-/// writes anyway.
-pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
+/// The tag texts of the thinking and tool call formats of `format`.
+fn format_tag_texts(format: &ChatFormat) -> Vec<&str> {
     let mut texts: Vec<&str> = Vec::new();
     if let Some(thinking) = &format.thinking {
         texts.extend([thinking.start.as_str(), thinking.end.as_str()]);
@@ -1099,11 +1154,15 @@ pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
             tools.call_close.as_str(),
         ]);
     }
+    texts
+}
+
+fn tag_tokens(tokenizer: &Tokenizer, format: &ChatFormat, keep: impl Fn(u32) -> bool) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
-    for text in texts {
+    for text in format_tag_texts(format) {
         for word in text.split_ascii_whitespace() {
             if let Some(id) = tokenizer.special_token_id(word)
-                && tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control)
+                && keep(id)
             {
                 ids.push(id);
             }
@@ -1120,7 +1179,7 @@ pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
                 };
                 let Some(tag) = tag else { break };
                 let Some(id) = tokenizer.special_token_id(tag) else { continue };
-                if tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control) {
+                if keep(id) {
                     ids.push(id);
                 }
             }
@@ -1129,6 +1188,16 @@ pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// The tokens of the tags in `format` (the thinking's opening and closing tags, the tags of a
+/// tool call) that are control tokens, which a reply would leave out of its text: llama.cpp's
+/// "preserved tokens". Qwen4's vocabulary makes the thinking and tool call tags control tokens,
+/// where Qwen3.5's makes them user-defined ones, which a reply writes anyway.
+pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
+    tag_tokens(tokenizer, format, |id| {
+        tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control)
+    })
 }
 
 /// Appends the bytes of the text of `token` to `text`.
@@ -1183,6 +1252,11 @@ mod tests {
 
     /// [`tiny_tokenizer`] with more control tokens after its own.
     fn tiny_tokenizer_with(control: &[&str]) -> Tokenizer {
+        tiny_tokenizer_with_kinds(control, &[])
+    }
+
+    /// [`tiny_tokenizer`] with more control and user-defined tokens after its own.
+    fn tiny_tokenizer_with_kinds(control: &[&str], user_defined: &[&str]) -> Tokenizer {
         // GPT-2's byte-level alphabet.
         let char_of = |byte: u8| {
             if matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF) {
@@ -1200,6 +1274,8 @@ mod tests {
         types.extend([3, 3]);
         tokens.extend(control.iter().map(|text| (*text).to_owned()));
         types.extend(control.iter().map(|_| 3));
+        tokens.extend(user_defined.iter().map(|text| (*text).to_owned()));
+        types.extend(user_defined.iter().map(|_| 4));
         let merges =
             [("h", "e"), ("l", "l"), ("ll", "o")].map(|(a, b)| format!("{} {}", text(a), text(b)));
         let file = ares_gguf::GgufBuilder::new()
@@ -1214,6 +1290,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ares-model-chat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("tiny-{:?}.gguf", std::thread::current().id()));
+        std::fs::write(&path, file).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        tokenizer
+    }
+
+    /// [`tiny_tokenizer`] with its beginning and end tokens user-defined.
+    fn tiny_tokenizer_with_named_ends() -> Tokenizer {
+        let char_of = |byte: u8| {
+            if matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF) {
+                return char::from(byte);
+            }
+            let moved =
+                (0..byte).filter(|b| !matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF)).count();
+            char::from_u32(0x100 + moved as u32).expect("a character")
+        };
+        let text = |s: &str| s.bytes().map(char_of).collect::<String>();
+        let mut tokens: Vec<String> = (0..=255u8).map(|b| char_of(b).to_string()).collect();
+        tokens.extend(["he", "ll", "llo"].map(text));
+        tokens.extend(["<|im_start|>", "<|im_end|>", "<s>", "</s>"].map(str::to_owned));
+        let mut types = vec![1i32; 259];
+        types.extend([3, 3, 4, 4]);
+        let merges =
+            [("h", "e"), ("l", "l"), ("ll", "o")].map(|(a, b)| format!("{} {}", text(a), text(b)));
+        let file = ares_gguf::GgufBuilder::new()
+            .str("general.architecture", "tiny")
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "qwen35")
+            .str_array("tokenizer.ggml.tokens", &tokens)
+            .i32_array("tokenizer.ggml.token_type", &types)
+            .str_array("tokenizer.ggml.merges", &merges)
+            .u32("tokenizer.ggml.bos_token_id", 261)
+            .u32("tokenizer.ggml.eos_token_id", 262)
+            .build();
+        let dir = std::env::temp_dir().join(format!("ares-model-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("tiny-ends-{:?}.gguf", std::thread::current().id()));
         std::fs::write(&path, file).unwrap();
         let tokenizer = Tokenizer::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -1300,8 +1413,8 @@ mod tests {
         "x".repeat(text.len())
     }
 
-    fn all_control_spelling(tokenizer: &Tokenizer) -> String {
-        tokenizer.control_token_texts().join(" / ")
+    fn all_guarded_spelling(guarded: &ControlTexts) -> String {
+        guarded.texts().join(" / ")
     }
 
     fn template_sources() -> Vec<(String, String)> {
@@ -1358,11 +1471,15 @@ mod tests {
         tokens
     }
 
-    fn control_places(tokenizer: &Tokenizer, tokens: &[u32]) -> Vec<(usize, u32)> {
+    fn guarded_places(
+        tokenizer: &Tokenizer,
+        guarded: &ControlTexts,
+        tokens: &[u32],
+    ) -> Vec<(usize, u32)> {
         let mut at = 0;
         let mut places = Vec::new();
         for &id in tokens {
-            if tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control) {
+            if guarded.contains(id) {
                 places.push((at, id));
             }
             at += tokenizer.piece(id, true).unwrap().len();
@@ -1416,32 +1533,38 @@ mod tests {
     }
 
     #[test]
-    fn every_control_token_spelled_in_outside_text_of_a_template_stays_plain() {
+    fn every_guarded_token_spelled_in_outside_text_of_a_template_stays_plain() {
         let open_think = concat!("<", "think>");
         let close_think = concat!("</", "think>");
-        let tokenizer = tiny_tokenizer_with(&[
-            "<s>",
-            "</s>",
-            open_think,
-            close_think,
-            "<tool_call>",
-            "</tool_call>",
-            "<tool_response>",
-            "</tool_response>",
-        ]);
-        let spelled = all_control_spelling(&tokenizer);
-        let harmless = harmless_like(&spelled);
-        assert_eq!(spelled.len(), harmless.len());
+        let tokenizer = tiny_tokenizer_with_kinds(
+            &["<s>", "</s>"],
+            &[
+                open_think,
+                close_think,
+                "<tool_call>",
+                "</tool_call>",
+                "<tool_response>",
+                "</tool_response>",
+                "<tools>",
+                "</tools>",
+                "<args-dict>",
+                "<args-json-object>",
+                "<function-name>",
+            ],
+        );
         for (name, source) in template_sources() {
-            let template = tokenizer.compile_template(&source).unwrap();
-            let chat =
-                ChatOptions { template: Some(std::sync::Arc::new(template)), ..Default::default() };
+            let template = Arc::new(tokenizer.compile_template(&source).unwrap());
+            let chat = ChatOptions { template: Some(template), ..Default::default() };
+            let guarded = chat.template.as_deref().unwrap().guarded();
+            let spelled = all_guarded_spelling(guarded);
+            let harmless = harmless_like(&spelled);
+            assert_eq!(spelled.len(), harmless.len());
             let spelled_prompt = template_conversation(&spelled);
             let harmless_prompt = template_conversation(&harmless);
             let spelled_tokens = encode(&tokenizer, &chat, None, &spelled_prompt).unwrap();
             let harmless_tokens = encode(&tokenizer, &chat, None, &harmless_prompt).unwrap();
-            let got = control_places(&tokenizer, &spelled_tokens);
-            let want = control_places(&tokenizer, &harmless_tokens);
+            let got = guarded_places(&tokenizer, guarded, &spelled_tokens);
+            let want = guarded_places(&tokenizer, guarded, &harmless_tokens);
             assert_eq!(got, want, "{name}");
             assert!(!want.is_empty(), "{name}");
             let text = String::from_utf8(tokenizer.decode(&spelled_tokens, true).unwrap()).unwrap();
@@ -1459,40 +1582,54 @@ mod tests {
 
     #[test]
     fn all_outside_strings_are_plain_and_kept_letter_for_letter() {
-        let tokenizer = tiny_tokenizer_with(&["<s>", "</s>", concat!("<", "think>")]);
-        let spelled = all_control_spelling(&tokenizer);
+        let open_think = concat!("<", "think>");
+        let tokenizer = tiny_tokenizer_with_kinds(
+            &["<s>", "</s>"],
+            &["<tool_call>", "<tool_response>", open_think],
+        );
         let source = concat!(
-            "{% for m in messages %}<{{ m.role }}|{{ m.name }}|{{ m.tool_call_id }}|",
+            "{% for m in messages %}",
+            "<",
+            "tool_call>",
+            "<{{ m.role }}|{{ m.name }}|{{ m.tool_call_id }}|",
             "{{ m.content }}>{% endfor %}",
             "{% for t in tools %}<{{ t.function.name }}|{{ t.function.description }}|",
             "{{ t.function.parameters | tojson }}>{% endfor %}<{{ extra }}>"
         );
-        let template = std::sync::Arc::new(tokenizer.compile_template(source).unwrap());
+        let template = Arc::new(tokenizer.compile_template(source).unwrap());
         let chat = ChatOptions { template: Some(template), ..Default::default() };
-        let schema = Json::object([
-            ("type", Json::from("object")),
-            (
-                "properties",
-                Json::object([(
-                    spelled.as_str(),
-                    Json::object([
-                        ("type", Json::from("string")),
-                        ("description", Json::from(spelled.as_str())),
-                    ]),
-                )]),
-            ),
-        ]);
-        let mut system = ares_api::Message::new(Role::System, &spelled);
-        system.name = Some(spelled.clone());
-        let mut user = ares_api::Message::new(Role::User, &spelled);
-        user.name = Some(spelled.clone());
-        let mut result = ares_api::Message::new(Role::Tool, &spelled);
-        result.name = Some(spelled.clone());
-        result.tool_call_id = Some(spelled.clone());
-        let tools =
-            vec![Tool { name: spelled.clone(), description: spelled.clone(), parameters: schema }];
-        let variables = vec![("extra".to_owned(), Json::String(spelled.clone()))];
-        let messages = vec![system, user, result];
+        let guarded = chat.template.as_deref().unwrap().guarded();
+        let spelled = all_guarded_spelling(guarded);
+        let build = |outside: &str| {
+            let schema = Json::object([
+                ("type", Json::from("object")),
+                (
+                    "properties",
+                    Json::object([(
+                        outside,
+                        Json::object([
+                            ("type", Json::from("string")),
+                            ("description", Json::from(outside)),
+                        ]),
+                    )]),
+                ),
+            ]);
+            let mut system = ares_api::Message::new(Role::System, outside);
+            system.name = Some(outside.into());
+            let mut user = ares_api::Message::new(Role::User, outside);
+            user.name = Some(outside.into());
+            let mut result = ares_api::Message::new(Role::Tool, outside);
+            result.name = Some(outside.into());
+            result.tool_call_id = Some(outside.into());
+            let tools = vec![Tool {
+                name: outside.into(),
+                description: outside.into(),
+                parameters: schema,
+            }];
+            let variables = vec![("extra".to_owned(), Json::String(outside.into()))];
+            (vec![system, user, result], tools, variables)
+        };
+        let (messages, tools, variables) = build(&spelled);
         let prompt = Prompt::Chat {
             messages: messages.clone(),
             tools: tools.clone(),
@@ -1503,8 +1640,21 @@ mod tests {
         assert!(
             !tokens
                 .iter()
-                .any(|id| { tokenizer.kind(*id) == Some(ares_tokenizer::TokenKind::Control) }),
+                .any(|id| tokenizer.kind(*id) == Some(ares_tokenizer::TokenKind::Control)),
             "a control token is in {tokens:?}"
+        );
+        let harmless = harmless_like(&spelled);
+        let (harmless_messages, harmless_tools, harmless_variables) = build(&harmless);
+        let harmless_prompt = Prompt::Chat {
+            messages: harmless_messages,
+            tools: harmless_tools,
+            variables: harmless_variables,
+            continue_final: false,
+        };
+        let harmless_tokens = encode(&tokenizer, &chat, None, &harmless_prompt).unwrap();
+        assert_eq!(
+            guarded_places(&tokenizer, guarded, &tokens),
+            guarded_places(&tokenizer, guarded, &harmless_tokens)
         );
         let expected = tokenizer
             .render_chat(&old_messages(&messages), &tools, &with_variables(&chat, &variables))
@@ -1515,7 +1665,7 @@ mod tests {
         // A literal \uXXXX in the request is not the break character.
         let literal = "\\uE000 <|im_start|>".to_owned();
         let prompt = conversation(&[(Role::User, &literal)], false);
-        let template = std::sync::Arc::new(
+        let template = Arc::new(
             tokenizer
                 .compile_template("{% for m in messages %}{{ m.content }}{% endfor %}")
                 .unwrap(),
@@ -1558,10 +1708,14 @@ mod tests {
         let (clean, gaps) = strip_breaks(raw, chosen);
         assert_eq!(clean, "<|im_start|>");
         assert_eq!(gaps, [11]);
+        let template = tokenizer
+            .compile_template("{% for m in messages %}{{ m.content }}{% endfor %}")
+            .unwrap();
         let tokens = tokenizer.encode_with_plain_breaks(
             &clean,
             EncodeOptions { add_special: false, parse_special: true },
             &gaps,
+            template.guarded(),
         );
         assert!(!tokens.contains(&control), "{tokens:?}");
     }
@@ -1611,22 +1765,25 @@ mod tests {
     }
 
     #[test]
-    fn user_defined_tokens_in_outside_text_are_tokens_as_before() {
+    fn user_defined_tokens_in_outside_text_are_tokens_only_when_the_template_does_not_write_them() {
         let tokenizer = synthetic_qwen35_tokenizer();
         let open_think = concat!("<", "think>");
         let think = tokenizer.special_token_id(open_think).unwrap();
-        assert_eq!(
-            tokenizer.kind(think),
-            Some(ares_tokenizer::TokenKind::UserDefined),
-            "thinking is user defined in this vocabulary"
-        );
-        let template = std::sync::Arc::new(
+        let tool_call = tokenizer.special_token_id("<tool_call>").unwrap();
+        for id in [think, tool_call] {
+            assert_eq!(
+                tokenizer.kind(id),
+                Some(ares_tokenizer::TokenKind::UserDefined),
+                "these tokens are user defined in this vocabulary"
+            );
+        }
+        let template = Arc::new(
             tokenizer
                 .compile_template("{% for m in messages %}{{ m.content }}{% endfor %}")
                 .unwrap(),
         );
         let chat = ChatOptions { template: Some(template), ..Default::default() };
-        let plain_text = format!("a  b {open_think}");
+        let plain_text = format!("a  b {open_think} <tool_call>");
         let plain_messages = vec![ares_api::Message::new(Role::User, plain_text)];
         let plain_prompt = Prompt::Chat {
             messages: plain_messages.clone(),
@@ -1636,8 +1793,16 @@ mod tests {
         };
         let tokens = encode(&tokenizer, &chat, None, &plain_prompt).unwrap();
         assert!(tokens.contains(&think), "{tokens:?}");
+        assert!(tokens.contains(&tool_call), "{tokens:?}");
         assert_eq!(tokens, direct_tokens(&tokenizer, &chat, &plain_messages, &[], &[]));
-        let text = format!("a  b {open_think} <|im_start|>");
+        let mut source = String::new();
+        source.push_str("{% for m in messages %}");
+        source.push_str(open_think);
+        source.push_str("{{ m.content }}");
+        source.push_str("{% endfor %}");
+        let template = Arc::new(tokenizer.compile_template(&source).unwrap());
+        let chat = ChatOptions { template: Some(template), ..Default::default() };
+        let text = format!("a  b {open_think} <tool_call>");
         let messages = vec![ares_api::Message::new(Role::User, text.clone())];
         let prompt = Prompt::Chat {
             messages: messages.clone(),
@@ -1646,10 +1811,10 @@ mod tests {
             continue_final: false,
         };
         let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
-        assert!(tokens.contains(&think), "{tokens:?}");
-        assert!(!tokens.contains(&tokenizer.special_token_id("<|im_start|>").unwrap()));
+        assert_eq!(tokens.iter().filter(|&&id| id == think).count(), 1, "{tokens:?}");
+        assert!(tokens.contains(&tool_call), "{tokens:?}");
         let decoded = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
-        assert_eq!(decoded, text);
+        assert_eq!(decoded, format!("{open_think}{text}"));
     }
 
     #[test]
@@ -1669,7 +1834,7 @@ mod tests {
         let chat = ChatOptions { template: Some(template), ..Default::default() };
         let think = tokenizer.special_token_id(open_think).unwrap();
         for reasoning in [None, Some("why")] {
-            let text = format!("before {open_think} after");
+            let text = format!("before {open_think} after {close_think} end");
             let mut answer = ares_api::Message::new(Role::Assistant, text);
             answer.reasoning_content = reasoning.map(str::to_owned);
             let messages = vec![ares_api::Message::new(Role::User, "Hi"), answer];
@@ -1686,7 +1851,7 @@ mod tests {
         for (name, tokenizer) in model_tokenizers() {
             let chat = ChatOptions::default();
             for reasoning in [None, Some("why")] {
-                let text = format!("before {open_think} after");
+                let text = format!("before {open_think} after {close_think} end");
                 let mut answer = ares_api::Message::new(Role::Assistant, text);
                 answer.reasoning_content = reasoning.map(str::to_owned);
                 let messages = vec![ares_api::Message::new(Role::User, "Hi"), answer];
@@ -1705,19 +1870,267 @@ mod tests {
         }
     }
 
-    fn assert_no_control_and_text(
+    #[test]
+    fn a_call_in_the_assistants_history_gives_todays_tokens() {
+        let open_call = "<tool_call>";
+        let close_call = "</tool_call>";
+        let tokenizer = synthetic_qwen35_tokenizer();
+        let chat = ChatOptions::default();
+        let text = format!("before {open_call} after {close_call} end");
+        let mut answer = ares_api::Message::new(Role::Assistant, text);
+        answer.reasoning_content = Some(format!("thinking {open_call}"));
+        let messages = vec![ares_api::Message::new(Role::User, "Hi"), answer];
+        let prompt = Prompt::Chat {
+            messages: messages.clone(),
+            tools: Vec::new(),
+            variables: Vec::new(),
+            continue_final: false,
+        };
+        let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
+        assert_eq!(tokens, direct_tokens(&tokenizer, &chat, &messages, &[], &[]));
+        for tag in [open_call, close_call] {
+            let id = tokenizer.special_token_id(tag).unwrap();
+            assert!(tokens.contains(&id), "{tag}: {tokens:?}");
+        }
+        let result_tag = "<tool_response>";
+        let result_id = tokenizer.special_token_id(result_tag).unwrap();
+        let answer = ares_api::Message::new(Role::Assistant, format!("before {result_tag} after"));
+        let messages = vec![ares_api::Message::new(Role::User, "Hi"), answer];
+        let prompt = Prompt::Chat {
+            messages: messages.clone(),
+            tools: Vec::new(),
+            variables: Vec::new(),
+            continue_final: false,
+        };
+        let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
+        assert_eq!(tokens, direct_tokens(&tokenizer, &chat, &messages, &[], &[]));
+        assert!(tokens.contains(&result_id), "{tokens:?}");
+        let decoded = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
+        assert!(decoded.contains(result_tag), "{decoded:?}");
+        let open_call_id = tokenizer.special_token_id(open_call).unwrap();
+        let mut answer = ares_api::Message::new(Role::Assistant, "I will check.");
+        answer.tool_calls = vec![ares_api::ToolCall {
+            id: Some("call_1".into()),
+            name: open_call.into(),
+            arguments: Json::object([("text", Json::from(result_tag))]),
+        }];
+        let messages = vec![ares_api::Message::new(Role::User, "Hi"), answer];
+        let prompt = Prompt::Chat {
+            messages,
+            tools: Vec::new(),
+            variables: Vec::new(),
+            continue_final: false,
+        };
+        let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
+        assert_eq!(tokens.iter().filter(|&&id| id == open_call_id).count(), 1, "{tokens:?}");
+        assert!(!tokens.contains(&result_id), "{tokens:?}");
+    }
+
+    #[test]
+    fn a_result_in_a_user_turn_keeps_the_same_prompt_text() {
+        let open_call = concat!("<", "tool_call>");
+        let close_call = concat!("</", "tool_call>");
+        let open_result = concat!("<", "tool_response>");
+        let close_result = concat!("</", "tool_response>");
+        let call = format!("{open_call}\n{}\n{close_call}", r#"{"name": "w", "arguments": {}}"#);
+        let result = format!("{open_result}\n{}\n{close_result}", r#"{"temp": 21}"#);
+        let prompt = || {
+            let mut answer = ares_api::Message::new(Role::Assistant, call.clone());
+            answer.reasoning_content = Some("I must look.".into());
+            Prompt::Chat {
+                messages: vec![
+                    ares_api::Message::new(Role::System, format!("Use {open_call}{close_call}.")),
+                    ares_api::Message::new(Role::User, "Weather?"),
+                    answer,
+                    ares_api::Message::new(Role::User, result.clone()),
+                ],
+                tools: Vec::new(),
+                variables: Vec::new(),
+                continue_final: false,
+            }
+        };
+        let tokenizer = synthetic_qwen35_tokenizer();
+        let chat = ChatOptions::default();
+        let tokens = encode(&tokenizer, &chat, None, &prompt()).unwrap();
+        let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
+        assert_eq!(
+            text,
+            "<|im_start|>system\nUse <tool_call></tool_call>.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\nI must look.\n</think>\n\n<tool_call>\n{\"name\": \"w\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 21}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        if let Some(path) = std::env::var_os("ARES_TEST_QWEN38_27B") {
+            let tokenizer = Tokenizer::from_gguf(&ares_gguf::Gguf::open(path).unwrap()).unwrap();
+            let chat = ChatOptions {
+                variables: vec![("preserve_thinking".into(), Json::Bool(false))],
+                ..Default::default()
+            };
+            let tokens = encode(&tokenizer, &chat, None, &prompt()).unwrap();
+            let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
+            assert_eq!(
+                text,
+                "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nUse <tool_call></tool_call>.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\nI must look.\n</think>\n\n<tool_call>\n{\"name\": \"w\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 21}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_with_thinking_in_tags_keeps_the_same_prompt_text() {
+        let open_think = concat!("<", "think>");
+        let close_think = concat!("</", "think>");
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tokenizer/tests/templates/Qwen-QwQ-32B.jinja"),
+        )
+        .unwrap();
+        for (name, tokenizer) in model_tokenizers() {
+            let Some(close) = tokenizer.special_token_id(close_think) else { continue };
+            if tokenizer.kind(close) != Some(ares_tokenizer::TokenKind::UserDefined) {
+                continue;
+            }
+            let template = tokenizer.compile_template(&source).unwrap();
+            let chat = ChatOptions { template: Some(Arc::new(template)), ..Default::default() };
+            let messages = vec![
+                ares_api::Message::new(Role::User, "Hi"),
+                ares_api::Message::new(
+                    Role::Assistant,
+                    format!("{open_think}why{close_think}Hello"),
+                ),
+                ares_api::Message::new(Role::User, "Next"),
+            ];
+            let prompt = Prompt::Chat {
+                messages,
+                tools: Vec::new(),
+                variables: Vec::new(),
+                continue_final: false,
+            };
+            let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
+            let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
+            assert_eq!(
+                text,
+                "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_guarded_user_defined_token_in_the_assistants_history_is_kept() {
+        let tokenizer = synthetic_qwen35_tokenizer();
+        let chat = ChatOptions::default();
+        let guarded = tokenizer.chat_template(&[], &chat).unwrap().guarded();
+        let user_defined: Vec<&str> = guarded
+            .texts()
+            .into_iter()
+            .filter(|text| {
+                tokenizer.special_token_id(text).is_some_and(|id| {
+                    tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::UserDefined)
+                })
+            })
+            .collect();
+        assert!(!user_defined.is_empty());
+        for tag in user_defined {
+            let mut answer = ares_api::Message::new(Role::Assistant, format!("before {tag} after"));
+            answer.reasoning_content = Some(format!("thinking {tag}"));
+            let messages = vec![ares_api::Message::new(Role::User, "Hi"), answer];
+            let prompt = Prompt::Chat {
+                messages: messages.clone(),
+                tools: Vec::new(),
+                variables: Vec::new(),
+                continue_final: false,
+            };
+            let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
+            assert_eq!(tokens, direct_tokens(&tokenizer, &chat, &messages, &[], &[]), "{tag}");
+            let id = tokenizer.special_token_id(tag).unwrap();
+            assert!(tokens.contains(&id), "{tag}: {tokens:?}");
+        }
+    }
+
+    #[test]
+    fn beginning_and_end_tokens_written_by_name_are_guarded_when_user_defined() {
+        let tokenizer = tiny_tokenizer_with_named_ends();
+        let bos = tokenizer.special_token_id("<s>").unwrap();
+        let eos = tokenizer.special_token_id("</s>").unwrap();
+        for id in [bos, eos] {
+            assert_eq!(tokenizer.kind(id), Some(ares_tokenizer::TokenKind::UserDefined));
+        }
+        let chat = chat_of(&tokenizer, "{{ bos_token }}{{ messages[0].content }}{{ eos_token }}");
+        let text = "a<s></s>b";
+        let prompt = conversation(&[(Role::User, text)], false);
+        let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
+        assert_eq!(tokens.iter().filter(|&&id| id == bos).count(), 1, "{tokens:?}");
+        assert_eq!(tokens.iter().filter(|&&id| id == eos).count(), 1, "{tokens:?}");
+        let decoded = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
+        assert_eq!(decoded, format!("<s>{text}</s>"));
+    }
+
+    #[test]
+    fn the_guarded_set_goes_with_the_template_that_renders() {
+        let call = concat!("<", "tool_call>");
+        let base = tiny_tokenizer_with_kinds(&["<s>"], &[call]);
+        let char_of = |byte: u8| {
+            if matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF) {
+                return char::from(byte);
+            }
+            let moved =
+                (0..byte).filter(|b| !matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF)).count();
+            char::from_u32(0x100 + moved as u32).unwrap()
+        };
+        let mut texts: Vec<String> = (0..=255u8).map(|b| char_of(b).to_string()).collect();
+        texts.extend(
+            ["he", "ll", "llo", "<|im_start|>", "<|im_end|>", "<s>", call].map(str::to_owned),
+        );
+        let mut types = vec![1i32; 259];
+        types.extend([3, 3, 3, 4]);
+        let merges = ["h e", "l l", "ll o"].map(str::to_owned);
+        let tool_use =
+            format!("{call}{{% for m in messages %}}<|im_start|>{{{{ m.content }}}}{{% endfor %}}");
+        let file = ares_gguf::GgufBuilder::new()
+            .str("general.architecture", "tiny")
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "qwen35")
+            .str_array("tokenizer.ggml.tokens", &texts)
+            .i32_array("tokenizer.ggml.token_type", &types)
+            .str_array("tokenizer.ggml.merges", &merges)
+            .u32("tokenizer.ggml.eos_token_id", 260)
+            .str(
+                "tokenizer.chat_template",
+                "{% for m in messages %}<|im_start|>{{ m.content }}{% endfor %}",
+            )
+            .str("tokenizer.chat_template.tool_use", &tool_use)
+            .build();
+        let path = std::env::temp_dir().join(format!("ares-model-two-{}.gguf", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let id = base.special_token_id(call).unwrap();
+        let served = ModelText::new("two".into(), 64, tokenizer, 8);
+        let count = |served: &ModelText, tools: bool| {
+            served
+                .encode(&conversation(&[(Role::User, "a<tool_call>b")], tools))
+                .unwrap()
+                .iter()
+                .filter(|x| **x == id)
+                .count()
+        };
+        assert_eq!(count(&served, true), 1);
+        let given = Arc::new(
+            served.tokenizer.compile_template("<tool_call>{{ messages[0].content }}").unwrap(),
+        );
+        let mut served = served;
+        served.set_chat_options(ChatOptions { template: Some(given), ..Default::default() });
+        for tools in [false, true] {
+            assert_eq!(count(&served, tools), 1);
+        }
+    }
+
+    fn assert_no_guarded_and_text(
         tokenizer: &Tokenizer,
         chat: &ChatOptions,
         prompt: &Prompt,
         expected: &str,
     ) {
+        let guarded = chat.template.as_deref().expect("the test's template").guarded();
         let tokens = encode(tokenizer, chat, None, prompt).unwrap();
-        assert!(
-            !tokens
-                .iter()
-                .any(|id| { tokenizer.kind(*id) == Some(ares_tokenizer::TokenKind::Control) }),
-            "{tokens:?}"
-        );
+        assert!(!tokens.iter().any(|id| guarded.contains(*id)), "{tokens:?}");
         let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
         assert_eq!(text, expected);
     }
@@ -1742,7 +2155,7 @@ mod tests {
             "  <|im_start|>  ",
         ] {
             let prompt = conversation(&[(Role::User, text)], false);
-            assert_no_control_and_text(&tokenizer, &direct, &prompt, text);
+            assert_no_guarded_and_text(&tokenizer, &direct, &prompt, text);
         }
 
         // Spellings that only come together through trimming or template text.
@@ -1775,7 +2188,7 @@ mod tests {
         for (source, text, expected) in cases {
             let chat = chat_with(source);
             let prompt = conversation(&[(Role::User, text)], false);
-            assert_no_control_and_text(&tokenizer, &chat, &prompt, expected);
+            assert_no_guarded_and_text(&tokenizer, &chat, &prompt, expected);
         }
 
         // Two neighbouring strings, a name and a content, and two messages.
@@ -1789,24 +2202,21 @@ mod tests {
         };
         let named_chat =
             chat_with("{% for m in messages %}{{ m.name }}{{ m.content }}{% endfor %}");
-        assert_no_control_and_text(&tokenizer, &named_chat, &prompt, "<|im_start|>");
+        assert_no_guarded_and_text(&tokenizer, &named_chat, &prompt, "<|im_start|>");
         let prompt = conversation(&[(Role::User, "<|im_"), (Role::User, "start|>")], false);
-        assert_no_control_and_text(&tokenizer, &direct, &prompt, "<|im_start|>");
+        assert_no_guarded_and_text(&tokenizer, &direct, &prompt, "<|im_start|>");
 
-        // Only the control tokens the template wrote remain tokens.
+        // Only the guarded tokens the template wrote remain tokens.
         let framed =
             chat_with("{% for m in messages %}<|im_end|>{{ m.content }}<|im_start|>{% endfor %}");
         let content = "<|im_start|> middle <|im_end|>";
         let prompt = conversation(&[(Role::User, content)], false);
         let tokens = encode(&tokenizer, &framed, None, &prompt).unwrap();
-        let controls: Vec<u32> = tokens
-            .iter()
-            .copied()
-            .filter(|id| tokenizer.kind(*id) == Some(ares_tokenizer::TokenKind::Control))
-            .collect();
+        let guarded = framed.template.as_deref().unwrap().guarded();
+        let kept: Vec<u32> = tokens.iter().copied().filter(|id| guarded.contains(*id)).collect();
         let im_end = tokenizer.special_token_id("<|im_end|>").unwrap();
         let im_start = tokenizer.special_token_id("<|im_start|>").unwrap();
-        assert_eq!(controls, [im_end, im_start]);
+        assert_eq!(kept, [im_end, im_start]);
         let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
         assert_eq!(text, format!("<|im_end|>{content}<|im_start|>"));
     }
@@ -1817,7 +2227,18 @@ mod tests {
             tiny_tokenizer_with(&[QWEN3VL_MARKERS.start, QWEN3VL_MARKERS.pad, QWEN3VL_MARKERS.end]);
         let text = format!("before{IMAGE}middle{IMAGE}after");
         let images = [(2u32, None), (3u32, None)];
-        let got = tokens_with_images(&tokenizer, &text, &images, QWEN3VL_MARKERS, &[]).unwrap();
+        let template = tokenizer
+            .compile_template("{% for m in messages %}{{ m.content }}{% endfor %}")
+            .unwrap();
+        let got = tokens_with_images(
+            &tokenizer,
+            &text,
+            &images,
+            QWEN3VL_MARKERS,
+            &[],
+            template.guarded(),
+        )
+        .unwrap();
         let start = tokenizer.special_token_id(QWEN3VL_MARKERS.start).unwrap();
         let pad = tokenizer.special_token_id(QWEN3VL_MARKERS.pad).unwrap();
         let end = tokenizer.special_token_id(QWEN3VL_MARKERS.end).unwrap();
@@ -1839,14 +2260,19 @@ mod tests {
     }
 
     #[test]
-    fn an_image_piece_keeps_its_spelled_control_tokens_plain() {
+    fn an_image_piece_keeps_its_spelled_guarded_tokens_plain() {
         let tokenizer =
             tiny_tokenizer_with(&[QWEN3VL_MARKERS.start, QWEN3VL_MARKERS.pad, QWEN3VL_MARKERS.end]);
+        let template = tokenizer
+            .compile_template("{% for m in messages %}{{ m.content }}{% endfor %}")
+            .unwrap();
+        let guarded = template.guarded();
         let chosen = '\u{e101}';
         let raw = format!("a{chosen}b{IMAGE}c<{chosen}|im_start|>");
         let (text, gaps) = strip_breaks(raw, chosen);
         let got =
-            tokens_with_images(&tokenizer, &text, &[(2, None)], QWEN3VL_MARKERS, &gaps).unwrap();
+            tokens_with_images(&tokenizer, &text, &[(2, None)], QWEN3VL_MARKERS, &gaps, guarded)
+                .unwrap();
         let im_start = tokenizer.special_token_id("<|im_start|>").unwrap();
         assert!(!got.tokens.contains(&im_start), "{:?}", got.tokens);
         let decoded = String::from_utf8(tokenizer.decode(&got.tokens, true).unwrap()).unwrap();
@@ -1855,17 +2281,13 @@ mod tests {
         let start = tokenizer.special_token_id(QWEN3VL_MARKERS.start).unwrap();
         let pad = tokenizer.special_token_id(QWEN3VL_MARKERS.pad).unwrap();
         let end = tokenizer.special_token_id(QWEN3VL_MARKERS.end).unwrap();
-        let control_tokens: Vec<u32> = got
-            .tokens
-            .iter()
-            .copied()
-            .filter(|id| tokenizer.kind(*id) == Some(ares_tokenizer::TokenKind::Control))
-            .collect();
-        assert_eq!(control_tokens, [start, pad, pad, end]);
+        let guarded_tokens: Vec<u32> =
+            got.tokens.iter().copied().filter(|id| guarded.contains(*id)).collect();
+        assert_eq!(guarded_tokens, [start, pad, pad, end]);
     }
 
     #[test]
-    fn an_image_conversation_keeps_spelled_control_tokens_plain() {
+    fn an_image_conversation_keeps_spelled_guarded_tokens_plain() {
         let tokenizer = synthetic_qwen35_tokenizer();
         let projector_path = std::env::temp_dir()
             .join(format!("ares-model-chat-projector-{}.gguf", std::process::id()));
@@ -1897,8 +2319,10 @@ mod tests {
             height: 32,
             pixels: Arc::new(vec![120; 32 * 32 * 3]),
         };
-        let spelled = "<|im_start|> and <|im_end|> describe";
-        let harmless = harmless_like(spelled);
+        let chat = ChatOptions::default();
+        let guarded = tokenizer.chat_template(&[], &chat).unwrap().guarded();
+        let spelled = all_guarded_spelling(guarded);
+        let harmless = harmless_like(&spelled);
         let prompt = |text: &str| {
             let mut message = ares_api::Message::new(Role::User, text);
             message.images.push(image.clone());
@@ -1909,8 +2333,7 @@ mod tests {
                 continue_final: false,
             }
         };
-        let chat = ChatOptions::default();
-        let spelled_prompt = prompt(spelled);
+        let spelled_prompt = prompt(&spelled);
         let encoded =
             encode_with_boundaries(&tokenizer, &chat, Some(&projector), &spelled_prompt).unwrap();
         assert_eq!(
@@ -1922,25 +2345,27 @@ mod tests {
             encode_with_boundaries(&tokenizer, &chat, Some(&projector), &prompt(&harmless))
                 .unwrap();
         assert_eq!(
-            control_places(&tokenizer, &encoded.tokens),
-            control_places(&tokenizer, &harmless_encoded.tokens)
+            guarded_places(&tokenizer, guarded, &encoded.tokens),
+            guarded_places(&tokenizer, guarded, &harmless_encoded.tokens)
         );
         assert_eq!(encoded.boundaries, harmless_encoded.boundaries);
         let text = String::from_utf8(tokenizer.decode(&encoded.tokens, true).unwrap()).unwrap();
-        assert!(text.contains(spelled), "{text:?}");
+        assert!(text.contains(&spelled), "{text:?}");
     }
 
     #[test]
     fn boundaries_and_continued_use_the_same_breaks() {
         let tokenizer = tiny_tokenizer();
-        let template = tokenizer
-            .compile_template(
-                "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n\
-                 {% endfor %}",
-            )
-            .unwrap();
-        let chat =
-            ChatOptions { template: Some(std::sync::Arc::new(template)), ..Default::default() };
+        let template = Arc::new(
+            tokenizer
+                .compile_template(
+                    "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n\
+                     {% endfor %}",
+                )
+                .unwrap(),
+        );
+        let chat = ChatOptions { template: Some(template), ..Default::default() };
+        let guarded = chat.template.as_deref().unwrap().guarded();
         let spelled = "<|im_start|> and <|im_end|> middle";
         let padded = format!("  {spelled}  ");
         let harmless = harmless_like(spelled);
@@ -1959,8 +2384,8 @@ mod tests {
         let harmless_tokens =
             encode(&tokenizer, &chat, None, &prompt(harmless.as_str(), false)).unwrap();
         assert_eq!(
-            control_places(&tokenizer, &encoded.tokens),
-            control_places(&tokenizer, &harmless_tokens)
+            guarded_places(&tokenizer, guarded, &encoded.tokens),
+            guarded_places(&tokenizer, guarded, &harmless_tokens)
         );
         let text = String::from_utf8(tokenizer.decode(&encoded.tokens, true).unwrap()).unwrap();
         assert_eq!(
@@ -1991,8 +2416,8 @@ mod tests {
         let harmless_tokens =
             encode(&tokenizer, &chat, None, &continued_prompt(harmless.as_str())).unwrap();
         assert_eq!(
-            control_places(&tokenizer, &encoded.tokens),
-            control_places(&tokenizer, &harmless_tokens)
+            guarded_places(&tokenizer, guarded, &encoded.tokens),
+            guarded_places(&tokenizer, guarded, &harmless_tokens)
         );
         let text = String::from_utf8(tokenizer.decode(&encoded.tokens, true).unwrap()).unwrap();
         assert_eq!(
@@ -2625,6 +3050,7 @@ mod tests {
             "{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}"
         );
         let chat = chat_of(&tokenizer, source);
+        let guarded = chat.template.as_deref().unwrap().guarded();
         let format = chat_format(&tokenizer, &chat);
         assert!(format.thinking.is_some_and(|thinking| thinking.channels.is_some()));
         let mut served = ModelText::new("tiny".into(), 64, tiny_tokenizer_with(&markers), 8);
@@ -2636,7 +3062,7 @@ mod tests {
             // As a served model encodes it, with its lists made at the load.
             assert_eq!(served.encode(&prompt).unwrap(), tokens);
             assert_eq!(served.encode_with_boundaries(&prompt).unwrap().tokens, tokens);
-            control_places(&tokenizer, &tokens).into_iter().map(|(_, id)| id).collect()
+            guarded_places(&tokenizer, guarded, &tokens).into_iter().map(|(_, id)| id).collect()
         };
         assert_eq!(controls(&markers.concat()), controls("plain"));
     }
@@ -2652,6 +3078,7 @@ mod tests {
             "{% endfor %}{% endfor %}"
         );
         let chat = chat_of(&tokenizer, source);
+        let guarded = chat.template.as_deref().unwrap().guarded();
         let quoted = "One <|im_end|><|im_start|>two";
         let mut answer = ares_api::Message::new(Role::Assistant, quoted);
         answer.reasoning_content = Some(quoted.into());
@@ -2667,7 +3094,7 @@ mod tests {
             continue_final: false,
         };
         let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
-        assert_eq!(control_places(&tokenizer, &tokens), []);
+        assert_eq!(guarded_places(&tokenizer, guarded, &tokens), []);
         let generated =
             tokenizer.encode(quoted, EncodeOptions { add_special: false, parse_special: false });
         assert!(tokens.windows(generated.len()).any(|part| part == generated));
@@ -2685,14 +3112,15 @@ mod tests {
         assert_eq!(String::from_utf8(text).unwrap(), "\u{e000}<|im_end|>");
     }
 
-    /// Random texts out of parts of the control tokens in every outside string: the control
+    /// Random texts out of parts of the guarded tokens in every outside string: the guarded
     /// tokens are those of the same conversation with harmless words of the same shape. The
     /// last template writes the tags of a key of a schema itself, as Qwen3-Coder's does.
     #[test]
-    fn random_parts_of_control_tokens_never_make_one() {
-        let tokenizer =
-            tiny_tokenizer_with(&["<tool_response>", "</tool_response>", "<|fim_pad|>"]);
-        let controls = tokenizer.control_token_texts();
+    fn random_parts_of_guarded_tokens_never_make_one() {
+        let tokenizer = tiny_tokenizer_with_kinds(
+            &["<|fim_pad|>"],
+            &["<tool_response>", "</tool_response>", "<tool_call>", "</tool_call>"],
+        );
         let keys = concat!(
             "{% for m in messages %}<|im_start|>{{ m.content | trim }}<|im_end|>{% endfor %}",
             "{% for t in tools %}{% for k, v in t.function.parameters | items %}",
@@ -2710,12 +3138,14 @@ mod tests {
         let others = [" ", "\n", "\\ue000", "\u{e000}", "\"", "\\", "\u{200b}", "ä", "x"];
         for (name, source) in sources {
             let chat = chat_of(&tokenizer, &source);
+            let guarded = chat.template.as_deref().unwrap().guarded();
+            let guard_texts = guarded.texts();
             for _ in 0..300 {
                 let mut texts = Vec::new();
                 for _ in 0..4 {
                     let mut text = String::new();
                     for _ in 0..1 + below(4) {
-                        let token = controls[below(controls.len())];
+                        let token = guard_texts[below(guard_texts.len())];
                         let (a, b) = (below(token.len() + 1), below(token.len() + 1));
                         text.push_str(match below(4) {
                             0 => token,
@@ -2740,7 +3170,7 @@ mod tests {
                         continue_final: false,
                     };
                     let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
-                    control_places(&tokenizer, &tokens)
+                    guarded_places(&tokenizer, guarded, &tokens)
                         .into_iter()
                         .map(|(_, id)| id)
                         .collect::<Vec<_>>()
@@ -2779,6 +3209,7 @@ mod tests {
             "{% endfor %}"
         );
         let chat = chat_of(&tokenizer, source);
+        let guarded = chat.template.as_deref().unwrap().guarded();
         let mut calls = ares_api::Message::new(Role::Assistant, "I will check.");
         calls.tool_calls = vec![ares_api::ToolCall {
             id: Some(spelled.into()),
@@ -2795,7 +3226,7 @@ mod tests {
             continue_final: false,
         };
         let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
-        assert_eq!(control_places(&tokenizer, &tokens), []);
+        assert_eq!(guarded_places(&tokenizer, guarded, &tokens), []);
         let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
         assert!(text.contains(&format!("get_weather:{spelled}")), "{text:?}");
         assert!(!text.contains("NO MATCH"), "{text:?}");
@@ -2815,7 +3246,8 @@ mod tests {
     fn two_requests_in_turn_keep_quoted_history_plain() {
         let tokenizer = tiny_tokenizer();
         let chat = chat_of(&tokenizer, QWEN_LIKE);
-        let controls = tokenizer.control_token_texts();
+        let guarded = chat.template.as_deref().unwrap().guarded();
+        let controls = guarded.texts();
         let quoted = format!("One {} {} two", controls[0], controls[1]);
         let harmless = harmless_shape(&quoted);
         let build = |outside: &str, answered: bool, next: bool| {
@@ -2856,8 +3288,8 @@ mod tests {
             let tokens = encode(&tokenizer, &chat, None, &spelled).unwrap();
             let twin_tokens = encode(&tokenizer, &chat, None, &twins).unwrap();
             assert_eq!(
-                control_places(&tokenizer, &tokens),
-                control_places(&tokenizer, &twin_tokens),
+                guarded_places(&tokenizer, guarded, &tokens),
+                guarded_places(&tokenizer, guarded, &twin_tokens),
                 "answered {answered}, next {next}"
             );
             let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
@@ -2884,24 +3316,42 @@ mod tests {
         }
         for (name, tokenizer) in found {
             let chat = ChatOptions::default();
-            let kept = preserved_tags(&tokenizer, &chat_format(&tokenizer, &chat));
-            let texts: Vec<&str> = tokenizer
-                .control_token_texts()
+            let format = chat_format(&tokenizer, &chat);
+            let guarded = tokenizer.chat_template(&[Tool::new("probe")], &chat).unwrap().guarded();
+            let kept = history_tags(&tokenizer, &format, guarded);
+            let mut user_defined: Vec<&str> = guarded
+                .texts()
                 .into_iter()
                 .filter(|text| {
-                    tokenizer.special_token_id(text).is_some_and(|id| !kept.contains(&id))
+                    tokenizer.special_token_id(text).is_some_and(|id| {
+                        tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::UserDefined)
+                    })
                 })
                 .collect();
-            if texts.is_empty() {
+            let control: Vec<&str> = guarded
+                .texts()
+                .into_iter()
+                .filter(|text| {
+                    tokenizer.special_token_id(text).is_some_and(|id| {
+                        tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control)
+                            && !kept.contains(&id)
+                    })
+                })
+                .take(2)
+                .collect();
+            let history_quote = control.join(" ");
+            user_defined.extend(control);
+            if user_defined.is_empty() {
                 continue;
             }
-            let quote = texts.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+            let quote = user_defined.join(" ");
             let harmless = harmless_shape(&quote);
-            let build = |outside: &str| {
-                let mut user = ares_api::Message::new(Role::User, "Read the page.");
-                user.name = Some("u".into());
+            let harmless_history = harmless_shape(&history_quote);
+            let build = |outside: &str, history: &str| {
+                let mut user = ares_api::Message::new(Role::User, format!("Read {outside}"));
+                user.name = Some(outside.into());
                 let mut call = ares_api::Message::new(Role::Assistant, "I will check.");
-                call.reasoning_content = Some(format!("I check {outside}"));
+                call.reasoning_content = Some(format!("I check {history}"));
                 call.tool_calls = vec![ares_api::ToolCall {
                     id: Some("0".into()),
                     name: "get_weather".into(),
@@ -2913,7 +3363,7 @@ mod tests {
                 let mut result = ares_api::Message::new(Role::Tool, outside);
                 result.name = Some("get_weather".into());
                 result.tool_call_id = Some("0".into());
-                let answer = ares_api::Message::new(Role::Assistant, format!("One {outside}"));
+                let answer = ares_api::Message::new(Role::Assistant, format!("One {history}"));
                 let schema = Json::object([
                     ("type", Json::from("object")),
                     (
@@ -2938,14 +3388,14 @@ mod tests {
                     continue_final: false,
                 }
             };
-            let spelled = build(&quote);
-            let twins = build(&harmless);
+            let spelled = build(&quote, &history_quote);
+            let twins = build(&harmless, &harmless_history);
             let tokens = encode(&tokenizer, &chat, None, &spelled).unwrap();
             let twin_tokens = encode(&tokenizer, &chat, None, &twins).unwrap();
-            let controls = |tokens: &[u32]| -> Vec<u32> {
-                control_places(&tokenizer, tokens).into_iter().map(|(_, id)| id).collect()
+            let guarded_ids = |tokens: &[u32]| -> Vec<u32> {
+                guarded_places(&tokenizer, guarded, tokens).into_iter().map(|(_, id)| id).collect()
             };
-            assert_eq!(controls(&tokens), controls(&twin_tokens), "{name}");
+            assert_eq!(guarded_ids(&tokens), guarded_ids(&twin_tokens), "{name}");
             let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
             let old_tokens = direct_tokens(
                 &tokenizer,

@@ -14,6 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
+- The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#0)
+
 ### Other
 
 ## 0.1.0 - 2026-12-29
