@@ -127,8 +127,7 @@ MODELS = [
         "mtp": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
         "mtp_by_default": True,
         "dflash": None,
-        # The official image projector in the model's repository: its tile kernels take F32, F16
-        # and BF16, so the BF16 file is used (ggml-org's Q8_0 is smaller but not the makers').
+        # The image projector in the model's repository.
         "mmproj": "mmproj-BF16.gguf",
         "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ssm_a.weight"],
         "family_quant": "UD-Q4_K_XL",

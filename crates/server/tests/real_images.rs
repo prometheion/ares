@@ -157,8 +157,9 @@ fn muse_glimmer_reads_an_image_on_cuda_and_on_vulkan() {
 }
 
 /// Mistral 5 Nano reads the picture through its pixtral projector, at the least reasoning its
-/// template has. Its tower's weights stay in RAM: the 49.7 GiB model and the tower do not share
-/// one card's VRAM with a context here.
+/// template has. Its tower's weights stay in RAM, the default: in VRAM their 3.14 GiB would take
+/// the place of experts, which changes no bit of the rows (`nemochonk_vision_device` in
+/// ares-model) but where the experts of a step are computed.
 #[test]
 fn mistral_5_nano_reads_an_image_on_cuda_and_on_vulkan() {
     let Some((model, projector)) = files("ARES_TEST_MISTRAL5_NANO", "ARES_TEST_MISTRAL5_MMPROJ")

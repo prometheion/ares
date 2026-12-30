@@ -18,7 +18,7 @@ compatibility.
 | `qwen4exp` with experts | Qwen3.8-Flash-Next, Qwen4-35B-A3B | mixture: experts in VRAM slots, a RAM tier and the file on the SSD |
 | `qwen4exp` without experts | a dense Qwen4 (Qwen4-27B is announced, not released; the tests use made-up files) | dense |
 | `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer, and its image tower (`muse_glimmer::vision`, [images.md](images.md#muse-glimmers-projector)) | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter |
-| `nemochonk` | Mistral 5 Nano ([study](../studies/mistral-5-nano.md), [what is its own](recurrent-kinds.md)); text, without its image tower | mixture |
+| `nemochonk` | Mistral 5 Nano ([study](../studies/mistral-5-nano.md), [what is its own](recurrent-kinds.md)), and its image tower (`nemochonk::vision`, [images.md](images.md#pixtrals-projector)) | mixture |
 
 On the development machine (two 12 GB cards, 31 GB of RAM, a 63.5 GiB file) Flash-Next runs
 only with streaming, so the mixture without streaming has no measurements there.
@@ -117,7 +117,7 @@ Qwen3.8-27B) or read in the engines under [What is taken from where](#what-is-ta
 | `ares-io` | Reads from the model file: `io_uring` with direct I/O, demand before prefetch, copies of a file on several drives, expert and row addressing | [Weights](weights.md) |
 | `ares-sched` | The step planner, the share between generation and prompts, admission, the price of a step, the draft policy (`Drafting`), the n-gram drafter on a suffix automaton | [Speculation](speculation.md) |
 | `ares-weights` | Expert heat, slot sets and the swap rule, slots per layer, the guess queue, the lookahead distance, a token table. The token table and elections run only in the simulations of `tests/premises` | [Experts](experts.md) |
-| `ares-model` | The architectures (configuration, weights, CPU reference), the two pipelines, the shared blocks, the DFlash drafter, the image tower `qwen3vl` | [Pipelines](pipelines.md), [Images](images.md) |
+| `ares-model` | The architectures (configuration, weights, CPU reference), the two pipelines, the shared blocks, the DFlash drafter, the image towers | [Pipelines](pipelines.md), [Images](images.md) |
 | `ares-runtime` | The conductor and the device threads, the `Model` trait, a synthetic model, the prefix cache in RAM and on SSD, the expert store, the RAM books (`PinnedRam`), the VRAM watch | [Host memory](host-memory.md), [Prompt cache](prompt-cache.md) |
 | `ares-api` | Request, event, decision and error types; the `Engine` trait between HTTP and the runtime | [API](api.md) |
 | `ares-hub` | Models and drafters by name: the table, the client, the files on disk | [Models by name](models-by-name.md) |

@@ -19,7 +19,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)) |
 | DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
-| Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too; not yet on Mistral 5 Nano |
+| Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too; Mistral 5 Nano through its own projector |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, FP8, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (AMD and every other GPU CUDA does not run; Intel and integrated GPUs tried on one device; `--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card, or split by layers over NVIDIA cards; K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | AMD cards through HIP (`--backend hip`) | RDNA 4 by itself (one RX 9070 XT ran it), RDNA 3 and 2 for testers; one card or split ([hardware.md](hardware.md#amd-cards-through-hip)) | the same; one card or split by layers |

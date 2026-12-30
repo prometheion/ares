@@ -1,13 +1,12 @@
 # The image tower
 
-Three projectors have code in Ares. `ares-model::qwen3vl` holds the one the Qwen models read
+Three projectors are served. `ares-model::qwen3vl` holds the one the Qwen models read
 images through (`clip.projector_type = qwen3vl_merger`; one file per model, the same shape with
 other weights and another output width); `ares-model::muse_glimmer::vision` holds Muse Glimmer's
 (`clip.vision.projector_type = muse-glimmer-1.5`, [below](#muse-glimmers-projector)), which
 reuses its kernels, its homes and its device code where the two passes agree. The third,
-Mistral 5 Nano's `pixtral` projector, has its description, weights, image work, CPU reference,
-`DeviceTower`, plan and prompt path in `ares-model::nemochonk::vision` ([below](#pixtrals-projector));
-its new kernels are not written yet, so a load with it is refused naming them.
+Mistral 5 Nano's `pixtral` projector ([below](#pixtrals-projector)), is in
+`ares-model::nemochonk::vision`.
 `ares-model::vision` is what a model sees of either: it reads the projector type of a file and
 opens the projector it names (`vision::Projector`, `vision::TowerAt`), with the markers its
 images are written between in a prompt (`vision::Markers`). Qwen's sits beside `qwen35` and
@@ -294,7 +293,11 @@ the next multiple of patch times merge (28). By itself llama.cpp caps an image a
 (`mtmd-model.h:297-300`), where 1540 x 1540 becomes 1288 x 1288; Ares keeps the maker's 3025 and
 gives 1540 x 1540. The resize is
 llama.cpp's OpenCV bicubic (`mtmd-image.cpp:37-93`): `a = -0.75`, four clamped taps in `f32`, no
-clipping, then `/ 255`, followed by `(value - mean) / std`. Patches come in raster order, each
+clipping, then `/ 255`, followed by `(value - mean) / std`. The projector keeps these pixels as
+`f32` to the tower's inputs, as llama.cpp does, where the other two kinds resize to bytes: rounded
+to bytes and cut to their range, a photo's rows were 0.146 from the exact ones and a text's 0.036
+(relative root of the squared differences, the real file at 308 x 308), where llama.cpp's CPU
+roundings carry them 0.050 and 0.058. Patches come in raster order, each
 channel by channel and pixel row by column (`build_inp`); their 2D positions are `pos_w` = column
 and `pos_h` = row, no offset (`mtmd-subcontext.cpp:2067-2079`). Every 2 x 2 cell is gathered into
 one row of `4 * n_embd` channel-interleaved values (`c * 4 + s`, patches row by row) in cells'
@@ -302,44 +305,26 @@ order. The output has one `[IMG_BREAK]` row (`v.token_embd.img_break`) after eve
 last (`pixtral.cpp:65-84`, `mtmd-model.cpp:5254-5265`); `[IMG_END]` is the text marker `mtmd`
 writes once after the image (`mtmd.cpp:1239-1248`, `:2278-2279`), with no opening marker.
 
-**The device pass and its kernels.** `DeviceTower` runs the pass from the `Plan`'s units (the stem,
-the 30 blocks in groups of at most 2048 patches, and the merger and adapter parts), in both homes
-of `crate::vision::placed`: the weights on the device, or in page-locked RAM uploaded a unit at a
-time. Its scratch holds the f32 rows, the wide gate/up plane, the f16 head rows and the prepared
-activations; the host writes the padded patch rows, the 2 x 2 gather indices, the output row map
-and the image's inputs before the first unit, and reads the output rows after the last. Every
-matrix uses the tile kernels (`Kernels::matmul` on the f16 path); the optional norms
-(`v.pre_ln`, `v.post_ln`) and required `mm.input_norm` use `Kernels::rms_norm_f32`;
-`mm.patch_merger`'s columns are permuted at load (`c * 4 + s` to `s * e + c`), as Muse Glimmer's
-`mm.0`; the adapter's tanh GELU uses `TowerKernels::gelu_f16` with a zero bias vector; residuals
-use `Kernels::add_to_f32`; the break row and output order use `TowerKernels::place` and `gather`.
-Four operations have no kernel yet:
+**On the device** (`device`, `DeviceTower<B: Gpu>`) the pass runs on CUDA and on Vulkan, in units
+(the stem, the 30 blocks, the merger and adapter in parts no larger than a block) and in both homes
+of `crate::vision::placed`, as the other towers:
 
-- `TowerKernels::rms_norm_f16`: RMS norm of f32 rows with a weight and no bias, writing the next
-  product's f16 activation rows with zero padding and per-row factors;
-- `TowerKernels::gate_f16`: `silu(gate) * up` of f32 rows, written as the next product's f16
-  activation rows (6144 wide in the real file);
-- `TowerKernels::rotate_2d`: the 2D rotation of query and key in this projector's interleaved
-  row-then-column order with the odd frequency factor, and the f16 head rows of query, key and
-  value;
-- attention at `head_dim` 128: the trait's `attention` and `attention_window` exist and are
-  reused; only the instantiation (`ares_tower_attention_d128` on CUDA) and shaders
-  (`tower_attention_tile_d128`, `tower_attention_cm_d128` on Vulkan) are missing.
+| Piece | How |
+| --- | --- |
+| Products | the tile kernels' f16 path. The patch matrix (588 inputs) gets zero columns to the backend's step: 608 on CUDA, 640 on Vulkan. `mm.patch_merger`'s columns are permuted at load so that a merged row is the four patch rows side by side (device column `s * 2048 + c` is the file's `c * 4 + s`), as Muse Glimmer's `mm.0`. |
+| Row kernels | the RMS norm without bias that writes the next product's f16 input (`rms_norm_f16`); `silu(gate) * up` written the same way (`gate_f16`); the rotation of query and key from three products without biases (`rotate_2d`: neighbouring pairs, the first half by the row, the second by the column times the odd factor, angles built by multiplying on in `f32`); `v.pre_ln`, `v.post_ln` and `mm.input_norm` in place on the residual (`Kernels::rms_norm_f32`); the residual (`Kernels::add_to_f32`); Muse Glimmer's `gather` for the merged rows and for the output rows, among which `place` has put the break row; Qwen's tanh GELU with a bias of zeros. |
+| Attention | Qwen's kernel in a variant for heads of 128 values, once over the image. CUDA: 69632 bytes of shared memory a block; Vulkan: 16128 on tiles, whose chunks have 14 keys there instead of 16 to stay within the 16 KiB every device has, and 32000 on cooperative matrices, chosen at load by timing as for Qwen's. |
 
-The exact inputs, outputs, padding and rounding of each are in `crates/gpu/src/tower.rs`; CPU
-twins in `nemochonk::vision::kernels` (`rms_norm_f16_values`, `gate_f16_values`,
-`rotate_2d_values`) are held to the reference's stages in `nemochonk_vision`. While they are
-missing, `TowerKernels::missing` and `has_attention(128)` make `DeviceTower::load` refuse with
-their names, and `nemochonk_vision_device` reports the same names. The load also refuses a weight
-with no tile kernel or beyond f16's range, a matrix whose padded inputs meet unpadded rows, and an
-output width that is not a multiple of 4.
+The exact inputs, outputs, padding and rounding of the kernels are in `crates/gpu/src/tower.rs`. The
+kernel tests of both backends hold the three row kernels to the host's twins in
+`ares_testing::tower`, which `nemochonk_vision` holds to the reference's stages. The load refuses by
+name a weight with no tile kernel or beyond f16's range, a matrix whose padded inputs meet unpadded
+rows, and an output width that is not a multiple of 4.
 
 **The projector by name.** The hub table's `Named::mmproj` holds Mistral 5 Nano's official
 projector: `mmproj-BF16.gguf` of `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` at revision
-`230bd63684ec5070de38c6feecec8ce2767de429` (3,375,479,264 bytes, sha256
-`6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b`). The tile kernels take F32, F16
-and BF16 on the f16 path, so the makers' BF16 file is named; ggml-org's Q8_0 is smaller but not
-theirs. `--mmproj mistral-5-nano` resolves through `names::named_mmproj`; `load::fetch` fetches
+`230bd63684ec5070de38c6feecec8ce2767de429` (3,375,479,264 bytes, checked by its
+sha256). `--mmproj mistral-5-nano` resolves through `names::named_mmproj`; `load::fetch` fetches
 the file into the models directory with its sha256 checked, and `names::resolve` replaces
 `--mmproj` with its path on the disk. A file or name whose model the table has no projector for
 is refused by name.
@@ -375,7 +360,7 @@ with llama.cpp's to 4.0e-4-7.5e-4 mean row RMS (Exact: 1.6e-3-2e-3).
   small pictures (`tests/golden/nemochonk-vision-llama.txt`, mean row relative RMS at most 1e-3).
 - `nemochonk_vision_real`: the real `mmproj-BF16.gguf` header's every size and tensor shape,
   skipped unless `ARES_TEST_MISTRAL5_MMPROJ` names the file.
-- `nemochonk_vision` (host, later steps): the plan's units and scratch, both homes' placed parts,
+- `nemochonk_vision` (host) also holds the plan's units and scratch, both homes' placed parts,
   the projector's rows and `--image-max-tokens` bounds, and the CPU twins held to the reference's
   stages; `chat.rs` and `ares-runtime` test the Pixtral prompt markers, break rows, sequential
   positions and cache cell names; `ares-hub` tests the table's projector file, and `ares-server`
@@ -384,8 +369,15 @@ with llama.cpp's to 4.0e-4-7.5e-4 mean row RMS (Exact: 1.6e-3-2e-3).
   image's rows from the projector's CPU reference through the splice; the answer with the image
   rows differs from the placeholder tokens' answer, a second request with the same image gives
   the same answer from the image store, and the tower is called once.
-- `nemochonk_vision_device`: reports the missing kernel names by name on the device until they
-  are written.
+- `nemochonk_vision_device` on the RTX 4070 and the RTX 3060, with CUDA and with Vulkan, in both
+  homes (the same rows bit for bit) and in ranges of units (the rows of a whole pass). The real
+  projector on an image of 280 x 224 pixels (87 rows) is 7.7e-3 from the exact reference with CUDA
+  and 6.1e-3 with Vulkan, where the reference with the device's f16 operands
+  (`Arithmetic::HalfOperands`) is 6.9e-3 from it (allowed: three times that and 1e-3), and Vulkan's
+  rows are 3.4e-3 from CUDA's; after the first two blocks the residual is within 5.7e-4. Made-up
+  projectors (28 x 28 to 672 x 700 pixels, the largest in two groups of patches): 5.8e-4 to 8.7e-4,
+  allowed 2.6e-3 to 3.6e-3.
+- `real_images` (ares-server) and the times: [the experiments](../experiments/mistral-5-nano.md#images).
 
 Compared with llama.cpp 50283ac0 on the CPU (only the projector file, no language model) by the
 independent review:
@@ -400,7 +392,7 @@ independent review:
 
 Sizes, 33 pictures: 23 equal, 10 differ at llama.cpp's default (its 2116-token cap; Ares uses
 3025). `Arithmetic::ForkCpu` emulates llama.cpp's CPU roundings; on 300 x 170 it gives mean row
-RMS 1.28e-2 (worst row 19 at 0.176). What is still owed: kernels.
+RMS 1.28e-2 (worst row 19 at 0.176).
 
 ## Images in a prompt
 
@@ -513,5 +505,7 @@ The MTP block writes its keys and runs its chain links at the rotary positions o
 as the model's attention does (`blocks::mtp::Driver::set_rotary`), but reads an image cell as the
 pad token's embedding, where llama.cpp hands the draft context the image's rows. The DFlash
 drafter takes the cells as positions. Only the acceptance of drafts after an image can suffer:
-what is accepted is the main model's pick. A test of the MTP block taking the picture's rows is
-left ignored in `nemochonk_mtp` until that branch lands.
+what is accepted is the main model's pick. The block follows
+a step's rows at the start of the next step, when the runtime's image stage holds other rows, so
+the pictures' rows would need a buffer that lives a step longer; the test of it in `nemochonk_mtp`
+is ignored until then.

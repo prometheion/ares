@@ -12,7 +12,7 @@ Ares runs four model architectures from GGUF files. A model's id is one of:
 | `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
 | `muse-glimmer` | Muse Glimmer 1.5 30B (text, and images with `--mmproj`) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring, whatever `--kv` is, and global layers in the shared pages; on one card, or split by tensor (CUDA) or by layers |
-| `nemochonk` | Mistral 5 Nano (NemoChonk-Nano-95B-A7B), text only; images: not yet | mixture of experts, in the same tiers as `qwen4exp`'s; on one card or split by layers |
+| `nemochonk` | Mistral 5 Nano (NemoChonk-Nano-95B-A7B) | mixture of experts, in the same tiers as `qwen4exp`'s; on one card or split by layers |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer,
 nemochonk"), and so is a
@@ -29,7 +29,7 @@ prompt that starts with the BOS text still gets the added BOS and the text's BOS
 
 Mistral 5 Nano always thinks; `reasoning_effort` takes `low`, `high` and `max`, the levels of its
 template. Its MTP block is a file of its own, fetched beside the quant ([below](#the-mtp-block-of-a-quant)).
-Its image projector (`pixtral`) is not yet served: the kernels of its tower are missing, and a load with it is refused naming them.
+It reads images through a projector of its own ([below](#images)).
 
 ## Models by name
 
@@ -352,9 +352,7 @@ the norms as they are. The file of another model never gets it.
 
 An image projector named by a model's name (`--mmproj mistral-5-nano`) is fetched the same way:
 `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`'s `mmproj-BF16.gguf` at the model's revision
-(3.14 GiB, the makers' BF16 file; ggml-org's Q8_0 is smaller but not theirs). Mistral 5 Nano's
-projector is not yet served: the kernels of its `pixtral` tower are missing, and a load with it is
-refused naming them.
+(3.14 GiB). It is not fetched unless it is named.
 
 ### An older MTP block of Qwen4 35B-A3B
 
@@ -470,14 +468,17 @@ with `--drafters dflash`; a file you name is used.
 ## Images
 
 `--mmproj <FILE>` names the model's projector: the `mmproj` GGUF (architecture `clip`) beside the
-model file. For a model by name whose official projector is in Ares's table, `--mmproj <NAME>`
-fetches it: `--mmproj mistral-5-nano` names Mistral 5 Nano's `mmproj-BF16.gguf` (projector type
-`pixtral`), which is fetched into `--models-dir` as above. The Qwen models above read images, a
-dense Qwen4 too, and Muse Glimmer reads them through its own projector
-(`mmproj-Muse-Glimmer-1.5-30B-*.gguf`, projector type `muse-glimmer-1.5`; at most 1024 rows an
-image unless `--image-max-tokens` says more). Mistral 5 Nano's projector is not yet served: the
-kernels of its tower are missing, and a load with it is refused naming them. The projector of
-another model is refused. Without it, a request with an image is refused. Images come as data
+model file. The Qwen models above read images, a dense Qwen4 too, and two models read them through
+projectors of their own:
+
+- Muse Glimmer: `mmproj-Muse-Glimmer-1.5-30B-*.gguf`, projector type `muse-glimmer-1.5`, at most
+  1024 rows an image unless `--image-max-tokens` says more;
+- Mistral 5 Nano: `mmproj-BF16.gguf`, projector type `pixtral`, which `--mmproj mistral-5-nano`
+  fetches into `--models-dir`. An image is stretched to whole cells of 28 x 28 pixels, its longest
+  side at most 1540, and each cell is a token, with one more at the end of each line: 1331 tokens
+  for 1000 x 1000 pixels, at most 3079.
+
+The projector of another model is refused. Without it, a request with an image is refused. Images come as data
 URLs in all three API styles ([api.md](api.md#images), [options.md](options.md#images)). Video,
 which Muse Glimmer's template has a place for, is refused by name
 ([api.md](api.md#images)).
