@@ -53,11 +53,13 @@ NOT_TURING = {"hip_kernels": "AMD cards only", "fp4": "class 12.0 only", "fp4_be
 # The suites of ares-model that run kernels on made-up models.
 MODEL_SUITES = ["qwen35_device", "layers_gpu", "qwen35_windows", "qwen35_layout", "qwen35_device_types", "qwen35_device_runtime", "qwen35_embedding", "qwen35_images", "qwen35_lora",
                 "qwen35_mtp_device", "qwen35_prefix", "qwen35_prefix_part", "qwen35_prefix_mtp", "qwen35_failure", "muse_glimmer", "muse_glimmer_vision_device", "qwen4_dense",
-                "qwen4_dense_mtp", "qwen4exp_gpu", "qwen4exp_device", "qwen4exp_runtime", "qwen4exp_prefix", "lora_reference"]
+                "qwen4_dense_mtp", "qwen4exp_gpu", "qwen4exp_device", "qwen4exp_runtime", "qwen4exp_prefix", "lora_reference",
+                "dense_pipeline", "mixture_pipeline", "described_runtime", "nemochonk_mtp", "nemochonk_images", "nemochonk_vision_device"]
 OTHER_SUITES = {
     "dflash": "needs a real drafter file; the suite dflash of ares-cuda tests its kernels",
     "qwen3vl_device": "needs a real projector file; the suite tower of ares-cuda tests its kernels",
     "qwen35_mtp_runtime": "needs two cards",
+    "mixture_repeat": "needs two cards",
     "qwen35_decisions": "how the engine serves requests, on kernels the other suites test",
     "qwen35_wire": "how the engine serves requests, on kernels the other suites test",
 }
