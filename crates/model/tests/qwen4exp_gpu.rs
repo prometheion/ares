@@ -402,11 +402,11 @@ fn every_kernel_matches_its_piece_of_the_reference() {
         let shape = ngram_shape(&c);
         let table = w.ngram_table.as_ref().unwrap();
         assert_eq!(table.ty(), GgmlType::IQ4_NL);
-        let nw: &NgramWeights<'_> = w.layers[ngram.layer].ngram.as_ref().unwrap();
+        let nw: &NgramWeights<'_> = w.layers[ngram.layers[0].layer].ngram.as_ref().unwrap();
         let tokens = model().shape.tokens(rows, 5);
         let (mut fetched, mut want_emb) = (Vec::new(), vec![0.0f32; rows * n]);
         for (t, &token) in tokens.iter().enumerate() {
-            let ids = ngram.rows_of(token, &tokens[..t]);
+            let ids = ngram.rows_of(0, token, &tokens[..t]);
             for (h, &id) in ids.iter().enumerate() {
                 fetched.extend_from_slice(table.row_bytes(id));
                 table.decode_row(id, &mut want_emb[t * n + h * ngram.row_dim..][..ngram.row_dim]);
@@ -1082,7 +1082,7 @@ fn chain_of_steps(gpus: &[Device], synthetic: Synthetic, name: &str) {
                 Mixer::Recurrent(_) => None,
             })
             .collect();
-        let nw = w.layers[ngram.layer].ngram.as_ref().unwrap();
+        let nw = w.layers[ngram.layers[0].layer].ngram.as_ref().unwrap();
         let (ple_key, ple_value) = (device_matrix(&gpu, &nw.key), device_matrix(&gpu, &nw.value));
         let ple = [&nw.norm_key, &nw.norm_query, &nw.norm_conv, &nw.conv].map(|x| gpu.floats(x));
         let history = gpu.zeros(ng_shape.history_len() * 4);
@@ -1123,12 +1123,12 @@ fn chain_of_steps(gpus: &[Device], synthetic: Synthetic, name: &str) {
                 let mut rec = Recorder::default();
                 let want_out = reference.block_observed(layer, &state, tokens, &r_in, &mut rec);
 
-                if layer == ngram.layer {
+                if layer == ngram.layers[0].layer {
                     // The host's part: the hash and the rows of the table.
                     let mut before = state.recent_tokens().to_vec();
                     let mut fetched = Vec::new();
                     for &token in tokens {
-                        for id in ngram.rows_of(token, &before) {
+                        for id in ngram.rows_of(0, token, &before) {
                             fetched.extend_from_slice(table.row_bytes(id));
                         }
                         before.push(token);

@@ -153,7 +153,7 @@ pub struct LayerTensors<'g> {
     pub ffn: FeedForwardTensors<'g>,
     /// The stream mixers in front of the two halves, for a residual of several streams.
     pub streams: Option<LayerStreams<'g>>,
-    /// The n-gram block, on the layer that has it ([`super::shape::Lookup::layer`]).
+    /// The n-gram block, on a layer that has it ([`super::shape::Lookup::layers`]).
     pub lookup: Option<LookupTensors<'g>>,
 }
 

@@ -134,8 +134,11 @@ fn the_made_up_model_loads_as_described() {
     assert_eq!(config.indexer.dense_limit(), 11);
     assert_eq!(config.recurrent.conv_dim(), (2 * s.n_k_heads + s.n_v_heads) * s.state_size);
     let ngram = config.ngram.as_ref().expect("the model has the n-gram layer");
-    assert_eq!((ngram.layer, ngram.n_heads(), ngram.row_dim, ngram.history()), (1, 4, 8, 9));
-    assert_eq!(ngram.head_offset, [0, 101, 204, 311]);
+    assert_eq!(
+        (ngram.layers[0].layer, ngram.n_heads(), ngram.row_dim, ngram.history()),
+        (1, 4, 8, 9)
+    );
+    assert_eq!(ngram.layers[0].head_offset, [0, 101, 204, 311]);
     assert_eq!(ngram.table_rows, 424);
 
     let weights = Weights::load(&gguf, &config).expect("weights");
@@ -581,7 +584,7 @@ fn an_expert_or_a_table_row_nobody_asked_for_is_never_read() {
     let ngram = config.ngram.as_ref().expect("n-gram layer");
     let mut used_rows = std::collections::BTreeSet::from([0u64]);
     for (i, &token) in toks.iter().enumerate() {
-        used_rows.extend(ngram.rows_of(token, &toks[..i]));
+        used_rows.extend(ngram.rows_of(0, token, &toks[..i]));
     }
     let k = config.experts().used;
     let mut poisoned = bytes.clone();

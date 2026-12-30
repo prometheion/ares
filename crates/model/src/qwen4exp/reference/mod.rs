@@ -995,14 +995,14 @@ impl<'a, 'g> Reference<'a, 'g> {
         let mut before = state.recent.clone();
         let mut emb = vec![0.0f32; n * n_embd];
         for (t, &token) in tokens.iter().enumerate() {
-            let rows = ngram.rows_of(token, &before);
+            let rows = ngram.rows_of(0, token, &before);
             for (h, &row) in rows.iter().enumerate() {
                 let at = t * n_embd + h * ngram.row_dim;
                 table.decode_row(row, &mut emb[at..at + ngram.row_dim]);
             }
             before.push(token);
         }
-        observer.tensor(Some(ngram.layer), "ngram_embedding", n, &emb);
+        observer.tensor(Some(ngram.layers[0].layer), "ngram_embedding", n, &emb);
 
         let key = matmul(self.threads, &w.key, &emb, n);
         let value = matmul(self.threads, &w.value, &emb, n);

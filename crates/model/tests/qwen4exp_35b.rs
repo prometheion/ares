@@ -105,7 +105,7 @@ fn the_file_has_the_sizes_of_the_model_card() {
     assert_eq!(config.n_ctx, 1 << 20);
     assert_eq!(config.n_attention_layers(), 10);
     let ngram = config.ngram.as_ref().expect("the model has the n-gram layer");
-    assert_eq!((ngram.layer, ngram.row_dim), (1, 128));
+    assert_eq!((ngram.layers[0].layer, ngram.row_dim), (1, 128));
     assert_eq!(ngram.table_rows, 160_003_584);
 }
 

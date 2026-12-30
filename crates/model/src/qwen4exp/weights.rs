@@ -305,7 +305,9 @@ impl<'g> Weights<'g> {
                 Mixer::Recurrent(recurrent(t, c, layer)?)
             };
             let ngram = match &c.ngram {
-                Some(ngram) if ngram.layer == layer => Some(ngram_weights(t, c, layer)?),
+                Some(ngram) if ngram.layers.iter().any(|l| l.layer == layer) => {
+                    Some(ngram_weights(t, c, layer)?)
+                }
                 _ => None,
             };
             layers.push(Layer {

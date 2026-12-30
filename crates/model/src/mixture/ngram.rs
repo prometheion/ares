@@ -90,7 +90,7 @@ struct Hint {
 fn rows_behind(ngram: &Lookup, before: &[u32], tokens: &[u32], out: &mut Vec<u64>) {
     let mut before = before.to_vec();
     for &token in tokens {
-        out.extend(ngram.rows_of(token, &before));
+        out.extend(ngram.rows_of(0, token, &before));
         before.push(token);
     }
 }
@@ -344,7 +344,7 @@ impl NgramFeed {
             } else {
                 sequence.recent.clone()
             };
-            out.extend(ngram.rows_of(token, &context));
+            out.extend(ngram.rows_of(0, token, &context));
             before.push(context);
         }
         Ok(())
@@ -749,10 +749,10 @@ mod tests {
         let expected = {
             let ngram = feed.ngram.as_ref().unwrap();
             let mut rows = Vec::new();
-            rows.extend(ngram.rows_of(10, &[]));
-            rows.extend(ngram.rows_of(20, &[10]));
-            rows.extend(ngram.rows_of(30, &[10]));
-            rows.extend(ngram.rows_of(40, &[10, 20]));
+            rows.extend(ngram.rows_of(0, 10, &[]));
+            rows.extend(ngram.rows_of(0, 20, &[10]));
+            rows.extend(ngram.rows_of(0, 30, &[10]));
+            rows.extend(ngram.rows_of(0, 40, &[10, 20]));
             rows
         };
         let mut got = Vec::new();
@@ -925,16 +925,18 @@ mod tests {
     #[test]
     fn the_limit_counts_the_rows_of_the_widest_steps_gathers_and_a_window_of_reads() {
         let ngram = Lookup {
-            layer: 1,
             ngram_size: 3,
             heads_per_ngram: 8,
             conv_kernel: 4,
-            eos_token: 0,
             image_token: 0,
             row_dim: 128,
-            multipliers: vec![1, 2, 3],
-            head_vocab: vec![10_000_000; 16],
-            head_offset: (0..16).map(|h| h * 10_000_000).collect(),
+            layers: vec![crate::pipeline::shape::LookupLayer {
+                layer: 1,
+                multipliers: vec![1, 2, 3],
+                head_vocab: vec![10_000_000; 16],
+                head_offset: (0..16).map(|h| h * 10_000_000).collect(),
+            }],
+            tokens: crate::pipeline::shape::HashedTokens::Plain { cut: 0 },
             table_rows: 160_000_000,
             table_type: ares_core::GgmlType::Q8_0,
             table_factor: 1.0,

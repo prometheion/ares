@@ -11,7 +11,9 @@ use ares_gguf::{Gguf, TensorInfo};
 use ares_gpu::IndexNorm;
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
-use crate::pipeline::shape::{CellScore, Experts, FeedForward, Indexer, Lookup, QueryNorm};
+use crate::pipeline::shape::{
+    CellScore, Experts, FeedForward, HashedTokens, Indexer, Lookup, LookupLayer, QueryNorm,
+};
 use crate::qwen4exp::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -605,18 +607,21 @@ impl Config {
         let dims = ares_gguf::trimmed_dims_keeping(table.dims.as_slice(), 2);
         // Where the table lies, for the messages: it may be a file of its own (`--ngram-table`).
         let file = gguf.path(table.part).display();
+        let table_rows = dims.get(1).copied().unwrap_or(1);
         let mut ngram = Lookup {
-            layer,
             ngram_size,
             heads_per_ngram,
             conv_kernel: keys.uint("ple.conv_kernel")?,
-            eos_token,
             image_token,
             row_dim: keys.uint("embedding_length_per_layer_input")?,
-            multipliers: keys.required_uints("ple.layer_multipliers")?,
-            head_vocab: keys.required_uints("ple.head_vocab_sizes")?,
-            head_offset: keys.required_uints("ple.head_offsets")?,
-            table_rows: dims.get(1).copied().unwrap_or(1),
+            layers: vec![LookupLayer {
+                layer,
+                multipliers: keys.required_uints("ple.layer_multipliers")?,
+                head_vocab: keys.required_uints("ple.head_vocab_sizes")?,
+                head_offset: keys.required_uints("ple.head_offsets")?,
+            }],
+            tokens: HashedTokens::Plain { cut: eos_token },
+            table_rows,
             table_type: table.ty,
             table_factor: ngram_table_factor(gguf, table)?,
         };
@@ -633,17 +638,18 @@ impl Config {
                 ngram.row_dim, config.n_embd
             ));
         }
-        if ngram.multipliers.len() < ngram_size {
+        let layer = &mut ngram.layers[0];
+        if layer.multipliers.len() < ngram_size {
             return Err(keys
                 .bad(
                     "ple.layer_multipliers",
-                    format!("has {} values for a window of {ngram_size}", ngram.multipliers.len()),
+                    format!("has {} values for a window of {ngram_size}", layer.multipliers.len()),
                 )
                 .into());
         }
-        ngram.multipliers.truncate(ngram_size);
+        layer.multipliers.truncate(ngram_size);
         for (suffix, array) in
-            [("ple.head_vocab_sizes", &ngram.head_vocab), ("ple.head_offsets", &ngram.head_offset)]
+            [("ple.head_vocab_sizes", &layer.head_vocab), ("ple.head_offsets", &layer.head_offset)]
         {
             if array.len() != heads {
                 let problem = format!("has {} values for {heads} heads", array.len());
@@ -651,13 +657,12 @@ impl Config {
             }
         }
         for head in 0..heads {
-            let (size, offset) = (ngram.head_vocab[head], ngram.head_offset[head]);
-            let fits = size > 0 && offset.checked_add(size).is_some_and(|e| e <= ngram.table_rows);
+            let (size, offset) = (layer.head_vocab[head], layer.head_offset[head]);
+            let fits = size > 0 && offset.checked_add(size).is_some_and(|e| e <= table_rows);
             if !fits {
                 return inconsistent(format!(
                     "n-gram head {head} addresses rows {offset} + {size}, the table {name} in \
-                     {file} has {}: it is not the table of this model's vocabulary",
-                    ngram.table_rows
+                     {file} has {table_rows}: it is not the table of this model's vocabulary"
                 ));
             }
         }

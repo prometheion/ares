@@ -50,7 +50,7 @@ fn flash_next_continues_a_german_prompt_as_strata_does() {
     assert_eq!(config.n_attention_layers(), 12);
     assert_eq!(config.indexer.dense_limit(), 2051);
     let ngram = config.ngram.as_ref().expect("the model has the n-gram layer");
-    assert_eq!((ngram.layer, ngram.n_heads(), ngram.row_dim), (1, 16, 160));
+    assert_eq!((ngram.layers[0].layer, ngram.n_heads(), ngram.row_dim), (1, 16, 160));
     assert_eq!(ngram.table_rows, 320_001_536);
     assert_eq!(weights.layers[0].moe().down.expert_bytes(), 460_800);
 

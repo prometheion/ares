@@ -268,7 +268,9 @@ impl Layers {
                 // layer.
                 r_at = Some(rec_layout.layer(r.kernel_shape(heads as usize), &mut slot));
             }
-            if streams && c.lookup.as_ref().is_some_and(|g| g.layer == layer) {
+            if streams
+                && c.lookup.as_ref().is_some_and(|g| g.layers.iter().any(|l| l.layer == layer))
+            {
                 any_ngram = true;
                 let history = ng.as_ref().map_or(0, NgramShape::history_len);
                 ngram_history = Some(slot.take(history * 4));

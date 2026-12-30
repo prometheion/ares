@@ -7,6 +7,7 @@
 //! declared beside it.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use ares_core::{Activation, GgmlType, RouterForm};
 use ares_gpu::{
@@ -376,33 +377,51 @@ impl FeedForward {
     }
 }
 
-/// The hashed n-gram table of a model and the block of one layer that reads it: a token's rows are
-/// looked up by the hash of the token and those before it (qwen4exp: `ple.*`).
+/// One layer that applies the table, and its hash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookupLayer {
+    /// The model layer that applies the table.
+    pub layer: usize,
+    /// The hash multiplier of each window slot, slot 0 being the token itself:
+    /// `ngram_size` values.
+    pub multipliers: Vec<u64>,
+    /// The number of rows each head addresses: `n_heads` values.
+    pub head_vocab: Vec<u64>,
+    /// The first table row of each head: `n_heads` values.
+    pub head_offset: Vec<u64>,
+}
+
+/// What the hash reads of a token.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HashedTokens {
+    /// The token's own id. A token before the cell that is missing or is `cut` stands, with all
+    /// older ones, for `cut`; the cell's own token never cuts (Qwen4).
+    Plain { cut: u32 },
+    /// The compressed id of the map. A token that is missing, an image or outside the map stands,
+    /// with all older ones, for `pad`; the cell's own token cuts too (DeepSeek-V4.1).
+    Mapped { map: Arc<[u32]>, pad: u32 },
+}
+
+/// The hashed n-gram table of a model and the blocks of the layers that read it: a token's rows
+/// are looked up by the hash of the token and those before it (qwen4exp: `ple.*`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lookup {
-    /// The layer that applies it (`ple.layers`, exactly one).
-    pub layer: usize,
     /// Tokens hashed together at most (`ple.ngram_size`), which is also the
     /// dilation of the convolution.
     pub ngram_size: usize,
     /// Table rows per n-gram order (`ple.heads_per_ngram`).
     pub heads_per_ngram: usize,
-    /// Taps of the convolution (`ple.conv_kernel`).
+    /// Taps of the convolution (`ple.conv_kernel`); 1 means no convolution and no history.
     pub conv_kernel: usize,
-    /// The token that cuts the hash window (`ple.eos_token_id`).
-    pub eos_token: u32,
     /// The token an image cell hashes as (`ple.image_token_id`; the cut token
-    /// when the file has no such key).
+    /// when the file has no such key; [`Lookup::NO_TOKEN`] for a mapped table).
     pub image_token: u32,
     /// Values per table row (`embedding_length_per_layer_input`).
     pub row_dim: usize,
-    /// The hash multiplier of each window slot (`ple.layer_multipliers`), slot
-    /// 0 being the token itself; `ngram_size` values.
-    pub multipliers: Vec<u64>,
-    /// The number of rows each head addresses (`ple.head_vocab_sizes`).
-    pub head_vocab: Vec<u64>,
-    /// The first table row of each head (`ple.head_offsets`).
-    pub head_offset: Vec<u64>,
+    /// The layers that apply the table, in strictly increasing model-layer order.
+    pub layers: Vec<LookupLayer>,
+    /// What the hash reads of a token.
+    pub tokens: HashedTokens,
     /// The rows of the table ([`Lookup::TABLE`]).
     pub table_rows: u64,
     /// The type the file stores the table's rows in.
@@ -421,13 +440,17 @@ impl Lookup {
     /// converter), and so what a file of the table alone may hold beside it.
     pub const SCALE: &str = "per_layer_token_embd.scale";
 
-    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`,
+    /// The token id no map holds, for a mapped table's image cells: an image cell hashes as this
+    /// and cuts its hash window through the ordinary path.
+    pub const NO_TOKEN: u32 = u32::MAX;
+
+    /// Table rows gathered per token for one layer: `(ngram_size - 1) * heads_per_ngram`,
     /// or `None` when that count overflows.
     pub fn checked_n_heads(&self) -> Option<usize> {
         self.ngram_size.checked_sub(1)?.checked_mul(self.heads_per_ngram)
     }
 
-    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`.
+    /// Table rows gathered per token for one layer: `(ngram_size - 1) * heads_per_ngram`.
     ///
     /// # Panics
     ///
@@ -436,38 +459,106 @@ impl Lookup {
         self.checked_n_heads().expect("n-gram head count fits")
     }
 
+    /// Table rows gathered per token over all layers: `layers.len() * n_heads()`.
+    pub fn rows_per_token(&self) -> usize {
+        self.layers.len() * self.n_heads()
+    }
+
     /// The cells of history the convolution reads besides the cell itself:
-    /// `(conv_kernel - 1) * ngram_size`.
+    /// `(conv_kernel - 1) * ngram_size`; 0 with no convolution.
     pub fn history(&self) -> usize {
         (self.conv_kernel - 1) * self.ngram_size
     }
 
-    /// The table rows of the token at a cell: `token` is the cell's own token and
-    /// `before` the tokens of the cells before it in the sequence, oldest first
-    /// (only the last `ngram_size - 1` are read; fewer means the sequence starts
+    /// The table rows of the token at a cell for the layer at `at` of [`Lookup::layers`]: `token`
+    /// is the cell's own token and `before` the tokens of the cells before it in the sequence,
+    /// oldest first (only the last `ngram_size - 1` are read; fewer means the sequence starts
     /// there). Head `h` of n-gram order `o` (`o = 2 ..= ngram_size`) is at index
     /// `(o - 2) * heads_per_ngram + h`.
     ///
-    /// The window slot of the token itself never cuts; a predecessor that is
-    /// missing or is the cut token replaces itself and everything older by the
-    /// cut token. Products and the exclusive or are unsigned 64-bit, wrapping.
-    pub fn rows_of(&self, token: u32, before: &[u32]) -> Vec<u64> {
-        let heads = self.n_heads().min(self.head_vocab.len()).min(self.head_offset.len());
+    /// With [`HashedTokens::Plain`] the window slot of the token itself never cuts; a
+    /// predecessor that is missing or is the cut token replaces itself and everything older by
+    /// the cut token. With [`HashedTokens::Mapped`] every token is the map's compressed id; a
+    /// token that is missing, an image or outside the map replaces itself and everything older
+    /// by `pad`, and the cell's own token cuts too. Products and the exclusive or are unsigned
+    /// 64-bit, wrapping.
+    pub fn rows_of(&self, at: usize, token: u32, before: &[u32]) -> Vec<u64> {
+        let heads = self
+            .n_heads()
+            .min(self.layers[at].head_vocab.len())
+            .min(self.layers[at].head_offset.len());
         let mut rows = Vec::with_capacity(heads);
-        let mut mixed = u64::from(token).wrapping_mul(self.multipliers[0]);
-        let mut cut = false;
-        for slot in 1..self.ngram_size {
-            let found = before.len().checked_sub(slot).map(|i| before[i]);
-            cut = cut || found.is_none_or(|t| t == self.eos_token);
-            let ctx = if cut { self.eos_token } else { found.unwrap_or(self.eos_token) };
-            mixed ^= u64::from(ctx).wrapping_mul(self.multipliers[slot]);
-            let first = (slot - 1) * self.heads_per_ngram;
-            let past = (slot * self.heads_per_ngram).min(heads);
-            for h in first.min(past)..past {
-                rows.push(mixed % self.head_vocab[h] + self.head_offset[h]);
+        self.rows_of_into(at, token, before, &mut rows);
+        rows
+    }
+
+    /// Appends [`Lookup::rows_of`] of the layer at `at` to `out`.
+    pub(crate) fn rows_of_into(&self, at: usize, token: u32, before: &[u32], out: &mut Vec<u64>) {
+        let layer = &self.layers[at];
+        let heads = self.n_heads().min(layer.head_vocab.len()).min(layer.head_offset.len());
+        self.hash_into(layer, heads, token, before, out);
+    }
+
+    /// Appends the rows of `layer` for `token` and `before` to `rows`.
+    fn hash_into(
+        &self,
+        layer: &LookupLayer,
+        heads: usize,
+        token: u32,
+        before: &[u32],
+        rows: &mut Vec<u64>,
+    ) {
+        let mut mixed;
+        let mut cut_seen;
+        match &self.tokens {
+            HashedTokens::Plain { cut } => {
+                mixed = u64::from(token).wrapping_mul(layer.multipliers[0]);
+                cut_seen = false;
+                for slot in 1..self.ngram_size {
+                    let found = before.len().checked_sub(slot).map(|i| before[i]);
+                    cut_seen = cut_seen || found.is_none_or(|t| t == *cut);
+                    let ctx = if cut_seen { *cut } else { found.unwrap_or(*cut) };
+                    mixed ^= u64::from(ctx).wrapping_mul(layer.multipliers[slot]);
+                    self.push_slot(layer, heads, slot, mixed, rows);
+                }
+            }
+            HashedTokens::Mapped { map, pad } => {
+                let current = map.get(token as usize).copied();
+                mixed = u64::from(current.unwrap_or(*pad)).wrapping_mul(layer.multipliers[0]);
+                cut_seen = current.is_none();
+                for slot in 1..self.ngram_size {
+                    let found = (!cut_seen)
+                        .then(|| before.len().checked_sub(slot).map(|i| before[i]))
+                        .flatten()
+                        .and_then(|t| map.get(t as usize).copied());
+                    let ctx = match found {
+                        Some(id) => u64::from(id),
+                        None => {
+                            cut_seen = true;
+                            u64::from(*pad)
+                        }
+                    };
+                    mixed ^= ctx.wrapping_mul(layer.multipliers[slot]);
+                    self.push_slot(layer, heads, slot, mixed, rows);
+                }
             }
         }
-        rows
+    }
+
+    /// Pushes the rows of one n-gram order slot of `layer`.
+    fn push_slot(
+        &self,
+        layer: &LookupLayer,
+        heads: usize,
+        slot: usize,
+        mixed: u64,
+        rows: &mut Vec<u64>,
+    ) {
+        let first = (slot - 1) * self.heads_per_ngram;
+        let past = (slot * self.heads_per_ngram).min(heads);
+        for h in first.min(past)..past {
+            rows.push(mixed % layer.head_vocab[h] + layer.head_offset[h]);
+        }
     }
 }
 
@@ -629,6 +720,18 @@ impl Shape {
             "a norm of the embeddings"
         } else if self.logit_scale.is_some() || self.logit_softcap.is_some() {
             "a scale or a cap of the logits"
+        } else if let Some(lookup) = &self.lookup
+            && lookup.layers.len() > 1
+        {
+            "more than one n-gram layer"
+        } else if let Some(lookup) = &self.lookup
+            && matches!(lookup.tokens, HashedTokens::Mapped { .. })
+        {
+            "a token map in the n-gram hash"
+        } else if let Some(lookup) = &self.lookup
+            && lookup.conv_kernel < 2
+        {
+            "a table without a convolution"
         } else {
             return Ok(());
         };
@@ -899,16 +1002,18 @@ mod tests {
 
     fn lookup() -> Lookup {
         Lookup {
-            layer: 1,
             ngram_size: 3,
             heads_per_ngram: 2,
             conv_kernel: 4,
-            eos_token: 7,
             image_token: 9,
             row_dim: 32,
-            multipliers: vec![3, 5, 7],
-            head_vocab: vec![16; 4],
-            head_offset: vec![0, 16, 32, 48],
+            layers: vec![LookupLayer {
+                layer: 1,
+                multipliers: vec![3, 5, 7],
+                head_vocab: vec![16; 4],
+                head_offset: vec![0, 16, 32, 48],
+            }],
+            tokens: HashedTokens::Plain { cut: 7 },
             table_rows: 64,
             table_type: GgmlType::F32,
             table_factor: 1.0,
@@ -1022,6 +1127,24 @@ mod tests {
         refused(|s| s.post_norm_eps = 1e-5, "behind the halves");
         refused(|s| s.embedding_norm = true, "norm of the embeddings");
         refused(|s| s.logit_scale = Some(0.5), "the logits");
+        refused(
+            |s| {
+                let lookup = s.lookup.as_mut().expect("the lookup");
+                lookup.layers.push(LookupLayer { layer: 2, ..lookup.layers[0].clone() });
+            },
+            "more than one n-gram layer",
+        );
+        refused(
+            |s| {
+                s.lookup.as_mut().expect("the lookup").tokens =
+                    HashedTokens::Mapped { map: Arc::from([0u32]), pad: 0 };
+            },
+            "a token map",
+        );
+        refused(
+            |s| s.lookup.as_mut().expect("the lookup").conv_kernel = 1,
+            "without a convolution",
+        );
 
         let block = taken.draft_block(taken.ff[0], BlockResidual::Streams);
         assert_eq!((block.n_layer(), block.check_mixture()), (1, Ok(())));
@@ -1029,6 +1152,72 @@ mod tests {
         let plain = taken.draft_block(taken.ff[0], BlockResidual::Plain);
         assert_eq!((plain.wide(), plain.stream_mix), (plain.n_embd, StreamMix::Fixed));
         assert_eq!(plain.layers, block.layers);
+    }
+
+    /// A plain table gives the rows it gave before the layers and the token modes came.
+    #[test]
+    fn the_plain_hash_gives_the_rows_it_did_before() {
+        let ngram = lookup();
+        assert_eq!(ngram.rows_of(0, 11, &[]), [2, 18, 35, 51]);
+        assert_eq!(ngram.rows_of(0, 11, &[3, 5]), [8, 24, 45, 61]);
+        assert_eq!(ngram.rows_of(0, 44, &[33, 22]), [10, 26, 45, 61]);
+        assert_eq!(ngram.rows_of(0, 5, &[7, 4]), [11, 27, 42, 58]);
+        assert_eq!(ngram.rows_per_token(), ngram.n_heads());
+    }
+
+    /// A mapped table hashes compressed ids, cuts at a missing or outside token including the
+    /// cell's own, cuts only what is older when a token two places back is outside, and wraps.
+    #[test]
+    fn the_mapped_hash_cuts_missing_outside_and_older_tokens() {
+        let make = |multipliers: [u64; 3]| Lookup {
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            conv_kernel: 1,
+            image_token: Lookup::NO_TOKEN,
+            row_dim: 8,
+            layers: vec![LookupLayer {
+                layer: 1,
+                multipliers: multipliers.to_vec(),
+                head_vocab: vec![16; 4],
+                head_offset: vec![0, 16, 32, 48],
+            }],
+            tokens: HashedTokens::Mapped {
+                map: Arc::from([10u32, 20, 99, 40, 50, 60, 70, 80]),
+                pad: 99,
+            },
+            table_rows: 64,
+            table_type: GgmlType::F32,
+            table_factor: 1.0,
+        };
+        let ngram = make([3, 5, 7]);
+        let rows_for = |b: u64, c: u64| vec![b % 16, b % 16 + 16, c % 16 + 32, c % 16 + 48];
+        // Missing predecessors are the pad token and cut all older ones.
+        let a = 10 * 3;
+        let pad1 = 99 * 5;
+        let pad2 = 99 * 7;
+        let b = a ^ pad1;
+        let c = b ^ pad2;
+        assert_eq!(ngram.rows_of(0, 0, &[]), rows_for(b, c));
+        assert_eq!(ngram.rows_of(0, 0, &[]), ngram.rows_of(0, 0, &[100]));
+        // A token that maps to the pad value is valid and does not cut what is older.
+        let b_valid_pad = a ^ pad1;
+        let older = 20 * 7;
+        let c_older = b_valid_pad ^ older;
+        assert_eq!(ngram.rows_of(0, 0, &[1, 2]), rows_for(b_valid_pad, c_older));
+        assert_ne!(ngram.rows_of(0, 0, &[1, 2]), rows_for(b_valid_pad, b_valid_pad ^ pad2));
+        // An id outside the map as the cell's own token cuts too, all older with it.
+        assert_eq!(ngram.rows_of(0, 100, &[1, 2]), ngram.rows_of(0, 2, &[]));
+        assert_ne!(ngram.rows_of(0, 100, &[1]), ngram.rows_of(0, 2, &[1]));
+        // A token two places back outside the map cuts itself and what is older, not the one back.
+        assert_eq!(ngram.rows_of(0, 0, &[100, 1]), ngram.rows_of(0, 0, &[1]));
+        assert_ne!(ngram.rows_of(0, 0, &[100, 1]), ngram.rows_of(0, 0, &[3, 1]));
+        // Wrapping products.
+        let m = [u64::MAX / 3, u64::MAX - 7, 1 << 63];
+        let wrapped = make(m);
+        let a = 10u64.wrapping_mul(m[0]);
+        let b = a ^ 99u64.wrapping_mul(m[1]);
+        let c = b ^ 99u64.wrapping_mul(m[2]);
+        assert_eq!(wrapped.rows_of(0, 0, &[]), rows_for(b, c));
     }
 
     /// What a slice of the key heads takes of a recurrent block: of every update its keys and the

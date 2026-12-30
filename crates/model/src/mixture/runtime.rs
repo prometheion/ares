@@ -305,10 +305,9 @@ impl<B: MixtureGpu> Mixture<B> {
             // The part that holds the n-gram block drives the feed of its rows,
             // whose checkpoint keeps what the feed knows of a sequence.
             let feeds = role != super::Role::Worker
-                && shape
-                    .lookup
-                    .as_ref()
-                    .is_some_and(|g| (first..first + layers).contains(&g.layer));
+                && shape.lookup.as_ref().is_some_and(|g| {
+                    g.layers.iter().any(|l| (first..first + layers).contains(&l.layer))
+                });
             let part = PartShape { role, first, shares, head, peers };
             let (mp, plan) = (B::multiprocessors(device), B::frame_plan(device)?);
             let frame = Frame::new_for(&shape, &opts.part, &part, mp, &[], plan)?;

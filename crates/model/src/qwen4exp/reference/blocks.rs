@@ -340,16 +340,18 @@ mod tests {
             at += size;
         }
         Lookup {
-            layer: 1,
             ngram_size: 3,
             heads_per_ngram: 8,
             conv_kernel: 4,
-            eos_token: 248044,
             image_token: 248056,
             row_dim: 160,
-            multipliers: vec![23703573157769, 20109073645365, 8052911324071],
-            head_vocab,
-            head_offset,
+            layers: vec![crate::pipeline::shape::LookupLayer {
+                layer: 1,
+                multipliers: vec![23703573157769, 20109073645365, 8052911324071],
+                head_vocab,
+                head_offset,
+            }],
+            tokens: crate::pipeline::shape::HashedTokens::Plain { cut: 248044 },
             table_rows: 320001536,
             table_type: ares_core::GgmlType::IQ4_NL,
             table_factor: 1.0,
@@ -362,7 +364,7 @@ mod tests {
     fn the_hash_gives_stratas_oracle_rows() {
         let ngram = real_ngram();
         assert_eq!(
-            ngram.rows_of(11, &[]),
+            ngram.rows_of(0, 11, &[]),
             [
                 13555483, 24877159, 54278900, 63631058, 98394898, 117447587, 136774765, 157274238,
                 173487882, 192109366, 213364329, 236577563, 258758149, 262164274, 283572184,
@@ -370,7 +372,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            ngram.rows_of(44, &[33, 22]),
+            ngram.rows_of(0, 44, &[33, 22]),
             [
                 12721672, 27113445, 44309803, 60385209, 97021817, 115900810, 134219364, 151977589,
                 161183764, 181257609, 201344488, 221596875, 241635416, 261674107, 281687144,
@@ -382,19 +384,22 @@ mod tests {
     #[test]
     fn the_cut_token_replaces_itself_and_everything_older() {
         let ngram = real_ngram();
-        let eos = ngram.eos_token;
+        let eos = match &ngram.tokens {
+            crate::pipeline::shape::HashedTokens::Plain { cut } => *cut,
+            _ => panic!("the Qwen4 hash is plain"),
+        };
         // No predecessors hash as two cut tokens.
-        assert_eq!(ngram.rows_of(11, &[]), ngram.rows_of(11, &[eos, eos]));
+        assert_eq!(ngram.rows_of(0, 11, &[]), ngram.rows_of(0, 11, &[eos, eos]));
         // A cut token one back also hides the token two back.
-        assert_eq!(ngram.rows_of(11, &[77, eos]), ngram.rows_of(11, &[eos, eos]));
+        assert_eq!(ngram.rows_of(0, 11, &[77, eos]), ngram.rows_of(0, 11, &[eos, eos]));
         // A cut token two back leaves the token one back alone.
-        let two_back = ngram.rows_of(11, &[eos, 5]);
-        assert_eq!(two_back, ngram.rows_of(11, &[5]));
-        assert_ne!(two_back[..8], ngram.rows_of(11, &[])[..8]);
+        let two_back = ngram.rows_of(0, 11, &[eos, 5]);
+        assert_eq!(two_back, ngram.rows_of(0, 11, &[5]));
+        assert_ne!(two_back[..8], ngram.rows_of(0, 11, &[])[..8]);
         // The token itself never cuts.
-        assert_ne!(ngram.rows_of(eos, &[3, 4]), ngram.rows_of(eos, &[eos, eos]));
+        assert_ne!(ngram.rows_of(0, eos, &[3, 4]), ngram.rows_of(0, eos, &[eos, eos]));
         // Only the newest two predecessors are read.
-        assert_eq!(ngram.rows_of(44, &[9, 9, 33, 22]), ngram.rows_of(44, &[33, 22]));
+        assert_eq!(ngram.rows_of(0, 44, &[9, 9, 33, 22]), ngram.rows_of(0, 44, &[33, 22]));
     }
 
     fn indexer() -> Indexer {
