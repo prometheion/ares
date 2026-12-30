@@ -180,7 +180,7 @@ pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// # Safety
     ///
     /// On the stream's device and alive until the launch has run: `x` must address `n_rows * n`
-    /// f32 values, `weight` `n` f32 values, `out` the activation bytes of `n_rows` rows of
+    /// f32 values and `weight` `n`, both 16-byte aligned, `out` the activation bytes of `n_rows` rows of
     /// `n_pad` values ([`Kernels::prefill_activation_bytes`](crate::Kernels::prefill_activation_bytes)
     /// of `PrefillPath::F16`), 16-byte aligned, not overlapping `x` or `weight`.
     #[allow(clippy::too_many_arguments)]
