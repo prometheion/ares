@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 
 use ares_api::{
-    ChoiceOption, DecisionRequest, DecisionResult, Json, Question, QuestionKind, Verdict,
+    ChoiceOption, DecisionRequest, DecisionResult, Image, Json, Question, QuestionKind, Verdict,
 };
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -48,8 +48,11 @@ use axum::response::{IntoResponse, Response};
 
 use crate::bridge::DecisionRun;
 use crate::error::ApiError;
+use crate::images::ImageBudget;
 use crate::models::Lease;
-use crate::routes::{App, model_beside, model_of, next_request_id, read_body, unnamed_model};
+use crate::routes::{
+    App, model_beside, model_of, next_request_id, read_apart, read_body, unnamed_model,
+};
 
 /// The API's default model name, which names the served model whatever it is
 /// (Flide's `jev-latest`).
@@ -184,6 +187,10 @@ pub(crate) struct Asked {
     pub model: Option<String>,
     pub state: Json,
     pub questions: Vec<Question>,
+    /// The entries of the `images` member as the client sent them. The member
+    /// is checked to be a list here; its entries are read once the model the
+    /// request runs on is known ([`read_images`]).
+    pub images: Vec<Json>,
 }
 
 /// Reads one request (`loc` is where it is in the body) as Flide's schema
@@ -207,13 +214,18 @@ pub(crate) fn read_request(value: &Json, loc: &[Json]) -> Result<Asked, Refusal>
             ));
         }
     };
-    for name in ["images", "files"] {
-        match field(members, name) {
-            None | Some(Json::Null) => {}
-            Some(Json::Array(items)) if items.is_empty() => {}
-            Some(_) => {
-                return Err(Refusal::value(at(loc, &[]), "images: this model reads text only"));
-            }
+    let images = match field(members, "images") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(items)) => items.clone(),
+        Some(_) => {
+            return Err(Refusal::value(at(loc, &[]), "Value error, images must be a list"));
+        }
+    };
+    match field(members, "files") {
+        None | Some(Json::Null) => {}
+        Some(Json::Array(items)) if items.is_empty() => {}
+        Some(_) => {
+            return Err(Refusal::value(at(loc, &[]), "files: this route reads no files"));
         }
     }
     let state = field(members, "state").cloned().unwrap_or(Json::Null);
@@ -234,7 +246,7 @@ pub(crate) fn read_request(value: &Json, loc: &[Json]) -> Result<Asked, Refusal>
     if questions.is_empty() {
         return Err(Refusal::value(loc.to_vec(), "Value error, at least one question is required"));
     }
-    Ok(Asked { model, state, questions })
+    Ok(Asked { model, state, questions, images })
 }
 
 fn read_question(id: &str, value: &Json, loc: &[Json]) -> Result<Question, Refusal> {
@@ -664,6 +676,7 @@ async fn run(
     // different models run together. When a load waits for room that a held
     // model is to give, which it gives only once it is let go, the models are
     // taken one at a time instead (#387).
+    let mut budget = ImageBudget::new();
     let mut leases: HashMap<String, Lease> = HashMap::new();
     for (i, id) in ids.iter().enumerate() {
         if leases.contains_key(id) {
@@ -677,7 +690,8 @@ async fn run(
             }
             Ok(None) => {
                 drop(leases);
-                let results = one_model_at_a_time(app, asked, &named, &ids, &loc).await?;
+                let results =
+                    one_model_at_a_time(app, asked, &named, &ids, &loc, &mut budget).await?;
                 return Ok((main_id, results));
             }
             Err(e) => return Err(refused_model(app, e, &named[i], loc(i))),
@@ -685,7 +699,7 @@ async fn run(
     }
     let work = asked.into_iter().zip(&ids).enumerate();
     let work = work.map(|(i, (request, id))| (i, request, &leases[id]));
-    let results = decide_on(app, work.collect(), &loc).await?;
+    let results = decide_on(app, work.collect(), &loc, &mut budget).await?;
     drop(leases);
     Ok((main_id, results.into_iter().map(|(_, questions, result)| (questions, result)).collect()))
 }
@@ -715,6 +729,7 @@ async fn one_model_at_a_time(
     named: &[String],
     ids: &[String],
     loc: &(dyn Fn(usize) -> Vec<Json> + Sync),
+    budget: &mut ImageBudget,
 ) -> Result<Vec<(Vec<Question>, DecisionResult)>, Refusal> {
     let mut asked: Vec<Option<Asked>> = asked.into_iter().map(Some).collect();
     let mut results: Vec<Option<(Vec<Question>, DecisionResult)>> = vec![None; ids.len()];
@@ -736,7 +751,7 @@ async fn one_model_at_a_time(
             .filter(|&i| ids[i] == *id)
             .map(|i| (i, asked[i].take().expect("each request runs once"), &lease))
             .collect();
-        for (i, questions, result) in decide_on(app, work, loc).await? {
+        for (i, questions, result) in decide_on(app, work, loc, budget).await? {
             results[i] = Some((questions, result));
         }
     }
@@ -751,12 +766,20 @@ async fn decide_on(
     app: &App,
     work: Vec<(usize, Asked, &Lease)>,
     loc: &(dyn Fn(usize) -> Vec<Json> + Sync),
+    budget: &mut ImageBudget,
 ) -> Result<Vec<(usize, Vec<Question>, DecisionResult)>, Refusal> {
+    // Every request's pictures are read before any of them runs: the first
+    // one, in the order of `work`, that cannot be read fails the body.
+    let mut pictures = Vec::with_capacity(work.len());
+    for (i, request, lease) in &work {
+        pictures.push(read_images(&request.images, lease, loc(*i), budget).await?);
+    }
     let mut runs = Vec::with_capacity(work.len());
-    for (i, request, lease) in work {
+    for ((i, request, lease), images) in work.into_iter().zip(pictures) {
         let decision = DecisionRequest {
             model: lease.id().to_owned(),
             state: request.state,
+            images,
             questions: request.questions,
             priority: 0,
             id: next_request_id(),
@@ -765,6 +788,7 @@ async fn decide_on(
             id = %decision.id,
             model = %decision.model,
             questions = decision.questions.len(),
+            images = decision.images.len(),
             "decision request"
         );
         let questions = decision.questions.clone();
@@ -780,4 +804,43 @@ async fn decide_on(
         results.push((i, questions, outcome.map_err(|e| Refusal::from_api(e, loc(i)))?));
     }
     Ok(results)
+}
+
+/// Decodes the entries of one request's `images` member for the model of
+/// `lease`: a model without a vision tower refuses them with Flide's words
+/// before any entry is read. `budget` is the whole body's.
+async fn read_images(
+    entries: &[Json],
+    lease: &Lease,
+    loc: Vec<Json>,
+    budget: &mut ImageBudget,
+) -> Result<Vec<Image>, Refusal> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !lease.engine().reads_images(lease.id()) {
+        return Err(Refusal::value(loc, "images: this model reads text only"));
+    }
+    let mut urls = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Json::String(url) = entry else {
+            return Err(Refusal::value(loc, "images: each image is a data URL or base64 string"));
+        };
+        urls.push(url.clone());
+    }
+    // The reader is a process of its own and waits (`routes::read_apart`). The
+    // pictures stand ahead of the state: at the start of the user turn.
+    let taken = std::mem::take(budget);
+    let (decoded, taken) = read_apart(false, move || {
+        let mut taken = taken;
+        let mut decoded = Vec::with_capacity(urls.len());
+        for (j, url) in urls.iter().enumerate() {
+            decoded.push(taken.read_url(&format!("images[{j}]"), url)?.at(0));
+        }
+        Ok::<_, ApiError>((decoded, taken))
+    })
+    .await
+    .map_err(|e| Refusal::from_api(e, loc))?;
+    *budget = taken;
+    Ok(decoded)
 }
