@@ -420,17 +420,13 @@ fn replies_with_the_blocks_drafts_are_those_without_on_vulkan() {
     }
 }
 
-/// The block takes an image's rows for `e` where llama.cpp hands the draft context the image's
-/// rows (`docs/dev/architecture/images.md`, "The drafters"), not the pad token's embedding.
+/// The block should take an image's rows for `e`, as llama.cpp hands them to its draft context
+/// (`docs/dev/architecture/images.md`, "The drafters"). It reads the pad token's embedding: it
+/// follows a step's rows at the start of the next step, when the runtime's image stage already
+/// holds that step's rows, so the pictures' rows would need a buffer of their own that lives a
+/// step longer. The reference (`Reference::draft_window`) takes tokens only as well.
 #[test]
-#[cfg_attr(
-    test,
-    ignore = "the MTP block reads an image cell as the pad token's embedding; taking the picture's rows is on its branch under review"
-)]
+#[ignore = "the MTP block reads an image cell as the pad token's embedding"]
 fn the_mtp_block_takes_the_pictures_rows() {
-    // Built when the branch lands: a chain behind an image whose cells hold a picture is held
-    // to `Reference::draft_window` given the picture's rows as the `e` of its rows (the trunk
-    // reference does not take rows of its own yet either), with the image's rows in the step's
-    // splice and its positions.
-    let _ = made();
+    unimplemented!("a chain behind an image against the reference given the image's rows");
 }
