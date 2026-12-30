@@ -30,6 +30,8 @@
 //!   the same way); `[IMG_END]` is the text marker `mtmd` writes once after
 //!   the image (`mtmd.cpp:1239-1248`, `:2278-2279`), with no opening marker.
 
+use std::sync::Mutex;
+
 use crate::nemochonk::vision::Config;
 use crate::qwen3vl::error::{Error, Result};
 
@@ -155,6 +157,20 @@ pub fn resize(
     if (out_width, out_height) == (width, height) {
         return rgb.iter().map(|v| f32::from(*v) / 255.0).collect();
     }
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let values = out_width * out_height * 3;
+    let threads = threads.min(MAX_RESIZE_THREADS).min(values.div_ceil(MIN_RESIZE_VALUES));
+    resize_over(threads, rgb, (width, height), (out_width, out_height))
+}
+
+/// [`resize`] over at most `threads` threads, this one among them: a thread the system does not
+/// give leaves its part to the others.
+fn resize_over(
+    threads: usize,
+    rgb: &[u8],
+    (width, height): (usize, usize),
+    (out_width, out_height): (usize, usize),
+) -> Vec<f32> {
     let cols = filters(width, out_width);
     let rows = filters(height, out_height);
     let line = |row: &Filter, out: &mut [f32]| {
@@ -174,26 +190,26 @@ pub fn resize(
     };
     // Every line is its own: they go over a few threads, since the tower's job waits for them.
     let mut out = vec![0.0f32; out_width * out_height * 3];
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = threads.min(MAX_RESIZE_THREADS).min(out.len().div_ceil(MIN_RESIZE_VALUES));
     let per_thread = out_height.div_ceil(threads);
-    std::thread::scope(|scope| {
-        let parts = rows.chunks(per_thread).zip(out.chunks_mut(per_thread * out_width * 3));
-        for (i, (rows, part)) in parts.enumerate() {
-            let line = &line;
-            let mut work = move || {
-                for (row, out) in rows.iter().zip(part.chunks_exact_mut(out_width * 3)) {
-                    line(row, out);
-                }
-            };
-            // The last part is this thread's own.
-            if (i + 1) * per_thread >= out_height {
-                work();
-            } else {
-                scope.spawn(work);
+    let parts = rows.chunks(per_thread).zip(out.chunks_mut(per_thread * out_width * 3));
+    let parts = Mutex::new(parts.collect::<Vec<_>>());
+    let next = || parts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
+    let work = || {
+        while let Some((rows, part)) = next() {
+            for (row, out) in rows.iter().zip(part.chunks_exact_mut(out_width * 3)) {
+                line(row, out);
             }
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
     });
+    drop(parts);
     out
 }
 
@@ -344,4 +360,22 @@ pub fn patch_rows(
         }
     }
     Ok((rows, order))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parts of a resize are whoever's comes for them, so one thread alone, which is what is
+    /// left when the system gives no other, makes the picture eight make.
+    #[test]
+    fn a_resize_is_the_same_over_any_number_of_threads() {
+        let (from, to) = ((61usize, 40usize), (84usize, 56usize));
+        let rgb: Vec<u8> = (0..from.0 * from.1 * 3).map(|i| (i * 7919 % 256) as u8).collect();
+        let alone = resize_over(1, &rgb, from, to);
+        assert_eq!(alone, resize(&rgb, from.0, from.1, to.0, to.1));
+        for threads in [2, 5, 8, 100] {
+            assert_eq!(alone, resize_over(threads, &rgb, from, to), "{threads} threads");
+        }
+    }
 }

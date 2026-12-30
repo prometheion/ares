@@ -722,7 +722,11 @@ impl Model for SyntheticModel {
     /// and ends; the roots are those of the system messages at the start and
     /// the start of the first message after them, as for a template that
     /// writes the tools before the system prompt.
-    fn encode_with_boundaries(&self, prompt: &Prompt) -> Result<EncodedPrompt, EngineError> {
+    fn encode_with_boundaries(
+        &self,
+        prompt: &Prompt,
+        _limit: u32,
+    ) -> Result<EncodedPrompt, EngineError> {
         let tokens = self.encode(prompt)?;
         let Prompt::Chat { messages, continue_final, .. } = prompt else {
             return Ok(EncodedPrompt { tokens, ..EncodedPrompt::default() });

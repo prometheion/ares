@@ -194,8 +194,12 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.durable(cells_per_page)
     }
 
-    fn encode_with_boundaries(&self, prompt: &Prompt) -> Result<EncodedPrompt, EngineError> {
-        self.inner.encode_with_boundaries(prompt)
+    fn encode_with_boundaries(
+        &self,
+        prompt: &Prompt,
+        limit: u32,
+    ) -> Result<EncodedPrompt, EngineError> {
+        self.inner.encode_with_boundaries(prompt, limit)
     }
 
     fn expert_stats(&self) -> Option<ares_api::ExpertStats> {

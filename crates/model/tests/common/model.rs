@@ -178,18 +178,22 @@ impl Model for Wrapped {
     }
     fn encode(&self, prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
         if self.encode.is_some() || self.words {
-            Ok(self.encode_with_boundaries(prompt)?.tokens)
+            Ok(self.encode_with_boundaries(prompt, u32::MAX)?.tokens)
         } else {
             self.inner.encode(prompt)
         }
     }
-    fn encode_with_boundaries(&self, prompt: &Prompt) -> Result<EncodedPrompt, EngineError> {
+    fn encode_with_boundaries(
+        &self,
+        prompt: &Prompt,
+        limit: u32,
+    ) -> Result<EncodedPrompt, EngineError> {
         match &self.encode {
             Some(encode) => encode(prompt),
             None if self.words => {
                 Ok(EncodedPrompt { tokens: words(prompt)?, ..EncodedPrompt::default() })
             }
-            None => self.inner.encode_with_boundaries(prompt),
+            None => self.inner.encode_with_boundaries(prompt, limit),
         }
     }
     fn vision(&self) -> Option<Vision> {

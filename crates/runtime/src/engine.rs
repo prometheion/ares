@@ -327,7 +327,7 @@ impl Runtime {
             (None, None) => None,
         };
         let EncodedPrompt { tokens: prompt, boundaries, images } =
-            self.model.encode_with_boundaries(&request.prompt)?;
+            self.model.encode_with_boundaries(&request.prompt, self.limit)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest(
                 "the prompt is empty: there is nothing to continue".into(),

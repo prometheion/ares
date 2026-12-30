@@ -120,23 +120,26 @@ impl ModelText {
             &self.chat,
             Some(&self.history),
             self.projector(),
-            Some(self.context),
+            None,
             prompt,
             false,
         )
         .map(|encoded| encoded.tokens)
     }
 
+    /// The prompt as the engine runs it; one whose images alone are `limit` tokens or more is
+    /// refused before an image is prepared.
     pub(crate) fn encode_with_boundaries(
         &self,
         prompt: &Prompt,
+        limit: u32,
     ) -> Result<EncodedPrompt, EngineError> {
         encode_prompt(
             &self.tokenizer,
             &self.chat,
             Some(&self.history),
             self.projector(),
-            Some(self.context),
+            Some(limit),
             prompt,
             true,
         )
@@ -456,21 +459,48 @@ fn mark_break_candidates_in_text(text: &str, taken: &mut [bool]) {
     }
 }
 
-fn mark_break_candidates_in_json(json: &Json, taken: &mut [bool]) {
+/// Every text of `json`, its keys among them.
+fn texts_of_json(json: &Json, seen: &mut dyn FnMut(&str)) {
     match json {
-        Json::String(text) => mark_break_candidates_in_text(text, taken),
-        Json::Array(items) => {
-            for item in items {
-                mark_break_candidates_in_json(item, taken);
-            }
-        }
+        Json::String(text) => seen(text),
+        Json::Array(items) => items.iter().for_each(|item| texts_of_json(item, seen)),
         Json::Object(pairs) => {
             for (key, value) in pairs {
-                mark_break_candidates_in_text(key, taken);
-                mark_break_candidates_in_json(value, taken);
+                seen(key);
+                texts_of_json(value, seen);
             }
         }
         _ => {}
+    }
+}
+
+/// Every text of a request that a template may write: the messages with their names, ids,
+/// reasoning and calls, the tools, and the variables of `options`.
+fn outside_texts(
+    options: &ChatOptions,
+    messages: &[ares_api::Message],
+    tools: &[Tool],
+    seen: &mut dyn FnMut(&str),
+) {
+    for message in messages {
+        seen(&message.content);
+        for text in [&message.name, &message.tool_call_id, &message.reasoning_content] {
+            text.iter().for_each(|text| seen(text));
+        }
+        for call in &message.tool_calls {
+            call.id.iter().for_each(|id| seen(id));
+            seen(&call.name);
+            texts_of_json(&call.arguments, seen);
+        }
+    }
+    for tool in tools {
+        seen(&tool.name);
+        seen(&tool.description);
+        texts_of_json(&tool.parameters, seen);
+    }
+    for (name, value) in &options.variables {
+        seen(name);
+        texts_of_json(value, seen);
     }
 }
 
@@ -489,34 +519,9 @@ fn choose_break_char(
     for source in tokenizer.chat_template_sources() {
         mark_break_candidates_in_text(source, &mut taken);
     }
-    for message in messages {
-        mark_break_candidates_in_text(&message.content, &mut taken);
-        if let Some(name) = &message.name {
-            mark_break_candidates_in_text(name, &mut taken);
-        }
-        if let Some(id) = &message.tool_call_id {
-            mark_break_candidates_in_text(id, &mut taken);
-        }
-        if let Some(reasoning) = &message.reasoning_content {
-            mark_break_candidates_in_text(reasoning, &mut taken);
-        }
-        for call in &message.tool_calls {
-            if let Some(id) = &call.id {
-                mark_break_candidates_in_text(id, &mut taken);
-            }
-            mark_break_candidates_in_text(&call.name, &mut taken);
-            mark_break_candidates_in_json(&call.arguments, &mut taken);
-        }
-    }
-    for tool in tools {
-        mark_break_candidates_in_text(&tool.name, &mut taken);
-        mark_break_candidates_in_text(&tool.description, &mut taken);
-        mark_break_candidates_in_json(&tool.parameters, &mut taken);
-    }
-    for (name, value) in &options.variables {
-        mark_break_candidates_in_text(name, &mut taken);
-        mark_break_candidates_in_json(value, &mut taken);
-    }
+    outside_texts(options, messages, tools, &mut |text| {
+        mark_break_candidates_in_text(text, &mut taken);
+    });
     taken
         .iter()
         .position(|used| !*used)
@@ -715,7 +720,7 @@ fn encode_prompt(
     chat: &ChatOptions,
     preserved_arg: Option<&[u32]>,
     projector: Option<&Arc<Projector>>,
-    context: Option<u32>,
+    limit: Option<u32>,
     prompt: &Prompt,
     with_boundaries: bool,
 ) -> Result<EncodedPrompt, EngineError> {
@@ -744,16 +749,18 @@ fn encode_prompt(
                     "a system message cannot hold images".into(),
                 ));
             }
-            let holds = |text: &str| text.contains(IMAGE);
-            if !all.is_empty()
-                && messages
-                    .iter()
-                    .any(|m| holds(&m.content) || m.reasoning_content.as_deref().is_some_and(holds))
-            {
-                return Err(EngineError::InvalidRequest(
-                    "a message holds a character this server marks the places of images with"
-                        .into(),
-                ));
+            let mut options = with_variables(chat, variables);
+            if !all.is_empty() {
+                let mut marked = false;
+                outside_texts(&options, messages, tools, &mut |text| {
+                    marked |= text.contains(IMAGE);
+                });
+                if marked {
+                    return Err(EngineError::InvalidRequest(
+                        "the request holds a character this server marks the places of images with"
+                            .into(),
+                    ));
+                }
             }
             let image_error =
                 |e: crate::vision::Error| EngineError::InvalidRequest(format!("an image: {e}"));
@@ -767,7 +774,7 @@ fn encode_prompt(
             if with_boundaries {
                 // A prompt whose images alone do not fit is refused before one is prepared.
                 let rows: u64 = images.iter().map(|image| u64::from(image.rows)).sum();
-                if let Some(limit) = context.filter(|limit| rows >= u64::from(*limit)) {
+                if let Some(limit) = limit.filter(|limit| rows >= u64::from(*limit)) {
                     let counted = encode_prompt(
                         tokenizer,
                         chat,
@@ -791,7 +798,6 @@ fn encode_prompt(
                     prompt_image.input = Some(Arc::new(input));
                 }
             }
-            let mut options = with_variables(chat, variables);
             let mut preserved = preserved_arg.map(<[u32]>::to_vec);
             let mut ch: Option<char> = None;
             let mut changed = false;
@@ -2223,6 +2229,33 @@ mod tests {
         for text in [image_mark(0), IMAGE.to_string()] {
             let refused = ask(&text).unwrap_err().to_string();
             assert!(refused.contains("marks the places of images"), "{refused}");
+            // Anywhere else in the request too.
+            let mut call = ares_api::Message::new(Role::Assistant, "");
+            call.tool_calls.push(ares_api::ToolCall {
+                id: None,
+                name: "look".into(),
+                arguments: Json::Object(vec![("at".into(), Json::String(text.clone()))]),
+            });
+            let mut result = ares_api::Message::new(Role::Tool, "seen");
+            result.tool_call_id = Some(text.clone());
+            let tool = Tool {
+                name: "look".into(),
+                description: text.clone(),
+                parameters: Json::Object(Vec::new()),
+            };
+            let variable = vec![("place".to_owned(), Json::String(text.clone()))];
+            for (message, tools, variables) in [
+                (Some(call), Vec::new(), Vec::new()),
+                (Some(result), Vec::new(), Vec::new()),
+                (None, vec![tool], Vec::new()),
+                (None, Vec::new(), variable),
+            ] {
+                let mut messages = vec![pictured(Role::User, "|", 1)];
+                messages.extend(message);
+                let prompt = Prompt::Chat { messages, tools, variables, continue_final: false };
+                let refused = encode(&tokenizer, &chat, Some(&projector), &prompt).unwrap_err();
+                assert!(refused.to_string().contains("marks the places of images"), "{refused}");
+            }
         }
         let encoded = ask("<__media_0__>").unwrap();
         assert_eq!(encoded.images.len(), 1);
@@ -3220,7 +3253,7 @@ mod tests {
             let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
             // As a served model encodes it, with its lists made at the load.
             assert_eq!(served.encode(&prompt).unwrap(), tokens);
-            assert_eq!(served.encode_with_boundaries(&prompt).unwrap().tokens, tokens);
+            assert_eq!(served.encode_with_boundaries(&prompt, u32::MAX).unwrap().tokens, tokens);
             control_places(&tokenizer, &tokens).into_iter().map(|(_, id)| id).collect()
         };
         assert_eq!(controls(&markers.concat()), controls("plain"));

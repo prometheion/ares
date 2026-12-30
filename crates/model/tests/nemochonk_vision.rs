@@ -1178,6 +1178,12 @@ fn the_projector_prepares_an_image_with_its_breaks_and_names_it() {
             .unwrap();
     assert_eq!((small.max_cells(), small.max_rows()), (4, 7));
     assert_eq!(small.grid(40, 40).unwrap(), (2, 2));
+    // The name covers the size the limit gives, and the sides of a picture whose bytes do not
+    // tell them.
+    assert_ne!(small.prepare(&big, 40, 30).unwrap().name, smaller.name);
+    let gray = Arc::new(vec![90u8; 12 * 18 * 3]);
+    let (wide, high) = (projector.prepare(&gray, 18, 12), projector.prepare(&gray, 12, 18));
+    assert_ne!(wide.unwrap().name, high.unwrap().name);
 
     let scratch = projector.scratch_plan();
     let ram = projector;

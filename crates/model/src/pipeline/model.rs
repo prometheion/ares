@@ -34,8 +34,9 @@ macro_rules! text_half {
         fn encode_with_boundaries(
             &self,
             prompt: &::ares_api::Prompt,
+            limit: u32,
         ) -> Result<::ares_runtime::EncodedPrompt, ::ares_api::EngineError> {
-            self.text.encode_with_boundaries(prompt)
+            self.text.encode_with_boundaries(prompt, limit)
         }
 
         fn vision(&self) -> Option<::ares_runtime::Vision> {

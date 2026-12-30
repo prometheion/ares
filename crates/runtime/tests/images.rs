@@ -53,10 +53,14 @@ impl Model for Pictures {
     }
 
     fn encode(&self, prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
-        Ok(self.encode_with_boundaries(prompt)?.tokens)
+        Ok(self.encode_with_boundaries(prompt, u32::MAX)?.tokens)
     }
 
-    fn encode_with_boundaries(&self, prompt: &Prompt) -> Result<EncodedPrompt, EngineError> {
+    fn encode_with_boundaries(
+        &self,
+        prompt: &Prompt,
+        _limit: u32,
+    ) -> Result<EncodedPrompt, EngineError> {
         let Prompt::Text(text) = prompt else { unreachable!("text prompts only") };
         let mut out = EncodedPrompt::default();
         for word in text.split(' ') {
