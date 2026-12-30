@@ -252,7 +252,8 @@ own CPU roundings carry the same rows 0.050 and 0.058. So the pixels stay `f32`,
 questions with one answer: the door code on a sign, the number of green circles among orange squares, the month with the
 most rain in a bar chart and its value, a photo (Apollo 17's Earth), and shape and colour of two pictures in
 one message; and line 17 of a page of 24 lines of six words. All are right with CUDA and the tower's weights
-in RAM, with CUDA and them in VRAM, and with Vulkan.
+in RAM, with CUDA and them in VRAM, and with Vulkan. `real_images` (a red circle and a blue square, asked in
+English and in German) has the same right answers with CUDA and with Vulkan.
 
 **A picture of 1000 x 1000 pixels** is 36 x 36 cells and 35 line ends, 1331 tokens, in a prompt of 1370. Each picture was
 sent twice behind different words: the first time the tower runs, the second time its rows are in the image store, so
