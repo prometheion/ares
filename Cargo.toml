@@ -53,11 +53,16 @@ missing_debug_implementations = "warn"
 undocumented_unsafe_blocks = "warn"
 
 # Tests read real model files and run reference math, so they need optimized code.
+# No debug info: the test programs link much smaller and faster, and a panic still
+# names its file and line. Set CARGO_PROFILE_TEST_DEBUG=line-tables-only (or
+# CARGO_PROFILE_DEV_DEBUG=line-tables-only) to get line tables of backtraces back.
 [profile.dev]
 opt-level = 1
+debug = 0
 
 [profile.test]
 opt-level = 2
+debug = 0
 
 [profile.release]
 opt-level = 3

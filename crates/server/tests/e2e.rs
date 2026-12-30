@@ -544,7 +544,7 @@ fn submitted_names(engine: &MockEngine) -> Vec<String> {
 }
 
 /// Both places held: a waiting client that leaves never compiles, while a plain request and a
-/// decision pass, and the two remaining structured requests run in order once the gate opens.
+/// decision pass, and the two remaining structured requests run once the gate opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compile_places_hold_structured_requests_while_plain_and_decisions_pass() {
     let _serial = COMPILE_TESTS.lock().await;
@@ -586,10 +586,10 @@ async fn compile_places_hold_structured_requests_while_plain_and_decisions_pass(
             String::from_utf8_lossy(&raw)
         );
     }
-    assert_eq!(
-        submitted_names(&engine),
-        ["msg-one", "msg-two", "msg-plain", "msg-four", "msg-five"]
-    );
+    // Both places come free at once, so the last two may overtake each other.
+    let mut names = submitted_names(&engine);
+    names[3..].sort();
+    assert_eq!(names, ["msg-one", "msg-two", "msg-plain", "msg-five", "msg-four"]);
     server.stop().await.unwrap();
 }
 

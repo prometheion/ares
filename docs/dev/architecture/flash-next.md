@@ -660,7 +660,7 @@ does, with levels in RAM and on SSD ([`prompt-cache.md`](prompt-cache.md)). What
 <details>
 <summary>Measured: a second turn from the cache</summary>
 
-Server (`real_cache.rs`), Swift IQ2_XS on the RTX 4070 and RTX 3060 on every layer,
+Server (`crates/server/tests/gpu/real_cache.rs`), Swift IQ2_XS on the RTX 4070 and RTX 3060 on every layer,
 `--ram 8G --context 20480 --parallel 2 --cache <dir>`, a conversation of 660 facts and two
 questions (9851 prompt tokens in its second turn), time to the second turn's first token; two
 runs, loads 6 to 10 and 5 to 7:

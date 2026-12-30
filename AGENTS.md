@@ -108,7 +108,8 @@ Every branch passes these before it is merged:
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --tests
+cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 python3 tools/check-doc-links.py
 python3 tools/release.py check

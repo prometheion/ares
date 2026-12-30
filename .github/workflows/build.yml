@@ -124,7 +124,9 @@ jobs:
       # without their ARES_TEST_* model paths, so the host tests run here.
       - name: Test
         if: matrix.task == 'test'
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --tests
+          cargo test --workspace --doc
 
       - name: Docs
         if: matrix.task == 'docs'

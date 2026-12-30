@@ -284,7 +284,7 @@ loaded ones hold, and all stay under one `--ram`
 
 What is tested and what is not:
 
-- The test `crates/server/tests/real_two_mixtures.rs` loads two mixtures in one process, checks
+- The test `crates/server/tests/gpu/real_two_mixtures.rs` loads two mixtures in one process, checks
   that the second joins the pool, that the first's tiers gave room, that both answer in turn
   with no load between, and that the process stays under the RAM limit plus 3 GiB. By default both
   models are made up; with `ARES_TEST_QWEN4_35B` the first is a real Qwen4-35B-A3B beside a

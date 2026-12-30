@@ -42,7 +42,7 @@ release with the binary, its checksums and its notes. The workflow
 | --- | --- | --- |
 | The version | `X.Y.Z`, no tag of it yet, `CHANGELOG.md` in its form (`tools/release.py check`) | a run not on `main` without `dry_run`, a bad version, a tag that exists |
 | The release commit | `tools/release.py prepare`: Unreleased under `## <version> - <date>`, an empty Unreleased above it, the version in `Cargo.toml` (and Cargo.lock by `cargo update --workspace`); then the tag `v<version>` on that commit, in the job's clone only | an Unreleased without a line, a version not newer than the last release or than `Cargo.toml`, a change to any other file |
-| Host tests | `cargo test --workspace --locked` on the release commit, with its tag | a failing test |
+| Host tests | `cargo test --workspace --locked --tests` and `cargo test --workspace --locked --doc` on the release commit, with its tag | a failing test |
 | Build | `cargo zigbuild --release` for `x86_64-unknown-linux-gnu.2.28`, with `ARES_CUDA_ARCHS=75,80,86,89,120`, and with ROCm's compiler (`tools/rocm-compiler.sh`) `ARES_HIP_ARCHS=gfx10-3-generic,gfx11-generic,gfx12-generic` | kernels that do not build, AMD's too |
 | Check | the newest glibc symbol is 2.28 or older; `ares --version` says `ares v<version> (<commit>, <date>)`; `ares --list-devices` starts without a driver | either check |
 | Publish | pushes the release commit to `main` and the tag in one atomic push, then `gh release create --latest` with the notes of `tools/release.py notes` | `main` moved since the run started (the push is refused; hold merges and run the workflow again) |

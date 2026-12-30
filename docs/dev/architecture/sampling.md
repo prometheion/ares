@@ -158,7 +158,7 @@ error.
 | --- | --- |
 | `crates/runtime/tests/gpu.rs`: `every_sampler_feature_gives_the_same_tokens_with_and_without_drafts_on_every_placement`, `requests_with_different_settings_in_one_step_do_not_affect_each_other_on_every_placement` | the synthetic model, whose device part drafts what it has seen the model pick, bit for bit on every placement, with a token rule and with a grammar that ends its reply |
 | `crates/runtime/tests/sampling.rs` | the windows' records against the definitions |
-| `crates/server/tests/real_sampling.rs` | the 27B with its MTP block on both cards, exact products: texts equal with and without drafts in all 14 settings (437 draft rows verified, 425 right), under two token rules, and for requests side by side |
+| `crates/server/tests/gpu/real_sampling.rs` | the 27B with its MTP block on both cards, exact products: texts equal with and without drafts in all 14 settings (437 draft rows verified, 425 right), under two token rules, and for requests side by side |
 
 ## Probabilities
 

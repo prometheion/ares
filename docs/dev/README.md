@@ -129,7 +129,8 @@ Some documents name paths on the development machine (notes, benches and capture
 ## Tests
 
 ```sh
-cargo test --workspace
+cargo test --workspace --tests
+cargo test --workspace --doc
 ```
 
 Tests that open a GPU are off by default: opening a device takes VRAM that a running model may

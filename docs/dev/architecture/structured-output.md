@@ -59,7 +59,7 @@ The answer starts at the token after the closing tag. The blank line the templat
 not allowed to the model. A closing tag that shares a token with the start of the answer is not
 checked against the rule for the rest of that token.
 
-`crates/server/tests/real_structured.rs` (the synthetic small model, or a real model named by
+`crates/server/tests/gpu/real_structured.rs` (the synthetic small model, or a real model named by
 `ARES_TEST_API_MODEL`): the thinking under a `response_format` is the thinking of the same
 request without one, character for character, and the answer obeys the schema. When the thinking
 ends is the model's business: greedy, the model is given the closing tag's token with a bias, the
@@ -179,7 +179,7 @@ second runtime whose MTP block has seen the reply): of 150 tokens, 22 to 30 wind
 block's drafts and 56 to 92 of them were accepted; the reply is the one without drafts.
 
 **The 27B on both cards** (`the_27b_calls_the_same_with_drafts_and_without` in
-`crates/server/tests/real_tools.rs`, one run each, not a benchmark): a request with tools whose
+`crates/server/tests/gpu/real_tools.rs`, one run each, not a benchmark): a request with tools whose
 reply thinks and then calls (100 tokens) had 57 block drafts verified and 40 accepted, beside 32
 and 29 n-gram drafts, and was the reply without drafts token for token; 84 tokens a second against
 31 without drafts. A reply that is a call from its first token (thinking off) takes no block
@@ -211,7 +211,7 @@ are one lexeme (a quoted string) into regular expressions was tried and gave not
 On the device the mask costs a pass ([Sampling](sampling.md#cost)). Through the server, the synthetic model
 on the RTX 4070 wrote 400 tokens under a JSON schema at 412 tokens a second and 400 tokens of free
 text at 415 (`the_grammar_costs_what_the_mask_costs_per_step` in
-`crates/server/tests/real_structured.rs`, best of three).
+`crates/server/tests/gpu/real_structured.rs`, best of three).
 
 ## Errors
 

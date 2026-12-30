@@ -149,7 +149,9 @@ jobs:
       # On the release commit, with its tag: the tests see the name a release has. The kernels
       # are the tested classes, as in build.yml; the host tests open no GPU.
       - name: Host tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked --tests
+          cargo test --workspace --locked --doc
 
       - name: Free the test build
         run: |

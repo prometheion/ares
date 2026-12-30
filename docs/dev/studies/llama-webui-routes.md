@@ -84,6 +84,6 @@ when the user sets "Pre-fill KV cache after response", and after every compactio
 ## What was not tried
 
 No browser was run (the machine has none). The calls above are replayed from the page's source by
-`crates/server/tests/webui.rs` on the host, and by `real_webui.rs` against a real model. The page
+`crates/server/tests/routes/webui.rs` on the host, and by `crates/server/tests/gpu/real_webui.rs` against a real model. The page
 itself, against an Ares server, through a chat with thinking, tools and a reload, is owed: see the
 list of tests that wait for a person at a browser in the pull request.

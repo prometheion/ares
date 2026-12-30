@@ -606,7 +606,7 @@ Fixed on `fix/server-sweep`; each item verbatim, then what fixed it (the commit'
 - [x] A negative `min_keep` is accepted (only values above 1 are refused). Found 2026-11-24 by
       `fix/help-docs`. File: `crates/server/src/openai/request.rs`.
 
-  *Fixed, 2026-11-25:* "ares-server: a negative min_keep is refused": `min_keep` is 0 or 1, as every cut keeps the most probable token; a test in `tests/sampling.rs`.
+  *Fixed, 2026-11-25:* "ares-server: a negative min_keep is refused": `min_keep` is 0 or 1, as every cut keeps the most probable token; a test in `tests/routes/sampling.rs`.
 
 - [x] Two names of one limit or count with different values let one win silently: `n_predict`
       over `max_completion_tokens` and `max_tokens`, `n_cmpl` over `n`, `n_probs` over
@@ -614,13 +614,13 @@ Fixed on `fix/server-sweep`; each item verbatim, then what fixed it (the commit'
       (`f32_alias`). Found 2026-11-24 by `fix/help-docs`. Files:
       `crates/server/src/openai/request.rs`, `docs/user/api.md`.
 
-  *Fixed, 2026-11-25:* "ares-server: two names of one parameter that differ are refused": one rule for every twin (`max_tokens`, `max_completion_tokens`, `n_predict`; `n`, `n_cmpl`; `n_probs` against `logprobs`/`top_logprobs`; `typical`, `repetition_penalty`): the same value is served, different values are a 400 naming the second name. None of the clients read (Open WebUI, opencode, Continue, LibreChat, the llama.cpp web UI) sends two names with different values; only a user's free-form extra parameters can. Test `two_names_of_one_parameter_must_agree` in `tests/sampling.rs`.
+  *Fixed, 2026-11-25:* "ares-server: two names of one parameter that differ are refused": one rule for every twin (`max_tokens`, `max_completion_tokens`, `n_predict`; `n`, `n_cmpl`; `n_probs` against `logprobs`/`top_logprobs`; `typical`, `repetition_penalty`): the same value is served, different values are a 400 naming the second name. None of the clients read (Open WebUI, opencode, Continue, LibreChat, the llama.cpp web UI) sends two names with different values; only a user's free-form extra parameters can. Test `two_names_of_one_parameter_must_agree` in `tests/routes/sampling.rs`.
 
 - [x] With API keys the Origin check never runs, even when `--allowed-hosts` is named (written so
       in `access.rs`; with the option named it is not what the option says). Found 2026-11-24 by
       `fix/help-docs`. Files: `crates/server/src/access.rs`, `docs/user/options.md`.
 
-  *Fixed, 2026-11-25:* "ares-server: with keys, named allowed hosts check the page too": with keys, `--allowed-hosts` names turn on the check of pages as well as of names (`Access::checks_pages`); `*` and no option leave the key to decide. Test `with_keys_named_hosts_check_the_page_too` in `tests/access.rs`.
+  *Fixed, 2026-11-25:* "ares-server: with keys, named allowed hosts check the page too": with keys, `--allowed-hosts` names turn on the check of pages as well as of names (`Access::checks_pages`); `*` and no option leave the key to decide. Test `with_keys_named_hosts_check_the_page_too` in `tests/routes/access.rs`.
 
 - [x] Chat and completion bodies pass over unknown members nested in a message, a tool or
       `stream_options`, where Messages and Responses refuse them; the server's rule is that
@@ -630,7 +630,7 @@ Fixed on `fix/server-sweep`; each item verbatim, then what fixed it (the commit'
 
   *Fixed, 2026-11-25:* "ares-server: the chat reader refuses unknown members inside messages, tools and stream_options": what the clients read send is read by its meaning (`reasoning`, `reasoning_text`, `thinking` as `reasoning_content`; `include_obfuscation` and `continuous_usage_stats` only false) or accepted where it changes nothing here (cache markers `cache_control` and `prompt_cache_breakpoint`, `image_url.detail`, a call's `index`), said in `docs/user/api.md`; anything else is a 400 that names it. Read for it: Open WebUI 0.13.4, opencode 2.4.1 and 1.19.6 (with `@ai-sdk/openai-compatible`), Continue 1.3.40, LibreChat 0.8.9 (LangChain `@langchain/openai` 1.5.8), the llama.cpp web UI, the OpenAI SDK 7.64; Claude Code has no OpenAI chat mode. Tests in `openai/request.rs`.
 
-- [x] GPU. `ares-server --test real_cache`
+- [x] GPU. `ares-server --test gpu real_cache`
       `flash_next_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd` failed once in the
       full suite under load (2026-11-17: after two other conversations took the pool, 4096 or
       fewer of 9851 tokens came from the cache); alone it passes (9728 from SSD). Suspected, and
@@ -661,7 +661,7 @@ Fixed on `fix/server-sweep`; each item verbatim, then what fixed it (the commit'
       preset and file since 2026-11-22). Files: `crates/server/src/metrics.rs`,
       `crates/server/src/load/mod.rs` (`Described`), `docs/user/api.md`.
 
-  *Fixed, 2026-11-25:* "ares-server: /metrics of a model that is not loaded says so with a 200": `ares_model_loaded 0` alone (and `1` before the counters of a loaded one), so a scraper does not take the server for down; the counters of an engine start again at its load. Tests in `tests/models.rs` and `tests/http.rs`.
+  *Fixed, 2026-11-25:* "ares-server: /metrics of a model that is not loaded says so with a 200": `ares_model_loaded 0` alone (and `1` before the counters of a loaded one), so a scraper does not take the server for down; the counters of an engine start again at its load. Tests in `tests/models/models.rs` and `tests/routes/http.rs`.
 
 - [x] Left of the watchdog (S23, done 2026-11-22): no option for the limit (a field of
       `RuntimeConfig`, 600 s); the steps of the warm-up are not watched (the watch starts after
@@ -681,7 +681,7 @@ Fixed on `fix/server-sweep`; each item verbatim, then what fixed it (the commit'
       TGI, SGLang) is not built, see "The Responses API" in `dev/architecture/api.md`. Files:
       `crates/server/src/openai/request.rs`, `crates/server/src/generate.rs`, the docs.
 
-  *Not a defect, 2026-11-25:* the cut is not built by design (`dev/architecture/api.md`, "truncation": in a rendered conversation a cut to the last N tokens lands anywhere, the system prompt included; conversations are cut by whole turns, `truncation: auto` on `/v1/responses`), and none of the clients read for the sweep sends `truncate_prompt_tokens` or `truncate`. What was left: the refusal now says so and names the way that is served ("ares-server: a cut of the prompt to its last tokens is refused with the way that is served"; test in `tests/sampling.rs`).
+  *Not a defect, 2026-11-25:* the cut is not built by design (`dev/architecture/api.md`, "truncation": in a rendered conversation a cut to the last N tokens lands anywhere, the system prompt included; conversations are cut by whole turns, `truncation: auto` on `/v1/responses`), and none of the clients read for the sweep sends `truncate_prompt_tokens` or `truncate`. What was left: the refusal now says so and names the way that is served ("ares-server: a cut of the prompt to its last tokens is refused with the way that is served"; test in `tests/routes/sampling.rs`).
 
 - [x] A test of the full drive for the SSD level (running out of room is handled, never tested).
       Files: `crates/runtime/src/cache/ssd/mod.rs`, `crates/runtime/tests/cache/ssd.rs`.

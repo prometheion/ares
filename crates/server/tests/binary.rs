@@ -1,6 +1,6 @@
 //! The `ares` binary as an operator runs it, as far as that needs no GPU:
 //! flags, the refusals of a start that cannot work, and a preset file served
-//! before any model is loaded. `tests/real.rs` serves a model.
+//! before any model is loaded. `tests/gpu/real.rs` serves a model.
 
 use std::net::TcpListener;
 use std::path::PathBuf;

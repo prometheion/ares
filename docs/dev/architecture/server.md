@@ -254,7 +254,7 @@ A request's log line names its priority.
   waiting request.
 - `crates/runtime/tests/conductor.rs`: a worse prompt beside a generating sequence owes twice its
   time; a same or better one does not.
-- `crates/server/tests/priority.rs`: the member and the header on all four routes.
+- `crates/server/tests/routes/priority.rs`: the member and the header on all four routes.
 
 </details>
 
@@ -515,8 +515,8 @@ as `is_processing`. `/tools` is `[]`, so the page's agent mode uses the browser'
 `n_predict: 0` asks for one token the answer leaves out (`openai::respond`): prompt and token go
 into the prompt cache, and the usage and timings are the prompt's.
 
-Tests: `crates/server/tests/webui.rs` (the page's calls over the synthetic model, a reload in the
-middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synthetic small model.
+Tests: `crates/server/tests/routes/webui.rs` (the page's calls over the synthetic model, a reload in the
+middle of a stream, a stop), `replay/tests.rs`, and `crates/server/tests/gpu/real_webui.rs` on the synthetic small model.
 
 ## Documents
 
@@ -649,7 +649,7 @@ watch holds those users to their hot sets (`VramWatch::make_room`, a `RoomHold`)
 against what is free then; the holds end with the load. The new model's slots plan for what is
 free plus what other tiers hold above their hot sets, and map only what is free
 (`DeviceRegion::within`, `Slots::new`'s `now`); the rest comes as the others give it up. Test:
-`tests/real_two_mixtures.rs`.
+`tests/gpu/real_two_mixtures.rs`.
 
 **Errors.** Nothing in the file is ignored. The server does not start, and names the file, line
 and reason, for:

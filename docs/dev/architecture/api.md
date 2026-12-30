@@ -342,7 +342,7 @@ tokens the next prompt does not repeat:
   whatever `preserve_reasoning` says, so no reply is repeated: the new prompt parts 2 tokens before
   the old one's end (4 with thinking off).
 
-Through the server (`tests/real_reasoning_cache.rs`, the synthetic small `qwen35` model on a GPU
+Through the server (`tests/gpu/real_reasoning_cache.rs`, the synthetic small `qwen35` model on a GPU
 with the 27B's template, greedy), a client that sends `reasoning_content` back gets, from
 `Snapshot::requests` and `/metrics`:
 
@@ -747,7 +747,7 @@ The legacy `functions` and `function_call` are refused.
 
 <details><summary>Tests with real models</summary>
 
-`crates/server/tests/real_tools.rs` (the synthetic small model on one card, the 27B on two, or a
+`crates/server/tests/gpu/real_tools.rs` (the synthetic small model on one card, the 27B on two, or a
 real model named by `ARES_TEST_API_MODEL`). Whether a model opens a call inside its thinking is
 the model's business, so that test forces it: it bans the token of `</think>` with `logit_bias`
 and biases the marker's token by the least step of a ladder with which the reply has a call, with
@@ -886,7 +886,7 @@ drops `thinking: disabled`, `is_error`, `disable_parallel_tool_use` and every un
 passes images on, enforces `budget_tokens` in its sampler, and answers `end_turn` for a stop string
 (naming it in `stop_sequence`); here it is `stop_sequence`, as at Anthropic.
 
-Tests on the synthetic small model: `crates/server/tests/real_messages.rs`; real models run
+Tests on the synthetic small model: `crates/server/tests/gpu/real_messages.rs`; real models run
 through `ARES_TEST_API_MODEL` (the 27B on one card, or Flash-Next or Qwen4 35B-A3B).
 
 ## The Responses API
@@ -1025,7 +1025,7 @@ kinds it has seen, and calls every response `completed`, even one the limit cut.
 not read `reasoning_effort` (the route has `effort` alone; `--reasoning` decides for the server);
 token probabilities; custom tools (free-text input); `text.format` beside tools that may be called
 (one rule per reply). What Codex sends was read in its source, not tried against a running Codex.
-Tests on the synthetic small model: `crates/server/tests/real_responses.rs`; real models run
+Tests on the synthetic small model: `crates/server/tests/gpu/real_responses.rs`; real models run
 through `ARES_TEST_API_MODEL` (the 27B on one card, or Flash-Next or Qwen4 35B-A3B).
 
 ## Images

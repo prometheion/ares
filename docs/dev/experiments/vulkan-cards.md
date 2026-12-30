@@ -143,7 +143,7 @@ to 30), so their speeds are left out.
 | Qwen3.8-27B UD-Q4_K_S, a first load without `--drafters`: the MTP block, DFlash2 in Q4 and Q2 and both together are loaded in turn and compared, then the chosen one serves; the context by the plan (100 352 tokens) | both, `0:11G,1:10G` | 10 965 and 9559 | 11 264 and 10 240 |
 | Qwen3.8-27B UD-Q4_K_S, its MTP block, the image tower (`--mmproj`) and a prompt with an image, the context by the plan (81 920 tokens) | both, `0:11G,1:9G` | 11 048 and 8044 | 11 264 and 9216 |
 | Qwen3.8-27B UD-IQ2_XXS with its MTP block and Qwen3.5-0.8B Q4_K_M, loaded together from a preset file, 8192 tokens each, both answering at once | RTX 4070, `10G` | 9355 | 10 240 |
-| Qwen3.5-0.8B Q4_K_M, no drafter, the context by the plan (`tests/real_vulkan_cards.rs`) | RTX 4070, `1600M` | 1264 | 1600 |
+| Qwen3.5-0.8B Q4_K_M, no drafter, the context by the plan (`tests/gpu/real_vulkan_cards.rs`) | RTX 4070, `1600M` | 1264 | 1600 |
 
 The second card of the split 27B and 35B stays far under its cap, since the split by layers follows
 the cards' speed and the context is the same on both.

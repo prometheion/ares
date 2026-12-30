@@ -5,7 +5,7 @@
 //! `ARES_TEST_DRAFT_VOCAB` names a draft vocabulary (a token id per line).
 //! The model is split by tensor over both devices with exact products (the
 //! fast kernels are held to the same in `qwen35_windows.rs`,
-//! `qwen35_device_runtime.rs` and the server's `tests/real.rs`): a row
+//! `qwen35_device_runtime.rs` and the server's `tests/gpu/real.rs`): a row
 //! computes the same in a window of several rows as alone. On the real model
 //! the texts and tokens are compared and are the same; the synthetic model's
 //! distributions are flat enough for a near tie to break the other way, so its

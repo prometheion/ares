@@ -11,7 +11,7 @@ running (load 13 to 25). One request: an email (a JSON object of `from`, `subjec
 German `body`) and four questions: a choice of 4 options with descriptions, a noul, a score of
 5 levels and a choice of 30 options (letters, then two-letter labels). The tokenizer of Qwen3.5
 and Qwen3.8 has 230 two-letter labels after Z that are one token where the reply starts (256
-labels). `crates/model/tests/qwen35_decisions.rs`, `crates/server/tests/real_systemone.rs`.
+labels). `crates/model/tests/qwen35_decisions.rs`, `crates/server/tests/gpu/real_systemone.rs`.
 
 | Model, placement | Checked against | Result |
 | --- | --- | --- |
