@@ -303,7 +303,7 @@ impl Default for Options {
 impl Options {
     /// The most rows of a wide step or a pass in which the CPU takes part
     /// ([`Options::cpu_rows`]), where the experts read rows of `width` values: as many as
-    /// [`wide::CPU_ACT_BYTES`] hold, and none with [`Precision::Exact`], whose wide steps multiply the
+    /// `wide::CPU_ACT_BYTES` hold, and none with [`Precision::Exact`], whose wide steps multiply the
     /// experts' f16 rows, where the CPU's are 8-bit.
     pub fn wide_cpu_rows(&self, width: u64) -> u32 {
         // A byte a value, and a scale and a sum for 32 of them.
