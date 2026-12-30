@@ -1,6 +1,6 @@
 //! Mistral 5 Nano's image prompt on the made-up mixture model: a prompt with an image whose
-//! rows come from the projector's CPU reference (`nemochonk::vision::Reference`) instead of the
-//! device tower, which is not written yet. The runtime stages those rows, the part splices them
+//! rows come from the projector's CPU reference (`nemochonk::vision::Reference`): the device tower
+//! has kernels for the real head size only, and `nemochonk_vision_device` tests it. The runtime stages those rows, the part splices them
 //! over the placeholder token's rows before the first layer (and before its early routers
 //! read the streams), and the model answers from them. A second request for the same image
 //! takes the rows from the image store and does not run the tower again.

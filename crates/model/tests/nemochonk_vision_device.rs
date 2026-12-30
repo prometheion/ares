@@ -4,15 +4,13 @@
 //! - `ARES_TEST_CUDA=1` runs the CUDA tower on every card, `ARES_TEST_VULKAN=1` the Vulkan tower
 //!   on the devices `ARES_TEST_DEVICES` names (`0` unless set);
 //! - `ARES_TEST_MISTRAL5_MMPROJ`: the real projector (`mmproj-BF16.gguf`), whose test runs an
-//!   image of 56 x 56 pixels (4 x 4 patches, 2 x 2 cells, one break row).
+//!   image of 280 x 224 pixels (20 x 16 patches, 80 cells and 7 break rows); without it only the
+//!   made-up projector runs.
 //!
-//! Today the device pass is written against the kernels' trait and the load reports the missing
-//! kernels by name (`rms_norm_f16`, `gate_f16`, `rotate_2d`, attention at `head_dim` 128); once
-//! they are written this test exercises the pass, its homes and its units against the reference.
-//!
-//! The tolerance is measured per image: the distance between the reference with llama.cpp's
-//! roundings (`Arithmetic::ForkCpu`) and without says how far f16 operands carry this image; the
-//! device may be [`ROUNDING_NOISE`] times that far from the exact rows, plus [`FLOOR`].
+//! The tolerance is measured per image as for the other towers (`tests/qwen3vl_device.rs`): the
+//! distance between the reference with the device's roundings (`Arithmetic::HalfOperands`) and
+//! without says how far f16 operands carry this image; the device may be [`ROUNDING_NOISE`]
+//! times that far from the exact rows, plus [`FLOOR`].
 //!
 //! With `--nocapture` it prints the time of each image's passes: the first on a tower, which
 //! also prepares what the kernels need on their first use, and a second in each home.
@@ -32,7 +30,7 @@ mod common;
 /// How many times the f16 operands' own distance the device may be from the exact rows.
 const ROUNDING_NOISE: f64 = 3.0;
 /// And this much besides.
-const FLOOR: f64 = 5e-3;
+const FLOOR: f64 = 1e-3;
 
 /// The relative root of the summed squared differences, and the largest difference.
 fn distance(a: &[f32], b: &[f32]) -> (f64, f64) {
@@ -97,11 +95,11 @@ impl Case {
                 }
             })
             .unwrap();
-        let fork = Reference::new(config, weights)
-            .with_arithmetic(Arithmetic::ForkCpu)
+        let half = Reference::new(config, weights)
+            .with_arithmetic(Arithmetic::HalfOperands)
             .encode(&pixels, width, height)
             .unwrap();
-        let between = distance(&fork.data, &exact.data).0;
+        let between = distance(&half.data, &exact.data).0;
         let name = format!("scene-{width}x{height}");
         eprintln!(
             "{name}: the reference in {:.1} s, f16 operands carry it {between:.2e}",
@@ -136,7 +134,7 @@ fn check<B: Gpu>(
     let load = |home| {
         let layout = Layout::of::<B>();
         DeviceTower::<B>::load(device, kernels, config, weights, home, layout)
-            .unwrap_or_else(|error| panic!("{what}: the image tower does not load yet: {error}"))
+            .unwrap_or_else(|error| panic!("{what}: the image tower does not load: {error}"))
     };
     let (mut vram, mut ram) = (load(Home::Vram), load(Home::Ram));
     let (max_cells, max_rows) = cases
@@ -254,9 +252,10 @@ fn on_every_device(config: &Config, weights: &Weights<'_>, cases: &[Case]) {
     }
 }
 
-/// The made-up projector of the devices' kernel sizes: heads of 128 values, width 256,
-/// feed-forward 256, adapter 256, rows of 64 and patches of 14 pixels; every input width is a
-/// multiple of 64 and the output a multiple of 4.
+/// Made-up projectors of the devices' kernel sizes: heads of 128 values, width 256, feed-forward
+/// 448, adapter 320, rows of 64 and patches of 14 pixels; every input width is a multiple of 64
+/// and the output a multiple of 4. One has the real file's norms, the other `v.post_ln` in the
+/// place of `v.pre_ln`. The largest image has 2400 patches, which a block takes in two groups.
 #[test]
 fn the_synthetic_tower_matches_the_reference_on_every_device() {
     if std::env::var_os("ARES_TEST_CUDA").is_none()
@@ -269,13 +268,13 @@ fn the_synthetic_tower_matches_the_reference_on_every_device() {
         patch: 14,
         merge: 2,
         n_embd: 256,
-        n_ff: 256,
+        n_ff: 448,
         n_head: 2,
-        n_adapter: 256,
+        n_adapter: 320,
         n_out: 64,
         n_layer: 2,
-        image_size: 112,
-        longest_edge: 84,
+        image_size: 840,
+        longest_edge: 840,
         eps: 1e-5,
         rope_base: 10000.0,
         mean: [0.48, 0.46, 0.41],
@@ -284,18 +283,20 @@ fn the_synthetic_tower_matches_the_reference_on_every_device() {
         post_ln: false,
         seed: 9,
     };
-    let dir = common::TempDir::new("nano-device");
-    let gguf = Gguf::open(dir.file("mmproj.gguf", &Synthetic::new(shape).bytes())).unwrap();
-    let config = Config::from_gguf(&gguf).unwrap();
-    let weights = Weights::load(&gguf, &config).unwrap();
-    let cases: Vec<Case> = [(28, 28, 1), (56, 28, 2), (56, 56, 3)]
-        .into_iter()
-        .map(|(w, h, seed)| Case::new(&config, &weights, w, h, seed))
-        .collect();
-    on_every_device(&config, &weights, &cases);
+    let sizes = [(28, 28, 1), (56, 28, 2), (252, 140, 3), (672, 700, 4)];
+    let after = Shape { pre_ln: false, post_ln: true, seed: 10, ..shape.clone() };
+    for (shape, sizes) in [(shape, &sizes[..]), (after, &sizes[1..2])] {
+        let dir = common::TempDir::new("nano-device");
+        let gguf = Gguf::open(dir.file("mmproj.gguf", &Synthetic::new(shape).bytes())).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let cases: Vec<Case> =
+            sizes.iter().map(|&(w, h, seed)| Case::new(&config, &weights, w, h, seed)).collect();
+        on_every_device(&config, &weights, &cases);
+    }
 }
 
-/// The real projector on an image of 56 x 56 pixels (4 x 4 patches, 2 x 2 cells, one break row).
+/// The real projector on an image of 280 x 224 pixels (20 x 16 patches).
 #[test]
 fn the_real_tower_matches_the_reference_on_every_device() {
     let Some(path) = env_path("ARES_TEST_MISTRAL5_MMPROJ") else {
@@ -311,6 +312,6 @@ fn the_real_tower_matches_the_reference_on_every_device() {
     let gguf = Gguf::open(&path).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
-    let cases = [Case::new(&config, &weights, 56, 56, 7)];
+    let cases = [Case::new(&config, &weights, 280, 224, 7)];
     on_every_device(&config, &weights, &cases);
 }

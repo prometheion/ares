@@ -39,7 +39,7 @@ use crate::nemochonk::vision::Config;
 use crate::nemochonk::vision::image::{Order, Row, normalize, patch_rows, resize, target_size};
 use crate::nemochonk::vision::weights::Weights;
 use crate::qwen3vl::error::{Error, Result};
-use crate::qwen3vl::reference::{add, gelu, gelu_fork, matmul, to_half};
+use crate::qwen3vl::reference::{add, gelu, gelu_fork, half_rows, matmul, to_half};
 use crate::reference::{rms_norm, silu};
 use crate::vision::reference::{AttentionShape, attention, merge, rotate};
 
@@ -54,6 +54,11 @@ pub enum Arithmetic {
     /// f16 (`gelu_fork`). Matrices of other types read their rows as they are;
     /// the attention is in `f32` as there.
     ForkCpu,
+    /// With the roundings of the device's products, as `crate::qwen3vl::Arithmetic::HalfOperands`
+    /// describes them: rows into a product scaled and rounded to f16, every weight rounded to
+    /// f16, the rotated queries and keys, the values and the probabilities rounded to f16. The
+    /// device tests take their tolerance from its distance to the exact rows.
+    HalfOperands,
 }
 
 /// A point of the pass whose values [`Reference::encode_traced`] hands out.
@@ -210,7 +215,7 @@ impl<'a> Reference<'a> {
             tap(Stage::QueryRotated(l), &query);
             tap(Stage::KeyRotated(l), &key);
             tap(Stage::Value(l), &value);
-            if self.arithmetic == Arithmetic::ForkCpu {
+            if self.arithmetic != Arithmetic::Exact {
                 for t in [&mut query, &mut key, &mut value] {
                     t.iter_mut().for_each(|v| *v = to_half(*v));
                 }
@@ -222,7 +227,7 @@ impl<'a> Reference<'a> {
                 AttentionShape { n_embd: e, head_dim: c.head_dim(), n_head: c.n_head },
                 self.threads,
                 std::slice::from_ref(&(0..n)),
-                false,
+                self.arithmetic == Arithmetic::HalfOperands,
             );
             tap(Stage::Attention(l), &attended);
             let out = self.product(&block.out, &attended, n);
@@ -276,8 +281,13 @@ impl<'a> Reference<'a> {
     }
 
     /// The patch rows through the single patch kernel. No bias.
-    fn patches(&self, rows: Vec<f32>, n_patches: usize) -> Vec<f32> {
+    fn patches(&self, mut rows: Vec<f32>, n_patches: usize) -> Vec<f32> {
         let c = self.config;
+        if self.arithmetic == Arithmetic::HalfOperands {
+            half_rows(&mut rows, c.patch_len());
+            let matrix: Vec<f32> = self.weights.patch.iter().map(|v| to_half(*v)).collect();
+            return matmul(self.threads, &matrix, c.n_embd, c.patch_len(), &rows, n_patches);
+        }
         if self.arithmetic == Arithmetic::ForkCpu {
             let half =
                 |values: &[f32]| -> Vec<f32> { values.iter().map(|v| to_half(*v)).collect() };
@@ -326,13 +336,21 @@ impl<'a> Reference<'a> {
 
     /// `x` through a matrix: `n` rows.
     fn product(&self, m: &Matrix<'_>, x: &[f32], n: usize) -> Vec<f32> {
-        let weights = m.decode();
+        let mut weights = m.decode();
         let rounded: Vec<f32>;
-        let x = if self.arithmetic == Arithmetic::ForkCpu && m.ty() == GgmlType::BF16 {
-            rounded = x.iter().map(|v| bf16_to_f32(f32_to_bf16(*v))).collect();
-            &rounded
-        } else {
-            x
+        let x = match (self.arithmetic, m.ty()) {
+            (Arithmetic::HalfOperands, _) => {
+                weights.iter_mut().for_each(|v| *v = to_half(*v));
+                let mut rows = x.to_vec();
+                half_rows(&mut rows, m.cols());
+                rounded = rows;
+                &rounded
+            }
+            (Arithmetic::ForkCpu, GgmlType::BF16) => {
+                rounded = x.iter().map(|v| bf16_to_f32(f32_to_bf16(*v))).collect();
+                &rounded
+            }
+            _ => x,
         };
         matmul(self.threads, &weights, m.rows(), m.cols(), x, n)
     }
