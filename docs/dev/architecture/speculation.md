@@ -240,19 +240,51 @@ observed). That gives the chance of a draft the drafter has just made.
 A chain is made link by link, so the rule applies where it is made. One more link is made when it
 raises the step's rate, the number windows are chosen by:
 
-`reach * mean >= rate * ms`
+`mean of max(0, reach * chance - rate * row) >= rate * link`
 
 | Term | Meaning |
 | --- | --- |
 | `reach` | the product of the chances of the drafts made so far |
-| `mean` | the chance of a draft whose probability is not known yet (the average over verified drafts) |
+| `mean`, `chance` | over the drafts of late, by the probability the drafter gave them: that of the next is not known yet. How often a draft is how sure is counted over all drafts made, with one decay (about the last 1000), how often it is then right over those verified |
 | `rate` | the tokens per millisecond the step was chosen for |
-| `ms` | what the curve says the link takes |
+| `row` | what the row of the next draft costs the verifying step, with the cells it reads, by the table of prices: the cheapest average over it and the rows that can follow it in the window. Once the link is made its chance is known, and only a draft worth its row is verified |
+| `link` | what the curve says the link takes, divided by the chains of the step that go on to it, which make it together: this one, and of the others as many as got over the bar of the round before |
+
+Where a row costs nothing this is `reach * mean >= rate * link`, the rule until 2026-12-30. A model whose
+rows miss experts pays for each.
+
+**The bar of a sequence.** The bar and the worth of a probability are those of all texts together, but a
+draft the drafter gives 0.6 is right more often in a call of a tool, which it knows by heart, than in prose.
+So the bars a window gets are divided by how many times as often as the drafter's its own drafts were
+accepted, once for each draft up to the link's (`Drafting::bars_for`): a sequence the drafter fares well with
+goes on at a lower reach, one it fares badly with ends sooner. With one bar for all the 27B wrote its calls of
+tools 8 % slower than before there was a price of the row. A new sequence has everybody's bars.
+
+**Why an average, and why shared.** A step can cost 15 ms more from one row on, where a launch of the
+weights ends, and the rows behind it next to nothing. Four sequences reach such an edge, and a bar that
+charged it to the one row at it, and the whole link to every chain, ended chains that paid: the 27B on two cards
+wrote 9 % slower with four agents (2026-12-30, before a merge). The two forms were chosen in a simulation of the
+policy with one to eight sequences on the prices of three models.
+
+The rows of a drafter that makes all of its drafts in one pass (DFlash2) are no price of a link: it ends
+no chain, and the choice of its window pays for its rows.
+
+**The first link** is asked for by the same rule (`Drafting::ask_for_first_link`). The windows are
+chosen at a drafter's average, as if each of its drafts were verified. On a model whose rows are dear that
+is near break-even for a drafter that is right half of the time: after a text it guessed badly it was
+no longer asked, so it showed nothing better, and Mistral 5 Nano's block could hardly draft for more than a
+thousand tokens. But a chain asked for costs its link, and only a sure draft its row. So where no window
+pays, the chain is made all the same if its first link's bar is under 1, and the round then
+verifies what it is sure of. The bar speaks for all sequences together. One whose own first drafts were not
+right often enough to pay for a row is not asked: a text the drafter is sure of and wrong about costs
+that text its drafts, and no other. And only a sequence that drafts by itself is asked for so: beside
+others a round is shared, and what it takes longer a prompt that waits has less.
 
 The conductor writes the table of chances and, for every draft row, the reach its link needs
-(`ares_sched::need`) into the step record ("draft bars"). The drafter multiplies the chances of its
+(`ares_sched::Confidence::need`) into the step record ("draft bars"). The drafter multiplies the chances of its
 picks and ends the chain at the first link whose bar the reach misses. There is no threshold of its
-own: a link that costs nothing is always made, one that costs more than a token never.
+own: where neither the link nor its row costs anything it is always made, and one that costs more than a
+token never.
 
 A link not made comes back as no draft (`u32::MAX`). The choice of a window's drafter knows it: a
 chain is priced by the links expected to be made (the share of drafts that leave a chain above each

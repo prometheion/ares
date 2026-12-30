@@ -75,6 +75,17 @@ impl Acceptance {
         }
     }
 
+    /// How many times as often as `all` says the drafts were accepted, over
+    /// all positions together: 1 for a sequence like the others or one of
+    /// which nothing is known. `start` is the belief where `all` has seen
+    /// nothing.
+    pub fn against(&self, all: &Acceptance, start: f64) -> f64 {
+        let accepted: f64 = self.accepted.iter().sum();
+        let tested = self.tested.iter().enumerate();
+        let expected: f64 = tested.map(|(i, tested)| tested * all.rate(i, start)).sum();
+        (accepted + BELIEF) / (expected + BELIEF)
+    }
+
     /// How likely position `position` is accepted given the ones before it
     /// were, from what was measured and `belief` for what was not.
     pub fn rate(&self, position: usize, belief: f64) -> f64 {

@@ -347,3 +347,119 @@ fn a_request_counts_the_experts_of_the_steps_it_ran_in() {
     drive(&mut c);
     assert_eq!(usage_of(&plain).experts, None);
 }
+
+/// A conductor that is to write a text of 300 tokens with a drafter of `kind` that is right half of
+/// the time and says when, on a device whose steps take 10 ms and 5 ms a row. Its links take
+/// `link`, and with `trees` it fills draft trees.
+fn drafting(kind: DrafterKind, trees: bool, link: Duration) -> Conductor {
+    let mut spec = SyntheticConfig::small(Split::Single, 1);
+    spec.context_length = 1024;
+    // No text repeats, so that the n-gram drafter has nothing to say.
+    (spec.context.window, spec.context.epoch, spec.context.buckets) = (1, 1, 512);
+    (spec.mtp_links, spec.mtp_accuracy) = (3, vec![0.5]);
+    spec.mtp_probability = Some((0.95, 0.1));
+    spec.drafter = kind;
+    let model = Arc::new(SyntheticModel::new(spec).unwrap());
+    let config = RuntimeConfig {
+        pages: 512,
+        cells_per_page: 4,
+        max_slots: 4,
+        window_rows: 4,
+        warm_up: true,
+        ..RuntimeConfig::default()
+    };
+    let host = HostExecutor::new(model.clone(), model.config().max_rows, config.max_slots)
+        .with_pool(config.pages, config.cells_per_page)
+        .with_row_cost(Duration::from_millis(10), Duration::from_millis(5))
+        .with_link_cost(link)
+        .without_sleeping();
+    let host = if trees { host.with_branch_trees() } else { host };
+    let (_tx, rx) = mpsc::channel();
+    let mut c = Conductor::new(model, config, Box::new(host), rx, None);
+    c.warm_up().unwrap();
+    let submission = Submission {
+        id: RequestId(1),
+        prompt: "a text".bytes().map(u32::from).collect(),
+        boundaries: Vec::new(),
+        images: Vec::new(),
+        max_tokens: Some(300),
+        stop: Watch::new(&[], None),
+        sampling: Sampling::default(),
+        draft: true,
+        cache: false,
+        filter: None,
+        priority: 0,
+        displace: false,
+        sink: EventSink::new(|_| true),
+        role: Role::Request,
+        lora: Vec::new(),
+        lora_key: Vec::new(),
+    };
+    c.handle(Command::Submit(Box::new(submission)));
+    c
+}
+
+/// [`drafting`], when the text is written.
+fn drafted(kind: DrafterKind, trees: bool, link: Duration) -> Conductor {
+    let mut c = drafting(kind, trees, link);
+    drive(&mut c);
+    let ran = c.stats.counters.model_draft_steps;
+    assert!(ran > 30, "the drafter ran in {ran} steps");
+    c
+}
+
+/// The share of the drafts the policy counted that are sure ones: half of those made, and all of them
+/// where the policy was not told of any.
+fn sure_share(c: &Conductor) -> f64 {
+    c.drafting.confidences[0].share_at_least(0.5).0
+}
+
+#[test]
+fn the_chains_of_an_mtp_block_end_by_the_price_of_their_rows() {
+    let c = drafted(DrafterKind::Mtp, false, Duration::from_millis(1));
+    // Half of the drafts are worth a row of 5 ms at about 1.3 tokens in 20 ms: with its share of the
+    // row a link has to be reached one time in three or more, for its own millisecond in seven.
+    let needs = &c.drafting.needs[0];
+    assert!(needs.iter().all(|need| (0.3..0.9).contains(need)), "{needs:?}");
+    assert!((0.35..0.75).contains(&sure_share(&c)), "{}", sure_share(&c));
+}
+
+#[test]
+fn the_drafts_of_a_tree_are_counted_as_made() {
+    let c = drafted(DrafterKind::Mtp, true, Duration::from_millis(1));
+    assert!(c.stats.counters.tree_windows > 0, "no tree ran");
+    assert!((0.35..0.75).contains(&sure_share(&c)), "{}", sure_share(&c));
+}
+
+#[test]
+fn the_drafts_of_a_dflash_drafter_are_offered_at_their_whole_worth() {
+    // One pass makes them all: no link costs anything, and none is left out.
+    let c = drafted(DrafterKind::Dflash, false, Duration::ZERO);
+    assert!((0.35..0.75).contains(&sure_share(&c)), "{}", sure_share(&c));
+    let passes = c.drafting.passes();
+    assert!(passes[0].iter().all(|pass| *pass == (1.0, 1.0)), "{passes:?}");
+}
+
+#[test]
+fn a_window_has_the_bars_of_its_own_sequence() {
+    let mut c = drafting(DrafterKind::Mtp, false, Duration::from_millis(1));
+    let prior = c.config.draft_prior;
+    let mut scaled = 0;
+    while c.active > 0 || !c.waiting.is_empty() {
+        // What was known before the step, from which it made its bars.
+        let engine = c.drafting.engines[0].clone();
+        let own = c.slots.iter().flatten().next().map(|a| a.model_acceptance[0].clone());
+        let ran = c.stats.counters.model_draft_steps;
+        c.step(Instant::now());
+        let Some((own, a)) = own.zip(c.slots.iter().flatten().next()) else { continue };
+        if c.stats.counters.model_draft_steps == ran || a.model_needs.len() < 2 {
+            continue;
+        }
+        let after = std::mem::replace(&mut c.drafting.engines[0], engine);
+        let bars: Vec<f32> = c.drafting.bars_for(0, &own, prior, a.model_needs.len() - 1).collect();
+        c.drafting.engines[0] = after;
+        assert_eq!(a.model_needs[1..], bars);
+        scaled += usize::from(bars[..] != c.drafting.needs[0][..bars.len()]);
+    }
+    assert!(scaled > 30, "{scaled} windows had bars other than everybody's");
+}

@@ -116,7 +116,7 @@
 //! records), and a page that has an owner again is not named.
 //!
 //! **Draft bars** let a drafter that makes its links one after the other end a
-//! chain where one more link is not expected to pay (`ares_sched::need`): the
+//! chain where one more link is not expected to pay (`ares_sched::Confidence::need`): the
 //! reach of a chain is the product of the chances of the drafts it has made,
 //! each read from the table by the probability the drafter gave it, and link
 //! `j` is made while the reach is at least the bar of its row. Link 0 has no

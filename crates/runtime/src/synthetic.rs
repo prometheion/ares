@@ -158,6 +158,9 @@ pub struct SyntheticConfig {
     /// that is right and for one that is wrong. `None`: it reports none, and
     /// makes every link it is asked for.
     pub mtp_probability: Option<(f32, f32)>,
+    /// What the model says its drafter is: an MTP block, whose chains end by bars, or a DFlash
+    /// drafter, which makes all of its drafts in one pass.
+    pub drafter: DrafterKind,
     /// While set, the model's drafters cannot draft ([`Model::drafters_paused`]), as a
     /// real model's MTP block whose experts are lent to a prompt.
     pub mtp_paused: Arc<std::sync::atomic::AtomicBool>,
@@ -216,6 +219,7 @@ impl SyntheticConfig {
             mtp_links: 0,
             mtp_accuracy: Vec::new(),
             mtp_probability: None,
+            drafter: DrafterKind::Mtp,
             mtp_paused: Arc::default(),
             follow_due: Arc::default(),
             room_taken_from: None,
@@ -847,7 +851,7 @@ impl Model for SyntheticModel {
     fn drafters(&self) -> Vec<crate::Drafter> {
         match self.config.mtp_links {
             0 => Vec::new(),
-            drafts => vec![crate::Drafter { kind: DrafterKind::Mtp, drafts }],
+            drafts => vec![crate::Drafter { kind: self.config.drafter, drafts }],
         }
     }
 

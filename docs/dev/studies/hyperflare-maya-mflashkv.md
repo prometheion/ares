@@ -555,7 +555,7 @@ issue.*
 - **Gain.** One host round trip and one record per drafted round; likely low single-digit per
   cent of a round, to be sized from the step profile. It is also what lever 21 needs for drafting
   rounds. Requests with a grammar keep the host path.
-- **Effort.** Medium to large: the bars (`ares_sched::need`) already reach the device; the length
+- **Effort.** Medium to large: the bars (`ares_sched::Confidence::need`) already reach the device; the length
   choice from the `Confidence` tables would move into a kernel.
 
 ### 23. Checkpoint spacing from a measured work budget

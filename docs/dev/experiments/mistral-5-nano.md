@@ -206,7 +206,8 @@ and 71 %.
 
 **Code is where a load can go wrong.** In the three code replies the two loads of the block verified 132 and
 34 first links, and the first start above 359: a load can hardly draft for more than a thousand tokens. The
-list's loads do not (363 and 417), whose links cost a third. Why is not known yet.
+list's loads do not (363 and 417), whose links cost a third. Why, and the mend, is
+[below](#when-a-draft-is-worth-its-row): this table has the policy of before.
 
 **What it costs.** A load prices steps of one, two and three rows at 17 to 18, 19 to 20 and 21 to 22 ms, and
 a link at 2.4 ms, nearly all of it the head's 262 144 rows; 0.8 ms with the list. Of the links made only
@@ -229,6 +230,83 @@ Where nothing depends on the clock, in the made-up model's tests, the tokens are
 
 **Vulkan** on the same card, one load each, without the list: whole replies 34, 33 and 35 tokens/s without
 drafts, 34, 36 and 45 with the block.
+
+### When a draft is worth its row
+
+2026-12-30, the same machine and setup. Two rules of the draft policy took a draft's row for free or for
+certain, and here it is neither: a load prices a second row at 2 to 3 ms and one of real text at 5 to 8,
+where a link takes 2.4
+([speculation.md](../architecture/speculation.md#the-chain-is-cut-by-the-drafters-own-probability)).
+
+- *A chain ended by what a link costs, not by what the row costs that verifies it.* In the first load of the
+  table above 3069 links were made and 1130 verified.
+- *A window was chosen as if every draft were verified.* With a drafter that is right half of the time that
+  is near break-even: 1.45 tokens in 30 ms against one in 20. After a text it guessed badly the block was
+  not asked, so it showed nothing better, for a thousand tokens. That is the load above that hardly drafts
+  code; it was there before the first rule was changed.
+
+Now a link counts what a draft of each range of probability is worth beyond its row, and the first link is
+asked for by the same rule. Nine loads each, old and the first form of the new rule in turn, the block without the
+list:
+
+| Mean of nine loads (least to most) | old | new |
+| --- | ---: | ---: |
+| Verified first links in the three code replies | 227 (131 to 353) | 341 (281 to 414) |
+| Whole replies: prose | 52.8 (51.2 to 55.1) | 54.1 (52.2 to 56.0) |
+| code | 51.1 (49.9 to 51.9) | 53.3 (52.0 to 55.3) |
+| calls | 68.3 (65.6 to 71.3) | 69.7 (65.4 to 74.4) |
+| Decode, short | 48.7 (47.3 to 50.0) | 51.0 (50.2 to 51.8) |
+| behind 6000 | 54.3 (52.2 to 55.6) | 57.5 (56.2 to 59.5) |
+| Links made in a load | 2916 (1916 to 3854) | 2102 (1963 to 2254) |
+
+Every new load writes code faster than any old one. The end of the chains alone, without the first link, was
+no gain: five loads had 56.1 tokens/s for whole replies, where the old rule has 57.4 (an hour before these, not
+in turn with them).
+
+With the list, two loads three hours after those of the table above: short replies 54.8 tokens/s, behind 6000
+tokens 60.5, whole ones 61.5, where they have 52.9, 57.2 and 59.6.
+
+**The first form was slower with four agents**, and the turns a minute, which were all that was looked at,
+did not show it. What each form of the rule lost, against the old rule in turn with it:
+
+| Form | what it lost |
+| --- | --- |
+| the first: the price of the one row a draft takes, and the whole link for every chain | the 27B with four agents wrote 43.3 tokens/s where no other prompt waited, not 47.5 (four loads each), at 13.4 turns a minute both |
+| the row's average on to the window's end, the link shared by the chains that go on to it | the 27B took 65 rounds for a reply that calls tools, not 58 (four loads and ten); Nano with four agents took 6.39 turns a minute, not 6.55 (seven loads each) |
+
+At the end of a launch of the weights a step costs 15 ms more, and the rows behind it next to nothing: that is no
+price of one row. One bar for all texts ends a chain too soon where the drafter is right more often
+than its probabilities say. And beside other sequences the first link was asked for too, the rounds took
+longer, and the prompts that wait paid for it.
+
+**The rule as it stands** also lets the bars of a sequence follow how its own drafts fare, and asks for the
+first link by its own rule only for a sequence that drafts by itself. Old against new, in turn, no load
+left out but a fourth pair of Nano's, whose results were deleted unread; tokens/s as the mean (least to most),
+"beside a waiting prompt" while another request's prompt waits:
+
+| | loads (with whole replies) | Decode, short | behind 6000 | whole replies | four agents: decode, no prompt waits | beside a waiting prompt | turns a minute |
+| --- | ---: | --- | --- | --- | --- | --- | --- |
+| Mistral 5 Nano (machine A, its block), old | 8 (3) | 48.4 (47.5 to 49.4) | 54.4 (52.8 to 56.1) | 58.0 (57.5 to 58.4) | 32.6 (29.4 to 36.5) | 14.0 (13.8 to 14.2) | 6.46 (6.26 to 6.91) |
+| new | 8 (3) | 51.1 (50.2 to 52.2) | 57.1 (55.9 to 58.3) | 58.9 (57.4 to 60.7) | 32.4 (29.5 to 35.6) | 14.0 (13.6 to 14.3) | 6.42 (6.28 to 6.56) |
+| Qwen4-35B (UD-Q4_K_XL, machine A, `--ram 40G`, its block), old | 4 (4) | 94.6 (92.0 to 97.9) | 99.8 (95.4 to 104.3) | 113.8 (111.3 to 116.6) | 50.6 (47.0 to 53.1) | 12.7 (11.8 to 13.1) | 16.64 (15.61 to 17.10) |
+| new | 4 (4) | 101.3 (99.3 to 102.9) | 106.1 (104.1 to 108.9) | 116.9 (112.3 to 121.7) | 52.6 (51.5 to 53.5) | 12.4 (11.8 to 12.9) | 16.97 (16.67 to 17.16) |
+| Qwen3.8-27B (UD-Q4_K_S, machine B, tensor split 0.625 to 0.375, K and V in q5, 262 144 tokens, its block), old | 6 (6) | 89.3 (87.1 to 91.6) | 80.4 (77.3 to 83.7) | 112.2 (109.6 to 113.9) | 44.4 (42.4 to 46.7) | 13.8 (13.1 to 15.1) | 13.34 (13.04 to 13.56) |
+| new | 6 (6) | 89.9 (88.5 to 90.9) | 80.3 (79.3 to 83.0) | 113.2 (110.2 to 116.9) | 45.6 (43.1 to 48.1) | 14.1 (13.7 to 14.7) | 13.60 (13.31 to 13.89) |
+
+For one request Nano writes 5 to 6 % faster in the short replies and behind 6000 tokens, the 35B 6 to 7 %; in the
+whole replies both gain less than their loads differ by (1.5 and 2.8 %). The 27B, whose rows of one launch cost
+next to nothing, is as fast as before. With four agents no line of the three models is lower by more than its
+loads differ by. The first token of an agent's turn comes later on the 27B, 4.4 s in the median and not 3.9 (the
+loads overlap: 3.8 to 5.2 and 3.5 to 4.3), and as before on the other two (14.2 and 13.9 s, 2.4 and 2.4). Of the 15
+texts for one request three of code are 1.5 to 2.8 % slower on the 27B: 75.8 tokens/s and not 77.5, 154.4 and not
+156.8, and 82.4 and not 84.8, this one in every load. DFlash2 ends no chain by bars: Muse Glimmer 1.5 30B had 89.2 and 90.2 tokens/s in
+short replies and 45.5 and 46.5 with four agents, two loads each of the first form. On Vulkan the new rule has
+not been measured.
+
+Eight more pairs of Nano on 2026-12-31, the order swapped in every second, for the turns a minute alone, which the
+form before had lowered: 6.49 (6.39 to 6.60) and 6.44 (6.35 to 6.50). Over all sixteen pairs that is 0.7 % fewer, with
+a 95 % interval of -2.1 to +0.6 %: no loss is shown, and one of up to 2 % is not excluded. The short replies and
+those behind 6000 tokens were 2 to 6 % faster over the sixteen.
 
 ## Images
 

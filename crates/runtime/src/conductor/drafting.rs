@@ -359,7 +359,8 @@ impl Conductor {
             a.draft_links = Some(*rows as u32);
             a.draft.resize(*rows, 0);
             a.model_needs.truncate(1);
-            a.model_needs.extend(self.drafting.needs[d].iter().take(*rows - 1));
+            let own = &a.model_acceptance[d];
+            a.model_needs.extend(self.drafting.bars_for(d, own, prior, *rows - 1));
         }
         for (slot, extra_rows, _) in extras {
             if let Some(request) = self.requests.iter_mut().find(|r| r.seq.0 == slot as u32) {
@@ -442,6 +443,7 @@ impl Conductor {
                         a.model_probs
                             .extend_from_slice(&self.output.draft_probs[at..at + chain_made]);
                     }
+                    self.drafting.confidences[d].all_made(&a.model_probs);
                     at = end;
                     longest[d] = longest[d].max(chain_made);
                     let counters = &mut self.stats.counters;
@@ -460,6 +462,7 @@ impl Conductor {
             if reports {
                 a.model_probs.extend_from_slice(&self.output.draft_probs[at..at + made]);
             }
+            self.drafting.confidences[d].all_made(&a.model_probs);
             at = end;
             longest[d] = longest[d].max(made);
             let counters = &mut self.stats.counters;

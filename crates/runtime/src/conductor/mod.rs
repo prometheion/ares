@@ -455,7 +455,7 @@ struct Active {
     offered: Vec<Vec<f64>>,
     model_chances: Vec<f64>,
     /// For a window that takes the model's own drafts: the reach its chain
-    /// needs for each link ([`ares_sched::need`]).
+    /// needs for each link ([`ares_sched::Confidence::need`]).
     model_needs: Vec<f32>,
     /// The selected nodes of a model drafter's best-first tree for the round,
     /// and the leaf path segments written into the record for it.
@@ -1009,7 +1009,8 @@ impl Conductor {
         let drafters = model.drafters();
         // A step that waits for what it fetches is dear because of what it
         // fetched, not because the machine was busy.
-        let drafting = Drafting::new(drafters.len(), config.window_rows);
+        let by_bars = drafters.iter().map(|drafter| drafter.kind.ends_chains_by_bars());
+        let drafting = Drafting::new(by_bars, config.window_rows);
         let estimate =
             if model.steps_wait_for_fetches() { Estimate::Mean } else { Estimate::WithoutLargest };
         let admission = AdmissionConfig {

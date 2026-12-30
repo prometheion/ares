@@ -107,9 +107,17 @@ pub struct Wish<'a> {
 
 impl Wish<'_> {
     /// The load of the sequence's window with `drafts` rows of `offer`.
-    fn load(&self, offer: Option<&Offer<'_>>, drafts: u32) -> Load {
+    pub(crate) fn load(&self, offer: Option<&Offer<'_>>, drafts: u32) -> Load {
         let tree = drafts > 0 && offer.is_some_and(|offer| offer.parents.is_some());
         Load::window(self.reads, 1 + drafts, self.together && !tree)
+    }
+}
+
+impl Choice {
+    /// The load of the window that `wish` gets.
+    pub(crate) fn load(&self, wish: &Wish<'_>) -> Load {
+        let offer = self.drafter.and_then(|d| wish.offers.iter().find(|o| o.drafter == d));
+        wish.load(offer, self.drafts)
     }
 }
 
@@ -197,7 +205,7 @@ pub fn choose(wishes: &[Wish<'_>], prices: &Prices<'_>) -> Vec<Choice> {
 /// The rate a choice is expected to have, in tokens per millisecond of the
 /// whole step: what [`choose`] maximised. For whoever decides something else
 /// by the same rule (a drafter that ends its chain where one more link would
-/// lower this, see [`need`](crate::need)).
+/// lower this, see [`Confidence::need`](crate::Confidence::need)).
 pub fn rate(wishes: &[Wish<'_>], prices: &Prices<'_>, choices: &[Choice]) -> f64 {
     let assigned: Vec<Option<usize>> = choices.iter().map(|c| c.drafter).collect();
     let drafts: Vec<u32> = choices.iter().map(|c| c.drafts).collect();

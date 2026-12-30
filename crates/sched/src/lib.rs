@@ -30,7 +30,7 @@
 //!   sequence's window and how many, by the expected tokens per millisecond,
 //!   over chains or trees of drafts ranked by their path chance ([`Offer`]).
 //!   [`Confidence`] is how often a draft is accepted by the probability its
-//!   drafter gave it, and [`need`] the bar a chain is cut by as it is made:
+//!   drafter gave it, and [`Confidence::need`] the bar a chain is cut by as it is made:
 //!   the same rule, with the chances of the drafts it has.
 //! - [`NgramCorpus`] and [`NgramDrafter`] propose drafts by continuing the
 //!   longest earlier occurrence of the current text, in any sequence: one
@@ -55,7 +55,7 @@ mod timing;
 mod window;
 
 pub use admission::{Admission, AdmissionConfig, Arrival, Claims, ExceedsPool, Outcome, PoolView};
-pub use confidence::{BINS as CONFIDENCE_BINS, Confidence, links_made, need};
+pub use confidence::{BINS as CONFIDENCE_BINS, Confidence, links_made};
 pub use draft::{Acceptance, BELIEF};
 pub use drafting::{Drafting, NGRAM, UNASKED_SEQUENCE};
 pub use ngram::{NgramConfig, NgramCorpus, NgramDrafter, NgramMatch, NgramNode};
