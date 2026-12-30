@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 TEXT = ('.rs', '.cu', '.cuh', '.h', '.cpp', '.py', '.md', '.toml', '.comp', '.glsl', '.sh')
-SKIP = ('crates/tokenizer/tests/corpus/',)
+SKIP = ('crates/tokenizer/tests/corpus/', 'vendor/')
 DOC_DIRS = ('user', 'dev', 'architecture', 'experiments', 'studies')
 DOC_NAMES = ('OPEN.md', 'history.md', 'ARCHITECTURE.md', 'FEATURES.md')
 

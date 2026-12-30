@@ -75,6 +75,9 @@ pub(crate) struct Parsed {
     /// What a chat request says about tools: the rule for the reply is not
     /// in `request` yet.
     pub tools: tools::Asked,
+    /// The names of the tools in the rule of the reply, indexed as the rule's
+    /// generated `j<index>_` rules are; empty for no rule of calls.
+    pub tool_names: Vec<String>,
     /// How many completions to make of the prompt.
     pub n: u32,
     pub logprobs: Option<LogprobFormat>,
@@ -388,6 +391,7 @@ pub(crate) fn from_json(
         include_usage,
         reasoning,
         tools,
+        tool_names: Vec::new(),
         n,
         logprobs: format,
         fresh_seed,

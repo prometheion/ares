@@ -33,15 +33,22 @@ const SCANNED: usize = 16;
 /// apart and panics at one more, and some are taken by the grammar around the schemas.
 const MOST_OPTIONS: usize = 200;
 
-/// What is left of [`MOST_BYTES`] for the tools of one request, and the options they have.
+/// What is left of [`MOST_BYTES`] for the tools of one request, and the options and `multipleOf`
+/// values they have.
 pub(crate) struct Room {
     bytes: usize,
     options: HashSet<String>,
+    pub(crate) remainders: crate::numbers::Remainders,
 }
 
 impl Room {
-    pub(crate) fn new() -> Self {
-        Self { bytes: MOST_BYTES, options: HashSet::new() }
+    pub(crate) fn new(tool_count: usize) -> Self {
+        let words = if tool_count == 1 { "arguments" } else { "tools" };
+        Self {
+            bytes: MOST_BYTES,
+            options: HashSet::new(),
+            remainders: crate::numbers::Remainders::new(words),
+        }
     }
 
     /// Counts the `x-guidance` options of a schema that is compiled on its own.

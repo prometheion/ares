@@ -540,6 +540,20 @@ engine's Lark syntax, after llama-server's grammar for this format
   schema after 50 000 of them ("schema too large", a 400). So a grammar is compiled on a thread of
   its own with a stack for that many (600 MiB, taken only as far as it is used: about 250 MB at
   the very most). The same holds for the schema of a `response_format`.
+- Copies made by merging schemas are bounded in the patched llguidance, and a merged pattern in
+  the patched derivre behind it (`vendor/llguidance/src/json`, `vendor/derivre/src/relevance.rs`,
+  see their ARES.md): copied schema bytes past 100 MiB (`max_copied_bytes` beside `max_size`) or
+  one `And` derivative of merged patterns past 4096 branches is refused with a 400 naming schema
+  copies or schema patterns. At most two grammars compile at once in a process, also when clients
+  leave: the bridge takes an async semaphore of two inside `hand_over` before its `SUBMISSIONS`
+  turn, only for a request with a structure, and holds both permits in the blocking closure until
+  the compile has ended and the prompt is tokenized. Comparing `patternProperties` costs the cube
+  of the count in each object; one schema may spend 32 << 20 over all its objects (`check_disjoint`
+  refuses more before comparing any pair), and the sum over the tools of one request is not
+  bounded by that check. An object with more than 21,845 required members is refused before
+  ordering them. A refused tool's message names the tool as
+  the client wrote it, keeps the engine's reason and is at most 500 characters. Tools' Lark rules
+  are built on a blocking thread (`CallRule::lark` takes tens of milliseconds for 300 tools).
 - The engine numbers the symbols of a grammar with 16 bits and panics when they are too many, which
   ends a server built for release. So Ares builds the grammar first, counts them as the engine
   will, and refuses a grammar of 65 525 or more with a 400. This holds for a grammar of any kind.

@@ -53,7 +53,7 @@ mod split;
 
 use std::collections::{HashMap, HashSet};
 
-use ares_api::{Engine, Interrupt, Json, Shape, Start, Structure, Tool, ToolFormat};
+use ares_api::{Engine, EngineError, Interrupt, Json, Shape, Start, Structure, Tool, ToolFormat};
 use ares_grammar::calls::{CallRule, Callable};
 
 use crate::chat_body::cache_control;
@@ -275,12 +275,13 @@ fn unknown(at: &str, members: &[(String, Json)], names: &[&str]) -> Result<(), A
 /// has to follow. Returns the splitter that finds the calls in the reply, or
 /// `None` for a reply that is text. `thinking` is what the request came to
 /// for its reasoning.
-pub(crate) fn apply(
+pub(crate) async fn apply(
     parsed: &mut Parsed,
     engine: &dyn Engine,
     thinking: &Applied,
 ) -> Result<Option<CallSplitter>, ApiError> {
     let asked = std::mem::take(&mut parsed.tools);
+    parsed.tool_names.clear();
     // llama-server: with `none` the tools stay in the prompt and the reply
     // is text.
     if asked.tools.is_empty() || asked.choice == Choice::None {
@@ -325,39 +326,48 @@ pub(crate) fn apply(
         return Ok(Some(splitter(format, &asked.tools, asked.parallel, request.id)));
     }
 
-    let offered: Vec<&Tool> = match &asked.choice {
-        Choice::Named(name) => asked.tools.iter().filter(|tool| tool.name == *name).collect(),
-        _ => asked.tools.iter().collect(),
-    };
-    let callable: Vec<Callable<'_>> = offered
-        .iter()
-        .map(|tool| Callable { name: &tool.name, parameters: Some(&tool.parameters) })
-        .collect();
     let triggered = asked.choice == Choice::Auto;
-    let rule = |triggered: bool| {
-        CallRule { format: &format, tools: &callable, parallel: asked.parallel, triggered }
-            .lark()
-            .map(Shape::Lark)
-            .map_err(|e| ApiError::invalid_param("tools", format!("tools: {e}")))
-    };
-    let shape = rule(triggered)?;
-    // A reply that thinks may open a call before it closes its reasoning:
-    // the marker ends the reasoning, and the rule of a call that has been
-    // opened binds what follows.
-    let interrupt = match &thinking.start {
-        Start::Reply => None,
-        Start::AfterReasoning { .. } => Some(Interrupt {
-            text: format.trigger().to_owned(),
-            shape: if triggered { shape.clone() } else { rule(true)? },
-        }),
-    };
-    request.structure = Some(Structure {
-        shape,
-        start: thinking.start.clone(),
-        trigger: triggered.then(|| format.trigger().to_owned()),
-        interrupt,
-    });
-    Ok(Some(splitter(format, &asked.tools, asked.parallel, request.id)))
+    let trigger = triggered.then(|| format.trigger().to_owned());
+    let started = thinking.start.clone();
+    let id = request.id;
+    // Building the Lark rule walks every argument schema; it can take tens of milliseconds for
+    // hundreds of tools, so it runs on a blocking thread rather than a tokio worker.
+    let (shape, interrupt, calls, tool_names) = tokio::task::spawn_blocking(move || {
+        let offered: Vec<&Tool> = match &asked.choice {
+            Choice::Named(name) => asked.tools.iter().filter(|tool| tool.name == *name).collect(),
+            _ => asked.tools.iter().collect(),
+        };
+        let tool_names: Vec<String> = offered.iter().map(|tool| tool.name.clone()).collect();
+        let callable: Vec<Callable<'_>> = offered
+            .iter()
+            .map(|tool| Callable { name: &tool.name, parameters: Some(&tool.parameters) })
+            .collect();
+        let rule = |triggered: bool| {
+            CallRule { format: &format, tools: &callable, parallel: asked.parallel, triggered }
+                .lark()
+                .map(Shape::Lark)
+                .map_err(|e| ApiError::invalid_param("tools", format!("tools: {e}")))
+        };
+        let shape = rule(triggered)?;
+        // A reply that thinks may open a call before it closes its reasoning:
+        // the marker ends the reasoning, and the rule of a call that has been
+        // opened binds what follows.
+        let interrupt = match &started {
+            Start::Reply => None,
+            Start::AfterReasoning { .. } => Some(Interrupt {
+                text: format.trigger().to_owned(),
+                shape: if triggered { shape.clone() } else { rule(true)? },
+            }),
+        };
+        let calls = splitter(format, &asked.tools, asked.parallel, id);
+        Ok::<_, ApiError>((shape, interrupt, calls, tool_names))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("building the rule for the tools was lost: {e}")))??;
+    request.structure =
+        Some(Structure { shape, start: thinking.start.clone(), trigger, interrupt });
+    parsed.tool_names = tool_names;
+    Ok(Some(calls))
 }
 
 fn splitter(
@@ -369,6 +379,113 @@ fn splitter(
     let schemas: HashMap<String, Json> =
         tools.iter().map(|tool| (tool.name.clone(), tool.parameters.clone())).collect();
     CallSplitter::new(format, schemas, parallel, call_ids(id))
+}
+
+/// The longest message a tool's broken rule is told in.
+const TOOL_REFUSAL_MAX: usize = 500;
+
+/// What a client can do about a tool's schema that the engine refused to compile.
+const TOOL_REFUSAL_ADVICE: &str = "send fewer keywords beside $ref, fewer merged patterns";
+
+/// Rewrites an engine compilation refusal for a tool's rule into a message naming the tool as
+/// the client wrote it, with the engine's reason and none of the generated grammar.
+pub(crate) fn compact_tool_error(tool_names: &[String], error: EngineError) -> EngineError {
+    let EngineError::InvalidRequest(raw) = &error else { return error };
+    let Some(message) = tool_refusal(tool_names, raw) else { return error };
+    EngineError::InvalidRequest(message)
+}
+
+fn tool_refusal(tool_names: &[String], raw: &str) -> Option<String> {
+    if !raw.contains("the grammar cannot be used") {
+        return None;
+    }
+    let index = rule_tool_index(raw).or_else(|| (tool_names.len() == 1).then_some(0))?;
+    let name = tool_names.get(index)?;
+    let reason = engine_reason(raw);
+    let head = format!("tools: tool '{name}' cannot be compiled: ");
+    let advice = if reason.contains("too large") || reason.contains("too many") {
+        format!("; {TOOL_REFUSAL_ADVICE}")
+    } else {
+        String::new()
+    };
+    let room = TOOL_REFUSAL_MAX.saturating_sub(head.chars().count() + advice.chars().count());
+    let reason: String =
+        if room == 0 { String::new() } else { reason.chars().take(room).collect() };
+    Some(format!("{head}{reason}{advice}").chars().take(TOOL_REFUSAL_MAX).collect())
+}
+
+/// The index of the tool whose generated rule stands on the error's highlighted line.
+fn rule_tool_index(raw: &str) -> Option<usize> {
+    let wanted = raw.find(": at ").map(|at| &raw[at + 5..]).or_else(|| raw.strip_prefix("at "));
+    let wanted = wanted.and_then(|at| {
+        let digits: String = at.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<usize>().ok()
+    });
+    for line in raw.lines() {
+        let Some((number, code)) = line.split_once("| ") else { continue };
+        let Ok(number) = number.trim().parse::<usize>() else { continue };
+        if wanted.is_some_and(|wanted| wanted != number) {
+            continue;
+        }
+        let code = code.trim_start();
+        let name = code.split(':').next().unwrap_or(code).trim();
+        let Some(&first) = name.as_bytes().first() else { continue };
+        if !matches!(first, b'a' | b'j') {
+            continue;
+        }
+        let rest = &name[1..];
+        let digits = rest.split('_').next().unwrap_or("");
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// The engine's reason without its location, highlighted grammar or nested prefixes: every line
+/// before the highlighted grammar lines, folded to one line.
+fn engine_reason(raw: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix("tools: ") {
+        text = rest.trim_start();
+    }
+    for prefix in ["the grammar cannot be used: ", "the JSON schema cannot be used: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim_start();
+        }
+    }
+    if let Some(rest) = text.strip_prefix("at ")
+        && let Some(pos) = rest.find("): ")
+    {
+        text = &rest[pos + 3..];
+    }
+    let mut kept = String::new();
+    for line in text.lines() {
+        if is_grammar_highlight(line) {
+            break;
+        }
+        let line = if kept.is_empty() {
+            line.strip_prefix("failed to compile JSON schema: ").unwrap_or(line)
+        } else {
+            line
+        };
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(line);
+    }
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A line of the highlighted grammar (`<line number> | ...`) that must not reach a client.
+fn is_grammar_highlight(line: &str) -> bool {
+    let line = line.trim_start();
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let rest = &line[digits..];
+    rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with('|')
 }
 
 /// What the ids of the calls of the request `id` start with.

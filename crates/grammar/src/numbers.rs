@@ -25,10 +25,44 @@ const LEAST_BOUND: i64 = i64::MIN + 1024;
 
 /// Refuses the numbers of `schema` that the engine cannot hold, and moves a
 /// lower bound past the 64-bit integers to the least one it can.
-pub(crate) fn screen(schema: &mut Json) -> Result<(), Error> {
+pub(crate) fn screen(schema: &mut Json, request: &mut Remainders) -> Result<(), Error> {
     let mut multiples = Multiples::default();
     visit(schema, &mut multiples)?;
+    request.take(&multiples.all)?;
     multiples.check()
+}
+
+/// The `multipleOf` values of all schemas of one request: the engine compiles the schemas of its
+/// tools into one grammar, and follows the remainders of each different value once.
+#[derive(Default)]
+pub(crate) struct Remainders {
+    seen: std::collections::HashSet<(u64, u32)>,
+    sum: u64,
+    words: &'static str,
+}
+
+impl Remainders {
+    pub(crate) fn new(words: &'static str) -> Self {
+        Self { words, ..Default::default() }
+    }
+
+    fn take(&mut self, multiples: &[(u64, u32)]) -> Result<(), Error> {
+        // One schema alone is told by `Multiples::check`.
+        let others = !self.seen.is_empty();
+        for multiple in multiples {
+            if self.seen.insert(*multiple) {
+                self.sum = self.sum.saturating_add(multiple.0);
+            }
+        }
+        if others && self.sum > MOST_REMAINDERS {
+            return Err(Error::Schema(format!(
+                "the multipleOf of the {} add up to {} (without the decimal points): a grammar \
+                 can follow at most {MOST_REMAINDERS}",
+                self.words, self.sum
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Screens `schema` and every schema inside it. A member that is not known to

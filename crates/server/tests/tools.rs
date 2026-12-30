@@ -606,6 +606,13 @@ async fn what_cannot_be_served_is_refused_with_its_reason() {
         (json!({"grammar": "root ::= \"a\""}), "tools", "cannot be combined"),
         (json!({"json_schema": {"type": "object"}}), "tools", "cannot be combined"),
         (json!({"response_format": {"type": "json_object"}}), "tools", "cannot be combined"),
+        (
+            json!({"response_format": {"type": "json_schema", "json_schema": {
+                "name": "x", "schema": {"type": "integer", "multipleOf": 700_001},
+            }}}),
+            "tools",
+            "cannot be combined",
+        ),
         (json!({"tool_choice": "any"}), "tool_choice", "must be \"auto\""),
         (json!({"tool_choice": 1}), "tool_choice", "a string or an object"),
         (json!({"tool_choice": {"type": "function"}}), "tool_choice", "as an object"),

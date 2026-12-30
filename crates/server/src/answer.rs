@@ -58,7 +58,7 @@ pub(crate) async fn answer<W: Writer>(
     let progress = parsed.stream && parsed.progress;
     let live = parsed.stream && parsed.timings_per_token;
     let keep_alive = crate::routes::pings(keep_alive, parsed.ping);
-    let reply = Generation::start(app, lease, parsed.request, sorter)
+    let reply = Generation::start(app, lease, parsed.request, sorter, parsed.tool_names)
         .await?
         .reporting(progress)
         .timing(live);

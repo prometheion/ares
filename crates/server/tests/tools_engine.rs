@@ -544,3 +544,144 @@ async fn the_counts_of_the_openai_routes_are_the_prompts_their_requests_report()
     let (status, again) = json(post(&app, "/v1/responses/input_tokens", &other).await).await;
     assert_eq!(status, StatusCode::OK, "{again}");
 }
+
+/// A tool's schema that the engine refuses names the tool the client wrote, keeps the engine's
+/// reason and the advice, and echoes none of the generated grammar.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_rule_the_engine_refuses_names_the_tool_without_the_grammar() {
+    let app = served(Some("<tool_call>")).await;
+    let tail: Vec<Value> = (1..=15)
+        .map(|i| json!({"type": "string", "pattern": format!("^[ab]*a[ab]{{{i}}}$")}))
+        .collect();
+    let tools = json!([
+        {"type": "function", "function": {"name": "first", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "second", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {
+            "name": "search_documents",
+            "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "object", "properties": {"z": {"allOf": tail}}}},
+            },
+        }},
+    ]);
+    let (status, answer) =
+        json(post(&app, CHAT, &body(json!({"tools": tools})).to_string()).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("search_documents"), "{message}");
+    assert!(message.contains("fewer keywords beside $ref, fewer merged patterns"), "{message}");
+    assert!(message.contains("too many branches"), "{message}");
+    assert!(
+        !message.contains("j2_0") && !message.contains("%json") && !message.contains("<tool_call>"),
+        "{message}"
+    );
+    assert!(message.chars().count() <= 500, "{} chars: {message}", message.chars().count());
+}
+
+async fn refusal_of(app: &Router, tools: Value) -> String {
+    let (status, answer) =
+        json(post(app, CHAT, &body(json!({"tools": tools})).to_string()).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    answer["error"]["message"].as_str().expect("a message").to_owned()
+}
+
+/// The engine's reason reaches the client in full for a nested argument, folded to one line up
+/// to the highlighted grammar, without generated grammar, and advice only for size limits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_refusal_keeps_its_reason_and_advises_only_for_size() {
+    let tagged = served(Some("<tool_call>")).await;
+    let nested = |z: Value| {
+        json!([{"type": "function", "function": {
+            "name": "search_documents",
+            "parameters": {"type": "object", "properties": {"q": {"type": "object", "properties": {"z": z}}}},
+        }}])
+    };
+    let tail: Vec<Value> = (1..=15)
+        .map(|i| json!({"type": "string", "pattern": format!("^[ab]*a[ab]{{{i}}}$")}))
+        .collect();
+    let required: Vec<Value> = (0..21_900).map(|i| json!(format!("r{i}"))).collect();
+    let cases = [
+        (nested(json!({"type": "string", "pattern": "^(?=.*[a-z])x"})), "look-around", false),
+        (nested(json!({"type": "string", "pattern": "(a)\\1"})), "backreferences", false),
+        (nested(json!({"type": "string", "pattern": "(unclosed"})), "unclosed group", false),
+        (nested(json!({"type": "strnig"})), "Invalid type: strnig", false),
+        (nested(json!({"type": "string", "pattern": "a\\n 3| j0_0: (?=x)"})), "look-around", false),
+        (nested(json!({"type": "object", "required": required})), "required members", true),
+        (nested(json!({"allOf": tail})), "too many branches", true),
+    ];
+    for (tools, reason, advice) in cases {
+        let message = refusal_of(&tagged, tools).await;
+        assert!(message.contains(reason), "{reason}: {message}");
+        assert!(message.contains("cannot be compiled"), "{message}");
+        assert_eq!(
+            message.contains("send fewer keywords beside $ref, fewer merged patterns"),
+            advice,
+            "{reason}: {message}"
+        );
+        assert!(
+            !message.contains("%json")
+                && !message.contains("WS:")
+                && !message.contains("<tool_call>")
+                && !message.contains("<function="),
+            "{message}"
+        );
+        assert!(message.chars().count() <= 500, "{} chars: {message}", message.chars().count());
+    }
+    let json_form = served_calling(Some(hermes("<tool_call>")), None, b'~').await;
+    let missing = json!([{"type": "function", "function": {
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {"q": {"$ref": "#/$defs/nope"}}},
+    }}]);
+    let message = refusal_of(&json_form, missing).await;
+    assert!(message.contains("Pointer '/$defs/nope' does not exist"), "{message}");
+    assert!(
+        !message.contains("send fewer keywords beside $ref, fewer merged patterns"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("%json") && !message.contains("a0:") && !message.contains('|'),
+        "{message}"
+    );
+    assert!(message.chars().count() <= 500, "{message}");
+}
+
+/// A named tool counts its own arguments' multipleOf values; tools beside response_format are
+/// refused before either schema is compiled.
+#[tokio::test(flavor = "multi_thread")]
+async fn multiple_of_adds_over_a_named_tool_and_tools_beside_response_format_are_refused() {
+    let app = served(Some("<tool_call>")).await;
+    let tools = json!([
+        {"type": "function", "function": {"name": "other", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {
+            "name": "chosen",
+            "parameters": {"type": "object", "properties": {
+                "a": {"type": "integer", "multipleOf": 700_001},
+                "b": {"type": "integer", "multipleOf": 700_003},
+            }},
+        }},
+    ]);
+    let choice = json!({"type": "function", "function": {"name": "chosen"}});
+    let (status, answer) = json(
+        post(&app, CHAT, &body(json!({"tools": tools.clone(), "tool_choice": choice})).to_string())
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("multipleOf") && message.contains("arguments"), "{message}");
+
+    let schema = json!({"type": "json_schema", "json_schema": {
+        "name": "x", "schema": {"type": "integer", "multipleOf": 700_001},
+    }});
+    let (status, answer) = json(
+        post(&app, CHAT, &body(json!({"tools": tools, "response_format": schema})).to_string())
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("cannot be combined") && message.contains("response_format"),
+        "{message}"
+    );
+}
