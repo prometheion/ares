@@ -32,6 +32,8 @@ pub(super) fn fetch(
     patient: bool,
     stop: &AtomicBool,
 ) -> Result<(), LoadError> {
+    // What the options say of the projector is checked before the model's first byte.
+    names::named_mmproj(options)?;
     if names::model_missing(options).is_some() {
         model(hub, options, survey, stop)?;
     }
@@ -39,12 +41,23 @@ pub(super) fn fetch(
     drafters::fetch(hub, &names::resolve(options)?, patient, stop)
 }
 
-/// Fetches the official image projector `--mmproj` names by model name, where it is not ready.
+/// Fetches the image projector `--mmproj` names by model name, where it is not ready.
 fn projector(hub: &Hub, options: &LoadOptions, stop: &AtomicBool) -> Result<(), LoadError> {
     let Some((named, single)) = names::named_mmproj(options)? else { return Ok(()) };
     let dir = names::dir(options)?;
     if dir.kept(&single.source, &single.file) == Kept::Ready {
         return Ok(());
+    }
+    // A model by path says by its architecture that the projector is another's.
+    let architecture = match options.named {
+        Some(_) => None,
+        None => Gguf::open(&options.model).ok().and_then(|g| g.architecture().map(str::to_owned)),
+    };
+    if let Some(architecture) = architecture.filter(|found| found != named.architecture) {
+        return Err(refuse(format!(
+            "--mmproj {}: it is the projector of {} ({}), and the model file is of {architecture}",
+            named.name, named.title, named.architecture
+        )));
     }
     tracing::info!(
         "{}: fetching its projector {} ({} of {} at {}, sha256 checked) into {}",
@@ -434,6 +447,24 @@ mod tests {
         assert!(requests.iter().any(|head| head.contains("mmproj.gguf")), "{requests:?}");
         w.fetch().unwrap();
         assert_eq!(w.server.requests(), Vec::<String>::new(), "a second start asks for nothing");
+    }
+
+    #[test]
+    fn a_projector_of_another_model_is_refused_before_a_request() {
+        let mut w = world("other-projector");
+        w.options.mmproj = Some(std::path::PathBuf::from("mistral-5-nano"));
+        let error = w.fetch().unwrap_err();
+        assert!(error.contains("it is the projector of Mistral 5 Nano"), "{error}");
+        // The same for a model by path, by its architecture.
+        let path = w.dir.path(&SOURCE, &file("mine.gguf", 1, 1).0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = ares_gguf::GgufBuilder::new().str("general.architecture", "qwen35").build();
+        std::fs::write(&path, bytes).unwrap();
+        w.options.named = None;
+        w.options.model = path;
+        let error = w.fetch().unwrap_err();
+        assert!(error.contains("the model file is of qwen35"), "{error}");
+        assert_eq!(w.server.requests(), Vec::<String>::new());
     }
 
     #[test]

@@ -818,12 +818,20 @@ pub(crate) fn read_described(options: &LoadOptions) -> Result<Described, LoadErr
 /// know is refused), its tokenizer and chat template are read, and the options hold together
 /// with what the file has: its drafters, the projector, the draft vocabulary, the split and the
 /// formats of K and V. Nothing is loaded, no device is opened and nothing is fetched: a model by
-/// name that is not downloaded yet is the load's to fetch, and has nothing here to check.
+/// name that is not downloaded yet is the load's to fetch, and has nothing here to check; where
+/// only its projector by name is not there, everything else is checked.
 pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
-    if crate::names::missing(options).is_some() {
+    crate::names::named_mmproj(options)?;
+    if crate::names::model_missing(options).is_some() {
         return Ok(());
     }
-    let options = &crate::names::resolve(options)?;
+    let mut options = options.clone();
+    if crate::names::projector_missing(&options).is_some() {
+        options.mmproj = None;
+        options.mmproj_weights = crate::plan::ProjectorWeights::Ram;
+        options.image_max_tokens = None;
+    }
+    let options = &crate::names::resolve(&options)?;
     let gguf = open(options)?;
     let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?.to_owned();
     if architecture == host::ARCHITECTURE {

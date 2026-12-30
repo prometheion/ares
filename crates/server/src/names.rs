@@ -124,8 +124,9 @@ pub(crate) fn quant(
     }
 }
 
-/// The model and its official projector that `--mmproj` names by model name, or `None` when
-/// `--mmproj` names a file.
+/// The model and its image projector that `--mmproj` names by model name, or `None` when
+/// `--mmproj` names a file. The projector of another model than the one `--model` names is
+/// refused here, before anything is fetched.
 pub(crate) fn named_mmproj(
     options: &LoadOptions,
 ) -> Result<Option<(&'static Named, &'static Single)>, LoadError> {
@@ -136,6 +137,12 @@ pub(crate) fn named_mmproj(
         .filter(|named| named.name.eq_ignore_ascii_case(text))
         .or_else(|| table::named(text));
     let Some(named) = named else { return Ok(None) };
+    if let Some(model) = options.named.filter(|model| model.name != named.name) {
+        return Err(refuse(format!(
+            "--mmproj {text}: it is the projector of {}, and the model is {}",
+            named.title, model.title
+        )));
+    }
     match &named.mmproj {
         Some(single) => Ok(Some((named, single))),
         None => Err(refuse(format!(
@@ -177,9 +184,9 @@ pub(crate) fn model_missing(options: &LoadOptions) -> Option<String> {
     }
 }
 
-/// The official projector `--mmproj` names by model name, where it is still to be fetched or
+/// The image projector `--mmproj` names by model name, where it is still to be fetched or
 /// checked.
-fn projector_missing(options: &LoadOptions) -> Option<String> {
+pub(crate) fn projector_missing(options: &LoadOptions) -> Option<String> {
     let (named, single) = named_mmproj(options).ok()??;
     let dir = dir(options).ok()?;
     if dir.kept(&single.source, &single.file) == Kept::Ready {
@@ -393,6 +400,15 @@ mod tests {
         .load;
         let error = named_mmproj(&no).unwrap_err().to_string();
         assert!(error.contains("no image projector of Qwen3.8 27B"), "{error}");
+        // Another model's is refused with both names.
+        let other = options(&[
+            ("--model", "qwen3.8-27b"),
+            ("--mmproj", "mistral-5-nano"),
+            ("--models-dir", &text),
+        ])
+        .load;
+        let error = named_mmproj(&other).unwrap_err().to_string();
+        assert!(error.contains("Mistral 5 Nano") && error.contains("Qwen3.8 27B"), "{error}");
         // A path is no name: it is left to the load.
         let file = options(&[("--mmproj", &format!("{text}/mmproj.gguf"))]).load;
         assert_eq!(named_mmproj(&file).unwrap(), None);
