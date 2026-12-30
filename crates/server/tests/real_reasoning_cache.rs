@@ -110,9 +110,10 @@ enum Traced {
 }
 
 impl Trace {
-    /// Where the prompt that follows the request `turn` (counting from 0) parts
-    /// from the prompt and the tokens of that request.
-    fn parting(&self, turn: usize, tokenizer: &Tokenizer) -> String {
+    /// The sequence of the request `turn` (its prompt and the tokens after it),
+    /// the prompt of the request after it, and the length of that request's
+    /// prompt.
+    fn compared(&self, turn: usize) -> (Vec<u32>, Vec<u32>, usize) {
         let events = self.0.lock().unwrap();
         let (mut prompts, mut generated): (Vec<&Vec<u32>>, Vec<Vec<u32>>) =
             (Vec::new(), Vec::new());
@@ -133,8 +134,22 @@ impl Trace {
         }
         let mut sequence = prompts[turn].clone();
         sequence.extend(&generated[turn]);
-        let next = prompts[turn + 1];
-        let kept = sequence.iter().zip(next).take_while(|(a, b)| a == b).count();
+        (sequence, prompts[turn + 1].clone(), prompts[turn].len())
+    }
+
+    /// How many tokens of the sequence of request `turn` the prompt after it
+    /// repeats, and how long that sequence is.
+    fn kept(&self, turn: usize) -> (usize, usize) {
+        let (sequence, next, _) = self.compared(turn);
+        let kept = sequence.iter().zip(&next).take_while(|(a, b)| a == b).count();
+        (kept, sequence.len())
+    }
+
+    /// Where the prompt that follows the request `turn` (counting from 0) parts
+    /// from the prompt and the tokens of that request.
+    fn parting(&self, turn: usize, tokenizer: &Tokenizer) -> String {
+        let (sequence, next, prompt_len) = self.compared(turn);
+        let kept = sequence.iter().zip(&next).take_while(|(a, b)| a == b).count();
         let words = |ids: &[u32]| {
             let ids = &ids[kept.saturating_sub(4)..ids.len().min(kept + 4)];
             ids.iter()
@@ -151,9 +166,9 @@ impl Trace {
              the prompt); there the sequence goes on {:?} and the prompt {:?}",
             turn + 1,
             sequence.len(),
-            prompts[turn].len(),
+            prompt_len,
             words(&sequence),
-            words(next)
+            words(&next)
         )
     }
 }
@@ -466,6 +481,12 @@ impl Server {
         self.trace.parting(turn, &tokenizer)
     }
 
+    /// How many tokens of the sequence of request `turn` the prompt after it
+    /// repeats, and how long that sequence is.
+    fn kept(&self, turn: usize) -> (usize, usize) {
+        self.trace.kept(turn)
+    }
+
     /// One metric of `/metrics`.
     async fn metric(&self, name: &str) -> u64 {
         common::body_text(common::get(&self.app, "/metrics").await)
@@ -656,6 +677,7 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
     let mut server = Server::start(&model, Some(&template)).await;
     let mut stopped = 0;
     let mut turns = 0;
+    let mut expected_replayed = 0u64;
     for kind in [Kind::Short, Kind::Long] {
         let first = server.reported;
         let answers = conversation(&mut server, kind, true).await;
@@ -680,20 +702,59 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
         // whether the model ended it or the limit of tokens did: the whole sequence of
         // that turn is cached but the last token, which is generated and never
         // computed; nothing is replayed; and what is computed is the new message and
-        // what the template writes around it.
+        // what the template writes around it. A reply whose white space the template
+        // trims parts earlier: then the cache keeps the place where it parts, and
+        // replays the rows since the last checkpoint at or before it.
         for turn in 1..3 {
             let (before, now) = (&answers[turn - 1], &answers[turn]);
             let sequence = before.prompt() + before.completion();
             let at = turn + 1;
-            if now.cached() != sequence - 1 {
-                panic!(
-                    "turn {at}: {} tokens are cached, not the {} of the turn before: {}",
-                    now.cached(),
-                    sequence - 1,
+            let (kept, traced) = server.kept(first + turn - 1);
+            assert_eq!(
+                traced as u64, sequence,
+                "turn {at}: the trace holds {traced} tokens, not the {sequence} of the turn before"
+            );
+            if !real {
+                // The made-up model writes nothing the template trims.
+                assert_eq!(
+                    kept as u64,
+                    sequence,
+                    "turn {at}: the made-up model parts from the next prompt: {}",
                     server.parting(first + turn - 1)
                 );
             }
-            assert_eq!(now.report.replayed_rows, 0, "turn {at}: nothing is replayed");
+            let expected = (kept as u64).min(sequence - 1);
+            if now.cached() != expected {
+                panic!(
+                    "turn {at}: {} tokens are cached, not the {expected} that the prompt \
+                     repeats (of {sequence}): {}",
+                    now.cached(),
+                    server.parting(first + turn - 1)
+                );
+            }
+            if kept as u64 >= sequence - 1 {
+                assert_eq!(now.report.replayed_rows, 0, "turn {at}: nothing is replayed");
+            } else {
+                let checkpoint = now.cached() / u64::from(PAGE) * u64::from(PAGE);
+                assert_eq!(
+                    u64::from(now.report.replayed_rows),
+                    now.cached() - checkpoint,
+                    "turn {at}: the replay is the rows since the checkpoint at {checkpoint}"
+                );
+                assert!(
+                    u64::from(now.report.replayed_rows) < u64::from(PAGE),
+                    "turn {at}: a replay is less than a page: {:?}",
+                    now.report
+                );
+                expected_replayed += u64::from(now.report.replayed_rows);
+                eprintln!(
+                    "RES turn {at}: the prompt parts at {kept} of {sequence} tokens \
+                     ({} cached, {} replayed from the checkpoint at {checkpoint}): {}",
+                    now.cached(),
+                    now.report.replayed_rows,
+                    server.parting(first + turn - 1)
+                );
+            }
             assert_eq!(
                 u64::from(now.report.computed_rows),
                 now.prompt() - now.cached(),
@@ -709,9 +770,9 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
     if real {
         assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
     }
-    // The counters say the same: the cache was used four times, and nothing was
-    // replayed in the whole run.
-    assert_eq!(server.metric("replayed_rows_total").await, 0);
+    // The counters say the same: the cache was used four times, and rows were
+    // replayed only where a prompt parted from the turn before.
+    assert_eq!(server.metric("replayed_rows_total").await, expected_replayed);
     assert!(server.metric("prefix_hits_total").await >= 4);
     assert_eq!(server.metric("requests_finished_total").await, 6);
 }
