@@ -14,6 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
+- A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
+
 ### Other
 
 ## 0.1.0 - 2026-12-29
