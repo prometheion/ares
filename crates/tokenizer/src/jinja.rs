@@ -2,8 +2,7 @@
 //!
 //! Chat templates are written for Python's Jinja and run by llama.cpp's own
 //! interpreter, which differs from both Python and MiniJinja in many small
-//! ways: `{{ true }}` prints `True`, `{{ none }}` prints nothing, `|length` of a
-//! string counts bytes. A prompt
+//! ways: `{{ true }}` prints `True`, `{{ none }}` prints nothing. A prompt
 //! that differs in one character is a different model input, so this module
 //! does not run templates with the defaults of MiniJinja. It runs them in an
 //! environment that has only the filters, tests, functions and methods defined
@@ -859,8 +858,13 @@ fn default(
 fn length(value: Value) -> Result<usize, Error> {
     match value.kind() {
         ValueKind::Undefined => Ok(0),
-        // llama.cpp counts the bytes of a string.
-        ValueKind::String => Ok(value.as_str().unwrap_or_default().len()),
+        // The characters of a string, as Python counts them, and what a slice cuts at: a
+        // template that slices a text by its length cuts it where it means to. llama.cpp counts
+        // bytes in both.
+        ValueKind::String => {
+            let text = value.as_str().unwrap_or_default();
+            Ok(if text.is_ascii() { text.len() } else { text.chars().count() })
+        }
         ValueKind::Seq | ValueKind::Map => Ok(value.len().unwrap_or(0)),
         kind => Err(unsupported(format!("the filter length on a {kind}"))),
     }

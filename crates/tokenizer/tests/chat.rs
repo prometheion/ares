@@ -215,12 +215,15 @@ fn writes_a_float_with_all_its_digits_as_python_does() {
 }
 
 #[test]
-fn trims_white_space_as_python_does_and_counts_bytes() {
+fn trims_white_space_and_counts_characters_as_python_does() {
     // Python's str.isspace: space, \t \n \v \f \r, and U+00A0, U+2003, U+0085 as well; not
     // U+200B (a zero width space is no white space to Python).
     let padded = Message::new("user", " \t\n\u{b}\u{c}\r\u{a0}é\u{2003}\u{200b}\u{85} \n");
     let template = "{% for m in messages %}[{{ m.content | trim }}]{{ m.content | trim | length }};{% endfor %}";
-    assert_eq!(render(template, &[padded], &no_prompt()).unwrap(), "[é\u{2003}\u{200b}]8;");
+    assert_eq!(render(template, &[padded], &no_prompt()).unwrap(), "[é\u{2003}\u{200b}]3;");
+    // A text cut by a length: what a slice cuts at is what the length counts.
+    let cut = "{% set t = 'Größe: <mark>' %}{{ t[:7] | length }}|{{ t[7:] }}";
+    assert_eq!(render(cut, &[user("x")], &no_prompt()).unwrap(), "7|<mark>");
     let unicode = "{{ 'äxä'.strip('ä') }}|{{ '\u{3000}a\u{3000}'.strip() }}";
     assert_eq!(render(unicode, &[user("x")], &no_prompt()).unwrap(), "x|a");
     let strips = "{{ ' ab '.strip() }}|{{ 'xxabxx'.strip('x') }}|{{ 'xxabxx'.lstrip('x') }}|{{ 'xxabxx'.rstrip('x') }}|{{ '\n a \n'.rstrip('\n') }}";
