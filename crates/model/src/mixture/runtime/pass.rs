@@ -754,15 +754,23 @@ impl<B: MixtureGpu> Flow<B> {
     }
 
     /// Both devices on every layer: waits, serving the store, until the mixer has decided
-    /// whether piece `piece` of the pass runs (`true`) or the pass pauses before it.
+    /// whether piece `piece` of the pass runs (`true`) or the pass pauses before it. What runs is
+    /// the mixer's word alone: a piece it runs and the worker leaves out has both devices wait for
+    /// each other for ever.
     fn await_go(&self, piece: u64) -> Result<bool, ModelError> {
         let started = Instant::now();
         loop {
             if self.pass_go.load(Ordering::Acquire) > piece {
                 return Ok(true);
             }
+            if self.worker_lag == Some(WorkerLag::BetweenLooks) {
+                self.hold_between_looks()?;
+            }
             if self.pass_paused.load(Ordering::Acquire) {
-                return Ok(false);
+                // Since the look above the mixer may have let this piece run and paused before a
+                // later one. It lets none run once it has paused, and whoever sees the pause sees
+                // every piece it let run before: this look is the last word.
+                return Ok(self.pass_go.load(Ordering::Acquire) > piece);
             }
             self.check(started, "the mixer decided a piece of a pass")?;
             self.pump()?;
@@ -803,6 +811,28 @@ impl<B: MixtureGpu> Flow<B> {
         Ok(true)
     }
 
+    /// For tests: holds the worker once between its two looks in [`Flow::await_go`] until the pass
+    /// has paused ([`WorkerLag::BetweenLooks`]).
+    fn hold_between_looks(&self) -> Result<(), ModelError> {
+        if self.between_looks.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.hold_while("a test held the worker between two looks", || {
+            !self.pass_paused.load(Ordering::Acquire)
+        })
+    }
+
+    /// For tests: serves the store while `held` says so.
+    fn hold_while(&self, what: &str, held: impl Fn() -> bool) -> Result<(), ModelError> {
+        let started = Instant::now();
+        while held() {
+            self.check(started, what)?;
+            self.pump()?;
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
     /// For tests: holds the worker's thread back as `lag` says before the experts of layer
     /// `layer` of `n_layers`, while the pass does not pause.
     fn hold_worker(
@@ -820,7 +850,7 @@ impl<B: MixtureGpu> Flow<B> {
                     && !self.pass_paused.load(Ordering::Acquire)
             }
             WorkerLag::Stuck(from) => layer >= from,
-            WorkerLag::LayersAwaitAsk | WorkerLag::Input(_) => false,
+            WorkerLag::LayersAwaitAsk | WorkerLag::BetweenLooks | WorkerLag::Input(_) => false,
         } {
             self.check(started, "a test held the worker's thread back")?;
             self.pump()?;
@@ -1105,6 +1135,15 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         }
     }
 
+    /// For tests: holds the mixer of a pass after the first micro-batch of its first
+    /// group at its first layer until the engine has been asked something
+    /// ([`WorkerLag::BetweenLooks`]).
+    fn hold_until_ask(&self, step: &StepContext<'_, B>, asked: u32) -> Result<(), ModelError> {
+        self.flow.hold_while("a test held a pass back until a request came", || {
+            step.asks.load(Ordering::Acquire) as u32 == asked
+        })
+    }
+
     /// Drops what this part keeps of a pass that has ended or was given up meanwhile.
     pub(super) fn forget_ended_pass(&mut self) {
         if let Some(run) = &self.pass_run
@@ -1255,6 +1294,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                         if paused {
                             return self.pause_pass(run, step);
                         }
+                        if self.flow.worker_lag == Some(WorkerLag::BetweenLooks) {
+                            self.flow.hold_while("a test held the mixer for the worker", || {
+                                !self.flow.between_looks.load(Ordering::Acquire)
+                            })?;
+                        }
                         self.flow.pass_go.store(piece + 1, Ordering::Release);
                     }
                     let layer_no = self.part.layer_range().start + i;
@@ -1298,9 +1342,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     // output of the layer before, which comes behind the worker's read of the
                     // micro-batch before. In the first layer there is none to wait for, and where the
                     // worker's thread was late the mixer wrote the rows of this micro-batch over
-                    // those of the one before. With shared recurrent heads it got one micro-batch
-                    // ahead at most (it waits for the worker's heads of each); a worker with experts
-                    // only sends nothing in this layer, and nothing held the mixer back at all.
+                    // those of the one before. Where the worker has recurrent heads in this layer the mixer
+                    // waits for them and got one micro-batch ahead at most; otherwise nothing held it back
+                    // at all.
                     let first_layer = shared && i == 0;
                     if first_layer && !follows && m > 0 {
                         let inputs = &self.flow.pass_inputs;
@@ -1340,6 +1384,13 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                         && run.next == group.micro.start + 1
                     {
                         self.hold_layers_until_ask(step, asked)?;
+                    }
+                    if self.flow.worker_lag == Some(WorkerLag::BetweenLooks)
+                        && !follows
+                        && i == 0
+                        && run.next == 1
+                    {
+                        self.hold_until_ask(step, asked)?;
                     }
                     // The layer's experts are guessed once its first micro-batches are enqueued,
                     // as many as the ring of inboxes sends ahead: the uploads overlap the layer's

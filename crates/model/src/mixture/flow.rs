@@ -196,6 +196,8 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) worker_lag: Option<WorkerLag>,
     /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
     pub(super) layers_lag_at: AtomicBool,
+    /// For tests with [`WorkerLag::BetweenLooks`]: the worker has reached its hold.
+    pub(super) between_looks: AtomicBool,
     /// The far pools of the parts and of the MTP block (`blocks/far.rs`), what
     /// of them is in use and locked, and whether a step was prepared
     /// (`blocks/far/pools.rs`).
@@ -400,6 +402,7 @@ impl<B: MixtureGpu> Flow<B> {
             pass_choice: Mutex::new(None),
             worker_lag: None,
             layers_lag_at: AtomicBool::new(false),
+            between_looks: AtomicBool::new(false),
             far: FarPools::default(),
             far_totals: Vec::new(),
             ram,

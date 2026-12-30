@@ -3323,7 +3323,7 @@ fn start_shared(
     stall: Duration,
     lag: Option<WorkerLag>,
     wrapped: impl FnOnce(Wrapped) -> Arc<dyn Model>,
-) -> Runtime {
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::Shared);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -3344,7 +3344,7 @@ fn start_shared(
     let mut gpu = GpuConfig::new(&config, &*model);
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
-    Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts")
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
 /// What an engine that has gone left behind: the threads of its devices, and the bytes this
@@ -3382,7 +3382,7 @@ fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
     for rows in [20, 40, 64] {
         let prompt = prompt(rows, 5);
         let lag = Some(WorkerLag::Overtaken);
-        let runtime =
+        let (runtime, _) =
             start_shared(&path, 16, Duration::from_secs(10), lag, |model| Arc::new(model));
         let answer = submit(&runtime, 1, &prompt, 8).recv_timeout(Duration::from_secs(60));
         let failure = runtime.failure();
@@ -3393,6 +3393,44 @@ fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
         assert_eq!(answer.len(), 8);
         assert_near_the_reference(&format!("{rows} rows"), &path, &prompt, &answer[..2]);
     }
+}
+
+/// With both devices on every layer, a worker whose thread stands still after it has seen that the
+/// mixer has not let a piece of a pass run, until the mixer has let it run and paused the pass before
+/// the next, runs the piece as well. It took the pause for that piece and left it out, and both
+/// devices waited for each other until the engine gave the step up: with a request that cut into a
+/// long prompt on a busy machine.
+#[test]
+fn a_pause_that_overtakes_the_workers_look_leaves_no_piece_of_a_pass_out() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (long, short) = (prompt(480, 7), prompt(12, 8));
+    let lag = Some(WorkerLag::BetweenLooks);
+    let (runtime, model) =
+        start_shared(&path, 16, Duration::from_secs(5), lag, |model| Arc::new(model));
+    let long_rx = submit(&runtime, 1, &long, 8);
+    let begun = std::time::Instant::now();
+    while model.between_looks() != Some(true) {
+        assert!(begun.elapsed() < Duration::from_secs(60), "the worker never reached its hold");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let short_rx = submit(&runtime, 2, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(60));
+    let long_got = long_rx.recv_timeout(Duration::from_secs(60));
+    let paused = runtime.snapshot().map_or(0, |s| s.counters.steps_paused);
+    let failure = runtime.failure();
+    drop(model);
+    runtime.shutdown();
+    let answer = |got: Result<Result<Vec<u32>, String>, _>| {
+        got.expect("the request ends within a minute")
+            .unwrap_or_else(|e| panic!("{e} (the engine: {failure:?})"))
+    };
+    let (short_got, long_got) = (answer(short_got), answer(long_got));
+    assert!(paused >= 1, "the long prompt's pass never paused");
+    assert_near_the_reference("short", &path, &short, &short_got);
+    assert_near_the_reference("long", &path, &long, &long_got[..1]);
 }
 
 /// With both devices on every layer, a pass whose worker's thread stands still in the first layer
@@ -3468,7 +3506,7 @@ fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
     let stall = Duration::from_secs(3);
     // What an engine that answers holds of each device.
     let healthy = |what: &str| {
-        let runtime = start_shared(&path, 16, stall, None, |model| Arc::new(model));
+        let (runtime, _) = start_shared(&path, 16, stall, None, |model| Arc::new(model));
         let answer = ask(&runtime, 1, &short, 8);
         let (_, up) = left_behind();
         runtime.shutdown();
@@ -3493,7 +3531,7 @@ fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
             End::Fails(device, step) => (None, Some(Fault { device, step, how: Failure::Error })),
             End::Panics(device, step) => (None, Some(Fault { device, step, how: Failure::Panic })),
         };
-        let runtime = start_shared(&path, 16, stall, lag, |model| match fault {
+        let (runtime, _) = start_shared(&path, 16, stall, lag, |model| match fault {
             Some(fault) => Arc::new(Faulty::new(model, fault)),
             None => Arc::new(model),
         });

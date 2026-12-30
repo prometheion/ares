@@ -67,6 +67,11 @@ pub enum WorkerLag {
     /// filled the link with the next group's parcels; then it goes on to pause, with those
     /// parcels still in the link. For the test of a pause that drains them.
     LayersAwaitAsk,
+    /// Once, where the worker has seen that the mixer has not let the first piece of a pass run,
+    /// it stands still until the pass has paused. The mixer lets that piece run only then, and
+    /// after it stands still until the engine has been asked something, so that it pauses before
+    /// the second piece.
+    BetweenLooks,
 }
 
 /// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the
