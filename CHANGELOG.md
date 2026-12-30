@@ -14,6 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
+- Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#0)
+
 ### Other
 
 ## 0.1.0 - 2026-12-29
