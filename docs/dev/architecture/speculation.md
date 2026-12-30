@@ -407,7 +407,8 @@ indexer's keys of every page and its buffers, by the sizes its opening reserves,
 head; and its share of a page, so that the context and the near pages are weighed with it. A test holds
 the plan to what the block took (`nemochonk_mtp.rs`). Until 2026-12-29 it was the weights and 128 MiB,
 which is less than the keys of Mistral 5 Nano's block alone at a million tokens (256 MiB). The outlook of
-a model that is not there yet still takes the 128 MiB (`drafter_bytes`).
+a model that is not there yet still takes the 128 MiB (`drafter_bytes`). A mixture refuses a block that
+its plan does not count (`Mixture::with_mtp`).
 
 **The block's K and V are `q4`**, the only format it has: drafts are accepted at the same rate as
 with `q8`, and it takes 1.1 MiB per 1000 tokens where `q8` took 2.1. Its head is rows of the output

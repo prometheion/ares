@@ -797,8 +797,8 @@ pub enum DraftBlock<'g> {
     /// A layer of its own kind, which the dense part's MTP layer computes (`part/mtp.rs`):
     /// the 27B's.
     Layer(Box<MtpTensors<'g>>),
-    /// A layer of the model's own kind behind an input of its own, which the part opens as a
-    /// part of one layer (`part/block.rs`): Qwen4's, of a residual of several streams, and Mistral 5
+    /// A layer of the model's own kind behind an input of its own, which the part opens as a part
+    /// of one layer (`part/block.rs`): Qwen4's, of a residual of several streams, and Mistral 5
     /// Nano's, on a plain one ([`BlockResidual`]).
     Streams(Box<StreamsBlockTensors<'g>>),
 }

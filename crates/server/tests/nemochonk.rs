@@ -5,8 +5,9 @@
 //!
 //! The server loads it as any other mixture, on one device and split by layers, and answers prompts
 //! that are new, that come from the prompt cache, and two at once: each first token is held to the
-//! reference's logits. Without drafts (`--drafters none`) the load leaves the block alone; with them,
-//! from the model's file or from one of its own, the block drafts and the answers are the same.
+//! reference's logits. Without drafts (`--drafters none`) the load leaves the block alone; with
+//! them, from the model's file or from one of its own, the block drafts and the answers are the
+//! same.
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 ARES_TEST_VULKAN=1 cargo test -p ares-server --test nemochonk -- --test-threads=1

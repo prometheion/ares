@@ -32,7 +32,8 @@ use ares_model::qwen4exp::Config;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_runtime::{FarPrice, GpuConfig, Model, Runtime, RuntimeConfig, Snapshot, SsdConfig};
 use common::gpu::enabled;
-use common::model::{Answer, Wrapped, byte_tokenizer, submit_words};
+use common::mixture::{open as open_mixture, pages_are_planned};
+use common::model::{Answer, Wrapped, submit_words};
 
 mod common;
 
@@ -196,13 +197,13 @@ where
         // A page beyond VRAM pays more than one of its copies in a step.
         opts.part.far_price = Some(FarPrice { cell: 1e-6, read_cells: CELLS, copy: 1e-4 });
     }
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    if setup.draft {
-        inner = inner
-            .with_mtp(Gguf::open(draft_path(setup.seed)).unwrap())
-            .expect("the MTP block fits");
-    }
+    let inner = open_mixture(
+        gguf,
+        setup.draft.then(|| draft_path(setup.seed)).as_deref(),
+        &devices,
+        opts,
+        CELLS,
+    );
     let inner = Arc::new(inner);
     let spec = inner.prefix_cache().expect("qwen4exp takes part");
     let checkpoint = spec.bytes();
@@ -231,6 +232,7 @@ where
     }
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
     warm(&inner);
     Rig { runtime, model: inner, next: AtomicU64::new(1) }
 }

@@ -215,8 +215,8 @@ fn a_block_in_a_file_of_its_own_is_the_block_in_the_model() {
 }
 
 /// What the pipelines read of the block: a layer of the model's kind on a plain residual, from the
-/// model's file or from one of its own, which need not have the embedding and the head again. A copy
-/// of them of another shape is refused by its name.
+/// model's file or from one of its own, which need not have the embedding and the head again. A
+/// copy of them of another shape is refused by its name.
 #[test]
 fn the_block_is_a_layer_of_the_models_kind_on_a_plain_residual() {
     use ares_model::architectures;
@@ -258,7 +258,8 @@ fn the_block_is_a_layer_of_the_models_kind_on_a_plain_residual() {
         inputs.push(e.matrix.bytes().to_vec());
     }
     assert_eq!(inputs[0], inputs[1]);
-    // The experts are no weights of the device for good, and the second copies are none of the block.
+    // The experts are no weights of the device for good, and the second copies are none of the
+    // block.
     let of_block = |name: &str| name.starts_with("blk.8.") && !name.contains("_exps");
     let own = |file: &Gguf| -> u64 {
         file.tensors().iter().filter(|t| of_block(&t.name)).map(|t| t.size).sum()

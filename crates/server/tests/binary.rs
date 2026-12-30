@@ -362,8 +362,8 @@ fn an_architecture_without_an_implementation_is_refused_by_name() {
     assert!(self::stderr(&output).contains("declares no architecture"));
 }
 
-/// A file of the MTP block of another Mistral 5 model than the one that is loaded is refused by what
-/// differs, before a device is touched.
+/// A file of the MTP block of another Mistral 5 model than the one that is loaded is refused by
+/// what differs, before a device is touched.
 #[test]
 fn a_block_of_another_model_is_refused_by_name() {
     let dir = scratch("nemochonk-model");

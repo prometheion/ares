@@ -45,6 +45,7 @@ use ares_runtime::{
 use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
 use common::helpers::{behind_the_best, is_near_best, selection_near_ties};
+use common::mixture::{open as open_mixture, pages_are_planned};
 use common::model::{Wrapped, byte_tokenizer, words};
 
 mod common;
@@ -355,11 +356,7 @@ where
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(placement, n_layer, pages, MAX_ROWS, rows);
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    if let Some(draft) = draft {
-        inner = inner.with_mtp(Gguf::open(draft).unwrap()).expect("the MTP block fits");
-    }
+    let inner = open_mixture(gguf, draft, &devices, opts, CELLS);
     let inner = Arc::new(inner);
     let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..config };
     let model: Arc<dyn Model> = Arc::new(made(&inner, cache));
@@ -367,7 +364,27 @@ where
     // Room for the tier of experts next to what the executor needs.
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
+    (runtime, inner)
+}
+
+/// The bytes of a block the plan does not count would be missing from the expert slots, the near
+/// pages and the widest step, so a model does not take it.
+#[test]
+fn a_block_that_the_plan_does_not_count_is_refused() {
+    if !enabled() {
+        return;
+    }
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(gguf_path(1)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let model = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let Err(refused) = model.with_mtp(Gguf::open(draft_path(1)).unwrap()) else {
+        panic!("the model took a block that its plan does not count");
+    };
+    assert!(refused.to_string().contains("does not count"), "{refused}");
 }
 
 /// [`start_drafting`] on two devices that share every layer, the second holding experts
@@ -384,9 +401,7 @@ fn start_drafting_experts_only(seed: u64) -> (Runtime, Arc<Mixture>) {
         shared_on_mixer: Some(true),
         worker_shares: None,
     };
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the MTP block fits");
+    let inner = open_mixture(gguf, Some(&draft_path(seed)), &devices, opts, CELLS);
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
         pages: 16,
@@ -399,7 +414,9 @@ fn start_drafting_experts_only(seed: u64) -> (Runtime, Arc<Mixture>) {
     let mut gpu = GpuConfig::new(&config, &*model);
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
+    (runtime, inner)
 }
 
 /// A second device that holds experts only runs draft windows: it keeps nothing for them
@@ -3735,11 +3752,7 @@ where
     opts.part.own_rows = own;
     opts.pass_rows = pass_rows;
     opts.serve = serve;
-    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap();
-    let inner = match mtp {
-        true => inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the MTP block fits"),
-        false => inner,
-    };
+    let inner = open_mixture(gguf, mtp.then(|| draft_path(1)).as_deref(), &devices, opts, cells);
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
         pages,
@@ -3753,7 +3766,9 @@ where
     let mut gpu = GpuConfig::new(&config, &*model);
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
+    (runtime, inner)
 }
 
 /// [`start_passing`] whose misses are served as `serve` says, with `slot_bytes` bytes of
@@ -4535,8 +4550,7 @@ where
     }
     opts.part.near_pages = near;
     opts.part.mtp_window = window;
-    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    let inner = inner.with_mtp(Gguf::open(files.1).unwrap()).expect("the block fits");
+    let inner = open_mixture(gguf, Some(files.1), &devices, opts, CELLS);
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
         pages,
@@ -4551,7 +4565,9 @@ where
     // Room for the tier of experts and the K and V beyond VRAM next to what the executor needs.
     gpu.ram_limit += 512 << 20;
     gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
+    (runtime, inner)
 }
 
 /// The model of `runtime` answers a prompt drafting with its MTP block from a filled store, and
@@ -4764,10 +4780,7 @@ where
     // Every miss uploaded: which ones the CPU would take depends on the times it measures, and
     // its 8-bit rows move a made-up model's near ties.
     opts.serve = Serve::Stream;
-    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
-        .unwrap()
-        .with_mtp(Gguf::open(draft_path(1)).unwrap())
-        .expect("the MTP block fits");
+    let inner = open_mixture(gguf, Some(&draft_path(1)), &devices, opts, CELLS);
     let model = Arc::new(inner);
     let config = RuntimeConfig {
         pages: 16,
@@ -4783,6 +4796,7 @@ where
     gpu.ram_limit += 512 << 20;
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&model);
     runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
     model.take_mtp_chains();
     let answer = ask(&runtime, 1, &prompt, 40);
@@ -4902,11 +4916,8 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
             // Every miss on the CPU: the measured choice goes by the times of the day and parts
             // the answers sooner, for reasons that are not the drafts.
             opts.serve = Serve::Cpu;
-            let mut inner =
-                Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-            if draft {
-                inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
-            }
+            let inner =
+                open_mixture(gguf, draft.then(|| draft_path(1)).as_deref(), &devices, opts, CELLS);
             let model = Arc::new(inner);
             let config = RuntimeConfig {
                 pages: 16,
@@ -4921,6 +4932,7 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
             gpu.ram_limit += 256 << 20;
             gpu.vram_headroom = 512 << 20;
             let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+            pages_are_planned(&model);
             if draft {
                 runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
             }
@@ -5002,11 +5014,7 @@ fn beside_a_pass_once(
     let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
     opts.pass_rows = 512;
     opts.serve = serve;
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    if draft {
-        inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
-    }
+    let inner = open_mixture(gguf, draft.then(|| draft_path(1)).as_deref(), &devices, opts, CELLS);
     let model = Arc::new(inner);
     let config = RuntimeConfig {
         pages: 16,
@@ -5022,6 +5030,7 @@ fn beside_a_pass_once(
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+    pages_are_planned(&model);
     if draft {
         runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
     }
@@ -5223,10 +5232,7 @@ fn a_sequence_beside_a_long_prompt_answers_as_the_reference_on_vulkan() {
         // A loan takes the block's slots only in a store with the CPU half.
         opts.serve = if pass { Serve::Cpu } else { Serve::Stream };
         let devices = vec![device.clone()];
-        let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
-            .unwrap()
-            .with_mtp(Gguf::open(draft_path(1)).unwrap())
-            .expect("the block fits");
+        let inner = open_mixture(gguf, Some(&draft_path(1)), &devices, opts, CELLS);
         let model = Arc::new(inner);
         let config = RuntimeConfig {
             pages: 16,
@@ -5242,6 +5248,7 @@ fn a_sequence_beside_a_long_prompt_answers_as_the_reference_on_vulkan() {
         gpu.ram_limit += 256 << 20;
         gpu.vram_headroom = 512 << 20;
         let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+        pages_are_planned(&model);
         runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
         let wait = |rx: mpsc::Receiver<Result<Vec<u32>, String>>| {
             rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
@@ -5636,11 +5643,8 @@ where
     let pages = 16;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
     opts.part.near_pages = Some(1);
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    if draft {
-        inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the MTP block fits");
-    }
+    let inner =
+        open_mixture(gguf, draft.then(|| draft_path(seed)).as_deref(), &devices, opts, CELLS);
     let inner = Arc::new(inner);
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
@@ -5650,7 +5654,9 @@ where
     // executor needs.
     gpu.ram_limit += 512 << 20;
     gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
+    (runtime, inner)
 }
 
 /// The MTP block's K and V lie in host memory where the model's do (its far pool, chained
@@ -5825,11 +5831,7 @@ where
     opts.serve = Serve::Stream;
     opts.reserve = None;
     opts.spread = if placement == Placement::Shared { Spread::Auto } else { Spread::Layers };
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    if let Some(draft) = draft {
-        inner = inner.with_mtp(Gguf::open(draft).unwrap()).expect("the MTP block fits");
-    }
+    let mut inner = open_mixture(gguf, draft, &devices, opts, CELLS);
     let window = match (&dflash, draft) {
         (Some(_), _) => 8,
         (None, Some(_)) => 4,
@@ -5855,7 +5857,9 @@ where
     // A small tier in RAM: what has no slot in VRAM is read from the file.
     gpu.ram_limit += 1 << 30;
     gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
+    (runtime, inner)
 }
 
 /// On the real model drafts change no token: Flash-Next writes with its draft
@@ -6790,10 +6794,7 @@ fn an_mtp_tree_in_a_mixture_accepts_a_branched_path_past_one_draft() {
     let gguf = Gguf::open(&path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
-        .unwrap()
-        .with_mtp(Gguf::open(draft_path(48)).unwrap())
-        .expect("the block fits");
+    let inner = open_mixture(gguf, Some(&draft_path(48)), &devices, opts, CELLS);
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
         pages: 16,
@@ -6812,6 +6813,7 @@ fn an_mtp_tree_in_a_mixture_accepts_a_branched_path_past_one_draft() {
     gpu.ram_limit += 512 << 20;
     gpu.vram_headroom += 512 << 20;
     let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
 
     let prompt = prompt(40, 5);
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
@@ -7574,10 +7576,7 @@ fn the_mtp_block_of_the_model_file_and_a_draft_vocabulary_change_no_token() {
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(placement, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
-        .unwrap()
-        .with_mtp(Gguf::open(draft_path(seed)).unwrap())
-        .expect("the MTP block fits")
+    let inner = open_mixture(gguf, Some(&draft_path(seed)), &devices, opts, CELLS)
         .with_draft_vocabulary(&vocabulary)
         .expect("a draft vocabulary");
     let inner = Arc::new(inner);
@@ -7593,6 +7592,7 @@ fn the_mtp_block_of_the_model_file_and_a_draft_vocabulary_change_no_token() {
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+    pages_are_planned(&inner);
     warm(&inner);
     inner.take_mtp_chains();
     let with_vocabulary = ask(&runtime, 1, &repeats, 80);

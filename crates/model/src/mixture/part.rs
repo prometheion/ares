@@ -3854,7 +3854,8 @@ impl<B: MixtureGpu> Part<B> {
         self.read(stream, &head.mixer, write, None, self.at(s.m), None, None, rows)?;
         if self.leaves_states {
             let (states, bytes) = (self.act_values(s.m, self.n, rows), rows * self.n * 4);
-            // SAFETY: the read wrote the rows' values; a row of the residual is at least one stream.
+            // SAFETY: the read wrote the rows' values; a row of the residual is at least one
+            // stream.
             unsafe { stream.copy(self.r(), states, bytes as usize)? };
             if dims.n_out == 0 {
                 return self.mark(stream, Phase::Mixers).map(|()| 0);

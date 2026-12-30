@@ -378,8 +378,8 @@ fn a_mixtures_plan_takes_the_bytes_it_took() {
         assert_eq!(line, before, "line {} of tests/golden/mixture-plans.txt", at + 1);
     }
     assert_eq!(lines.len(), before.len());
-    // A block that a load does not draft with takes nothing: the two plans are one, but for where the
-    // experts lie in a file that has more behind them.
+    // A block that a load does not draft with takes nothing: the two plans are one, but for where
+    // the experts lie in a file that has more behind them.
     let of = |name: &str| {
         let lines = lines.iter().skip_while(|line| **line != format!("== {name}")).skip(1);
         let lines = lines.take_while(|line| !line.starts_with("== "));

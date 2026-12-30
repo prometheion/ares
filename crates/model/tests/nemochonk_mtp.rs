@@ -1,14 +1,14 @@
 //! The MTP block of a made-up Mistral 5 Nano (`nemochonk::synthetic`, at sizes the kernels take) on
-//! the devices, held to the CPU reference (`nemochonk/reference/mtp.rs`): a layer on a plain residual
-//! that starts from the state the model's head reads. The model answers with a chain of three links
-//! at every step ([`Runtime::measure_drafts`]), and each link's draft is the reference's from the same
-//! cells, or a near tie: behind prompts of several lengths, for one and for several sequences, after
-//! chains that were cut back, behind a prompt read in passes, with K and V in RAM, and behind a
-//! prompt that came from the prompt cache.
+//! the devices, held to the CPU reference (`nemochonk/reference/mtp.rs`): a layer on a plain
+//! residual that starts from the state the model's head reads. The model answers with a chain of
+//! three links at every step ([`Runtime::measure_drafts`]), and each link's draft is the
+//! reference's from the same cells, or a near tie: behind prompts of several lengths, for one and
+//! for several sequences, after chains that were cut back, behind a prompt read in passes, with K
+//! and V in RAM, and behind a prompt that came from the prompt cache.
 //!
 //! Needs `ARES_TEST_CUDA=1` or `ARES_TEST_VULKAN=1`; the split by layers needs two devices.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_model::mixture::{
     BlockBytes, BlockPlan, Mixture, MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options,
-    Spread, place,
+    Spread,
 };
 use ares_model::nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
 use ares_model::nemochonk::{
@@ -27,7 +27,8 @@ use ares_runtime::expert_store::Serve;
 use ares_runtime::{DrafterKind, GpuConfig, Model, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
 use common::helpers::{Rng, behind_the_best};
-use common::model::{Wrapped, byte_tokenizer, submit_sampled, submit_words};
+use common::mixture::{open as open_mixture, pages_are_planned};
+use common::model::{Wrapped, submit_sampled, submit_words};
 
 mod common;
 
@@ -42,9 +43,9 @@ const LINKS: u32 = 3;
 const NEAR: f64 = 0.19;
 
 /// The made-up model of the kernels' sizes, whose rows read up to 128 cells and not 32. A cell that
-/// another takes the place of at a near tie of the indexer's scores then moves a row by a quarter as
-/// much: with 32 the reference with llama.cpp's rounding drafts another token than the exact one in
-/// up to every second link of a chain of three, behind 320 random tokens.
+/// another takes the place of at a near tie of the indexer's scores then moves a row by a quarter
+/// as much: with 32 the reference with llama.cpp's rounding drafts another token than the exact one
+/// in up to every second link of a chain of three, behind 320 random tokens.
 fn shape() -> Shape {
     Shape { top_k: 128, ..Shape::kernels() }
 }
@@ -106,19 +107,14 @@ fn options(how: How) -> Options {
 /// The model of `file` on `devices`, which drafts with the block of `block` at every step.
 fn start<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     file: &PathBuf,
-    block: &PathBuf,
+    block: &Path,
     devices: Vec<D>,
     how: How,
 ) -> (Runtime, Arc<Mixture<D::Gpu>>) {
     let gguf = Gguf::open(file).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer();
-    // As the server opens it: the plan knows the block before the parts take anything.
-    let planned = |block: &PathBuf| {
-        BlockPlan::of::<D::Gpu>(&gguf, &Gguf::open(block).unwrap()).expect("the block is read")
-    };
-    let mtp_block = (!how.plain).then(|| Arc::new(planned(block)));
     let opts = ModelOptions {
-        part: Options { mtp_block, ..options(how) },
+        part: options(how),
         headroom: 512 << 20,
         spread: Spread::Layers,
         bounds: (devices.len() > 1).then(|| vec![0, n_layer / 2, n_layer]),
@@ -129,12 +125,8 @@ fn start<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
         serve: Serve::Stream,
         ..ModelOptions::default()
     };
-    let (placement, _) = place::<D::Gpu>(&gguf, &devices, &opts).unwrap();
-    let model = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    let model = match how.plain {
-        true => model,
-        false => model.with_mtp(Gguf::open(block).unwrap()).expect("the block fits"),
-    };
+    let block = (!how.plain).then_some(block);
+    let model = open_mixture(gguf, block, &devices, opts, CELLS);
     let model = Arc::new(model);
     let checkpoint = model.prefix_cache().expect("a mixture keeps prompts").bytes();
     let config = RuntimeConfig {
@@ -153,12 +145,7 @@ fn start<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
     gpu.ram_limit += 512 << 20;
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
-    // The pages of the model are the model's alone: the block has a pool of its own.
-    for (plan, part) in placement.devices.iter().zip(model.reports()) {
-        let pages = part.ledger.iter().find(|(name, _)| name == "state pages");
-        let pages = pages.map(|(_, bytes)| *bytes);
-        assert_eq!(pages, Some(plan.pools), "the pages of device {}, {how:?}", part.index);
-    }
+    pages_are_planned(&model);
     // Every expert in a slot: a link leaves out what has none.
     let all = shape().n_expert as u32;
     model.fill(&mut |_| (0..all).collect()).expect("the parts are open").expect("the tiers fill");
@@ -255,9 +242,9 @@ fn judge(made: &Made, chains: &[MtpDrafted], tokens: &[u32], window: MtpWindow) 
 
 /// The least share of links that are the reference's or a near tie. A row that picks other cells or
 /// another expert than the reference at a near tie is further off than one of the logits: the
-/// reference with llama.cpp's rounding has 0.86 to 1 of them right behind 60 to 320 tokens, over six
-/// seeds, and the devices 0.87 to 1 (measured 2026-12-29). A draft that has nothing to do with the row
-/// is right once in twenty times.
+/// reference with llama.cpp's rounding has 0.86 to 1 of them right behind 60 to 320 tokens, over
+/// six seeds, and the devices 0.87 to 1 (measured 2026-12-29). A draft that has nothing to do with
+/// the row is right once in twenty times.
 const RIGHT: f64 = 0.8;
 
 /// Every way a prompt is read and its sequence goes on, on one device and split by layers; `copies`
@@ -348,12 +335,12 @@ fn a_chain_of_three_drafts_what_the_reference_drafts_on_vulkan() {
     }
 }
 
-/// Drafts change no token of a reply, greedy or sampled with a seed, with the block in a file of its
-/// own or behind the model's layers. The text repeats itself, so windows are accepted, in part or
-/// whole, and the block follows them. And a prompt that comes twice starts the second time from the
-/// prompt cache, the block's cells and its state with it: its chains are the reference's all the same.
-/// So they are in a sequence whose cells the block wrote as it followed windows of the n-gram drafter,
-/// which were accepted in part.
+/// Drafts change no token of a reply, greedy or sampled with a seed, with the block in a file of
+/// its own or behind the model's layers. The text repeats itself, so windows are accepted, in part
+/// or whole, and the block follows them. And a prompt that comes twice starts the second time from
+/// the prompt cache, the block's cells and its state with it: its chains are the reference's all
+/// the same. So they are in a sequence whose cells the block wrote as it followed windows of the
+/// n-gram drafter, which were accepted in part.
 fn replies_are_the_same<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
     let made = made();
     let mut repeats = prompt(100, 21);
@@ -371,7 +358,8 @@ fn replies_are_the_same<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
             let chains = model.take_mtp_chains();
             let sampled = submit_sampled(&runtime, 3, &repeats, 48, seeded.clone());
             let sampled = sampled.recv_timeout(Duration::from_secs(300)).unwrap().unwrap().tokens;
-            // The answer once more, longer and with the drafts of earlier text, and what follows it.
+            // The answer once more, longer and with the drafts of earlier text, and what follows
+            // it.
             runtime.measure_drafts(None);
             let long = ask(&runtime, 4, &repeats, 160).tokens;
             let taken = runtime.snapshot().expect("the engine runs").counters.drafts_accepted;

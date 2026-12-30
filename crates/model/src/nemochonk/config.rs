@@ -299,11 +299,12 @@ impl Config {
         })
     }
 
-    /// The shape of the model, the half of its description that is no tensor
-    /// ([`crate::pipeline`]): delta products and sparse attention without a rotation, streams that
-    /// constants mix, and the feed-forward parts of [`Config::feed_forward`]. The MTP block is not in
-    /// it: it has the sizes of the model's attention layers and experts, on a plain residual
-    /// ([`Shape::draft_block`](crate::pipeline::Shape::draft_block)). All layers of a kind have the same sizes, which the file has one key for each.
+    /// The shape of the model, the half of its description that is no tensor ([`crate::pipeline`]):
+    /// delta products and sparse attention without a rotation, streams that constants mix, and the
+    /// feed-forward parts of [`Config::feed_forward`]. The MTP block is not in it: it has the sizes
+    /// of the model's attention layers and experts, on a plain residual
+    /// ([`Shape::draft_block`](crate::pipeline::Shape::draft_block)). All layers of a kind have the
+    /// same sizes, which the file has one key for each.
     pub fn shape(&self) -> crate::pipeline::Shape {
         use pipeline::{CellScore, LayerKind, QueryNorm, StreamMix};
         let mut delta = Delta { n_head: 0, key_dim: 0, value_dim: 0, updates: 1, conv_kernel: 0 };

@@ -206,9 +206,9 @@ fn a_mixtures_block_is_written_with_its_experts_alone_smaller() {
     assert!(Full::of(&trunk).is_none(), "a model file without the block");
 }
 
-/// The block of Mistral 5 Nano, whose experts have two matrices: written from the model's file or from
-/// its own, without the second copies of embedding and head. Its published experts take 4.25 bits a
-/// weight, so only two bits make it smaller.
+/// The block of Mistral 5 Nano, whose experts have two matrices: written from the model's file or
+/// from its own, without the second copies of embedding and head. Its published experts take 4.25
+/// bits a weight, so only two bits make it smaller.
 #[test]
 fn a_block_of_experts_without_a_gate_is_written_smaller() {
     use ares_model::nemochonk::synthetic::{Holds, Shape, Synthetic, Types};

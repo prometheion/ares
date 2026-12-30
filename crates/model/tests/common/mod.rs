@@ -8,15 +8,16 @@
 //! convolution, a recurrence from the empty state), and keeps no state.
 //!
 //! Beside it: a small DFlash drafter (`dflash`), what the tests that open GPUs
-//! share (`gpu`), the small helpers of all tests (`helpers`), and a model in
-//! front of the engine that forwards everything a test does not change
-//! (`model`).
+//! share (`gpu`), the small helpers of all tests (`helpers`), the plan of a
+//! mixture with an MTP block (`mixture`), and a model in front of the engine
+//! that forwards everything a test does not change (`model`).
 
 #![allow(dead_code)]
 
 pub mod dflash;
 pub mod gpu;
 pub mod helpers;
+pub mod mixture;
 pub mod model;
 
 use std::path::Path;

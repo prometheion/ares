@@ -582,8 +582,15 @@ impl<B: MixtureGpu> Mixture<B> {
         Ok(self)
     }
 
+    /// The model with the MTP block of `file`, its own or one of the block alone. The plan of the
+    /// model has to count the block already ([`mtp_block`](crate::mixture::Options::mtp_block)):
+    /// it is where the expert slots, the near pages and the widest step are told what is left
+    /// beside it.
     pub fn with_mtp(mut self, file: Gguf) -> Result<Self, OpenError> {
         let choice = |why: &str| Err(OpenError::Choice(why.to_owned()));
+        if self.opts.part.mtp_block.is_none() {
+            return choice("an MTP block that the plan of the model does not count (`mtp_block`)");
+        }
         if self.opts.part.window_rows < 2 {
             return choice("an MTP block needs windows of at least two rows");
         }
@@ -706,6 +713,11 @@ impl<B: MixtureGpu> Mixture<B> {
     /// The model's shape.
     pub fn shape(&self) -> &Shape {
         &self.shape
+    }
+
+    /// Where its layers lie, and what the plan counts on each device.
+    pub fn placement(&self) -> &Placement {
+        &self.placement
     }
 
     /// What the parts took, by device, once the runtime has opened them.
