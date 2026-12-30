@@ -1,7 +1,5 @@
 # Experiments: Qwen4-35B-A3B
 
-**Verdict (2026-12-30):** Ares is not further from the exact answer than llama.cpp: at the 3345 answer tokens its prompt-wide mean KL is 0.0238 nats against llama.cpp's 0.0370 (0.64 times), its 99th percentile 0.378 against 0.570 (0.66 times), its equal-best share 96.47 % against 95.25 %, and its largest loss 3.30 nats against 7.56; the odd words are therefore the file's and this case is closed.
-
 Dated measurements of Qwen4-35B-A3B (`qwen4exp`, the architecture of Flash-Next at other
 sizes; how Ares runs it: "Qwen4-35B-A3B" in
 [`../architecture/flash-next.md`](../architecture/flash-next.md)). They are not kept
@@ -3035,7 +3033,12 @@ products in f16 where Strata multiplies int8. Played through the recorded step p
 (a simulation that gave 27.0 for main's 26.8 and 34.8 for Strata's 34.4), several waiting prompts in one pass would give
 about 34 turns a minute at four and at eight agents, and prompt kernels a quarter faster about 40 (#540, #541, #545).
 
-## Exact reference of the odd words (2026-12-30)
+## Odd German words: Ares and llama.cpp against the exact answer (2026-12-30)
+
+German answers of this model now and then hold an odd word. Measured against exact arithmetic
+on the same file, Ares is nearer to the exact answer than llama.cpp's CPU path (mean KL 0.024
+nats against 0.037), so the odd words are no sign of a fault in Ares' arithmetic. The 8-bit
+roundings do have a part in them: with them, the reference itself is as far off as Ares.
 
 The Swift Q6_K CPU reference (`qwen4exp::reference`, exact arithmetic: f32 weights as the file
 decodes, no 8-bit rounding, K and V not quantised) read each of the 20 texts once as a whole
@@ -3053,10 +3056,10 @@ token exact; loss is truth logprob(best) minus truth logprob(chosen).
 | llama.cpp 50283ac0 CPU | 0.0370 | 0.00096 | 0.570 | 2.56 | 3186 (95.25 %) | 7.56 |
 | reference, 8-bit roundings (all parts, 3 texts) | 0.0255 | 0.00039 | 0.281 | 2.16 | 515/528 (97.54 %) | 1.75 |
 
-- The 25 places over 1.5 nats: Ares prompt-wide picks truth's best token at 15/25, exact
-  prompt-wide at 18/25, Vulkan decode-like at 16/25 and llama.cpp at 13/25; the rounded
-  reference (3 texts) at 7/10. The 25 rows are in `/var/tmp/ares-german/handback.md`.
-- On the three rounded-reference texts (`02_Kühlschrank`, `03_Wärmepumpe`, `04_Glasfaserkabel`),
-  mean KL is Ares prompt-wide 0.0250, llama.cpp 0.0436, reference rounded 0.0255.
-- The switches and the earlier odd-span count remain in the history; this is the exact-answer
-  round, not a mend.
+- At the 25 places where the token in Ares' answer was more than 1.5 nats behind llama.cpp's
+  first choice, Ares prompt-wide picks the exact answer's token at 15, with `precision=exact` at 18, on
+  Vulkan (decode-like) at 16, llama.cpp at 13; the rounded reference at 7 of its 10.
+- On the rounded reference's three texts the mean KL is 0.0250 for Ares prompt-wide, 0.0255
+  for the rounded reference and 0.0436 for llama.cpp.
+- llama.cpp ran on its CPU path in chunks of 64; chunks of 512 changed some of its picks. Its
+  CUDA path was not measured against the exact answer.
