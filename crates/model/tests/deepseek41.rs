@@ -1156,7 +1156,9 @@ fn the_mxfp8_table_type_is_refused_by_name() {
     table.ty = GgmlType::F8_E4M3;
     let gguf = hollow(&real_header(), &tensors);
     let config = Config::from_gguf(&gguf).expect("config");
-    let error = Weights::load(&gguf, &config).expect_err("type 43 is not read as MXFP8");
+    let Err(error) = Weights::load(&gguf, &config) else {
+        panic!("type 43 was read");
+    };
     assert!(matches!(&error, Error::Inconsistent { .. }), "{error}");
     let text = error.to_string();
     assert!(text.contains("per_layer_token_embd.weight"), "{text}");
@@ -1252,6 +1254,62 @@ fn the_lookup_hash_matches_the_reference_on_random_windows() {
         }
     }
     assert!(images > 0 && outside > 0, "{images} images, {outside} outside ids");
+
+    // The same comparison for four-token windows, three heads an order and large odd multipliers,
+    // as the real model has.
+    let mut config4 = config.clone();
+    {
+        let e4 = config4.engram.as_mut().expect("Engram");
+        e4.ngram_size = 4;
+        e4.heads_per_ngram = 3;
+        let cols = e4.cols();
+        let primes = [101u64, 103, 107, 109, 113, 127, 131, 137, 139];
+        e4.head_vocab_sizes =
+            (0..e4.layers.len() * cols).map(|i| primes[i % primes.len()]).collect();
+        let mut offsets = Vec::with_capacity(e4.head_vocab_sizes.len());
+        let mut running = 0u64;
+        for &size in &e4.head_vocab_sizes {
+            offsets.push(running);
+            running += size;
+        }
+        e4.head_offsets = offsets;
+        e4.table_rows = running;
+        e4.multipliers = (0..e4.layers.len() * e4.ngram_size).map(|_| next() | 1).collect();
+    }
+    let e4 = config4.engram.as_ref().expect("Engram");
+    let lookup4 = config4.lookup(GgmlType::F32).expect("lookup");
+    assert_eq!((lookup4.ngram_size, lookup4.heads_per_ngram), (4, 3));
+    assert_eq!(lookup4.n_heads(), 9);
+    let (mut images4, mut outside4) = (0, 0);
+    for case in 0..400 {
+        let mut window = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let image = next() % 5 == 0;
+            let raw = next();
+            let id = match next() % 5 == 0 {
+                true => token_map_len + (raw % 128) as u32,
+                false => raw as u32 % token_map_len,
+            };
+            if image {
+                images4 += 1;
+            } else if id >= token_map_len {
+                outside4 += 1;
+            }
+            window.push(EngramToken { id, image });
+        }
+        let mapped: Vec<u32> = window
+            .iter()
+            .map(|token| if token.image { Lookup::NO_TOKEN } else { token.id })
+            .collect();
+        for position in 0..=9usize {
+            for (at, &layer) in e4.layers.iter().enumerate() {
+                let want = engram_hash(e4, layer, position, &window[..=position]);
+                let got = lookup4.rows_of(at, mapped[position], &mapped[..position]);
+                assert_eq!(got, want, "ngram4 case {case}, layer {layer}, position {position}");
+            }
+        }
+    }
+    assert!(images4 > 0 && outside4 > 0, "{images4} images, {outside4} outside ids");
 }
 
 #[test]

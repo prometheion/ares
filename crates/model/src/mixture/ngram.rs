@@ -176,6 +176,11 @@ impl NgramFeed {
         })
     }
 
+    /// The number of n-gram layers, 0 without a table.
+    pub(super) fn n_layers(&self) -> usize {
+        self.ngram.as_ref().map_or(0, |g| g.layers.len())
+    }
+
     /// The cell the next row of the sequence in `slot` takes.
     pub(super) fn position(&self, slot: u32) -> u32 {
         self.sequences.get(slot as usize).map_or(0, |s| s.position)
@@ -1120,12 +1125,7 @@ mod tests {
         }
     }
 
-    /// What is read for prompts that wait stays within its bound, and goes when the request
-    /// leaves, when its slot has another, and when a step reads past it with other rows beside.
-    #[test]
-    fn rows_of_prompts_that_wait_are_bounded_and_given_up() {
-        let shape = crate::qwen4exp::synthetic::Shape::small();
-        let tokens = shape.tokens(96, 7);
+    fn check_waiting_bound(mut make: impl FnMut(&str) -> NgramFeed, tokens: &[u32]) {
         let waiting = |feed: &NgramFeed| -> Vec<(u32, usize)> {
             let per_token = feed.ngram.as_ref().unwrap().rows_per_token();
             let kept =
@@ -1133,7 +1133,7 @@ mod tests {
             kept.collect()
         };
         // Room for 96 tokens together.
-        let (mut feed, _) = feed_with_table("bounded");
+        let mut feed = make("bounded");
         feed.prompt_waits(0, 0, &[], &tokens[..60]).unwrap();
         feed.prompt_waits(1, 0, &[], &tokens[..60]).unwrap();
         assert_eq!(waiting(&feed), [(0, 60), (1, 36)]);
@@ -1147,22 +1147,32 @@ mod tests {
         // A step with a row of another sequence before the prompt's takes nothing of it.
         feed.ask(&[(0, &tokens[..1]), (1, &tokens[..8])]).unwrap();
         assert!(waiting(&feed).is_empty());
-        let mut plain = feed_with_table("plain-beside").0;
+        let mut plain = make("plain-beside");
         plain.ask(&[(0, &tokens[..1]), (1, &tokens[..8])]).unwrap();
         assert_eq!(wait(&mut feed), wait(&mut plain));
         // A replay in front of it leaves it.
-        let (mut feed, _) = feed_with_table("replay");
+        let mut feed = make("replay");
         feed.prompt_waits(1, 32, &tokens[..32], &tokens[32..64]).unwrap();
         feed.advance(1, &tokens[..16]);
         feed.ask(&[(1, &tokens[16..32])]).unwrap();
         assert_eq!(waiting(&feed), [(1, 32)]);
         wait(&mut feed);
         // Eight prompts at most.
-        let mut many = feed_with_table("many").0;
+        let mut many = make("many");
         for slot in 0..12 {
             many.prompt_waits(slot, 0, &[], &tokens[..2]).unwrap();
         }
         assert_eq!(waiting(&many).len(), WAITING_KEPT);
+    }
+
+    /// What is read for prompts that wait stays within its bound, and goes when the request
+    /// leaves, when its slot has another, and when a step reads past it with other rows beside.
+    #[test]
+    fn rows_of_prompts_that_wait_are_bounded_and_given_up() {
+        let shape = crate::qwen4exp::synthetic::Shape::small();
+        let tokens = shape.tokens(96, 7);
+        check_waiting_bound(|name| feed_with_table(name).0, &tokens);
+        check_waiting_bound(|name| feed_with_two_layers(name).0, &tokens);
     }
 
     /// #343: the engine's limit counts what the feed holds for the widest step: for a pass of

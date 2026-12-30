@@ -397,8 +397,9 @@ pub enum HashedTokens {
     /// The token's own id. A token before the cell that is missing or is `cut` stands, with all
     /// older ones, for `cut`; the cell's own token never cuts (Qwen4).
     Plain { cut: u32 },
-    /// The compressed id of the map. A token that is missing, an image or outside the map stands,
-    /// with all older ones, for `pad`; the cell's own token cuts too (DeepSeek-V4.1).
+    /// The compressed id of the map. A token that is missing or outside the map stands, with all
+    /// older ones, for `pad`; the cell's own token cuts too (DeepSeek-V4.1). The caller passes
+    /// [`Lookup::NO_TOKEN`] for an image cell, which no map holds and so cuts the same way.
     Mapped { map: Arc<[u32]>, pad: u32 },
 }
 
@@ -479,9 +480,9 @@ impl Lookup {
     /// With [`HashedTokens::Plain`] the window slot of the token itself never cuts; a
     /// predecessor that is missing or is the cut token replaces itself and everything older by
     /// the cut token. With [`HashedTokens::Mapped`] every token is the map's compressed id; a
-    /// token that is missing, an image or outside the map replaces itself and everything older
-    /// by `pad`, and the cell's own token cuts too. Products and the exclusive or are unsigned
-    /// 64-bit, wrapping.
+    /// token that is missing or outside the map replaces itself and everything older by `pad`,
+    /// and the cell's own token cuts too. An image cell is passed as [`Lookup::NO_TOKEN`], which
+    /// is outside every map. Products and the exclusive or are unsigned 64-bit, wrapping.
     pub fn rows_of(&self, at: usize, token: u32, before: &[u32]) -> Vec<u64> {
         let heads = self
             .n_heads()
@@ -1178,8 +1179,8 @@ mod tests {
             layers: vec![LookupLayer {
                 layer: 1,
                 multipliers: multipliers.to_vec(),
-                head_vocab: vec![16; 4],
-                head_offset: vec![0, 16, 32, 48],
+                head_vocab: vec![17, 19, 23, 29],
+                head_offset: vec![0, 17, 36, 59],
             }],
             tokens: HashedTokens::Mapped {
                 map: Arc::from([10u32, 20, 99, 40, 50, 60, 70, 80]),
@@ -1189,35 +1190,38 @@ mod tests {
             table_type: GgmlType::F32,
             table_factor: 1.0,
         };
-        let ngram = make([3, 5, 7]);
-        let rows_for = |b: u64, c: u64| vec![b % 16, b % 16 + 16, c % 16 + 32, c % 16 + 48];
+        let m = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB];
+        let ngram = make(m);
+        // Products are computed in u128 and cut to 64 bits.
+        let mul64 = |a: u64, b: u64| -> u64 {
+            ((u128::from(a) * u128::from(b)) & u128::from(u64::MAX)) as u64
+        };
+        let rows_for = |b: u64, c: u64| vec![b % 17, b % 19 + 17, c % 23 + 36, c % 29 + 59];
         // Missing predecessors are the pad token and cut all older ones.
-        let a = 10 * 3;
-        let pad1 = 99 * 5;
-        let pad2 = 99 * 7;
+        let a = mul64(10, m[0]);
+        let pad1 = mul64(99, m[1]);
+        let pad2 = mul64(99, m[2]);
         let b = a ^ pad1;
         let c = b ^ pad2;
         assert_eq!(ngram.rows_of(0, 0, &[]), rows_for(b, c));
         assert_eq!(ngram.rows_of(0, 0, &[]), ngram.rows_of(0, 0, &[100]));
         // A token that maps to the pad value is valid and does not cut what is older.
-        let b_valid_pad = a ^ pad1;
-        let older = 20 * 7;
-        let c_older = b_valid_pad ^ older;
+        let b_valid_pad = a ^ mul64(99, m[1]);
+        let c_older = b_valid_pad ^ mul64(20, m[2]);
         assert_eq!(ngram.rows_of(0, 0, &[1, 2]), rows_for(b_valid_pad, c_older));
         assert_ne!(ngram.rows_of(0, 0, &[1, 2]), rows_for(b_valid_pad, b_valid_pad ^ pad2));
         // An id outside the map as the cell's own token cuts too, all older with it.
+        let a_pad = mul64(99, m[0]);
+        let b_pad = a_pad ^ pad1;
+        let c_pad = b_pad ^ pad2;
+        assert_eq!(ngram.rows_of(0, 100, &[1, 2]), rows_for(b_pad, c_pad));
         assert_eq!(ngram.rows_of(0, 100, &[1, 2]), ngram.rows_of(0, 2, &[]));
         assert_ne!(ngram.rows_of(0, 100, &[1]), ngram.rows_of(0, 2, &[1]));
         // A token two places back outside the map cuts itself and what is older, not the one back.
-        assert_eq!(ngram.rows_of(0, 0, &[100, 1]), ngram.rows_of(0, 0, &[1]));
-        assert_ne!(ngram.rows_of(0, 0, &[100, 1]), ngram.rows_of(0, 0, &[3, 1]));
-        // Wrapping products.
-        let m = [u64::MAX / 3, u64::MAX - 7, 1 << 63];
-        let wrapped = make(m);
-        let a = 10u64.wrapping_mul(m[0]);
-        let b = a ^ 99u64.wrapping_mul(m[1]);
-        let c = b ^ 99u64.wrapping_mul(m[2]);
-        assert_eq!(wrapped.rows_of(0, 0, &[]), rows_for(b, c));
+        let b_one = a ^ mul64(20, m[1]);
+        let c_cut = b_one ^ pad2;
+        assert_eq!(ngram.rows_of(0, 0, &[100, 1]), rows_for(b_one, c_cut));
+        assert_ne!(ngram.rows_of(0, 0, &[100, 1]), rows_for(b_one, b_one ^ mul64(40, m[2])));
     }
 
     /// What a slice of the key heads takes of a recurrent block: of every update its keys and the

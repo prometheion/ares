@@ -995,6 +995,8 @@ gives the model's `Lookup`, held to the CPU reference and to `golden/deepseek41-
 weight table refuses type 43 (F8_E4M3) for the MXFP8 table by name. What is left of 4c: the kernels, the
 block on the device, and a table type for MXFP8 (scale and 32 codes); `Shape::check_mixture` still
 refuses several layers, a token map or a table without a convolution until the block runs on the device.
+The feed must give image cells as `Lookup::NO_TOKEN`: the chat's image pad id is a real token of the map
+and would not cut.
 
 **Step 3 stands built** in `crates/model/src/deepseek41/reference/`: the CPU reference of sections 3.1 to
 3.4 and 3.6, the norms, the final mix and the output head, the attention block with its window ring, shared

@@ -971,6 +971,7 @@ impl<B: MixtureGpu> Flow<B> {
                 let mut ngram = self.lock_ngram();
                 ngram.poll();
                 if ngram.is_done() {
+                    debug_assert_eq!(ngram.n_layers(), 1, "rows(0) takes a lookup of one layer");
                     let waited = started.elapsed().saturating_sub(served);
                     self.host.rows.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
                     return Ok(ngram.rows(0)?);

@@ -184,7 +184,7 @@ of the mixture that comes next go (its own parts are in
 | Another stream mixer | DeepSeek | A kind beside those of `Shape::stream_mix` and of `StreamMixerTensors` | `LayerW::mixers`, `Part::read`, the write per stream (`take_write`), the read time that names the mixer of two devices |
 | Sliding windows beside an indexer | DeepSeek | `Shape::windows`, `Indexer`: there | The mixture's K/V group keeps no rings, and a ring refuses an indexer |
 | One stored vector for K and V, layers that read another layer's, a low-rank query, sinks, a grouped output | DeepSeek | The store of an attention layer, new in `LayerKind::Attention`: its source and ratio; a second form of `AttentionTensors` | Each attention layer owns its K, V and keys (`Layers::of` in `part/frame.rs`) |
-| Several n-gram layers with a token map, without a convolution | DeepSeek | `Lookup::layer` becomes a list, the map an `Option`; a second form of `LookupTensors` | One gather a step (`mixture/ngram.rs`), one layer's history in the frame |
+| Several n-gram layers with a token map, without a convolution | DeepSeek | `Lookup::layers` and `HashedTokens` exist; `check_mixture` refuses several layers, a map and a table without a convolution until the block runs on the device | One gather a step (`mixture/ngram.rs`), one layer's history in the frame |
 | DSpark | DeepSeek | A drafter of its own kind, its layers in the description's terms | The store's layers have one number of experts, the block's too; the picks a token takes are the model's (`mtp::block_shape`) |
 
 The other kinds of routers and experts, a narrower width of the experts, shared experts without a
