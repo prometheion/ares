@@ -273,6 +273,21 @@ the difference is the tower. Shared with builds, load average 4 to 12:
 - **Text prompts are as before.** Without `--mmproj` base and branch have the same 2968 slots, and on made-up models the
   same 768 greedy tokens for 12 prompts.
 
+**The picture behind the text, and drafts.** The model's own template moves a turn's one picture that comes last to
+its front, so both orders are the same prompt (540, 461, 696, 1287, 516 and 1360 tokens). The five questions and the page asked
+that way, one in German and two that ask for about 150 words on a picture, in one load without drafts and two with the
+MTP block (2604 slots): the answers are right in all three, but for the two long ones of the first load with
+drafts, which had spent their 700 tokens thinking (with 1600 they are right). Drafts are taken behind a picture
+about as often as without one, though the block reads its cells as the pad token:
+
+| Drafts accepted, of those verified | first load | second load |
+| --- | ---: | ---: |
+| Eight short answers about a picture | 65 % of 271 | 69 % of 269 |
+| Three longer ones | 67 % of 1114 | 72 % of 1148 |
+| A text without a picture | 68 % of 210 | 61 % of 228 |
+
+The answers part from those without drafts at near ties, as they do without a picture (above).
+
 **The attention on tiles** in shared memory (`tower_attention_tile_d128`, for devices without cooperative matrices), the
 load's check of 2001 patches and 16 heads, old and new kernel three times in turn: with the query in f16 pairs
 in place of `f32` 3.7 ms instead of 5.8 on the RTX 4070 and 7.5 instead of 12.9 on the RTX 3060. The cooperative

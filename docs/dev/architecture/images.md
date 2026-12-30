@@ -516,8 +516,8 @@ from there.
 The MTP block writes its keys and runs its chain links at the rotary positions of the step's rows,
 as the model's attention does (`blocks::mtp::Driver::set_rotary`), but reads an image cell as the
 pad token's embedding, where llama.cpp hands the draft context the image's rows. The DFlash
-drafter takes the cells as positions. Only the acceptance of drafts after an image can suffer:
-what is accepted is the main model's pick. The block follows
-a step's rows at the start of the next step, when the runtime's image stage holds other rows, so
-the pictures' rows would need a buffer that lives a step longer; the test of it in `nemochonk_mtp`
-is ignored until then.
+drafter takes the cells as positions. Only the acceptance of drafts after an image can suffer: what
+is accepted is the main model's pick. On Mistral 5 Nano it did not in
+[two loads](../experiments/mistral-5-nano.md#images). The block follows a step's rows at the start of
+the next step, when the runtime's image stage holds other rows, so the pictures' rows would need a
+buffer that lives a step longer; the test of it in `nemochonk_mtp` is ignored until then.
