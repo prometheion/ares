@@ -1236,3 +1236,39 @@ fn the_cpu_twins_of_the_missing_kernels_match_the_reference() {
         }
     }
 }
+
+/// The pixtral projector through `vision::Projector`: the kind, its markers, its rows with
+/// breaks, and a prepared image whose name includes the kind.
+#[test]
+fn the_pixtral_projector_is_a_kind_of_the_engines() {
+    let dir = TempDir::new("nemochonk-projector-kind");
+    let path = dir.file("mmproj.gguf", &Synthetic::small(6).bytes());
+    let layout = ares_model::qwen3vl::Layout::of::<ares_gpu::Cuda>();
+    let projector = ares_model::vision::Projector::open(
+        Gguf::open(&path).unwrap(),
+        None,
+        ares_model::qwen3vl::Home::Ram,
+        layout,
+    )
+    .unwrap();
+    assert_eq!(projector.kind(), ares_model::vision::Kind::Pixtral);
+    assert_eq!(projector.markers(), ares_model::vision::PIXTRAL_MARKERS);
+    assert_eq!(projector.markers().start, "");
+    assert_eq!(projector.markers().pad, "[IMG]");
+    assert_eq!(projector.markers().end, "[IMG_END]");
+    assert_eq!(projector.markers().break_row, Some("[IMG_BREAK]"));
+    assert_eq!(projector.rows(), (1, 41), "6 x 6 cells and 5 breaks at most");
+    assert_eq!((projector.n_layer(), projector.n_out(), projector.units()), (2, 20, 6));
+    assert_eq!(projector.grid(12, 12).unwrap(), (2, 2));
+    let rgb: Vec<u8> = (0..12 * 12 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let image = projector.prepare(&rgb, 12, 12).unwrap();
+    assert_eq!((image.nx, image.ny, image.rows(), image.breaks), (2, 2, 5, true));
+    let same = ares_model::nemochonk::vision::projector::Projector::open(
+        Gguf::open(&path).unwrap(),
+        DEFAULT_MAX_CELLS,
+        ares_model::qwen3vl::Home::Ram,
+        layout,
+    )
+    .unwrap();
+    assert_eq!(same.prepare(&rgb, 12, 12).unwrap().name, image.name);
+}

@@ -125,6 +125,7 @@ impl Kind {
 pub enum Projector {
     Qwen3vl(crate::qwen3vl::Projector),
     MuseGlimmer(glimmer::Projector),
+    Pixtral(pixtral::Projector),
 }
 
 macro_rules! each {
@@ -132,6 +133,7 @@ macro_rules! each {
         match $self {
             Projector::Qwen3vl($p) => $body,
             Projector::MuseGlimmer($p) => $body,
+            Projector::Pixtral($p) => $body,
         }
     };
 }
@@ -152,10 +154,7 @@ impl Projector {
                 Projector::MuseGlimmer(glimmer::Projector::open(gguf, max_rows, home, layout)?)
             }
             Kind::Pixtral => {
-                return Err(Error::Device {
-                    what: "the pixtral projector".to_owned(),
-                    problem: "its tower is not wired into the engine yet".to_owned(),
-                });
+                Projector::Pixtral(pixtral::Projector::open(gguf, max_rows, home, layout)?)
             }
         })
     }
@@ -164,6 +163,7 @@ impl Projector {
         match self {
             Projector::Qwen3vl(_) => Kind::Qwen3vl,
             Projector::MuseGlimmer(_) => Kind::MuseGlimmer,
+            Projector::Pixtral(_) => Kind::Pixtral,
         }
     }
 
@@ -172,6 +172,7 @@ impl Projector {
         match self {
             Projector::Qwen3vl(_) => QWEN3VL_MARKERS,
             Projector::MuseGlimmer(_) => MUSE_GLIMMER_MARKERS,
+            Projector::Pixtral(_) => PIXTRAL_MARKERS,
         }
     }
 
@@ -180,6 +181,7 @@ impl Projector {
         match self {
             Projector::Qwen3vl(p) => (p.limits().min_rows, p.limits().max_rows),
             Projector::MuseGlimmer(p) => (1, p.max_rows()),
+            Projector::Pixtral(p) => (1, p.max_rows()),
         }
     }
 
@@ -232,6 +234,7 @@ impl Projector {
         Ok(match self {
             Projector::Qwen3vl(p) => TowerAt::Qwen3vl(p.load(device, kernels)?),
             Projector::MuseGlimmer(p) => TowerAt::MuseGlimmer(p.load(device, kernels)?),
+            Projector::Pixtral(p) => TowerAt::Pixtral(p.load(device, kernels)?),
         })
     }
 }
@@ -241,6 +244,7 @@ impl Projector {
 pub enum TowerAt<B: Gpu> {
     Qwen3vl(crate::qwen3vl::TowerAt<B>),
     MuseGlimmer(glimmer::TowerAt<B>),
+    Pixtral(pixtral::TowerAt<B>),
 }
 
 impl<B: Gpu> TowerAt<B> {
@@ -249,6 +253,7 @@ impl<B: Gpu> TowerAt<B> {
         match self {
             TowerAt::Qwen3vl(t) => t.vram_bytes(),
             TowerAt::MuseGlimmer(t) => t.vram_bytes(),
+            TowerAt::Pixtral(t) => t.vram_bytes(),
         }
     }
 
@@ -257,6 +262,7 @@ impl<B: Gpu> TowerAt<B> {
         match self {
             TowerAt::Qwen3vl(t) => t.pinned_bytes(),
             TowerAt::MuseGlimmer(t) => t.pinned_bytes(),
+            TowerAt::Pixtral(t) => t.pinned_bytes(),
         }
     }
 
@@ -265,6 +271,7 @@ impl<B: Gpu> TowerAt<B> {
         match self {
             TowerAt::Qwen3vl(t) => t.attention_note(),
             TowerAt::MuseGlimmer(t) => t.attention_note(),
+            TowerAt::Pixtral(t) => t.attention_note(),
         }
     }
 
@@ -277,6 +284,7 @@ impl<B: Gpu> TowerAt<B> {
         match self {
             TowerAt::Qwen3vl(t) => t.run(stream, job),
             TowerAt::MuseGlimmer(t) => t.run(stream, job),
+            TowerAt::Pixtral(t) => t.run(stream, job),
         }
     }
 }

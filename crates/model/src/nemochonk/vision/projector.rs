@@ -5,12 +5,16 @@
 //! its pixels, as for the other kinds, with the projector's kind in front, so that the same
 //! pixels through two kinds are two images.
 
+use std::sync::Arc;
+
 use ares_gguf::Gguf;
-use ares_runtime::{ImageInput, ImagePositions};
+use ares_gpu::{DeviceBuffer as _, Gpu, Stream as _};
+use ares_runtime::{ImageInput, ImagePositions, ModelError, TowerJob};
 use sha2::{Digest, Sha256};
 
 use crate::nemochonk::vision::config::Config;
-use crate::nemochonk::vision::image::{resize, target_size_with_limit};
+use crate::nemochonk::vision::device::{DeviceTower, Inputs, Scratch};
+use crate::nemochonk::vision::image::{normalize, patch_rows, resize, target_size_with_limit};
 use crate::nemochonk::vision::plan::{MatrixTypes, Plan, ScratchPlan};
 use crate::nemochonk::vision::weights::Weights;
 use crate::qwen3vl::Home;
@@ -133,6 +137,16 @@ impl Projector {
         )
     }
 
+    /// The tower on `device`, with the scratch of the largest image. `B` must be the backend
+    /// the projector was planned for.
+    pub fn load<B: Gpu>(&self, device: &B::Device, kernels: &B::Kernels) -> Result<TowerAt<B>> {
+        let weights = Weights::load(&self.gguf, &self.config)?;
+        let tower =
+            DeviceTower::load(device, kernels, &self.config, &weights, self.home, self.layout)?;
+        let scratch = tower.scratch(self.max_cells as u32, self.max_prompt_rows as u32)?;
+        Ok(TowerAt { tower, scratch, units: self.units() })
+    }
+
     /// The VRAM the tower holds on its device: its weights (or their two slots) and the
     /// scratch of the largest image.
     pub fn vram_bytes(&self) -> u64 {
@@ -197,5 +211,95 @@ impl Projector {
             breaks: true,
             positions: ImagePositions::Sequential,
         })
+    }
+}
+
+/// The tower of a projector on the device part that runs it, with its scratch.
+#[derive(Debug)]
+pub struct TowerAt<B: Gpu> {
+    tower: DeviceTower<B>,
+    scratch: Scratch<B>,
+    units: u32,
+}
+
+impl<B: Gpu> TowerAt<B> {
+    /// The VRAM it holds: its weights or their slots, and the scratch.
+    pub fn vram_bytes(&self) -> u64 {
+        self.tower.vram_bytes() + self.scratch.bytes()
+    }
+
+    /// The page-locked RAM it holds.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.tower.pinned_bytes()
+    }
+
+    /// What the tower's attention runs on, for the load log of the device.
+    pub fn attention_note(&self) -> String {
+        self.tower.attention_note()
+    }
+
+    /// Runs a job of the conductor on `stream` and waits for it, as the other kinds
+    /// (`crate::muse_glimmer::vision::TowerAt::run`): the image's inputs into the scratch
+    /// before its first unit, the rows read back after its last.
+    pub fn run(
+        &mut self,
+        stream: &B::Stream,
+        job: &mut TowerJob,
+    ) -> std::result::Result<(), ModelError> {
+        let failed = |e: Error| ModelError::Invalid(e.to_string());
+        let image: &Arc<ImageInput> = &job.image;
+        let config = self.tower.config().clone();
+        let grid = (2 * image.nx, 2 * image.ny);
+        if job.units.start == 0 {
+            let scaled: Vec<f32> = image.pixels.iter().map(|v| f32::from(*v) / 255.0).collect();
+            let pixels = normalize(&config, &scaled);
+            let (rows, order) =
+                patch_rows(&config, &pixels, image.width as usize, image.height as usize)
+                    .map_err(failed)?;
+            if (order.pw as u32, order.ph as u32) != grid {
+                return Err(ModelError::Invalid(format!(
+                    "an image of {} x {} pixels has {} x {} rows, not the {} x {} it came with",
+                    image.width,
+                    image.height,
+                    order.pw / 2,
+                    order.ph / 2,
+                    image.nx,
+                    image.ny
+                )));
+            }
+            let n_in = self.tower.plan().patch_inputs() as usize;
+            let inputs = Inputs::new(&rows, config.patch_len(), n_in, &order);
+            // The device has run everything before this job: the conductor waits for each
+            // step and each job.
+            stream.synchronize()?;
+            self.scratch.write_inputs(&inputs).map_err(failed)?;
+        }
+        let range = job.units.start as usize..job.units.end as usize;
+        // SAFETY: the output lies in the scratch, which this value owns and keeps; the passes
+        // of this tower run on this one stream.
+        unsafe {
+            self.tower
+                .enqueue_range(stream, &self.scratch, grid, self.scratch.output(), range)
+                .map_err(failed)?;
+        }
+        if job.units.end >= self.units {
+            stream.synchronize()?;
+            let values = image.rows() as usize * config.n_out;
+            if image.rows() > self.scratch.max_prompt_rows()
+                || image.nx.saturating_mul(image.ny) > self.scratch.max_cells()
+            {
+                return Err(ModelError::Invalid(format!(
+                    "an image of {} rows does not fit the tower's scratch ({} cells, {} rows)",
+                    image.rows(),
+                    self.scratch.max_cells(),
+                    self.scratch.max_prompt_rows()
+                )));
+            }
+            let mut bytes = vec![0u8; values * 4];
+            self.scratch.buffer().read(self.scratch.output_offset(), &mut bytes)?;
+            job.rows.clear();
+            job.rows.extend(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+        }
+        Ok(())
     }
 }
