@@ -130,6 +130,10 @@ fn filters(input: usize, output: usize) -> Vec<Filter> {
         .collect()
 }
 
+/// The most threads a resize takes, and the values of the result that are worth one.
+const MAX_RESIZE_THREADS: usize = 8;
+const MIN_RESIZE_VALUES: usize = 1 << 18;
+
 /// Resizes 8-bit RGB pixels to `out_width` x `out_height` as llama.cpp's
 /// OpenCV bicubic does (`mtmd_image_f32::resize_bicubic_opencv`,
 /// `tools/mtmd/mtmd-image.cpp:37-93`): four taps with `a = -0.75` and clamped
@@ -153,9 +157,8 @@ pub fn resize(
     }
     let cols = filters(width, out_width);
     let rows = filters(height, out_height);
-    let mut out = Vec::with_capacity(out_width * out_height * 3);
-    for row in &rows {
-        for col in &cols {
+    let line = |row: &Filter, out: &mut [f32]| {
+        for (col, out) in cols.iter().zip(out.as_chunks_mut::<3>().0) {
             let mut rgb_out = [0.0f32; 3];
             for j in 0..4 {
                 for i in 0..4 {
@@ -166,11 +169,31 @@ pub fn resize(
                     }
                 }
             }
-            for v in rgb_out {
-                out.push(v / 255.0);
+            *out = rgb_out.map(|v| v / 255.0);
+        }
+    };
+    // Every line is its own: they go over a few threads, since the tower's job waits for them.
+    let mut out = vec![0.0f32; out_width * out_height * 3];
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = threads.min(MAX_RESIZE_THREADS).min(out.len().div_ceil(MIN_RESIZE_VALUES));
+    let per_thread = out_height.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let parts = rows.chunks(per_thread).zip(out.chunks_mut(per_thread * out_width * 3));
+        for (i, (rows, part)) in parts.enumerate() {
+            let line = &line;
+            let mut work = move || {
+                for (row, out) in rows.iter().zip(part.chunks_exact_mut(out_width * 3)) {
+                    line(row, out);
+                }
+            };
+            // The last part is this thread's own.
+            if (i + 1) * per_thread >= out_height {
+                work();
+            } else {
+                scope.spawn(work);
             }
         }
-    }
+    });
     out
 }
 

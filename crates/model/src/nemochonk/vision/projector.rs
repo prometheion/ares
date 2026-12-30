@@ -5,11 +5,12 @@
 //! its pixels, as for the other kinds, with the projector's kind in front, so that the same
 //! pixels through two kinds are two images.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use ares_gguf::Gguf;
 use ares_gpu::{DeviceBuffer as _, Gpu, Stream as _};
-use ares_runtime::{ImageInput, ImagePositions, ModelError, TowerJob};
+use ares_runtime::{ImageInput, ImagePositions, ModelError, Pixels, TowerJob};
 use sha2::{Digest, Sha256};
 
 use crate::nemochonk::vision::config::Config;
@@ -21,9 +22,9 @@ use crate::qwen3vl::Home;
 use crate::qwen3vl::device::Layout;
 use crate::qwen3vl::error::{Error, Result};
 
-/// The most merged cells an image becomes unless the operator says otherwise: llama.cpp's
-/// default for pixtral (`hparams.set_limit_image_tokens(0, 55 * 55)`, 3025 cells of 28 pixels a
-/// side, where the longest side of 1540 pixels gives 55 x 55).
+/// The most merged cells an image becomes unless the operator says otherwise: 55 x 55 of 28 pixels
+/// a side, which the longest side the model was made for, 1540 pixels, gives. llama.cpp stops at
+/// 2116 (`tools/mtmd/mtmd-model.h:297-300` at 50283ac).
 pub const DEFAULT_MAX_CELLS: usize = 55 * 55;
 
 /// A projector file opened for serving.
@@ -176,9 +177,12 @@ impl Projector {
     /// An image of `width` x `height` RGB pixels as the tower takes it: resized by the size rule
     /// with llama.cpp's OpenCV bicubic filter and named. The resized pixels stay `f32`, neither
     /// rounded to bytes nor cut to their range, as llama.cpp keeps them for this projector: the
-    /// tower is sensitive to it (`docs/dev/architecture/images.md`). Its rows take consecutive positions in
-    /// the sequence ([`ImagePositions::Sequential`]), and a break row stands between its lines.
-    pub fn prepare(&self, rgb: &[u8], width: u32, height: u32) -> Result<ImageInput> {
+    /// tower is sensitive to it (`docs/dev/architecture/images.md`). They are four times the
+    /// bytes of the image as it came, which this projector hardly enlarges, so the image is kept
+    /// as it came and the tower's job resizes it, unless the resized one is smaller. Its rows
+    /// take consecutive positions in the sequence ([`ImagePositions::Sequential`]), and a break
+    /// row stands between its lines.
+    pub fn prepare(&self, rgb: &Arc<Vec<u8>>, width: u32, height: u32) -> Result<ImageInput> {
         let (w, h) = (width as usize, height as usize);
         if rgb.len() != w * h * 3 {
             return Err(Error::Image {
@@ -188,15 +192,20 @@ impl Projector {
             });
         }
         let (tw, th) = target_size_with_limit(&self.config, self.max_cells, w, h)?;
-        let pixels: Vec<u8> =
-            resize(rgb, w, h, tw, th).iter().flat_map(|v| v.to_le_bytes()).collect();
         let align = self.config.align();
+        // Named by the image as it came and the size it is given.
         let mut digest = Sha256::new();
         digest.update(b"ares image 1\0");
         digest.update(&self.identity);
-        digest.update((tw as u64).to_le_bytes());
-        digest.update((th as u64).to_le_bytes());
-        digest.update(&pixels);
+        for side in [w, h, tw, th] {
+            digest.update((side as u64).to_le_bytes());
+        }
+        digest.update(rgb.as_slice());
+        let pixels = if rgb.len() <= tw * th * 3 * 4 {
+            Pixels::Source { width, height, rgb: rgb.clone() }
+        } else {
+            Pixels::Floats(resize(rgb, w, h, tw, th))
+        };
         Ok(ImageInput {
             name: digest.finalize().into(),
             width: tw as u32,
@@ -207,6 +216,19 @@ impl Projector {
             breaks: true,
             positions: ImagePositions::Sequential,
         })
+    }
+}
+
+/// The resized pixels of an image [`Projector::prepare`] made, in `0..=1` but for the filter's
+/// overshoot; why not for an image of another projector.
+pub fn resized(image: &ImageInput) -> std::result::Result<Cow<'_, [f32]>, String> {
+    match &image.pixels {
+        Pixels::Floats(values) => Ok(values.into()),
+        Pixels::Source { width, height, rgb } => {
+            let (w, h) = (*width as usize, *height as usize);
+            Ok(resize(rgb, w, h, image.width as usize, image.height as usize).into())
+        }
+        Pixels::Bytes(_) => Err("an image of another projector".to_owned()),
     }
 }
 
@@ -247,8 +269,7 @@ impl<B: Gpu> TowerAt<B> {
         let config = self.tower.config().clone();
         let grid = (2 * image.nx, 2 * image.ny);
         if job.units.start == 0 {
-            let pixels = image.pixels.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
-            let pixels = normalize(&config, &pixels.collect::<Vec<f32>>());
+            let pixels = normalize(&config, &resized(image).map_err(ModelError::Invalid)?);
             let (rows, order) =
                 patch_rows(&config, &pixels, image.width as usize, image.height as usize)
                     .map_err(failed)?;

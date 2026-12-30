@@ -3,6 +3,8 @@
 //! reference pass on a small made-up projector. Nothing here needs a file or a
 //! device.
 
+use std::sync::Arc;
+
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::nemochonk::vision::config::{ARCHITECTURE, Config, PROJECTOR_TYPE};
@@ -13,10 +15,13 @@ use ares_model::nemochonk::vision::image::{
 use ares_model::nemochonk::vision::plan::{
     MatrixTypes, Plan, ScratchPlan, UnitKind, merger_device_type,
 };
-use ares_model::nemochonk::vision::projector::{DEFAULT_MAX_CELLS, Projector, max_prompt_rows};
+use ares_model::nemochonk::vision::projector::{
+    DEFAULT_MAX_CELLS, Projector, max_prompt_rows, resized,
+};
 use ares_model::nemochonk::vision::reference::{Arithmetic, Reference, Rows, Stage};
 use ares_model::nemochonk::vision::synthetic::{Shape, Synthetic};
 use ares_model::nemochonk::vision::weights::Weights;
+use ares_runtime::Pixels;
 use ares_testing::temp::TempDir;
 
 /// A GGUF of made-up bytes, in a directory of its own that goes with it.
@@ -1093,6 +1098,26 @@ fn the_written_units_put_the_patch_matrix_and_merger_where_the_device_reads_them
     assert_eq!(brk, w.img_break);
 }
 
+/// A resize that goes over several threads gives every line what it gives alone: a line of the
+/// result depends on four lines of the picture, so a strip of the picture around it has it too.
+#[test]
+fn a_large_resize_is_the_same_line_by_line() {
+    use ares_model::nemochonk::vision::image::resize;
+    let (w, h) = (701usize, 1000usize);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7919 % 256) as u8).collect();
+    // Twice as high, so that line `2 y` lies at `y - 0.25` in every strip.
+    let whole = resize(&rgb, w, h, 728, 2 * h);
+    for y in [0usize, 100, 499, 996] {
+        let strip = resize(&rgb[y * w * 3..(y + 4) * w * 3], w, 4, 728, 8);
+        let line = 728 * 3;
+        // Lines 3 and 4 of the strip read its four lines only.
+        for at in [3, 4] {
+            let (a, b) = (&whole[(2 * y + at) * line..][..line], &strip[at * line..][..line]);
+            assert_eq!(a, b, "line {}", 2 * y + at);
+        }
+    }
+}
+
 /// The projector as a model serves it: the default limit of cells, the grid, the image's rows
 /// with breaks, its name, and the VRAM and page-locked RAM of its two homes.
 #[test]
@@ -1114,33 +1139,39 @@ fn the_projector_prepares_an_image_with_its_breaks_and_names_it() {
     assert_eq!(projector.units(), 1 + 2 + 3);
     assert_eq!(projector.grid(40, 40).unwrap(), (6, 6));
     assert_eq!(projector.grid(12, 12).unwrap(), (2, 2));
-    let rgb: Vec<u8> = (0..12 * 12 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let rgb = Arc::new((0..12 * 12 * 3).map(|i| (i * 7 % 251) as u8).collect::<Vec<u8>>());
     let image = projector.prepare(&rgb, 12, 12).unwrap();
     assert_eq!((image.width, image.height, image.nx, image.ny), (12, 12, 2, 2));
     assert_eq!(image.rows(), 5, "two lines of two cells and one break row");
     assert!(image.breaks);
-    let floats = |pixels: &[u8]| -> Vec<f32> {
-        pixels.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    // It is kept as it came and shared, and resized for the tower.
+    let Pixels::Source { width: 12, height: 12, rgb: kept } = &image.pixels else {
+        panic!("{:?}", image.pixels)
     };
-    assert_eq!(
-        floats(&image.pixels),
-        rgb.iter().map(|v| f32::from(*v) / 255.0).collect::<Vec<_>>()
-    );
+    assert!(Arc::ptr_eq(kept, &rgb));
+    let floats: Vec<f32> = rgb.iter().map(|v| f32::from(*v) / 255.0).collect();
+    assert_eq!(resized(&image).unwrap(), floats);
     assert_eq!(image.positions, ares_runtime::ImagePositions::Sequential);
     let again = projector.prepare(&rgb, 12, 12).unwrap();
     assert_eq!(again.name, image.name);
     // A larger picture is resized to the grid and named by its resized pixels.
-    let big: Vec<u8> = (0..40 * 30 * 3).map(|i| (i * 13 % 251) as u8).collect();
-    let resized = projector.prepare(&big, 40, 30).unwrap();
-    assert_eq!((resized.width, resized.height, resized.nx, resized.ny), (36, 30, 6, 5));
-    assert_eq!(resized.rows(), 6 * 5 + 4);
+    let big = Arc::new((0..40 * 30 * 3).map(|i| (i * 13 % 251) as u8).collect::<Vec<u8>>());
+    let smaller = projector.prepare(&big, 40, 30).unwrap();
+    assert_eq!((smaller.width, smaller.height, smaller.nx, smaller.ny), (36, 30, 6, 5));
+    assert_eq!(smaller.rows(), 6 * 5 + 4);
     // The resized pixels are the resize's own values, unrounded and past 0 and 1 where the
     // filter overshoots.
-    let pixels = floats(&resized.pixels);
+    let pixels = resized(&smaller).unwrap();
     assert_eq!(pixels, ares_model::nemochonk::vision::image::resize(&big, 40, 30, 36, 30));
     assert!(pixels.iter().any(|v| *v < 0.0) && pixels.iter().any(|v| *v > 1.0));
-    assert_ne!(resized.name, image.name);
-    assert!(projector.prepare(&rgb[1..], 12, 12).is_err());
+    assert_ne!(smaller.name, image.name);
+    // One that shrinks to less than its own bytes is kept resized.
+    let large = Arc::new(vec![90u8; 200 * 200 * 3]);
+    let kept = projector.prepare(&large, 200, 200).unwrap();
+    assert_eq!((kept.width, kept.height), (36, 36));
+    assert!(matches!(&kept.pixels, Pixels::Floats(values) if values.len() == 36 * 36 * 3));
+    assert_eq!(kept.pixels.bytes(), 36 * 36 * 12);
+    assert!(projector.prepare(&Arc::new(rgb[1..].to_vec()), 12, 12).is_err());
     // A limit below the longest side cuts the grid to that many cells.
     let small =
         Projector::open(Gguf::open(&path).unwrap(), 4, ares_model::qwen3vl::Home::Ram, layout)
@@ -1269,7 +1300,7 @@ fn the_pixtral_projector_is_a_kind_of_the_engines() {
     assert_eq!(projector.rows(), (1, 41), "6 x 6 cells and 5 breaks at most");
     assert_eq!((projector.n_layer(), projector.n_out(), projector.units()), (2, 20, 6));
     assert_eq!(projector.grid(12, 12).unwrap(), (2, 2));
-    let rgb: Vec<u8> = (0..12 * 12 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let rgb = Arc::new((0..12 * 12 * 3).map(|i| (i * 7 % 251) as u8).collect::<Vec<u8>>());
     let image = projector.prepare(&rgb, 12, 12).unwrap();
     assert_eq!((image.nx, image.ny, image.rows(), image.breaks), (2, 2, 5, true));
     let same = ares_model::nemochonk::vision::projector::Projector::open(

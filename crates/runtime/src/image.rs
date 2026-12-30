@@ -45,16 +45,40 @@ pub enum ImagePositions {
     Sequential,
 }
 
+/// The pixels of an image as its projector's tower reads them: red, green and
+/// blue, row by row.
+#[derive(Clone, PartialEq)]
+pub enum Pixels {
+    /// The resized image, a byte a value.
+    Bytes(Vec<u8>),
+    /// The resized image in `f32`, for a projector whose resize rounds nothing
+    /// (Mistral 5 Nano's).
+    Floats(Vec<f32>),
+    /// The image as it came, of `width` x `height` pixels of a byte a value,
+    /// which the tower's job resizes: smaller than [`Pixels::Floats`] would be,
+    /// and shared with the request.
+    Source { width: u32, height: u32, rgb: Arc<Vec<u8>> },
+}
+
+impl Pixels {
+    /// The bytes they hold.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Pixels::Bytes(bytes) => bytes.len(),
+            Pixels::Floats(values) => values.len() * 4,
+            Pixels::Source { rgb, .. } => rgb.len(),
+        }
+    }
+}
+
 /// An image as the tower takes it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct ImageInput {
     pub name: ImageName,
-    /// The resized image: `width * height` pixels of red, green and blue, row by
-    /// row, in the form its projector's tower reads: a byte a value, or a
-    /// little-endian `f32` (Mistral 5 Nano's, whose resize rounds nothing).
+    /// The size of the resized image in pixels.
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Pixels,
     /// Its rows: `nx` across, `ny` down.
     pub nx: u32,
     pub ny: u32,
@@ -74,6 +98,17 @@ impl std::fmt::Debug for ImageInput {
             .field("nx", &self.nx)
             .field("ny", &self.ny)
             .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let form = match self {
+            Pixels::Bytes(_) => "Bytes",
+            Pixels::Floats(_) => "Floats",
+            Pixels::Source { .. } => "Source",
+        };
+        write!(f, "{form}({} bytes)", self.bytes())
     }
 }
 
@@ -118,7 +153,7 @@ impl ImageInput {
 }
 
 /// An image in a prompt: its rows take the cells `first..first + rows`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImageSpan {
     pub first: u32,
     pub image: Arc<ImageInput>,
@@ -133,7 +168,7 @@ impl ImageSpan {
 
 /// The images of a sequence, in the order of their cells, and the rotary
 /// positions they give.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spans {
     spans: Vec<ImageSpan>,
     /// Per span, what the images before it took from the rotary position:
@@ -298,7 +333,7 @@ mod tests {
             name: [seed; 32],
             width: nx * 32,
             height: ny * 32,
-            pixels: Vec::new(),
+            pixels: Pixels::Bytes(Vec::new()),
             nx,
             ny,
             breaks: false,
@@ -387,7 +422,7 @@ mod tests {
             name: [5; 32],
             width: 3 * 28,
             height: 4 * 28,
-            pixels: Vec::new(),
+            pixels: Pixels::Bytes(Vec::new()),
             nx: 3,
             ny: 4,
             breaks: true,

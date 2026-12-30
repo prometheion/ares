@@ -2379,7 +2379,7 @@ fn image() -> Arc<ImageInput> {
         name: [7; 32],
         width: nx * 32,
         height: ny * 32,
-        pixels: Vec::new(),
+        pixels: ares_runtime::Pixels::Bytes(Vec::new()),
         nx,
         ny,
         breaks: false,

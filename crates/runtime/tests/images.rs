@@ -71,7 +71,7 @@ impl Model for Pictures {
                         name: [seed as u8; 32],
                         width: nx * 32,
                         height: ny * 32,
-                        pixels: Vec::new(),
+                        pixels: ares_runtime::Pixels::Bytes(Vec::new()),
                         nx,
                         ny,
                         breaks: false,

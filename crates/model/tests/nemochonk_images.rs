@@ -47,7 +47,7 @@ fn image() -> Arc<ImageInput> {
         name: [7; 32],
         width: IMAGE_PIXELS as u32,
         height: IMAGE_PIXELS as u32,
-        pixels: Vec::new(),
+        pixels: ares_runtime::Pixels::Bytes(Vec::new()),
         nx: 2,
         ny: 2,
         breaks: true,

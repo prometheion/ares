@@ -19,6 +19,8 @@
 pub(crate) mod placed;
 pub(crate) mod reference;
 
+use std::sync::Arc;
+
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
 use ares_runtime::{ImageInput, ModelError, TowerJob};
@@ -91,7 +93,8 @@ pub enum Kind {
 
 impl Kind {
     /// The most rows an image becomes when the operator does not say: llama.cpp's default for
-    /// the kind (4096 for Qwen's, 1024 for Muse Glimmer's, 3025 merged cells for Pixtral's).
+    /// the kind (4096 for Qwen's, 1024 for Muse Glimmer's), and 3025 merged cells for Pixtral's,
+    /// the most the model was made for, where llama.cpp stops at 2116.
     pub fn default_max_rows(self) -> usize {
         match self {
             Kind::Qwen3vl => crate::qwen3vl::Limits::default().max_rows,
@@ -233,7 +236,7 @@ impl Projector {
     }
 
     /// An image of RGB pixels as the tower takes it: resized and named.
-    pub fn prepare(&self, rgb: &[u8], width: u32, height: u32) -> Result<ImageInput> {
+    pub fn prepare(&self, rgb: &Arc<Vec<u8>>, width: u32, height: u32) -> Result<ImageInput> {
         each!(self, p => p.prepare(rgb, width, height))
     }
 

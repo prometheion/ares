@@ -120,6 +120,7 @@ impl ModelText {
             &self.chat,
             Some(&self.history),
             self.projector(),
+            Some(self.context),
             prompt,
             false,
         )
@@ -135,6 +136,7 @@ impl ModelText {
             &self.chat,
             Some(&self.history),
             self.projector(),
+            Some(self.context),
             prompt,
             true,
         )
@@ -220,7 +222,8 @@ pub(crate) fn encode(
     projector: Option<&Arc<Projector>>,
     prompt: &Prompt,
 ) -> Result<Vec<u32>, EngineError> {
-    encode_prompt(tokenizer, chat, None, projector, prompt, false).map(|encoded| encoded.tokens)
+    encode_prompt(tokenizer, chat, None, projector, None, prompt, false)
+        .map(|encoded| encoded.tokens)
 }
 
 /// The tokens of `prompt` as [`encode`] gives them, for a conversation the
@@ -233,24 +236,82 @@ pub(crate) fn encode_with_boundaries(
     projector: Option<&Arc<Projector>>,
     prompt: &Prompt,
 ) -> Result<EncodedPrompt, EngineError> {
-    encode_prompt(tokenizer, chat, None, projector, prompt, true)
+    encode_prompt(tokenizer, chat, None, projector, None, prompt, true)
 }
 
-/// What stands for an image in a message's text while the template renders
-/// it: a character of the private use area (another one than [`MARK`]'s and
-/// [`BOUNDARY`]'s), which no text of a request has (one that does is refused).
+/// The character of the private use area (another one than [`MARK`]'s and
+/// [`BOUNDARY`]'s) that is in the mark of an image: no text of a request with
+/// images has it (one that does is refused).
 const IMAGE: char = '\u{f8fd}';
 
-/// A message's text with [`IMAGE`] at the place of each of its images.
-fn with_image_marks(message: &ares_api::Message) -> Result<String, EngineError> {
-    if message.content.contains(IMAGE) {
-        return Err(EngineError::InvalidRequest(
-            "a message holds a character this server marks the places of images with".into(),
-        ));
+/// How the mark of an image starts and ends. It is the form of llama-server's
+/// media marker, `<__media_...__>`: a template may look for it in the text of a
+/// message, as the one in Mistral 5 Nano's GGUF does, to put an image where the
+/// model was trained to find it.
+const IMAGE_OPEN: &str = "<__media_";
+const IMAGE_CLOSE: &str = "__>";
+
+/// What stands for image `number` of the conversation in a message's text while
+/// the template renders it. The number tells the images apart where a template
+/// writes messages in another order than they came in (the results of tools).
+fn image_mark(number: usize) -> String {
+    format!("{IMAGE_OPEN}{IMAGE}{number}{IMAGE_CLOSE}")
+}
+
+/// The mark of an image found in a text ([`image_mark`]), with the marks of
+/// boundaries [`marked`] put inside it.
+struct ImageMark<'a> {
+    at: std::ops::Range<usize>,
+    number: usize,
+    front: &'a str,
+    back: &'a str,
+}
+
+/// The marks of boundaries `text` starts with, as their bytes.
+fn boundary_marks(text: &str) -> usize {
+    let mut at = 0;
+    while let Some(rest) = text[at..].strip_prefix(BOUNDARY) {
+        let Some(end) = rest.find(BOUNDARY) else { break };
+        at += end + 2 * BOUNDARY.len_utf8();
     }
-    let mut text = String::with_capacity(message.content.len() + message.images.len() * 3);
+    at
+}
+
+/// The marks of images in `text`, first to last.
+fn image_marks(text: &str) -> Vec<ImageMark<'_>> {
+    let found = text.match_indices(IMAGE_OPEN).filter_map(|(at, open)| {
+        let inside = &text[at + open.len()..];
+        let (front, rest) = inside.split_at(boundary_marks(inside));
+        let rest = rest.strip_prefix(IMAGE)?;
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let (number, rest) = rest.split_at(digits);
+        let (back, rest) = rest.split_at(boundary_marks(rest));
+        let rest = rest.strip_prefix(IMAGE_CLOSE)?;
+        let at = at..text.len() - rest.len();
+        Some(ImageMark { at, number: number.parse().ok()?, front, back })
+    });
+    found.collect()
+}
+
+/// `text` with `markers` for every mark of an image, the marks of boundaries
+/// inside it before and behind them.
+fn with_markers(text: &str, markers: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for image in &message.images {
+    for mark in image_marks(text) {
+        out.extend([&text[from..mark.at.start], mark.front, markers, mark.back]);
+        from = mark.at.end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// A message's text with a mark at the place of each of its images, numbered
+/// from `first` on.
+fn with_image_marks(message: &ares_api::Message, first: usize) -> Result<String, EngineError> {
+    let mut text = String::with_capacity(message.content.len() + message.images.len() * 20);
+    let mut from = 0;
+    for (i, image) in message.images.iter().enumerate() {
         let at = image.at.min(message.content.len());
         if at < from || !message.content.is_char_boundary(at) {
             return Err(EngineError::InvalidRequest(
@@ -258,19 +319,28 @@ fn with_image_marks(message: &ares_api::Message) -> Result<String, EngineError> 
             ));
         }
         text.push_str(&message.content[from..at]);
-        text.push(IMAGE);
+        text.push_str(&image_mark(first + i));
         from = at;
     }
     text.push_str(&message.content[from..]);
     Ok(text)
 }
 
-/// The tokens of a rendering with [`IMAGE`] at each image: the text between
-/// the images tokenized piece by piece, as llama.cpp's `mtmd` does, and for
-/// each image the projector's start marker, a pad token per row and its end
+/// An image of a conversation as its prompt takes it: its merged cells across
+/// and down, its rows, and what the tower takes where the prompt is to run.
+struct PromptImage {
+    grid: (u32, u32),
+    rows: u32,
+    input: Option<Arc<ImageInput>>,
+}
+
+/// The tokens of a rendering with a mark ([`image_mark`]) at each image: the
+/// text between the images tokenized piece by piece, as llama.cpp's `mtmd`
+/// does, and for each image the projector's start marker, a pad token per row
+/// (its break token between two lines, where the kind has one) and its end
 /// marker ([`Markers`]). Also
 /// the tokens with one pad per image (whose text is the rendering with the
-/// markers in place of [`IMAGE`]) and where each such pad is, for the
+/// markers in place of the marks) and where each such pad is, for the
 /// boundaries.
 struct WithImages {
     tokens: Vec<u32>,
@@ -279,24 +349,10 @@ struct WithImages {
     pads: Vec<(usize, u32)>,
 }
 
-#[cfg(test)]
 fn tokens_with_images(
     tokenizer: &Tokenizer,
     text: &str,
-    images: &[(u32, Option<Arc<ImageInput>>)],
-    markers: Markers,
-    plain_breaks: &[usize],
-) -> Result<WithImages, EngineError> {
-    tokens_with_images_of(tokenizer, text, images, None, markers, plain_breaks)
-}
-
-/// [`tokens_with_images`] with each image's grid of merged cells, which kinds with break rows
-/// (Pixtral) need to put them behind every line but the last.
-fn tokens_with_images_of(
-    tokenizer: &Tokenizer,
-    text: &str,
-    images: &[(u32, Option<Arc<ImageInput>>)],
-    grids: Option<&[(u32, u32)]>,
+    images: &[PromptImage],
     markers: Markers,
     plain_breaks: &[usize],
 ) -> Result<WithImages, EngineError> {
@@ -310,12 +366,15 @@ fn tokens_with_images_of(
     let start = if markers.start.is_empty() { None } else { Some(id(markers.start)?) };
     let pad = id(markers.pad)?;
     let end = id(markers.end)?;
-    let brk = match markers.break_row {
-        Some(text) => Some(id(text)?),
-        None => None,
-    };
-    let pieces: Vec<&str> = text.split(IMAGE).collect();
-    if pieces.len() != images.len() + 1 {
+    let break_token = markers.break_row.map(id).transpose()?;
+    let marks = image_marks(text);
+    let mut written = vec![0u32; images.len()];
+    for mark in &marks {
+        if let Some(times) = written.get_mut(mark.number) {
+            *times += 1;
+        }
+    }
+    if marks.len() != images.len() || written.iter().any(|times| *times != 1) {
         return Err(EngineError::InvalidRequest(
             "the chat template does not write every image of the conversation once".into(),
         ));
@@ -323,14 +382,16 @@ fn tokens_with_images_of(
     let mut out =
         WithImages { tokens: Vec::new(), spans: Vec::new(), single: Vec::new(), pads: Vec::new() };
     let mut offset = 0usize;
-    for (i, piece) in pieces.iter().enumerate() {
+    for i in 0..=marks.len() {
+        let mark = marks.get(i);
+        let end_at = mark.map_or(text.len(), |mark| mark.at.start);
         let options = EncodeOptions { add_special: i == 0, parse_special: true };
-        let end_at = offset + piece.len();
         let local_breaks: Vec<usize> = plain_breaks
             .iter()
             .filter(|at| **at >= offset && **at <= end_at)
             .map(|at| at - offset)
             .collect();
+        let piece = &text[offset..end_at];
         let mut piece = if local_breaks.is_empty() {
             tokenizer.encode(piece, options)
         } else {
@@ -341,16 +402,16 @@ fn tokens_with_images_of(
         }
         out.tokens.extend_from_slice(&piece);
         out.single.extend_from_slice(&piece);
-        offset = end_at + IMAGE.len_utf8();
-        let Some((rows, image)) = images.get(i) else { continue };
-        if let Some(start) = start {
-            out.tokens.push(start);
+        let Some(mark) = mark else { break };
+        offset = mark.at.end;
+        let image = &images[mark.number];
+        out.tokens.extend(start);
+        if let Some(input) = &image.input {
+            out.spans.push(ImageSpan { first: out.tokens.len() as u32, image: input.clone() });
         }
-        if let Some(image) = image {
-            out.spans.push(ImageSpan { first: out.tokens.len() as u32, image: image.clone() });
-        }
-        match (brk, grids.and_then(|grids| grids.get(i).copied())) {
-            (Some(break_token), Some((nx, ny))) => {
+        match break_token {
+            Some(break_token) => {
+                let (nx, ny) = image.grid;
                 for line in 0..ny {
                     out.tokens.extend(std::iter::repeat_n(pad, nx as usize));
                     if line + 1 < ny {
@@ -358,13 +419,11 @@ fn tokens_with_images_of(
                     }
                 }
             }
-            _ => out.tokens.extend(std::iter::repeat_n(pad, *rows as usize)),
+            None => out.tokens.extend(std::iter::repeat_n(pad, image.rows as usize)),
         }
         out.tokens.push(end);
-        if let Some(start) = start {
-            out.single.push(start);
-        }
-        out.pads.push((out.single.len(), *rows));
+        out.single.extend(start);
+        out.pads.push((out.single.len(), image.rows));
         out.single.extend([pad, end]);
     }
     Ok(out)
@@ -656,6 +715,7 @@ fn encode_prompt(
     chat: &ChatOptions,
     preserved_arg: Option<&[u32]>,
     projector: Option<&Arc<Projector>>,
+    context: Option<u32>,
     prompt: &Prompt,
     with_boundaries: bool,
 ) -> Result<EncodedPrompt, EngineError> {
@@ -669,9 +729,8 @@ fn encode_prompt(
             ..EncodedPrompt::default()
         }),
         Prompt::Chat { messages, tools, variables, continue_final } => {
-            // The images, in the order of the conversation, with their rows: by
-            // the size rule only when they are counted, resized and named when
-            // they are to run.
+            // The images, in the order of the conversation, with their rows by the size
+            // rule; prepared and named when they are to run.
             let all: Vec<&ares_api::Image> = messages.iter().flat_map(|m| &m.images).collect();
             if !all.is_empty() && projector.is_none() {
                 return Err(EngineError::InvalidRequest(
@@ -685,23 +744,51 @@ fn encode_prompt(
                     "a system message cannot hold images".into(),
                 ));
             }
+            let holds = |text: &str| text.contains(IMAGE);
+            if !all.is_empty()
+                && messages
+                    .iter()
+                    .any(|m| holds(&m.content) || m.reasoning_content.as_deref().is_some_and(holds))
+            {
+                return Err(EngineError::InvalidRequest(
+                    "a message holds a character this server marks the places of images with"
+                        .into(),
+                ));
+            }
             let image_error =
                 |e: crate::vision::Error| EngineError::InvalidRequest(format!("an image: {e}"));
-            let mut images: Vec<(u32, Option<Arc<ImageInput>>)> = Vec::with_capacity(all.len());
-            let mut grids: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+            let mut images: Vec<PromptImage> = Vec::with_capacity(all.len());
             for image in &all {
                 let projector = projector.expect("checked above");
-                if with_boundaries {
+                let grid = projector.grid(image.width, image.height).map_err(image_error)?;
+                let rows = projector.rows_of_grid(grid.0, grid.1);
+                images.push(PromptImage { grid, rows, input: None });
+            }
+            if with_boundaries {
+                // A prompt whose images alone do not fit is refused before one is prepared.
+                let rows: u64 = images.iter().map(|image| u64::from(image.rows)).sum();
+                if let Some(limit) = context.filter(|limit| rows >= u64::from(*limit)) {
+                    let counted = encode_prompt(
+                        tokenizer,
+                        chat,
+                        preserved_arg,
+                        projector,
+                        None,
+                        prompt,
+                        false,
+                    )?;
+                    return Err(EngineError::ContextOverflow {
+                        prompt_tokens: u32::try_from(counted.tokens.len()).unwrap_or(u32::MAX),
+                        limit,
+                    });
+                }
+                for (prompt_image, image) in images.iter_mut().zip(&all) {
                     let input = projector
+                        .expect("checked above")
                         .prepare(&image.pixels, image.width, image.height)
                         .map_err(image_error)?;
-                    grids.push((input.nx, input.ny));
-                    images.push((input.rows(), Some(Arc::new(input))));
-                } else {
-                    let (nx, ny) =
-                        projector.grid(image.width, image.height).map_err(image_error)?;
-                    grids.push((nx, ny));
-                    images.push((projector.rows_of_grid(nx, ny), None));
+                    debug_assert_eq!(input.rows(), prompt_image.rows);
+                    prompt_image.input = Some(Arc::new(input));
                 }
             }
             let mut options = with_variables(chat, variables);
@@ -710,6 +797,7 @@ fn encode_prompt(
             let mut changed = false;
             let mut tools_owned: Option<Vec<Tool>> = None;
             let mut prepared_messages: Vec<Message> = Vec::with_capacity(messages.len());
+            let mut marked_images = 0;
             for m in messages {
                 let role = match m.role {
                     Role::System => "system",
@@ -717,8 +805,11 @@ fn encode_prompt(
                     Role::Assistant => "assistant",
                     Role::Tool => "tool",
                 };
-                let content =
-                    if m.images.is_empty() { m.content.clone() } else { with_image_marks(m)? };
+                let content = match m.images.is_empty() {
+                    true => m.content.clone(),
+                    false => with_image_marks(m, marked_images)?,
+                };
+                marked_images += m.images.len();
                 let mut message = Message::new(role, content);
                 message.name = m.name.clone().unwrap_or_default();
                 message.tool_call_id = m.tool_call_id.clone().unwrap_or_default();
@@ -879,14 +970,7 @@ fn encode_prompt(
                 let raw = render_raw(messages.clone())?;
                 let (text, plain_breaks) = clean(raw);
                 let marks = projector.expect("images need one, checked above").markers();
-                let encoded = tokens_with_images_of(
-                    tokenizer,
-                    &text,
-                    &images,
-                    Some(&grids),
-                    marks,
-                    &plain_breaks,
-                )?;
+                let encoded = tokens_with_images(tokenizer, &text, &images, marks, &plain_breaks)?;
                 if !with_boundaries {
                     return Ok(EncodedPrompt {
                         tokens: encoded.tokens,
@@ -896,17 +980,17 @@ fn encode_prompt(
                 // The boundaries of the rendering with one pad token per image,
                 // moved behind the rows of the images before them.
                 let markers = format!("{}{}{}", marks.start, marks.pad, marks.end);
-                let with_markers = |messages: Vec<Message>| {
-                    render_clean(messages).map(|text| text.replace(IMAGE, &markers))
+                let render_markers = |messages: Vec<Message>| {
+                    render_clean(messages).map(|text| with_markers(&text, &markers))
                 };
-                let single_text = text.replace(IMAGE, &markers);
+                let single_text = with_markers(&text, &markers);
                 let mut places = boundaries(
                     tokenizer,
                     &messages,
                     *continue_final,
                     &single_text,
                     &encoded.single,
-                    with_markers,
+                    render_markers,
                 );
                 for place in &mut places {
                     let before: u32 = encoded
@@ -953,6 +1037,52 @@ fn encode_prompt(
 /// [`MARK`]'s), the message's number, the character again.
 const BOUNDARY: char = '\u{f8fe}';
 
+/// The text of a message with marks at the start and at the end of what is
+/// written in it (inside its white space at either end); `number` gives the next
+/// mark its number, given whether it is at a start. A message with images has marks
+/// inside each image's own too, where a template that asks how the text starts or
+/// ends still finds the image, and at the end of its last text.
+fn marked(text: &str, mut number: impl FnMut(bool) -> usize) -> String {
+    let core = text.trim_matches(ares_tokenizer::is_template_space);
+    if core.is_empty() {
+        return text.to_owned();
+    }
+    let mut mark = |start: bool| format!("{BOUNDARY}{}{BOUNDARY}", number(start));
+    let lead =
+        &text[..text.len() - text.trim_start_matches(ares_tokenizer::is_template_space).len()];
+    let trail = &text[text.trim_end_matches(ares_tokenizer::is_template_space).len()..];
+    let images = image_marks(core);
+    let mut out = lead.to_owned();
+    if images.first().is_none_or(|image| image.at.start > 0) {
+        out.push_str(&mark(true));
+    }
+    let mut pieces: Vec<&str> = Vec::with_capacity(images.len() + 1);
+    let mut from = 0;
+    for image in &images {
+        pieces.push(&core[from..image.at.start]);
+        from = image.at.end;
+    }
+    pieces.push(&core[from..]);
+    let last = pieces.iter().rposition(|piece| !piece.is_empty());
+    for (i, piece) in pieces.iter().enumerate() {
+        if last == Some(i) {
+            let written = piece.trim_end_matches(ares_tokenizer::is_template_space);
+            out.extend([written, &mark(false), &piece[written.len()..]]);
+        } else {
+            out.push_str(piece);
+        }
+        if let Some(image) = images.get(i) {
+            let (front, back) = (mark(true), mark(false));
+            out.push_str(IMAGE_OPEN);
+            out.push_str(&front);
+            out.extend([IMAGE.to_string(), image.number.to_string(), back]);
+            out.push_str(IMAGE_CLOSE);
+        }
+    }
+    out.push_str(trail);
+    out
+}
+
 /// Where the parts of a conversation end in its prompt `tokens`, rendered as
 /// `text`: the start and the end of the text of every message, and among
 /// them the roots, the start and the end of a system prompt and the start of
@@ -964,7 +1094,9 @@ const BOUNDARY: char = '\u{f8fe}';
 /// The template itself says where: every message whose text is not empty is
 /// rendered again with a mark before and after its text (inside its white
 /// space at either end, which templates trim), and the marks are found in
-/// that text. Their places count only when the text without them is the
+/// that text. A template may put an image elsewhere than its message has it, so
+/// the marks lie inside the image's own too ([`marked`]), and a message starts at
+/// the first of its marks and ends at the last. Their places count only when the text without them is the
 /// prompt's text to the byte: a template that reads a message's text
 /// otherwise than writing it (a test whether it is empty, a split of it)
 /// renders something else with the marks, and the prompt then has no
@@ -983,27 +1115,20 @@ fn boundaries(
     }
     // The message a reply continues ends the prompt inside its text.
     let marked_count = messages.len().saturating_sub(usize::from(continue_final));
-    let mut marked = messages.to_vec();
-    for (i, message) in marked.iter_mut().enumerate().take(marked_count) {
-        let text = &message.content;
-        let core = text.trim_matches(ares_tokenizer::is_template_space);
-        if core.is_empty() {
-            continue;
-        }
-        let lead =
-            &text[..text.len() - text.trim_start_matches(ares_tokenizer::is_template_space).len()];
-        let trail = &text[text.trim_end_matches(ares_tokenizer::is_template_space).len()..];
-        message.content = format!(
-            "{lead}{BOUNDARY}{}{BOUNDARY}{core}{BOUNDARY}{}{BOUNDARY}{trail}",
-            2 * i,
-            2 * i + 1
-        );
+    let mut rendered = messages.to_vec();
+    // What each mark is: the message it belongs to, and whether it is at its start.
+    let mut marks: Vec<(usize, bool)> = Vec::new();
+    for (i, message) in rendered.iter_mut().enumerate().take(marked_count) {
+        message.content = marked(&message.content, |start| {
+            marks.push((i, start));
+            marks.len() - 1
+        });
     }
-    let Ok(rendered) = render(marked) else { return Vec::new() };
+    let Ok(rendered) = render(rendered) else { return Vec::new() };
     // The text without the marks, and the byte in it where each mark was.
     let mut plain = String::with_capacity(rendered.len());
-    let mut found: Vec<Option<usize>> = vec![None; 2 * marked_count];
-    let mut twice = vec![false; 2 * marked_count];
+    let mut found: Vec<Option<usize>> = vec![None; marks.len()];
+    let mut twice = vec![false; marks.len()];
     let mut rest = rendered.as_str();
     while let Some(at) = rest.find(BOUNDARY) {
         plain.push_str(&rest[..at]);
@@ -1041,19 +1166,36 @@ fn boundaries(
     }
     let position = |byte: usize| (skip + ends.partition_point(|end| *end <= byte) - 1) as u64;
     let system = messages.iter().take_while(|m| m.role == "system").count();
-    let mut places: Vec<Boundary> = found
-        .iter()
-        .enumerate()
-        .filter(|(number, at)| at.is_some() && !twice[*number])
-        .map(|(number, at)| {
-            let message = number / 2;
-            let start = number % 2 == 0;
-            Boundary {
-                at: position(at.expect("found")),
-                root: message < system || (message == system && start),
-            }
-        })
-        .collect();
+    // The first and the last place of each message's marks; none where one is written twice.
+    let mut starts: Vec<Option<usize>> = vec![None; messages.len()];
+    let mut ends_at: Vec<Option<usize>> = vec![None; messages.len()];
+    let mut unclear = vec![[false; 2]; messages.len()];
+    for ((&(message, start), at), twice) in marks.iter().zip(&found).zip(&twice) {
+        unclear[message][usize::from(start)] |= twice;
+        let place = if start { &mut starts[message] } else { &mut ends_at[message] };
+        *place = match (*place, *at) {
+            (Some(a), Some(b)) => Some(if start { a.min(b) } else { a.max(b) }),
+            (a, b) => a.or(b),
+        };
+    }
+    for (message, unclear) in unclear.iter().enumerate() {
+        starts[message] = starts[message].filter(|_| !unclear[1]);
+        ends_at[message] = ends_at[message].filter(|_| !unclear[0]);
+    }
+    // The first message behind the system prompt starts where the first of what follows does: a
+    // template may put the image of a later message before its text.
+    if let Some(first) = starts.get(system).copied().flatten() {
+        let least = starts[system..].iter().flatten().min().copied();
+        starts[system] = least.or(Some(first));
+    }
+    let mut places = Vec::with_capacity(2 * messages.len());
+    for message in 0..messages.len() {
+        for (at, start) in [(starts[message], true), (ends_at[message], false)] {
+            let Some(at) = at else { continue };
+            let root = message < system || (message == system && start);
+            places.push(Boundary { at: position(at), root });
+        }
+    }
     places.sort_by_key(|b| (b.at, !b.root));
     places.dedup_by_key(|b| b.at);
     places
@@ -1915,23 +2057,290 @@ mod tests {
         assert_eq!(text, format!("<|im_end|>{content}<|im_start|>"));
     }
 
+    /// A made-up pixtral projector: 12 x 12 pixels are 2 x 2 cells and a line's end.
+    fn pixtral_projector() -> Arc<Projector> {
+        let path = std::env::temp_dir().join(format!(
+            "ares-model-chat-pixtral-{}-{:?}.gguf",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let bytes = crate::nemochonk::vision::synthetic::Synthetic::small(6).bytes();
+        std::fs::write(&path, bytes).unwrap();
+        let projector = Projector::open(
+            ares_gguf::Gguf::open(&path).unwrap(),
+            None,
+            crate::qwen3vl::Home::Ram,
+            crate::qwen3vl::Layout::of::<ares_gpu::Cuda>(),
+        );
+        let _ = std::fs::remove_file(&path);
+        Arc::new(projector.unwrap())
+    }
+
+    /// A message of `role` whose text has an image at each `|`, image after image of one more
+    /// line of cells than the one before, from `first` lines on.
+    fn pictured(role: Role, text: &str, first: u32) -> ares_api::Message {
+        let mut message = ares_api::Message::new(role, "");
+        for (i, piece) in text.split('|').enumerate() {
+            if i > 0 {
+                let height = 6 * (first + i as u32 - 1);
+                let pixels = Arc::new(vec![120; 12 * height as usize * 3]);
+                let at = message.content.len();
+                message.images.push(ares_api::Image { at, width: 12, height, pixels });
+            }
+            message.content.push_str(piece);
+        }
+        message
+    }
+
+    /// The template in Mistral 5 Nano's GGUF (`tests/golden/nemochonk_unsloth_template.jinja` of
+    /// ares-tokenizer) finds an image in a message's text by llama-server's media marker, and
+    /// moves the one picture of a user's turn that comes last to the turn's front, where the model
+    /// was trained to find it. The prompts are those it gives with llama.cpp's marker, and the
+    /// places where messages start and end come back.
+    #[test]
+    fn mistral_5_nanos_own_template_finds_the_images() {
+        let mut control = MISTRAL5.to_vec();
+        control.extend(["[IMG_BREAK]", "[IMG_END]"]);
+        let tokenizer = tiny_tokenizer_with(&control);
+        let source = include_str!("../../tokenizer/tests/golden/nemochonk_unsloth_template.jinja");
+        let chat = chat_of(&tokenizer, source);
+        let projector = pixtral_projector();
+        use Role::{Assistant, System, Tool, User};
+        let settings = r#"[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]"#;
+        // Images of one line of cells and of two.
+        let one = "[IMG][IMG][IMG_END]";
+        let two = "[IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]";
+        let plain = |role, text: &str| ares_api::Message::new(role, text);
+        let result = |id: &str, text: &str, lines| {
+            let mut message = pictured(Tool, text, lines);
+            message.tool_call_id = Some(id.into());
+            message
+        };
+        let mut calls = plain(Assistant, "");
+        calls.tool_calls = ["aaaaaaaaa", "bbbbbbbbb"]
+            .map(|id| ares_api::ToolCall {
+                id: Some(id.into()),
+                name: "look".into(),
+                arguments: Json::Object(Vec::new()),
+            })
+            .to_vec();
+        // The conversation, and its prompt without the settings, with `{` at the places where a
+        // message starts that are roots and `|` at the others, and 1 and 2 for the images.
+        let cases: Vec<(&str, Vec<ares_api::Message>, &str)> = vec![
+            ("behind the text", vec![pictured(User, "What?|", 2)], "[INST]{2What?|[/INST]"),
+            (
+                "behind a text that is not ASCII",
+                vec![pictured(User, "Größe? — „so“|", 2)],
+                "[INST]{2Größe? — „so“|[/INST]",
+            ),
+            ("before the text", vec![pictured(User, "|What?", 2)], "[INST]{2What?|[/INST]"),
+            ("alone", vec![pictured(User, "|", 1)], "[INST]{1|[/INST]"),
+            ("inside", vec![pictured(User, "This |is?", 1)], "[INST]{This 1is?|[/INST]"),
+            ("two behind", vec![pictured(User, "Which?||", 1)], "[INST]{Which?12|[/INST]"),
+            (
+                // The turn starts with the picture of its second message, which ends where the
+                // text of the first starts.
+                "a system prompt, and a text before the message with the picture",
+                vec![plain(System, "Be brief."), plain(User, "Look:"), pictured(User, "|", 2)],
+                "[SYSTEM_PROMPT]{Be brief.{[/SYSTEM_PROMPT][INST]{2|Look:|[/INST]",
+            ),
+            (
+                "in an earlier turn",
+                vec![
+                    pictured(User, "What?|", 1),
+                    plain(Assistant, "A square."),
+                    plain(User, "Its colour?"),
+                ],
+                "[INST]{1What?|[/INST]|A square.|<|im_end|>[INST]|Its colour?|[/INST]",
+            ),
+            (
+                "the results of two calls in the other order",
+                vec![
+                    plain(User, "Look."),
+                    calls,
+                    result("bbbbbbbbb", "b|", 1),
+                    result("aaaaaaaaa", "a|", 2),
+                ],
+                "[INST]{Look.|[/INST][TOOL_CALLS]look[ARGS]()[TOOL_CALLS]look[ARGS]()<|im_end|>\
+                 [TOOL_RESULTS]|a2|[/TOOL_RESULTS][TOOL_RESULTS]|b1|[/TOOL_RESULTS]",
+            ),
+        ];
+        for (name, messages, expected) in cases {
+            let prompt = Prompt::Chat {
+                messages,
+                tools: Vec::new(),
+                variables: Vec::new(),
+                continue_final: false,
+            };
+            let encoded =
+                encode_with_boundaries(&tokenizer, &chat, Some(&projector), &prompt).unwrap();
+            assert_eq!(
+                encoded.tokens,
+                encode(&tokenizer, &chat, Some(&projector), &prompt).unwrap(),
+                "{name}: counted"
+            );
+            let text = |tokens: &[u32]| {
+                String::from_utf8(tokenizer.decode(tokens, true).unwrap()).unwrap()
+            };
+            let mut got = String::new();
+            let mut from = 0;
+            for place in &encoded.boundaries {
+                got.push_str(&text(&encoded.tokens[from..place.at as usize]));
+                got.push(if place.root { '{' } else { '|' });
+                from = place.at as usize;
+            }
+            got.push_str(&text(&encoded.tokens[from..]));
+            let got = got.replace(settings, "").replace("{}", "()");
+            assert_eq!(got.replace(two, "2").replace(one, "1"), expected, "{name}");
+            // Each image's rows are its own, wherever the template put it.
+            let line_end = tokenizer.special_token_id("[IMG_BREAK]");
+            for span in &encoded.images {
+                let rows = &encoded.tokens[span.first as usize..][..span.image.rows() as usize];
+                let lines = rows.split(|token| Some(*token) == line_end).count();
+                assert_eq!(lines as u32, span.image.ny, "{name}");
+            }
+        }
+    }
+
+    /// A text with the character of an image's mark is refused in a conversation with images,
+    /// whichever message has it, and what looks like llama-server's marker is text.
+    #[test]
+    fn a_text_cannot_be_taken_for_an_image() {
+        let tokenizer = tiny_tokenizer_with(&["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
+        let chat = chat_of(&tokenizer, "{% for m in messages %}{{ m.content }}{% endfor %}");
+        let projector = pixtral_projector();
+        let ask = |text: &str| {
+            let messages =
+                vec![ares_api::Message::new(Role::User, text), pictured(Role::User, "|", 1)];
+            let prompt = Prompt::Chat {
+                messages,
+                tools: Vec::new(),
+                variables: Vec::new(),
+                continue_final: false,
+            };
+            encode_with_boundaries(&tokenizer, &chat, Some(&projector), &prompt)
+        };
+        for text in [image_mark(0), IMAGE.to_string()] {
+            let refused = ask(&text).unwrap_err().to_string();
+            assert!(refused.contains("marks the places of images"), "{refused}");
+        }
+        let encoded = ask("<__media_0__>").unwrap();
+        assert_eq!(encoded.images.len(), 1);
+        let text = String::from_utf8(tokenizer.decode(&encoded.tokens, true).unwrap()).unwrap();
+        assert_eq!(text, "<__media_0__>[IMG][IMG][IMG_END]");
+    }
+
+    /// The images of a conversation are counted against the context before one is prepared: what
+    /// does not fit is refused with the prompt's tokens, whatever is in its pixels.
+    #[test]
+    fn images_that_do_not_fit_the_context_are_refused_unprepared() {
+        let tokenizer = tiny_tokenizer_with(&["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
+        let chat = chat_of(&tokenizer, "{% for m in messages %}{{ m.content }}{% endfor %}");
+        let projector = pixtral_projector();
+        let mut message = pictured(Role::User, "ab|||", 2);
+        // Pixels that no tower takes: preparing one is an error of its own.
+        message.images.iter_mut().for_each(|image| image.pixels = Arc::new(Vec::new()));
+        let prompt = Prompt::Chat {
+            messages: vec![message],
+            tools: Vec::new(),
+            variables: Vec::new(),
+            continue_final: false,
+        };
+        let ask = |context| {
+            encode_prompt(&tokenizer, &chat, None, Some(&projector), Some(context), &prompt, true)
+                .unwrap_err()
+        };
+        // Rows of 5, 8 and 11, three ends and two letters.
+        assert_eq!(ask(24), EngineError::ContextOverflow { prompt_tokens: 29, limit: 24 });
+        assert!(ask(25).to_string().contains("an image"), "{}", ask(25));
+    }
+
+    /// The mark of an image changes no prompt of a template that does not look for llama-server's
+    /// media marker, against a mark of one character: over the collection of templates, and those
+    /// of the real files of the 27B, the 35B and Muse Glimmer 1.5 30B that the variables name. Nor
+    /// do the marks of messages inside it change the places found.
+    #[test]
+    fn the_mark_of_an_image_changes_no_other_template() {
+        let mut sources: Vec<(String, Option<Tokenizer>, ChatOptions)> = Vec::new();
+        let tiny = tiny_tokenizer();
+        for (name, source) in collected_templates() {
+            if source.contains("__media_") {
+                continue;
+            }
+            let Ok(template) = tiny.compile_template(&source) else { continue };
+            let chat = ChatOptions { template: Some(Arc::new(template)), ..Default::default() };
+            sources.push((name, None, chat));
+        }
+        for variable in ["ARES_TEST_QWEN38_27B", "ARES_TEST_QWEN4_35B", "ARES_TEST_MUSE"] {
+            match std::env::var_os(variable) {
+                Some(path) => {
+                    let gguf = ares_gguf::Gguf::open_alone(path).unwrap();
+                    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+                    sources.push((variable.into(), Some(tokenizer), ChatOptions::default()));
+                }
+                None => eprintln!("skipped: set {variable}"),
+            }
+        }
+        let conversations: [&[(&str, &str)]; 5] = [
+            &[("user", "What is this?|")],
+            &[("system", "Be brief."), ("user", "|What is this? ")],
+            &[("user", " a | b |"), ("assistant", "Two."), ("user", "||")],
+            &[("user", "One.\n|\nTwo."), ("assistant", "Yes."), ("user", "And?")],
+            &[("user", "Look:"), ("user", "|")],
+        ];
+        let (mut rendered, mut placed) = (0, 0);
+        for (name, tokenizer, chat) in &sources {
+            let tokenizer = tokenizer.as_ref().unwrap_or(&tiny);
+            for conversation in conversations {
+                let written = |mark: &dyn Fn(usize) -> String| -> Vec<Message> {
+                    let mut number = 0;
+                    let texts = conversation.iter().map(|(role, text)| {
+                        let mut out = String::new();
+                        for (i, piece) in text.split('|').enumerate() {
+                            if i > 0 {
+                                out.push_str(&mark(number));
+                                number += 1;
+                            }
+                            out.push_str(piece);
+                        }
+                        Message::new(*role, out)
+                    });
+                    texts.collect()
+                };
+                let (old, new) = (written(&|_| IMAGE.to_string()), written(&image_mark));
+                let render = |messages: &[Message]| tokenizer.render_chat(messages, &[], chat);
+                let (Ok(old_text), Ok(new_text)) = (render(&old), render(&new)) else {
+                    assert_eq!(render(&old).is_ok(), render(&new).is_ok(), "{name}");
+                    continue;
+                };
+                let one_character = |text: String| text.replace(IMAGE, "<image>");
+                let markers = |text: &str| with_markers(text, "<image>");
+                let text = one_character(old_text);
+                assert_eq!(markers(&new_text), text, "{name}: {conversation:?}");
+                rendered += 1;
+                let mut tokens = tokenizer
+                    .encode(&text, EncodeOptions { add_special: true, parse_special: true });
+                without_added_bos(tokenizer, &mut tokens);
+                let places = |messages: &[Message], new: bool| {
+                    boundaries(tokenizer, messages, false, &text, &tokens, |messages| {
+                        let text = render(&messages)
+                            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
+                        Ok(if new { markers(&text) } else { one_character(text) })
+                    })
+                };
+                let (old, new) = (places(&old, false), places(&new, true));
+                assert_eq!(new, old, "{name}: {conversation:?}");
+                placed += usize::from(!new.is_empty());
+            }
+        }
+        eprintln!("{} templates, {rendered} prompts, {placed} with places", sources.len());
+        assert!(rendered > 200 && placed > 100, "{rendered} prompts, {placed} with places");
+    }
+
     #[test]
     fn a_pixtral_image_is_pad_tokens_with_breaks_and_an_end_marker() {
         let tokenizer = tiny_tokenizer_with(&["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
-        let path = std::env::temp_dir()
-            .join(format!("ares-model-chat-pixtral-{}.gguf", std::process::id()));
-        let bytes = crate::nemochonk::vision::synthetic::Synthetic::small(6).bytes();
-        std::fs::write(&path, bytes).unwrap();
-        let projector = Arc::new(
-            Projector::open(
-                ares_gguf::Gguf::open(&path).unwrap(),
-                None,
-                crate::qwen3vl::Home::Ram,
-                crate::qwen3vl::Layout::of::<ares_gpu::Cuda>(),
-            )
-            .unwrap(),
-        );
-        let _ = std::fs::remove_file(&path);
+        let projector = pixtral_projector();
         let image = ares_api::Image {
             at: 1,
             width: 12,
@@ -1980,27 +2389,33 @@ mod tests {
         }
     }
 
+    /// An image that is counted only, of `rows` rows in one line.
+    fn counted_image(rows: u32) -> PromptImage {
+        PromptImage { grid: (rows, 1), rows, input: None }
+    }
+
     #[test]
     fn without_spelling_tokens_are_unchanged_with_images() {
         let tokenizer =
             tiny_tokenizer_with(&[QWEN3VL_MARKERS.start, QWEN3VL_MARKERS.pad, QWEN3VL_MARKERS.end]);
-        let text = format!("before{IMAGE}middle{IMAGE}after");
-        let images = [(2u32, None), (3u32, None)];
+        // The second image of the conversation stands before the first.
+        let text = format!("before{}middle{}after", image_mark(1), image_mark(0));
+        let images = [counted_image(2), counted_image(3)];
         let got = tokens_with_images(&tokenizer, &text, &images, QWEN3VL_MARKERS, &[]).unwrap();
         let start = tokenizer.special_token_id(QWEN3VL_MARKERS.start).unwrap();
         let pad = tokenizer.special_token_id(QWEN3VL_MARKERS.pad).unwrap();
         let end = tokenizer.special_token_id(QWEN3VL_MARKERS.end).unwrap();
         let mut expected = Vec::new();
-        for (i, piece) in text.split(IMAGE).enumerate() {
+        for (i, piece) in ["before", "middle", "after"].into_iter().enumerate() {
             let mut piece_tokens =
                 tokenizer.encode(piece, EncodeOptions { add_special: i == 0, parse_special: true });
             if i == 0 {
                 without_added_bos(&tokenizer, &mut piece_tokens);
             }
             expected.extend(piece_tokens);
-            if let Some((rows, _)) = images.get(i) {
+            if let Some(rows) = [3, 2].get(i) {
                 expected.push(start);
-                expected.extend(std::iter::repeat_n(pad, *rows as usize));
+                expected.extend(std::iter::repeat_n(pad, *rows));
                 expected.push(end);
             }
         }
@@ -2012,10 +2427,11 @@ mod tests {
         let tokenizer =
             tiny_tokenizer_with(&[QWEN3VL_MARKERS.start, QWEN3VL_MARKERS.pad, QWEN3VL_MARKERS.end]);
         let chosen = '\u{e101}';
-        let raw = format!("a{chosen}b{IMAGE}c<{chosen}|im_start|>");
+        let raw = format!("a{chosen}b{}c<{chosen}|im_start|>", image_mark(0));
         let (text, gaps) = strip_breaks(raw, chosen);
         let got =
-            tokens_with_images(&tokenizer, &text, &[(2, None)], QWEN3VL_MARKERS, &gaps).unwrap();
+            tokens_with_images(&tokenizer, &text, &[counted_image(2)], QWEN3VL_MARKERS, &gaps)
+                .unwrap();
         let im_start = tokenizer.special_token_id("<|im_start|>").unwrap();
         assert!(!got.tokens.contains(&im_start), "{:?}", got.tokens);
         let decoded = String::from_utf8(tokenizer.decode(&got.tokens, true).unwrap()).unwrap();

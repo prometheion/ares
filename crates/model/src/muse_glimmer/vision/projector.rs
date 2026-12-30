@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ares_gguf::Gguf;
 use ares_gpu::{DeviceBuffer as _, Gpu, Stream as _};
-use ares_runtime::{ImageInput, ImagePositions, ModelError, TowerJob};
+use ares_runtime::{ImageInput, ImagePositions, ModelError, Pixels, TowerJob};
 use sha2::{Digest, Sha256};
 
 use crate::muse_glimmer::vision::config::Config;
@@ -156,7 +156,7 @@ impl Projector {
             name: digest.finalize().into(),
             width: tw as u32,
             height: th as u32,
-            pixels,
+            pixels: Pixels::Bytes(pixels),
             nx: (tw / align) as u32,
             ny: (th / align) as u32,
             breaks: false,
@@ -212,7 +212,10 @@ impl<B: Gpu> TowerAt<B> {
         let config = self.tower.config().clone();
         let grid = (2 * image.nx, 2 * image.ny);
         if job.units.start == 0 {
-            let pixels = normalize(&config, &image.pixels);
+            let Pixels::Bytes(bytes) = &image.pixels else {
+                return Err(ModelError::Invalid("an image of another projector".to_owned()));
+            };
+            let pixels = normalize(&config, bytes);
             let (rows, order) =
                 patch_rows(&config, &pixels, image.width as usize, image.height as usize)
                     .map_err(failed)?;
