@@ -44,6 +44,8 @@ the release's notes.
 - Models with more than 8 query heads a KV head read K and V in RAM faster on CUDA, 12 to 15 times on an RTX 5060 Ti: Mistral 5 Nano keeps more experts in VRAM there and decodes 7 to 9 % faster at short lengths; cold prompts past 100K tokens are read 1.5 % slower (#606)
 - Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#624)
 - A load on Vulkan makes five pipelines fewer (#620)
+- Prompts of Mistral 5 Nano whose experts are not all in VRAM are read 1.5 to 2.7 times as fast on an RTX 5060 Ti (6000 tokens in 2.5 to 2.8 s instead of 7.1): the CPU has a kernel for many rows of an expert and helps at every length, and a pass computes each expert for all its rows at once (#0)
+- Sparse attention scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#0)
 
 ### Bug fixes
 
