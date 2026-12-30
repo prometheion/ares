@@ -122,7 +122,13 @@ impl Trace {
                     prompts.push(prompt);
                     generated.push(Vec::new());
                 }
-                Traced::Token(token) => generated.last_mut().expect("a prompt first").push(*token),
+                // Tokens the engine reads before its first prompt (the grammar
+                // engine detokenizes the vocabulary at start) belong to no request.
+                Traced::Token(token) => {
+                    if let Some(tokens) = generated.last_mut() {
+                        tokens.push(*token);
+                    }
+                }
             }
         }
         let mut sequence = prompts[turn].clone();
@@ -132,7 +138,12 @@ impl Trace {
         let words = |ids: &[u32]| {
             let ids = &ids[kept.saturating_sub(4)..ids.len().min(kept + 4)];
             ids.iter()
-                .map(|id| String::from_utf8_lossy(tokenizer.piece(*id, true).unwrap()).into_owned())
+                .map(|id| {
+                    format!(
+                        "{id}={:?}",
+                        String::from_utf8_lossy(tokenizer.piece(*id, true).unwrap())
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         format!(
@@ -145,6 +156,62 @@ impl Trace {
             words(next)
         )
     }
+}
+
+#[test]
+fn the_parting_message_ignores_tokens_before_the_first_prompt_and_counts_requests() {
+    let file = ares_testing::synthetic::qwen35_file(
+        ares_model::qwen35::synthetic::Shape::served_printable(),
+    );
+    let tokenizer = Tokenizer::from_gguf(&Gguf::open(&file).unwrap()).unwrap();
+    let trace = Trace::default();
+    {
+        let mut events = trace.0.lock().unwrap();
+        // Tokens the grammar engine reads before any prompt.
+        events.push(Traced::Token(250));
+        events.push(Traced::Token(251));
+        // A warm-up request asked before the conversation: prompt and reply.
+        events.push(Traced::Prompt(vec![1, 2]));
+        events.push(Traced::Token(3));
+        events.push(Traced::Token(4));
+        // Turn 1: its prompt repeats the warm-up's sequence, and its reply parts at 12.
+        events.push(Traced::Prompt(vec![1, 2, 3, 4, 5]));
+        for token in [10, 11, 12] {
+            events.push(Traced::Token(token));
+        }
+        // Turn 2: repeats turn 1's prompt and two tokens of its reply, then parts.
+        events.push(Traced::Prompt(vec![1, 2, 3, 4, 5, 10, 11, 99]));
+        for token in [20, 21] {
+            events.push(Traced::Token(token));
+        }
+        // Turn 3: repeats the whole sequence of turn 2.
+        events.push(Traced::Prompt(vec![1, 2, 3, 4, 5, 10, 11, 99, 20, 21, 30]));
+    }
+    let warm = trace.parting(0, &tokenizer);
+    assert!(
+        warm.contains(
+            "the prompt after request 1 repeats 4 of the 4 tokens before it \
+                       (2 of them the prompt)"
+        ),
+        "{warm}"
+    );
+    let parts = trace.parting(1, &tokenizer);
+    assert!(
+        parts.contains(
+            "the prompt after request 2 repeats 7 of the 8 tokens before it \
+                        (5 of them the prompt)"
+        ),
+        "{parts}"
+    );
+    assert!(parts.contains("12=") && parts.contains("99="), "{parts}");
+    let whole = trace.parting(2, &tokenizer);
+    assert!(
+        whole.contains(
+            "the prompt after request 3 repeats 10 of the 10 tokens before it \
+                        (8 of them the prompt)"
+        ),
+        "{whole}"
+    );
 }
 
 /// The model with another chat template: everything is the model's own but the
