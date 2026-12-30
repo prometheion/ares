@@ -269,7 +269,6 @@ impl Model for Templated {
         Some(self.format.clone())
     }
     fn piece(&self, token: u32, text: &mut Vec<u8>) {
-        self.trace.0.lock().unwrap().push(Traced::Token(token));
         self.inner.piece(token, text);
     }
     fn context(&self) -> ContextSpec {
@@ -364,6 +363,8 @@ struct Server {
     path: PathBuf,
     /// How many requests the engine has reported.
     reported: usize,
+    /// The token the template writes at the end of a turn.
+    end_token: u32,
 }
 
 /// What a request came to.
@@ -408,6 +409,8 @@ impl Server {
         };
         let gguf = Gguf::open(path).unwrap();
         let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        let end_token =
+            tokenizer.special_token_id("<|im_end|>").expect("the template's end of a turn");
         let qwen = Arc::new(
             Dense::new(gguf, tokenizer, "q", &Spread::Single, options, 8192)
                 .unwrap()
@@ -450,7 +453,7 @@ impl Server {
         let runtime = Arc::new(Runtime::start(model, Box::new(executor), config).unwrap());
         let app = gpu::router(runtime.clone()).await;
         let reported = runtime.snapshot().expect("the engine runs").requests.len();
-        Self { runtime, app, trace, path: path.to_path_buf(), reported }
+        Self { runtime, app, trace, path: path.to_path_buf(), reported, end_token }
     }
 
     async fn post(&self, body: &Value) -> (u16, String) {
@@ -479,6 +482,7 @@ impl Server {
     async fn ask(&mut self, messages: &[Value], stream: bool, limit: u32) -> Answer {
         let mut body = json!({
             "model": "q", "messages": messages, "max_tokens": limit, "temperature": 0,
+            "logprobs": true, "top_logprobs": 0,
         });
         if stream {
             body["stream"] = json!(true);
@@ -486,7 +490,15 @@ impl Server {
         }
         let (status, text) = self.post(&body).await;
         assert_eq!(status, 200, "{text}");
-        let (content, reasoning, finish, usage) = if stream {
+        let ids = |logprobs: &Value| -> Vec<u32> {
+            logprobs["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|token| token["id"].as_u64().map(|id| id as u32))
+                .collect()
+        };
+        let (content, reasoning, finish, usage, tokens) = if stream {
             let chunks: Vec<Value> = text
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
@@ -505,7 +517,12 @@ impl Server {
                 .unwrap()
                 .to_owned();
             let usage = chunks.last().unwrap()["usage"].clone();
-            (delta("content"), delta("reasoning_content"), finish, usage)
+            let tokens = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"].get(0))
+                .flat_map(|choice| ids(&choice["logprobs"]))
+                .collect();
+            (delta("content"), delta("reasoning_content"), finish, usage, tokens)
         } else {
             let body: Value = serde_json::from_str(&text).unwrap();
             let choice = &body["choices"][0];
@@ -514,6 +531,7 @@ impl Server {
                 choice["message"]["reasoning_content"].as_str().unwrap_or_default().to_owned(),
                 choice["finish_reason"].as_str().unwrap().to_owned(),
                 body["usage"].clone(),
+                ids(&choice["logprobs"]),
             )
         };
         // The engine reports a request when it has ended it.
@@ -527,6 +545,14 @@ impl Server {
             assert!(begun.elapsed() < Duration::from_secs(20), "the engine never reported");
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        {
+            let mut events = self.trace.0.lock().unwrap();
+            events.extend(tokens.iter().copied().map(Traced::Token));
+            // The token that ends a generation is not among the logprobs.
+            if finish == "stop" {
+                events.push(Traced::Token(self.end_token));
+            }
+        }
         Answer { content, reasoning, finish, usage, report }
     }
 }
