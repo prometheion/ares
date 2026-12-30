@@ -13,10 +13,10 @@
 //! pass, in *chunks* of whole micro-batches (the many-row kernels index their input and
 //! output by row, so each buffer of a chunk is one range): the residual streams, the output
 //! of the layer's mixture of experts with its inject values (which the next read writes to
-//! the streams), the experts' f16 input and the router's picks, the plan of the many-row
-//! kernels, and the routed experts' fixed-point sums, which every round of the layer adds to
-//! and its end adds to the output (`wide.rs`, `Part::fold_experts`); the hidden values of the
-//! experts of one chunk are shared by the chunks. About 76 KiB a row on Flash-Next (20 of them
+//! the streams), the experts' f16 input and the router's picks, and the routed experts'
+//! fixed-point sums, which every round of the layer adds to
+//! and its end adds to the output (`wide.rs`, `Part::fold_experts`). The hidden values and the plan
+//! of the experts being computed are shared by the chunks. About 76 KiB a row on Flash-Next (20 of them
 //! the sums), against the 0.5 to 0.7 MiB of a wide step's scratch.
 //! Where the K and V of the context lie partly in host memory (`blocks/far.rs`), the loan
 //! also holds a copy of one layer's far slots, which every micro-batch's attention reads in
@@ -30,16 +30,17 @@
 //! one per micro-batch. The records, the attention plans and the rows of the n-gram table go
 //! to the inbox per micro-batch and layer, from a ring of page-locked buffers.
 //!
-//! The rounds of a layer's experts (`Part::experts_round`) run, in a pass, over every chunk:
-//! the first makes each chunk's plan, each round computes the experts of its table for the
-//! rows of every chunk.
+//! The rounds of a layer's experts (`Part::experts_round`) run, in a pass, over every chunk, each
+//! the experts of its table for the rows of every chunk, by plans the host writes from the picks
+//! (`rounds.rs`).
 
 use std::ops::Range;
 
 use ares_core::GgmlType;
-use ares_gpu::{DevicePtr, ExpertShape};
+use ares_gpu::{DevicePtr, ExpertShape, PlannedRows, RowsPlanLayout};
 use ares_runtime::ModelError;
 
+use super::rounds::{ChunkPicks, batches};
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::Shape;
@@ -50,10 +51,10 @@ use ares_gpu::Cuda;
 /// (once per chunk).
 pub const CHUNK_ROWS: u32 = 8192;
 
-/// The most bytes of the hidden values of the experts of one chunk, which the chunks share: a
-/// chunk of a model with wide experts has fewer rows. Flash-Next's take 12.9 KiB a row, so its
-/// chunks have [`CHUNK_ROWS`]; ten picks of 4096 values take 82.5 KiB, 1290 rows a chunk.
-const CHUNK_HIDDEN: u64 = 104 << 20;
+/// The most bytes of the hidden values of the pairs a launch computes: a chunk whose pairs have more
+/// is computed in several (`rounds.rs`). Flash-Next's take 12.9 KiB a row, so a whole chunk's
+/// fit; ten picks of 4096 values take 82.5 KiB, the pairs of 1290 rows a launch.
+const LAUNCH_HIDDEN: u64 = 104 << 20;
 
 /// The most micro-batches of a chunk.
 const CHUNK_MICRO: u32 = 16;
@@ -217,6 +218,9 @@ pub struct PassSizes {
     n: u64,
     hc: u64,
     shape: ExpertShape,
+    /// The bytes the backend's kernels take for the hidden values of so many pairs of so many rows
+    /// ([`ares_gpu::ExpertRowKernels::planned_hidden_bytes`]).
+    hidden_bytes: fn(&ExpertShape, u32, u32) -> u64,
     /// The bytes of one layer's converted entry of a page beyond VRAM on the part, 0 when
     /// none is (`blocks/far.rs`): the copy of a layer's far slots takes this per slot.
     far_entry: u64,
@@ -237,11 +241,11 @@ pub(super) struct ChunkSums {
 }
 
 /// The buffers of a chunk, in the order [`PassSizes::chunk`] gives their bytes.
-const BUFFERS: usize = 7;
+const BUFFERS: usize = 6;
 
 impl PassSizes {
     /// The sizes on a part of `role` of the model `c`.
-    pub(crate) fn of(c: &Shape, role: Role) -> Self {
+    pub(crate) fn of<B: MixtureGpu>(c: &Shape, role: Role) -> Self {
         Self {
             streams: role != Role::Worker,
             wide: c.wide() as u64,
@@ -251,6 +255,7 @@ impl PassSizes {
                 StreamMix::Fixed => 0,
             },
             shape: c.experts().shape(c.n_embd, GgmlType::IQ2_S, GgmlType::Q2_0),
+            hidden_bytes: B::ExpertRowKernels::planned_hidden_bytes,
             far_entry: 0,
         }
     }
@@ -263,7 +268,7 @@ impl PassSizes {
 
     /// The bytes of the buffers of a chunk of `rows` rows: the residual streams, the output
     /// of the mixture of experts, its inject values, the experts' f16 input, the record of
-    /// the picks, the plan of the many-row kernels and the routed experts' fixed-point sums
+    /// the picks and the routed experts' fixed-point sums
     /// (the streams and the inject values only on a part that holds the streams).
     fn chunk(&self, rows: u32) -> [u64; BUFFERS] {
         let r = u64::from(rows);
@@ -274,23 +279,42 @@ impl PassSizes {
             streams * r * self.hc * 4,
             self.shape.rows_activation_bytes(rows),
             wide::record_bytes(&self.shape, rows),
-            wide::plan_bytes(&self.shape, rows),
             self.shape.rows_sum_bytes(rows),
         ]
     }
 
     /// The most rows of a chunk of a pass in micro-batches of up to `own` rows: [`CHUNK_ROWS`],
-    /// or the rows whose hidden values take [`CHUNK_HIDDEN`] bytes, or sixteen micro-batches,
-    /// where those are fewer rows.
+    /// or sixteen micro-batches, where those are fewer rows.
     pub fn chunk_rows(&self, own: u32) -> u32 {
-        let held = CHUNK_HIDDEN / self.hidden(1).max(1);
-        CHUNK_ROWS.min(CHUNK_MICRO * own.max(1)).min(held.max(1) as u32)
+        CHUNK_ROWS.min(CHUNK_MICRO * own.max(1))
     }
 
-    /// The bytes of the hidden values of the experts of a chunk of `rows` rows.
-    fn hidden(&self, rows: u32) -> u64 {
-        self.shape.rows_hidden_bytes(rows)
+    /// The most pairs a launch of the experts computes of a chunk of `rows` rows: all of them, or as many
+    /// as [`LAUNCH_HIDDEN`] holds the hidden values of.
+    fn launch_pairs(&self, rows: u32) -> u32 {
+        let held = LAUNCH_HIDDEN / self.shape.pairs_hidden_bytes(1).max(1);
+        let least = ares_gpu::ROWS_TILES[ares_gpu::ROWS_TILES.len() - 1];
+        (u64::from(rows) * u64::from(self.shape.top_k)).min(held).max(u64::from(least)) as u32
     }
+
+    /// The bytes of the hidden values of a launch for a chunk of `rows` rows.
+    fn hidden(&self, rows: u32) -> u64 {
+        (self.hidden_bytes)(&self.shape, rows, self.launch_pairs(rows))
+    }
+
+    /// The bytes of a launch's plan for a chunk of `rows` rows, with the table of the experts'
+    /// addresses behind it.
+    fn plan(&self, rows: u32) -> u64 {
+        plan_bytes(&self.shape, self.launch_pairs(rows))
+    }
+}
+
+/// The bytes of the largest plan the host writes for a launch of up to `pairs` pairs, and of the table of
+/// the addresses of the layer's experts behind it.
+fn plan_bytes(shape: &ExpertShape, pairs: u32) -> u64 {
+    // The smallest tile has the most items.
+    let layout = RowsPlanLayout::new(shape.n_experts, pairs, ares_gpu::ROWS_TILES[0]);
+    layout.written_bytes().next_multiple_of(16) + 8 * u64::from(shape.n_experts)
 }
 
 /// Where the buffers of a pass lie in the layout of its loan, and what each piece of the
@@ -301,7 +325,10 @@ pub struct PassLayout {
     chunks: Vec<[u64; BUFFERS]>,
     /// The rows of each chunk.
     rows: Vec<u32>,
+    /// The hidden values and the plan of a launch, and the most pairs it has.
     hidden: u64,
+    plan: u64,
+    pairs: u32,
     /// The copy of one layer's far slots: its offset and its slots.
     far_stage: Option<(u64, u32)>,
     /// The bytes each piece holds, without the pieces it does not reach.
@@ -317,19 +344,22 @@ impl PassLayout {
     /// first `far_slots` far slots comes first (in the first piece, the largest pool's).
     pub fn new(sizes: &PassSizes, rows: &[u32], pieces: &[u64], far_slots: u32) -> Option<Self> {
         let stage = sizes.far_entry * u64::from(far_slots);
-        let mut buffers: Vec<u64> = Vec::with_capacity(rows.len() * BUFFERS + 2);
+        let mut buffers: Vec<u64> = Vec::with_capacity(rows.len() * BUFFERS + 3);
         if stage > 0 {
             buffers.push(stage);
         }
         buffers.extend(rows.iter().flat_map(|r| sizes.chunk(*r)));
-        buffers.push(sizes.hidden(rows.iter().copied().max().unwrap_or(0)));
+        let most = rows.iter().copied().max().unwrap_or(0);
+        buffers.extend([sizes.hidden(most), sizes.plan(most)]);
         let (offsets, held) = lay_out_in(pieces, &buffers)?;
         let (far_stage, offsets) = match stage > 0 {
             true => (Some((offsets[0], far_slots)), &offsets[1..]),
             false => (None, &offsets[..]),
         };
         let chunks = offsets.as_chunks::<BUFFERS>().0.to_vec();
-        Some(Self { chunks, rows: rows.to_vec(), hidden: *offsets.last()?, far_stage, held })
+        let [.., hidden, plan] = *offsets else { return None };
+        let pairs = sizes.launch_pairs(most);
+        Some(Self { chunks, rows: rows.to_vec(), hidden, plan, pairs, far_stage, held })
     }
 
     /// Where the pieces start in the layout: piece `k` where the pieces before it end, as
@@ -362,15 +392,20 @@ impl PassLayout {
                     inj: address(at[2]),
                     xf16: address(at[3]),
                     record: address(at[4]),
-                    plan: address(at[5]),
-                    sum: address(at[6]),
+                    sum: address(at[5]),
                 };
                 first += rows;
                 chunk
             })
             .collect();
         let far_stage = self.far_stage.map(|(at, slots)| (address(at), slots));
-        PassAt { chunks, hidden: address(self.hidden), far_stage }
+        PassAt {
+            chunks,
+            hidden: address(self.hidden),
+            plan: address(self.plan),
+            pairs: self.pairs,
+            far_stage,
+        }
     }
 }
 
@@ -417,7 +452,6 @@ pub struct ChunkAt {
     pub inj: DevicePtr,
     pub xf16: DevicePtr,
     pub record: DevicePtr,
-    pub plan: DevicePtr,
     /// The routed experts' fixed-point sums of the chunk's rows.
     pub sum: DevicePtr,
 }
@@ -426,8 +460,10 @@ pub struct ChunkAt {
 #[derive(Clone, Debug)]
 pub struct PassAt {
     pub chunks: Vec<ChunkAt>,
-    /// The hidden values of the experts of a chunk, which the chunks share.
+    /// The hidden values and the plan of the experts a launch computes, and the most pairs it has.
     pub hidden: DevicePtr,
+    pub plan: DevicePtr,
+    pub pairs: u32,
     /// The copy of one layer's far slots, and its slots ([`Part::pass_stage`]).
     pub far_stage: Option<(DevicePtr, u32)>,
 }
@@ -466,8 +502,10 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     ring_at: usize,
     /// The buffer of the ring the running micro-batch was sent from.
     pub(super) host: Option<usize>,
-    /// The tile of each chunk's plan, once the first round of a layer has made it.
-    tiles: Vec<u32>,
+    /// The picks of each chunk's rows in the layer whose experts run, from its first round on.
+    picks: Vec<ChunkPicks>,
+    /// The page-locked buffer the plans are written to.
+    plans: PlanStage<B>,
     /// Whether the pass runs: between [`Part::pass_open`] (or [`Part::pass_resume`]) and
     /// [`Part::pass_pause`] (or [`Part::pass_close`]); the steps that run while it is paused
     /// are steps of their own.
@@ -475,6 +513,51 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     /// The layer (of the part) whose far slots the copy in the loan holds, and up to which
     /// slot it is up to date ([`Part::pass_stage`]).
     staged: Option<(usize, u32)>,
+}
+
+/// The page-locked bytes the plans of a pass are written to, in turn: the plans of 8192 rows of
+/// ten picks take about 1 MiB a layer, and where they do not fit the host waits for the device.
+const PLAN_STAGE: usize = 4 << 20;
+
+/// The page-locked buffer the plans of a pass's rounds go up from, mapped for the device, whose cores
+/// read it: a copy on the link's copy engine would wait for the experts that are uploaded meanwhile.
+pub(super) struct PlanStage<B: MixtureGpu> {
+    buffer: B::PinnedBuffer,
+    mapped: DevicePtr,
+    used: usize,
+    /// Recorded behind the last plan's launch when the buffer is full.
+    read: B::Event,
+}
+
+impl<B: MixtureGpu> PlanStage<B> {
+    fn new(device: &B::Device, bytes: usize) -> Result<Self, ModelError> {
+        let (buffer, mapped) = B::mapped_pinned(device, bytes)?;
+        Ok(Self { buffer, mapped, used: 0, read: B::Event::new(device)? })
+    }
+
+    /// Room for `bytes` that the device reads by what is enqueued on `stream` next, and its address there. The
+    /// room of the plans before is given again once the device has read them, which this waits for.
+    fn room(
+        &mut self,
+        stream: &B::Stream,
+        bytes: usize,
+    ) -> Result<(&mut [u8], DevicePtr), ModelError> {
+        let len = self.buffer.len();
+        if bytes > len {
+            return Err(invalid(format!("a plan of {bytes} bytes; the pass stages {len}")));
+        }
+        if self.used + bytes > len {
+            self.read.record(stream)?;
+            self.read.synchronize()?;
+            self.used = 0;
+        }
+        let at = self.used;
+        self.used = (at + bytes).next_multiple_of(256);
+        // SAFETY: the bytes lie in the buffer, and the device has read what they held.
+        let room =
+            unsafe { std::slice::from_raw_parts_mut(self.buffer.as_mut_ptr().add(at), bytes) };
+        Ok((room, self.mapped.offset(at as u64)))
+    }
 }
 
 impl<B: MixtureGpu> Part<B> {
@@ -491,6 +574,7 @@ impl<B: MixtureGpu> Part<B> {
         if self.pass.is_some() || !self.pass_ring.is_empty() {
             return Ok(());
         }
+        self.pass_plans = Some(PlanStage::new(&self.device, PLAN_STAGE)?);
         // Mapped for the device: the inbox goes up by the device's cores reading it
         // (`pass_enter`).
         self.pass_ring = (0..PASS_RING)
@@ -554,12 +638,12 @@ impl<B: MixtureGpu> Part<B> {
             }
             placed.push((chunk, first - at.chunks[chunk].first, rows));
         }
-        let ring = match self.pass.take() {
-            Some(old) => old.ring,
-            None if !self.pass_ring.is_empty() => std::mem::take(&mut self.pass_ring),
-            None => return Err(invalid("a pass on a part that was not prepared for passes")),
+        let (ring, plans) = match (self.pass.take(), self.pass_plans.take()) {
+            (Some(old), _) => (old.ring, old.plans),
+            (None, Some(plans)) => (std::mem::take(&mut self.pass_ring), plans),
+            _ => return Err(invalid("a pass on a part that was not prepared for passes")),
         };
-        let tiles = vec![0; at.chunks.len()];
+        let picks = (0..at.chunks.len()).map(|_| ChunkPicks::default()).collect();
         let group = 0..at.chunks.len();
         self.pass = Some(State {
             at,
@@ -573,7 +657,8 @@ impl<B: MixtureGpu> Part<B> {
             ring,
             ring_at: 0,
             host: None,
-            tiles,
+            picks,
+            plans,
             active: true,
             staged: None,
         });
@@ -1044,89 +1129,79 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// In a pass: a round of experts for every chunk, with the table at `table` (see
-    /// [`Part::experts_round`]); the first round of a layer makes each chunk's plan, from the
-    /// picks the part's router left in the chunk's record or, on a part that does not route,
-    /// from `record` (the picks of every row of the span as [`Part::pass_record_to_host`]
-    /// leaves them), which it copies there first.
+    /// In a pass: a round of the part's `i`-th layer with experts for every chunk: those that have an
+    /// address in `addresses` (see [`Part::experts_round`]). The first round of a layer takes `record`, the
+    /// picks of every row of the span as [`Part::pass_record_to_host`] leaves them, from which
+    /// the plans of all its rounds are made (`rounds.rs`), and clears the rows' sums.
     pub(super) fn pass_round(
         &mut self,
         stream: &B::Stream,
         i: usize,
-        table: DevicePtr,
-        first: bool,
-        token: u32,
+        addresses: &[u64],
         record: Option<&[u8]>,
     ) -> Result<(), ModelError> {
-        let shape = self.moe_at(i).shape;
-        let table = self.w.experts(self.moe_at(i), table);
-        let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
+        let moe = *self.moe_at(i);
+        let shape = moe.shape;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {
             return Err(invalid("a pass has no group of chunks to run"));
         }
-        let k_picks = shape.top_k as usize;
-        let group_first = state.at.chunks[state.group.start].first;
-        let rows: usize =
-            state.at.chunks[state.group.clone()].iter().map(|c| c.rows as usize).sum();
-        if let Some(record) = record.filter(|_| first) {
-            if record.len() < 16 + 8 * k_picks * rows {
+        let (n_experts, top_k) = (shape.n_experts as usize, shape.top_k as usize);
+        let chunks = &state.at.chunks[state.group.clone()];
+        let picks = &mut state.picks[state.group.clone()];
+        if let Some(record) = record {
+            let rows: usize = chunks.iter().map(|c| c.rows as usize).sum();
+            let (words, _) = record.get(16..).unwrap_or(&[]).as_chunks::<4>();
+            if words.len() < 2 * top_k * rows {
                 return Err(invalid("the picks of a pass are short"));
             }
-            for c in &state.at.chunks[state.group.clone()] {
-                let first = (c.first - group_first) as usize;
-                let (at, n) = (first * k_picks * 4, c.rows as usize * k_picks * 4);
-                // SAFETY: the chunk's record holds its rows' ids and weights after its header;
-                // the host's record stays unchanged until this layer is done.
-                unsafe {
-                    stream.copy_from_host(c.record.offset(16), record[16 + at..].as_ptr(), n)?;
-                    stream.copy_from_host(
-                        c.record.offset(16 + n as u64),
-                        record[16 + 4 * k_picks * rows + at..].as_ptr(),
-                        n,
-                    )?;
-                }
+            let (ids, weights) = words.split_at(top_k * rows);
+            for (c, picks) in chunks.iter().zip(picks.iter_mut()) {
+                let first = (c.first - chunks[0].first) as usize * top_k;
+                let of = first..first + c.rows as usize * top_k;
+                picks.sort(n_experts, top_k, &ids[of.clone()], &weights[of]);
+                // SAFETY: the chunk's sums, which nothing adds to before this layer's rounds.
+                unsafe { stream.fill(c.sum, 0, shape.rows_sum_bytes(c.rows) as usize)? };
             }
         }
-        for (k, c) in
-            state.at.chunks.iter().enumerate().skip(state.group.start).take(state.group.len())
-        {
-            if first {
-                state.tiles[k] = B::ExpertRowKernels::tile_for(&shape, c.rows);
-            }
-            let tile = state.tiles[k];
-            // SAFETY: the chunk's buffers hold its rows: the record its picks (every
-            // micro-batch of the layer has routed into it before this round), the input the
-            // f16 form of its rows, the plan and the output their sizes; the hidden values
-            // are the chunks' to share, one after the other on the stream.
-            unsafe {
-                if first {
-                    wide.kernels
-                        .plan_rows(stream, &shape, c.rows, tile, c.record, c.plan, token)?;
-                    stream.fill(c.sum, 0, shape.rows_sum_bytes(c.rows) as usize)?;
+        let experts: Vec<u32> =
+            (0..shape.n_experts).filter(|e| addresses[*e as usize] != 0).collect();
+        if experts.is_empty() {
+            return Ok(());
+        }
+        let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
+        let (plan_at, hidden, plans) = (state.at.plan, state.at.hidden, &mut state.plans);
+        for (c, picks) in chunks.iter().zip(picks.iter()) {
+            batches(picks, &experts, state.at.pairs, |batch| {
+                let pairs = batch.pairs.len() as u32;
+                let layout = RowsPlanLayout::new(shape.n_experts, pairs, batch.tile);
+                let table_at = layout.written_bytes().next_multiple_of(16) as usize;
+                let bytes = table_at + 8 * n_experts;
+                let (room, from) = plans.room(stream, bytes)?;
+                layout.write(&batch.items, &batch.pairs, room)?;
+                for (to, address) in
+                    room[table_at..].as_chunks_mut::<8>().0.iter_mut().zip(addresses)
+                {
+                    *to = address.to_le_bytes();
                 }
-                wide.kernels.rows_gate_up(
-                    stream,
-                    &shape,
-                    c.rows,
-                    tile,
-                    table,
-                    c.plan,
-                    c.xf16,
-                    state.at.hidden,
-                )?;
-                wide.kernels.rows_down(
-                    stream,
-                    &shape,
-                    c.rows,
-                    tile,
-                    table,
-                    c.plan,
-                    c.xf16,
-                    state.at.hidden,
-                    c.sum,
-                )?;
-            }
+                let plan = PlannedRows {
+                    at: plan_at,
+                    pairs,
+                    items: batch.items.len() as u32,
+                    tile: batch.tile,
+                };
+                let table = self.w.experts(&moe, plan_at.offset(table_at as u64));
+                // SAFETY: the loan holds the plan and the hidden values of `pairs` pairs, one launch
+                // after the other on the stream; the chunk's buffers its rows' input in the
+                // f16 form and their sums; the experts at the addresses are the caller's.
+                unsafe {
+                    self.kernels.copy_bytes(stream, plan_at, from, bytes)?;
+                    wide.kernels.planned_experts(
+                        stream, &shape, c.rows, plan, table, c.xf16, hidden, c.sum,
+                    )?;
+                }
+                Ok::<_, ModelError>(())
+            })?;
         }
         Ok(())
     }
@@ -1188,10 +1263,10 @@ impl<B: MixtureGpu> Part<B> {
 mod tests {
     use super::*;
 
-    /// A chunk is bound by the bytes of its hidden values and not by the rows alone: both files of
-    /// Qwen4 keep the chunks they had, and wide experts get shorter ones.
+    /// A launch is bound by the bytes of its hidden values: a chunk of both files of Qwen4 is
+    /// computed whole, one of wide experts in several launches, and no chunk is shorter for it.
     #[test]
-    fn a_chunk_holds_the_rows_its_hidden_values_have_room_for() {
+    fn a_launch_has_the_pairs_its_hidden_values_have_room_for() {
         let sizes = |ff, used, width| {
             let shape = ExpertShape {
                 n_embd: width,
@@ -1202,15 +1277,25 @@ mod tests {
                 down_ty: GgmlType::Q2_0,
                 form: ares_gpu::ExpertForm::PLAIN,
             };
-            PassSizes { streams: true, wide: 7680, n: 2560, hc: 3, shape, far_entry: 0 }
+            PassSizes {
+                streams: true,
+                wide: 7680,
+                n: 2560,
+                hc: 3,
+                shape,
+                hidden_bytes: |shape, _, pairs| shape.pairs_hidden_bytes(u64::from(pairs)),
+                far_entry: 0,
+            }
         };
         let (qwen35b, flash) = (sizes(512, 8, 2048), sizes(640, 10, 2560));
         for (own, rows) in [(1024, 8192), (512, 8192), (256, 4096)] {
             assert_eq!([qwen35b.chunk_rows(own), flash.chunk_rows(own)], [rows, rows]);
         }
+        assert_eq!((qwen35b.launch_pairs(8192), flash.launch_pairs(8192)), (65_536, 81_920));
         let mistral = sizes(4096, 10, 768);
-        assert_eq!((mistral.chunk_rows(512), mistral.chunk_rows(64)), (1290, 1024));
-        assert!(mistral.hidden(1290) <= CHUNK_HIDDEN);
+        assert_eq!((mistral.chunk_rows(512), mistral.chunk_rows(64)), (8192, 1024));
+        assert_eq!((mistral.launch_pairs(1000), mistral.launch_pairs(8192)), (10_000, 12_908));
+        assert!(mistral.hidden(8192) <= LAUNCH_HIDDEN);
     }
 
     #[test]
@@ -1339,6 +1424,7 @@ mod tests {
                 down_ty: ares_core::GgmlType::Q2_0,
                 form: ares_gpu::ExpertForm::PLAIN,
             },
+            hidden_bytes: |shape, _, pairs| shape.pairs_hidden_bytes(u64::from(pairs)),
             far_entry: 0,
         };
         let chunks = [1024, 512];
@@ -1348,7 +1434,7 @@ mod tests {
         let with = PassLayout::new(&far, &chunks, &[], 100).unwrap();
         assert_eq!(with.far_stage, Some((0, 100)));
         assert_eq!(with.chunks[0][0], 100 << 20, "the chunks after the copy");
-        let total = |l: &PassLayout| l.hidden + sizes.hidden(1024);
+        let total = |l: &PassLayout| l.plan + sizes.plan(1024);
         assert_eq!(total(&with) - total(&plain), 100 << 20);
         // In pieces: the copy takes the first piece; what it cannot hold does not fit.
         let pieces = [(100 << 20) + total(&plain), 1 << 20];

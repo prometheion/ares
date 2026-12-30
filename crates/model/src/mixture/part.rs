@@ -74,6 +74,7 @@ mod pass;
 mod predict;
 pub(in crate::mixture) mod regions;
 mod resume;
+mod rounds;
 mod two;
 mod wide;
 
@@ -791,6 +792,7 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// For a test: how long the thread of a worker stands still in the next layer it enqueues before
     /// it reads the experts' input ([`Part::read_input_late`]).
     input_late: Option<std::time::Duration>,
+    pass_plans: Option<pass::PlanStage<B>>,
     /// What a part that runs the model's MTP block needs besides a layer.
     mtp: Option<mtp::State<B>>,
     /// The pruning of the routers of a part that routes.
@@ -1316,6 +1318,7 @@ impl<B: MixtureGpu> Part<B> {
             pass: None,
             pass_ring: Vec::new(),
             input_late: None,
+            pass_plans: None,
             mtp: None,
             prune: None,
             predict,

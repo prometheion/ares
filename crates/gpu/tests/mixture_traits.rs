@@ -378,7 +378,8 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
 
 /// The many-row experts over 200 rows whose f16 activations come from two calls put together as
 /// a pass puts its micro-batches together ([`ares_gpu::Kernels::f16_activation_sections`]), with
-/// a third of the experts without an address: the plan, the output, and nothing for those.
+/// a third of the experts without an address: the plan, the output, and nothing for those. Plans the
+/// host writes, half of the experts each and in tiles of other sizes, give the output bit for bit.
 fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
     let shape = SHAPE;
     let (n, rows, first) = (shape.n_embd, 200u32, 77u32);
@@ -458,6 +459,60 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
         experts.rows_sum_add(&s.stream, &shape, 3, at.offset(4 * 5), to, s.at(cpu)).unwrap();
         experts.rows_sum_fold(&s.stream, &shape, rows, at, s.at(out), s.at(sum)).unwrap();
     }
+    let (planned, planned_sum) =
+        (s.zeros(u64::from(rows * n) * 4), s.zeros(shape.rows_sum_bytes(rows)));
+    for (half, tile) in [(0, 8usize), (1, 16)] {
+        let (mut items, mut pairs) = (Vec::new(), Vec::new());
+        for expert in (0..shape.n_experts).filter(|e| e % 3 != 0 && e % 2 == half) {
+            let of: Vec<(u32, f32)> = (0..picks.len())
+                .filter(|p| picks[*p] == expert)
+                .map(|p| (p as u32 / shape.top_k, 0.25))
+                .collect();
+            for item in of.chunks(tile) {
+                let (first, count) = (pairs.len() as u32, item.len() as u32);
+                items.push(ares_gpu::RowsItem { expert, first, count });
+                pairs.extend_from_slice(item);
+            }
+        }
+        let (n_pairs, tile) = (pairs.len() as u32, tile as u32);
+        let layout = ares_gpu::RowsPlanLayout::new(shape.n_experts, n_pairs, tile);
+        let mut bytes = vec![0u8; layout.written_bytes() as usize];
+        layout.write(&items, &pairs, &mut bytes).unwrap();
+        assert!(layout.write(&items, &pairs[1..], &mut bytes).is_err(), "pairs of no item");
+        layout.write(&items, &pairs, &mut bytes).unwrap();
+        let at = s.put(&bytes);
+        type Kernels<B> = <B as Gpu>::ExpertRowKernels;
+        let held = Kernels::<B>::planned_hidden_bytes(&shape, rows, n_pairs);
+        let hidden = s.zeros(held);
+        let plan =
+            ares_gpu::PlannedRows { at: s.at(at), pairs: n_pairs, items: items.len() as u32, tile };
+        let (table, act, hidden) = (s.at(table).into(), s.at(act), s.at(hidden));
+        // SAFETY: the plan is of the layout its numbers say, the buffers of the rows' and its sizes.
+        unsafe {
+            experts
+                .planned_experts(
+                    &s.stream,
+                    &shape,
+                    rows,
+                    plan,
+                    table,
+                    act,
+                    hidden,
+                    s.at(planned_sum),
+                )
+                .unwrap();
+        }
+    }
+    unsafe {
+        let at = s.at(act).offset(factors);
+        let to = s.at(planned_sum).offset(8 * 5 * u64::from(n));
+        experts.rows_sum_add(&s.stream, &shape, 3, at.offset(4 * 5), to, s.at(cpu)).unwrap();
+        let (to, sum) = (s.at(planned), s.at(planned_sum));
+        experts.rows_sum_fold(&s.stream, &shape, rows, at, to, sum).unwrap();
+    }
+    let values = (rows * n) as usize;
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    assert!(bits(s.read_floats(planned, values)) == bits(s.read_floats(out, values)), "planned");
     let bytes = s.read(plan, plan_bytes as usize);
     let read = ares_gpu::RowsPlan::parse(&bytes, &shape, rows, tile).unwrap();
     let missing = picks.iter().filter(|e| **e % 3 == 0).count() as u32;

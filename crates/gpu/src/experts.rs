@@ -12,8 +12,8 @@
 //! they lie in RAM (`far`, and so the price of one, #214).
 
 use crate::{
-    DevicePtr, ExpertChoice, ExpertSample, ExpertShape, ExpertTable, Gpu, InRamPrice, Prune,
-    PruneLayer, Result,
+    DevicePtr, ExpertChoice, ExpertSample, ExpertShape, ExpertTable, Gpu, InRamPrice, PlannedRows,
+    Prune, PruneLayer, Result,
 };
 
 /// The router and the decode kernels of the experts on a device, with
@@ -212,6 +212,20 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         tile: u32,
         addresses: ExpertTable,
         plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()>;
+    /// The bytes [`ExpertRowKernels::planned_experts`] needs for the hidden values of `pairs`
+    /// pairs of `n_rows` rows.
+    fn planned_hidden_bytes(shape: &ExpertShape, n_rows: u32, pairs: u32) -> u64;
+    unsafe fn planned_experts(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: PlannedRows,
+        addresses: ExpertTable,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,

@@ -1892,14 +1892,14 @@ mod tests {
                     inj: ares_gpu::DevicePtr::NULL,
                     xf16: ares_gpu::DevicePtr::NULL,
                     record: ares_gpu::DevicePtr::NULL,
-                    plan: ares_gpu::DevicePtr::NULL,
                     sum: ares_gpu::DevicePtr::NULL,
                 };
                 first += rows;
                 chunk
             })
             .collect();
-        PassAt { chunks, hidden: ares_gpu::DevicePtr::NULL, far_stage: None }
+        let null = ares_gpu::DevicePtr::NULL;
+        PassAt { chunks, hidden: null, plan: null, pairs: 0, far_stage: None }
     }
 
     #[test]

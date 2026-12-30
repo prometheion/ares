@@ -282,10 +282,7 @@ impl<B: MixtureGpu> State<B> {
             cpu_rows,
             host_act: B::PinnedBuffer::new(device, act_bytes.max(16))?,
             sums_rows,
-            host_sums: B::PinnedBuffer::new(
-                device,
-                (2 * sums_rows as usize * width * 4).max(16),
-            )?,
+            host_sums: B::PinnedBuffer::new(device, (2 * sums_rows as usize * width * 4).max(16))?,
             act_ready: B::Event::new(device)?,
             act_copied: B::Event::new(device)?,
             sums_copied: [B::Event::new(device)?, B::Event::new(device)?],
@@ -1027,17 +1024,20 @@ impl<B: MixtureGpu> Part<B> {
             let staging = unsafe { wide.staging.as_mut_ptr().add(i * stride + table * bytes) };
             (staging, tables.offset((table * bytes) as u64), layer.tile, first)
         };
+        if self.in_pass() {
+            // The rows of a pass are in its chunks: the round runs each of them.
+            if first && record.is_none() {
+                return Err(invalid("the first round of a pass's layer without its picks"));
+            }
+            self.pass_round(stream, i, addresses, record.filter(|_| first))?;
+            let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
+            wide.done.record(stream)?;
+            return self.mark(stream, Phase::Experts);
+        }
         // SAFETY: the staging and the device table hold `bytes`; scratch is this part's.
         unsafe {
             std::ptr::copy_nonoverlapping(addresses.as_ptr().cast::<u8>(), staging, bytes);
             stream.copy_from_host(device_table, staging, bytes)?;
-            if self.in_pass() {
-                // The rows of a pass are in its chunks: the round runs each of them.
-                self.pass_round(stream, i, device_table, first, env.token, record)?;
-                let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
-                wide.done.record(stream)?;
-                return self.mark(stream, Phase::Experts);
-            }
             let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
             if first {
                 stream.fill(self.at(s.experts_sum), 0, shape.rows_sum_bytes(rows) as usize)?;

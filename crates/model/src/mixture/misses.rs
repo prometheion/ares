@@ -242,8 +242,8 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     first: u32,
     rows: u32,
     /// The board that has the layer's picks: the part's own, or the mixer's for a worker,
-    /// which does not route. `relay` says the first round waits for them. In a pass, the
-    /// picks of all its rows instead (`span`).
+    /// which does not route. In a pass, the picks of all its rows instead (`span`). `relay` says the
+    /// first round waits for them, as a worker's does and one of a pass.
     source: Arc<Board<B>>,
     relay: bool,
     span: Option<Arc<SpanPicks<B>>>,
@@ -353,7 +353,8 @@ impl<B: MixtureGpu> Misses<B> {
                 None => 0,
             })
             .collect();
-        let relay = source.is_some();
+        // The rounds of a pass are planned from the picks, once those have reached the host.
+        let relay = source.is_some() || span.is_some();
         if !relay {
             part.experts_round(env, layer, &resident, None)?;
         }

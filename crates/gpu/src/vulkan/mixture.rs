@@ -523,6 +523,40 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
         }?)
     }
 
+    fn planned_hidden_bytes(shape: &ExpertShape, n_rows: u32, pairs: u32) -> u64 {
+        ares_vulkan::ExpertRowKernels::planned_hidden_bytes(&vk_expert_shape(shape), n_rows, pairs)
+    }
+
+    unsafe fn planned_experts(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: crate::PlannedRows,
+        addresses: ExpertTable,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        let shape = vk_expert_shape(shape);
+        // The shaders count the items by the layout's most, not by the plan's own.
+        let plan = ares_vulkan::PlannedRows { at: vk(plan.at), pairs: plan.pairs, tile: plan.tile };
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::planned_experts(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                plan,
+                vk_table(addresses),
+                vk(act),
+                vk(hidden),
+                vk(sum),
+            )
+        }?)
+    }
+
     unsafe fn rows_sum_add(
         &self,
         stream: &Stream,

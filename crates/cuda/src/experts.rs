@@ -1629,6 +1629,52 @@ impl RowsPlanLayout {
         self.max_items
     }
 
+    /// The bytes of a plan the host writes ([`RowsPlanLayout::write`]): what the kernels read of one.
+    pub fn written_bytes(&self) -> u64 {
+        self.pair_pos_at()
+    }
+
+    /// Writes a plan of `items` over `pairs`, the row and the router weight of the pair at each sorted
+    /// position, into `out` ([`RowsPlanLayout::written_bytes`]). The layout is that of as many
+    /// pairs, and an item lies within them. Such a plan can hold any part of the pairs of a step's
+    /// picks, an item may have fewer pairs than the tile wherever it stands, and what a
+    /// device-made plan has beside it (the positions of the picks, the experts' first positions)
+    /// is not in it.
+    pub fn write(&self, items: &[RowsItem], pairs: &[(u32, f32)], out: &mut [u8]) -> Result<()> {
+        let fits = pairs.len() == self.n_pairs as usize
+            && items.len() <= self.max_items as usize
+            && out.len() as u64 >= self.written_bytes()
+            && items.iter().all(|i| i.expert < self.n_experts && i.first + i.count <= self.n_pairs);
+        if !fits {
+            return Err(invalid(
+                "a plan of the host",
+                format!("{} items of {} pairs in {self:?}", items.len(), pairs.len()),
+            ));
+        }
+        let words = |out: &mut [u8], at: u64, words: &[u32]| {
+            let out = &mut out[at as usize..][..4 * words.len()];
+            for (to, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *to = word.to_le_bytes();
+            }
+        };
+        out[..PLAN_HEADER_BYTES as usize].fill(0);
+        words(out, 0, &[items.len() as u32, self.n_pairs]);
+        for (i, item) in items.iter().enumerate() {
+            let at = self.items_at() + PLAN_ITEM_BYTES * i as u64;
+            words(out, at, &[item.expert, item.first, item.count, 0]);
+        }
+        let (rows, weights) = (self.pair_row_at() as usize, self.pair_weight_at() as usize);
+        let (head, tail) = out.split_at_mut(weights);
+        let rows = head[rows..].as_chunks_mut::<4>().0;
+        for (((row, weight), to_row), to_weight) in
+            pairs.iter().zip(rows).zip(tail.as_chunks_mut::<4>().0)
+        {
+            *to_row = row.to_le_bytes();
+            *to_weight = weight.to_le_bytes();
+        }
+        Ok(())
+    }
+
     fn expert_base_at(&self) -> u64 {
         PLAN_HEADER_BYTES
     }
@@ -1665,6 +1711,28 @@ pub struct RowsItem {
     /// The sorted position of the item's first pair.
     pub first: u32,
     pub count: u32,
+}
+
+/// A plan on the device as a call of the tile kernels takes it: one the device made
+/// ([`ExpertRowKernels::plan_rows`]) of the picks of all rows of the call, or one of any pairs of them that the
+/// host wrote ([`RowsPlanLayout::write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedRows {
+    pub at: DevicePtr,
+    /// The pairs its layout is made for, and the items the kernels are launched for.
+    pub pairs: u32,
+    pub items: u32,
+    /// The most pairs of an item, one of [`ROWS_TILES`].
+    pub tile: u32,
+}
+
+impl PlannedRows {
+    /// The plan at `at` that the device makes for `n_rows` rows of `shape`.
+    pub fn made(shape: &ExpertShape, at: DevicePtr, n_rows: u32, tile: u32) -> Self {
+        let pairs = n_rows.saturating_mul(shape.top_k);
+        let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
+        Self { at, pairs, items, tile }
+    }
 }
 
 /// A plan as the host reads it: a copy of the buffer that
@@ -1790,7 +1858,12 @@ impl ExpertShape {
     /// then (at the next multiple of 16 bytes) the f32 power of two that each block of
     /// 64 of them was divided by, `n_ff / 64` rows of one per pair.
     pub fn rows_hidden_bytes(&self, n_rows: u32) -> u64 {
-        self.rows_hidden_scales_offset(n_rows) + 4 * u64::from(self.n_ff / 64) * self.pairs(n_rows)
+        self.pairs_hidden_bytes(self.pairs(n_rows))
+    }
+
+    /// [`ExpertShape::rows_hidden_bytes`] of any number of pairs.
+    pub fn pairs_hidden_bytes(&self, pairs: u64) -> u64 {
+        self.pairs_hidden_scales_offset(pairs) + 4 * u64::from(self.n_ff / 64) * pairs
     }
 
     /// Bytes of the fixed-point sums of the routed experts of `n_rows` rows that
@@ -1799,8 +1872,8 @@ impl ExpertShape {
         8 * u64::from(self.n_embd) * u64::from(n_rows)
     }
 
-    fn rows_hidden_scales_offset(&self, n_rows: u32) -> u64 {
-        (2 * u64::from(self.n_ff) * self.pairs(n_rows)).next_multiple_of(16)
+    fn pairs_hidden_scales_offset(&self, pairs: u64) -> u64 {
+        (2 * u64::from(self.n_ff) * pairs).next_multiple_of(16)
     }
 
     /// Bytes of the activations of `n_rows` rows in the form the many-row kernels read:
@@ -2124,10 +2197,30 @@ impl ExpertRowKernels {
         act: DevicePtr,
         hidden: DevicePtr,
     ) -> Result<()> {
-        let addresses = addresses.into();
-        let (pairs, index) = Self::check_call(shape, n_rows, tile)?;
+        Self::check_call(shape, n_rows, tile)?;
+        let plan = PlannedRows::made(shape, plan, n_rows, tile);
+        // SAFETY: the caller's guarantees.
+        unsafe { self.planned_gate_up(stream, shape, n_rows, plan, addresses.into(), act, hidden) }
+    }
+
+    /// [`ExpertRowKernels::rows_gate_up`] for the pairs of any plan: `hidden` holds those pairs' values
+    /// ([`ExpertShape::pairs_hidden_bytes`]), `act` the activations of `n_rows` rows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn planned_gate_up(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: PlannedRows,
+        addresses: ExpertTable,
+        act: DevicePtr,
+        hidden: DevicePtr,
+    ) -> Result<()> {
+        shape.check_rows()?;
+        let index = tile_index(plan.tile)?;
+        let PlannedRows { at: plan_at, pairs, items, tile } = plan;
         check_align("expert addresses", addresses.at, 8)?;
-        check_align("plan", plan, 16)?;
+        check_align("plan", plan_at, 16)?;
         check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
         let Some(ty) = types::index(shape.gate_ty) else {
@@ -2141,16 +2234,15 @@ impl ExpertRowKernels {
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
-        let layout = RowsPlanLayout::new(shape.n_experts, pairs, tile);
         let (act_form, clamp) = shape.form.activation.code();
         let args = Args::new()
             .ptr(addresses.at)
             .u32(up_offset)
-            .ptr(plan)
+            .ptr(plan_at)
             .ptr(act)
             .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
             .ptr(hidden)
-            .ptr(hidden.offset(shape.rows_hidden_scales_offset(n_rows)))
+            .ptr(hidden.offset(shape.pairs_hidden_scales_offset(u64::from(pairs))))
             .u32(shape.n_embd)
             .u32(shape.n_ff)
             .u32(shape.n_experts)
@@ -2158,7 +2250,7 @@ impl ExpertRowKernels {
             .ptr(addresses.factors)
             .u32(act_form)
             .f32(clamp);
-        let grid = [layout.max_items(), shape.pair_rows() / ROWS_WEIGHT_ROWS, 1];
+        let grid = [items, shape.pair_rows() / ROWS_WEIGHT_ROWS, 1];
         let shared = rows_gate_up_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
         // are the caller's guarantee.
@@ -2191,23 +2283,44 @@ impl ExpertRowKernels {
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        Self::check_call(shape, n_rows, tile)?;
+        let plan = PlannedRows::made(shape, plan, n_rows, tile);
         let addresses = addresses.into();
-        let (pairs, index) = Self::check_call(shape, n_rows, tile)?;
+        // SAFETY: the caller's guarantees.
+        unsafe { self.planned_down(stream, shape, n_rows, plan, addresses, act, hidden, sum) }
+    }
+
+    /// [`ExpertRowKernels::rows_down`] for the pairs of any plan, as
+    /// [`ExpertRowKernels::planned_gate_up`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn planned_down(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: PlannedRows,
+        addresses: ExpertTable,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        shape.check_rows()?;
+        let index = tile_index(plan.tile)?;
+        let PlannedRows { at: plan_at, pairs, items, tile } = plan;
         check_align("expert addresses", addresses.at, 8)?;
-        check_align("plan", plan, 16)?;
+        check_align("plan", plan_at, 16)?;
         check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
         check_align("experts' sums", sum, 8)?;
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let down_offset =
             u32::try_from(shape.down_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
-        let layout = RowsPlanLayout::new(shape.n_experts, pairs, tile);
         let args = Args::new()
             .ptr(addresses.at)
             .u32(down_offset)
-            .ptr(plan)
+            .ptr(plan_at)
             .ptr(hidden)
-            .ptr(hidden.offset(shape.rows_hidden_scales_offset(n_rows)))
+            .ptr(hidden.offset(shape.pairs_hidden_scales_offset(u64::from(pairs))))
             .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
             .ptr(sum)
             // No scratch and the atomic sum: the kernel's other branch is kept for the layout
@@ -2219,7 +2332,7 @@ impl ExpertRowKernels {
             .u32(pairs)
             .u32(1)
             .ptr(addresses.factors);
-        let grid = [layout.max_items(), shape.n_embd / ROWS_WEIGHT_ROWS, 1];
+        let grid = [items, shape.n_embd / ROWS_WEIGHT_ROWS, 1];
         let Some((table, kernels)) = types::index(shape.down_ty).map(|i| &self.down[i]) else {
             return Err(invalid("expert shape", "no many-row kernel for the types".into()));
         };
@@ -2252,6 +2365,40 @@ impl ExpertRowKernels {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
             self.rows_down(stream, shape, n_rows, tile, addresses, plan, act, hidden, sum)
         }
+    }
+
+    /// [`ExpertRowKernels::rows_experts`] for the pairs of `plan`, which the host may have written:
+    /// `act` and `sum` are those of `n_rows` rows, among which the plan's rows are, and `hidden` holds
+    /// [`ExpertRowKernels::planned_hidden_bytes`].
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertRowKernels::rows_gate_up`] and [`ExpertRowKernels::rows_down`], and the plan at
+    /// `plan.at` must be of the layout its numbers say, with `plan.items` items or fewer and rows below `n_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn planned_experts(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: PlannedRows,
+        addresses: impl Into<ExpertTable>,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        let addresses = addresses.into();
+        // SAFETY: the caller's guarantees.
+        unsafe {
+            self.planned_gate_up(stream, shape, n_rows, plan, addresses, act, hidden)?;
+            self.planned_down(stream, shape, n_rows, plan, addresses, act, hidden, sum)
+        }
+    }
+
+    /// The bytes [`ExpertRowKernels::planned_experts`] needs for the hidden values of `pairs` pairs of
+    /// `n_rows` rows.
+    pub fn planned_hidden_bytes(shape: &ExpertShape, _n_rows: u32, pairs: u32) -> u64 {
+        shape.pairs_hidden_bytes(u64::from(pairs))
     }
 
     /// Adds the f32 values of `n_rows` rows at `x` to their fixed-point sums at `sum` (as

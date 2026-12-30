@@ -2942,6 +2942,29 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         }?)
     }
 
+    fn planned_hidden_bytes(shape: &crate::ExpertShape, n_rows: u32, pairs: u32) -> u64 {
+        ares_cuda::ExpertRowKernels::planned_hidden_bytes(shape, n_rows, pairs)
+    }
+
+    unsafe fn planned_experts(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        plan: crate::PlannedRows,
+        addresses: ExpertTable,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::planned_experts`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::planned_experts(
+                self, stream, shape, n_rows, plan, addresses, act, hidden, sum,
+            )
+        }?)
+    }
+
     unsafe fn rows_sum_add(
         &self,
         stream: &Stream,
