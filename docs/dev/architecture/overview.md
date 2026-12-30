@@ -179,7 +179,7 @@ a second model uses it as it is.
   split by layers that is 912, 636 and 540 MiB per card with `q8`, `q5` and `q4`; the expert
   slots grow by 538 and 726 MiB (about 515 slots with `q4`).
 - **The indexer.** On CUDA the block scores read each key once for up to four rows of one
-  sequence. The selection takes 1024 threads a row while the rows fit on the multiprocessors
+  sequence, and for 32 on the tensor cores in a step of more than eight ([`indexer.md`](indexer.md#scores)). The selection takes 1024 threads a row while the rows fit on the multiprocessors
   (256 past that, and for rows of up to 8192 blocks), 8-bit digits, and a row's scores in
   registers up to 32 a thread (Strata's kernels). A row past that, 32 768 blocks, in a launch
   of no more rows than multiprocessors, is picked in two kernels (#300): a block of 256 threads

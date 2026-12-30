@@ -149,6 +149,19 @@ fewer threads. With the compiled form Qwen4's kernels keep their instructions, a
 take the time of the plain ones for the same number of keys. It is one source and two names in the
 module, which costs the load some kilobytes.
 
+**A step of many rows takes the tensor cores** (`ares_q4_tile_scores`, `Q4Kernels::block_scores_of_many`,
+CUDA from Ampere on), where the keys are f16 and there are up to 4 heads of up to 128 values. A block has the
+queries of 32 rows in shared memory as f16, each row's divided by a power of two and with the sizes of its
+weights in them, and walks the keys 32 at a time. A head's products are an operand of their own, since its sum is
+rectified alone. On an RTX 4070 64 rows of two sequences over 200 000 cells took 5.0 ms instead of 30.9.
+
+- The kernels above give a row the same bits whatever rows are beside it, and so does this one, but
+  not the same as theirs: a query's values are rounded to f16. So the step decides, and not the
+  launch: every step of more than eight rows takes it, however a prompt is cut.
+- A launch has as many rows as the buffer of the scores holds of the longest sequence in the
+  step (`Indexer::rows_at_once`). The buffer is made for the context's length.
+- AMD's cards, Turing and Vulkan take the kernels above.
+
 The wide kernel (more than 4 heads or 128 values) does the same where it stages the queries in
 shared memory. It is the one that runs DeepSeek's 32 x 128 and the made-up Mistral's 8 x 128. It is
 right but slow for DeepSeek: 0.41 ms a row for 65 536 keys, where the keys alone could be read in

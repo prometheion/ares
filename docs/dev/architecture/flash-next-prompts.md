@@ -76,20 +76,23 @@ newest token of every generating sequence riding along), runs every layer at tha
     decode step does. A wider step counts as the own-row steps it stands for, at most once per row
     that picked the expert. (Counted once a step, a pass of a whole prompt weighed as one token, and
     the next turn, which replays the prompt's last rows, missed its experts.)
-- *The CPU takes the misses few rows picked* (`expert_store/hybrid/wide.rs`). A step of a few rows
-  (a turn whose prompt the cache holds but for its last rows, a prompt's end, a replay) misses
-  hundreds of experts per layer that one or two rows picked, and an upload costs the same whatever
-  rows use it (0.43 ms on the RTX 4060 Ti's x4 link; the CPU computes a row of one in tens of
+- *The CPU takes the misses few rows picked* (`expert_store/hybrid/wide.rs`). A layer of a wide step or a
+  pass misses hundreds of experts, and an upload costs the same whatever
+  rows use it (0.43 ms on the RTX 4060 Ti's x4 link; the CPU computes a row of one in
   microseconds).
-  - In a step of up to `Options::cpu_rows` rows (2048), the part copies the layer's mixed input
-    (int8 codes and scales) to page-locked memory on the side stream (`Part::cpu_act`).
+  - The part copies the layer's mixed input (int8 codes and scales) to page-locked memory on the side
+    stream (`Part::cpu_act`), in steps of as many rows as 32 MiB hold (`Options::wide_cpu_rows`: 32 768 of
+    Mistral 5 Nano's 768 values, 13 107 of the 35B's 2048).
   - When the record arrives, the store splits the misses in the RAM tier between the CPU and the
     link by the cost model (`CostModel::split_by`: the fewest rows to the CPU, behind the uploads of
-    misses only the file holds, with a time per pair measured for this work).
-  - The CPU computes its share in one job over the rows that picked them (`LayerJob::with_rows`: an
-    expert reads at most eight rows at a time, so a much-picked one is given in pieces), the experts
-    held in their RAM slots; the part adds the sums behind the rounds (`Part::add_cpu_sums`). The
-    layer ends when both have.
+    misses only the file holds). What the CPU takes is so much for an expert, whose bytes come from
+    memory once, and so much for each of its rows; both prices are fitted to the last layers' times
+    (`WideFit`). An expert a guess has brought to the device stays there.
+  - The CPU computes its share in one job over the rows that picked them, the experts
+    held in their RAM slots: a `RowsJob` where the types have kernels for many rows, else a
+    `LayerJob::with_rows`, which reads an expert again for every eight rows
+    ([`kernels.md`](kernels.md#experts-on-the-cpu)). The part adds the sums behind the rounds, 1024 rows at a
+    time (`Part::add_cpu_sums`). The layer ends when both have.
   - Those experts' arithmetic is the decode steps' (8-bit activations), not the many-row kernels'
     f16.
 - *The misses pass through transit* (`expert_store/transit.rs`). A prompt slice uses far more of a
@@ -287,6 +290,21 @@ every other request waiting for seconds.
   every row sees what a step of all rows would. Only the attention plan's pieces differ, as between
   any two step widths; the experts' outputs add in fixed point (the chunk's `sum` buffer), so their
   order does not matter.
+- *Routers first.* Where router and experts read the streams in front of the layer's mixer (Mistral 5 Nano,
+  `Experts::early`), the routers of every micro-batch run before any of its mixers (`Part::pass_route`), a few
+  milliseconds a layer. The host has the layer's picks then, and the link and the CPU bring and compute the
+  misses while the device computes the mixers; the rounds go in between two micro-batches
+  (`Flow::advance`). Nothing is guessed for such a layer. From its routers to its experts' end a layer
+  is not paused, so an arriving request waits for one layer. A model whose router reads behind the mixer keeps the
+  order above.
+- *The rounds are planned on the host* (`mixture/part/rounds.rs`). The kernels compute items, an expert and up
+  to 64 rows that picked it. In a pass the host sorts the picks by expert when they arrive, and writes the
+  plan of each launch: the experts this round has, whole tiles of 64 rows and the rest in the smallest
+  tile that holds it, as many pairs as the buffer of the hidden values holds (104 MiB). So a chunk has 8192 rows
+  whatever its experts' width. A plan the device makes (`plan_rows`, which wide steps keep) covers all pairs of a chunk, so its hidden
+  values must fit at once: until 2026-12-30 that cut Mistral 5 Nano's chunks at 1290 rows, and a pass
+  read every expert's weights once for each, for some 25 rows. The plans go up by the device's cores,
+  as the inboxes do. The first round waits for the picks.
 - *Overlap by layers.* On a split by layers the pass's chunks can be **groups** of one chunk each
   (`PassGroup`): a device runs its layers for a group, writes the group's last layer into its
   residuals, sends them to the next device and goes on with the next group while the next device
@@ -331,8 +349,8 @@ every other request waiting for seconds.
   sixteen micro-batches or 8192 rows (`chunk_rows`), each buffer of a chunk in one range and one
   piece of the loan: the residual streams (40 KiB a row on Flash-Next), the layer's MoE output (the
   gated shared expert's plus the routed experts') and inject values, the experts' f16 input, the
-  router's picks (`ExpertKernels::pick_rows_into`) and the many-row kernels' plan. The hidden values
-  of one chunk's experts are shared by the chunks. About 56 KiB a row (100 MB with a worker's 15 KiB
+  router's picks (`ExpertKernels::pick_rows_into`). The hidden values and the plan of a launch are
+  shared by the chunks. About 56 KiB a row (100 MB with a worker's 15 KiB
   a row; it keeps no streams), against 486 to 725 KiB a row of a lent step. While a micro-batch runs,
   `Part::at` maps the scratch's residual, MoE output and inject values to its rows of the chunk.
 - *The loan* is sized for the step's rows (`Flow::lend_pass`): a 17 000-row prompt lends about
@@ -417,12 +435,12 @@ every other request waiting for seconds.
   a part's own counted). The conductor reads it about once a second and at every pause, for the
   request's prompt progress ("Prompt progress" in [Server](server.md)); a count of finished rows
   would stand still until the last layer.
-- *The CPU's share* of a pass of up to `cpu_rows` rows (2048): each micro-batch copies its rows'
+- *The CPU's share* of a pass: each micro-batch copies its rows'
   mixed input to the host where they lie among the pass's rows, the misses are split between the CPU
   and the link from the pass's picks as a wide step's are, and the CPU's sums go into their chunks'
   rows (`a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses`).
-- *Guesses.* A pass guesses a layer's experts once its first micro-batches are on their way (as many
-  as the ring sends ahead; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
+- *Guesses.* A pass guesses the experts of a layer whose routers do not run first, the hottest first, once its first micro-batches are on their way (as many
+  as the ring sends ahead; a layer without experts guesses those of the next that has some; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
   does not run the wide step's next-layer router.
 - *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its
   embeddings go up by a copy kernel (`ares_copy_bytes`) that reads the ring's buffer, mapped for the

@@ -137,12 +137,12 @@ mod tests {
         let mut ids = Vec::new();
         let mut state = 9u64;
         for _ in 0..rows {
-            ids.push(0u32);
-            for j in 1..top_k as u64 {
+            let others = (1..top_k as u64).map(|_| {
                 state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695);
                 let r = (state >> 40) % 1000;
-                ids.push((r * r / 26_000 + 38 * (j - 1) / 38) as u32 + 1);
-            }
+                (r * r / 26_000) as u32 + 1
+            });
+            ids.extend([0u32].into_iter().chain(others));
         }
         ids[4 * 17 + 2] = 77;
         let weights: Vec<[u8; 4]> = (0..ids.len()).map(|p| (p as f32).to_le_bytes()).collect();
