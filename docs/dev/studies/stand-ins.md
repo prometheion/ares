@@ -1,20 +1,25 @@
 # Stand-ins for an expert only on the drive
 
-For #94: when a picked expert lies only on the drive, drop the pick rather than stand in for it, and build no stand-in table; if a drive read would hold the step, use `--expert-prune skip:<rank>` (skip:7 costs KL 0.016 and keeps 95.8 % of top-1 choices). Measured offline on the 35B at Q6_K (8 of its 40 layers, 3 texts that did not take part in the fitting): **standing in barely beats dropping.** The best stand-in is a small linear table of the same expert (rank 16, int8, 661.3 MiB for the model's 40 layers); it misses 0.91 of the expert's output energy (dropping misses all of it). That moves a layer's expert sum by 0.265 against 0.291 for dropping in prompts, and by 0.209 against 0.218 in replies (rows with a missing pick; 0.062 against 0.068 and 0.030 against 0.031 over all rows). Another expert is worse than dropping (HotRod's faithful rule: 0.361 and 0.275 against 0.291 and 0.218); the cheapest of all ways adds nothing (it never picks HotRod or the closeness table, and falls back to dropping for 915 of 9298 missing picks). Fitting the table on all rows instead of the picked ones, or giving it every weight of the expert, lowers the miss only to 0.83 to 0.88 (the best linear map: 0.6 to 0.8), so SwiGLU experts are not linear enough. For scale, quantising every expert from Q6_K to IQ3_XXS moves each row's sum by 0.220; replacing all missing picks (4.3 % of picks in prompts, 2.2 % in replies) with the table costs about half that error energy in prompts and a fifth in replies, but its worst rows (5.8 % of all prompt rows) are worse than IQ3's worst. What this does to answers was then measured only for dropping (table below); no stand-in was run in the engine.
+For #94: when a picked expert lies only on the drive, drop the pick rather than stand in for it, and build no stand-in table. **Dropping pays:** on the 35B at Q6_K with 8 GiB of RAM on one RTX 4070, `--expert-prune skip:3` decodes 61 tokens/s where reading every expert gives 29, at a KL of 0.025 from the exact answers; the same model at IQ3_XXS is 0.090 away. `skip:5` is milder (52 tokens/s, 0.019). It stays opt-in, as it changes the answers, and no tasks were run with it. Flash-Next was measured earlier with the same rule ([flash-next.md](../experiments/flash-next.md)): `skip:4` made it three to five times as fast with 8 to 10 GiB of RAM. There the cost depends on the file and on how much lies on the drive: top-1 95.5 % at best, 86 % where 17 picks a token would have been read.
 
-**Dropping in the engine (`qwen4exp_prune measure`, Q6_K, one card `--ram-gib 8`, 256 tokens of 5 texts, prompt 256 unpruned, KL against `off`; load 1.9 to 14.8)**
+**Why no stand-in.** Measured offline on the 35B at Q6_K (8 of its 40 layers, 3 texts that did not take part in the fitting): **standing in barely beats dropping.** The best stand-in is a small linear table of the same expert (rank 16, int8, 661.3 MiB for the model's 40 layers); it misses 0.91 of the expert's output energy (dropping misses all of it). That moves a layer's expert sum by 0.265 against 0.291 for dropping in prompts, and by 0.209 against 0.218 in replies (rows with a missing pick; 0.062 against 0.068 and 0.030 against 0.031 over all rows). Another expert is worse than dropping (HotRod's faithful rule: 0.361 and 0.275 against 0.291 and 0.218); the cheapest of all ways adds nothing (it never picks HotRod or the closeness table, and falls back to dropping for 915 of 9298 missing picks). Fitting the table on all rows instead of the picked ones, or giving it every weight of the expert, lowers the miss only to 0.83 to 0.88 (the best linear map: 0.6 to 0.8), so SwiGLU experts are not linear enough. For scale, quantising every expert from Q6_K to IQ3_XXS moves each row's sum by 0.220; replacing all missing picks (4.3 % of picks in prompts, 2.2 % in replies) with the table costs about half that error energy in prompts and a fifth in replies, but its worst rows (5.8 % of all prompt rows) are worse than IQ3's worst. What this does to answers was then measured only for dropping (table below); no stand-in was run in the engine.
 
-| rule | KL mean | KL p99 | top-1 | picks left out/token | drive reads/token | tokens/s |
-| --- | --- | --- | --- | --- | --- | --- |
-| `off` (reference) | 0 | 0 | 100 % | 0 | 8.8 | 28.0 |
-| `skip:1` | 0.061 | 0.761 | 93.1 % | 19.3 | 0.0 | 69.0 |
-| `skip:2` | 0.034 | 0.388 | 93.4 % | 15.0 | 0.4 | 47.0 |
-| `skip:3` | 0.0247 | 0.285 | 94.8 % | 12.9 | 0.7 | 59.3 |
-| `skip:5` | 0.0189 | 0.179 | 94.8 % | 8.8 | 1.9 | 51.3 |
-| `skip:7` | 0.0155 | 0.163 | 95.8 % | 4.9 | 4.2 | 14.2 |
-| IQ3_XXS exact | 0.0904 | 0.889 | 89.2 % | — | — | — |
+**Dropping in the engine** (`qwen4exp_prune measure`, 2026-12-29/30, Q6_K, one RTX 4070, `--ram-gib 8`, 256 tokens of each of 5 texts, prompt of 256 unpruned, KL against `off`). Two rounds in opposite order, each run alone on the machine; both rounds are given where they differ. `skip:n` leaves out picks from rank `n` on that lie only on the drive.
 
-Even `skip:1` (every drive-held pick left out) is nearer the exact Q6 output than the IQ3_XXS file is by KL and top-1. `skip` leaves the weights of the remaining picks as the router gave them (`Prune::new(Skip)` uses `PruneWeights::Keep`); timings are noisy under the machine's load (skip:7 ran at load 8).
+| rule | KL mean | KL max | top-1 | picks left out/token | drive reads/token | wait for the drive, ms/token | tokens/s |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `off` (reference) | 0 | 0 | 100 % | 0 | 8.1 | 25.3, 24.7 | 28.7, 29.2 |
+| `skip:7` | 0.015 | 0.53 | 95.9 % | 4.9 | 4.2 | 15.3, 15.3 | 40.0, 40.2 |
+| `skip:5` | 0.019 | 1.03 | 95.2 % | 8.9 | 1.9 | 9.8, 9.8 | 51.8, 51.6 |
+| `skip:3` | 0.025, 0.024 | 1.09 | 95.3, 95.6 % | 12.8 | 0.7 | 6.8, 6.8 | 61.1, 60.8 |
+| `skip:2` | 0.033 | 1.65, 1.55 | 93.8, 94.1 % | 15.0 | 0.4 | 6.2, 6.4 | 59.5, 61.8 |
+| `skip:1` | 0.060, 0.062 | 7.45, 6.80 | 93.4, 92.5 % | 19.4 | 0.0 | 4.6, 4.5 | 70.3, 71.2 |
+| IQ3_XXS exact | 0.0904 | not kept | 89.2 % | — | — | — | — |
+
+- By mean KL and top-1 even `skip:1` is nearer the exact Q6 output than the IQ3_XXS file. At its worst place it is not harmless: a KL of 7 is another text. `skip:2` costs more than `skip:3` and is no faster.
+- At `skip:1` no pick is read from the drive, and yet 4.5 ms a token are waited for. On what was not looked at.
+- `skip` leaves the weights of the remaining picks as the router gave them (`Prune::new(Skip)` uses `PruneWeights::Keep`).
+- An earlier run of the same rules beside other work gave nearly the same KL and speeds of 14 to 69 tokens/s in no order; only the runs above count for speed.
 
 **Scenario d, cheapest missing picks replaced first by `w^2 * left`, mean / 90th / 99th of `|s - s'| / |s|`**
 
@@ -66,4 +71,4 @@ Even `skip:1` (every drive-held pick left out) is nearer the exact Q6 output tha
 
 ## What was not measured
 
-No effect of a stand-in on answers: no tokens, KL, top-1, tasks or agent runs for any table, HotRod, closeness or left-out way; the offline error is per row and layer of the routed sum only. Dropping was measured in the engine only as KL and top-1 on 256 generated tokens of five texts with `--serve stream` (no tasks, no stand-in rule, no server run). Only eight of the 40 layers, 35B Q6_K only, no Flash-Next IQ2_XS, no MTP block, no kind split of the three judging texts, no live tier promotions or several sequences: tiers are snapshots at step start, and the first 16 rows of each text are left out. The review's all-row fit was not rerun on all layers, and no table was fitted on all rows here.
+No effect of a stand-in on answers: no tokens, KL, top-1, tasks or agent runs for any table, HotRod, closeness or left-out way; the offline error is per row and layer of the routed sum only. Dropping was measured in the engine only as KL, top-1 and speed on 256 generated tokens of five texts with `--serve stream` (no tasks, no stand-in rule, no server run, one request). Only eight of the 40 layers, 35B Q6_K only, no Flash-Next IQ2_XS, no MTP block, no kind split of the three judging texts, no live tier promotions or several sequences: tiers are snapshots at step start, and the first 16 rows of each text are left out. The review's all-row fit was not rerun on all layers, and no table was fitted on all rows here.
