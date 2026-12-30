@@ -448,14 +448,21 @@ impl Runtime {
         }
         request.validate()?;
         // Each question as a prompt of its own, thinking off, as Flide's
-        // next_token format asks a chat model.
+        // next_token format asks a chat model. A request's pictures stand
+        // ahead of the state in every prompt, with their spans.
         let mut prompts = Vec::with_capacity(request.questions.len());
+        let mut images = Vec::with_capacity(request.questions.len());
         let mut tokens = Vec::with_capacity(request.questions.len());
         for question in &request.questions {
             let rendered = question.render(labels)?;
-            prompts.push(
-                self.model.encode(&ares_api::question_prompt(&request.state, &rendered.text))?,
-            );
+            let encoded =
+                self.model.encode_with_boundaries(&ares_api::question_prompt_with_images(
+                    &request.state,
+                    &rendered.text,
+                    &request.images,
+                ))?;
+            prompts.push(encoded.tokens);
+            images.push(encoded.images);
             tokens.push(rendered.tokens);
         }
         // The start every prompt shares: each keeps at least its last token,
@@ -495,6 +502,7 @@ impl Runtime {
             id: request.id,
             questions: request.questions,
             prompts,
+            images,
             labels: tokens,
             shared,
             priority: request.priority,

@@ -6,7 +6,8 @@
 //! `flide/runtime` and `flide/backbones/qwen35/decoder.py`), fitted to the
 //! conductor's structures. Each question is a prompt of its own
 //! ([`ares_api::Question::render`]); the prompts share their start (the
-//! state), and the questions are answered from one computation of it:
+//! request's pictures, ahead, and the state), and the questions are answered
+//! from one computation of it:
 //!
 //! 1. **The shared start** runs as a prompt of its own, the *parent*: a request
 //!    that reads its prompt and ends, as every request does, by leaving its
@@ -67,6 +68,8 @@ pub(crate) struct DecisionSubmission {
     pub questions: Vec<Question>,
     /// Each question's whole prompt.
     pub prompts: Vec<Vec<u32>>,
+    /// Each question's prompt images, at their cells.
+    pub images: Vec<Vec<ImageSpan>>,
     /// Each question's label tokens, in the order of its options.
     pub labels: Vec<Vec<u32>>,
     /// The tokens every prompt starts with; each prompt is longer.
@@ -82,6 +85,7 @@ pub(crate) struct DecisionSubmission {
 pub(crate) struct Decision {
     questions: Vec<Question>,
     prompts: Vec<Vec<u32>>,
+    images: Vec<Vec<ImageSpan>>,
     labels: Vec<Vec<u32>>,
     shared: usize,
     priority: i32,
@@ -122,6 +126,7 @@ impl Conductor {
             id,
             questions,
             prompts,
+            images,
             labels,
             shared,
             priority,
@@ -142,6 +147,7 @@ impl Conductor {
         let decision = Decision {
             questions,
             prompts,
+            images,
             labels,
             shared,
             priority,
@@ -154,12 +160,16 @@ impl Conductor {
         };
         self.decisions.insert(id, decision);
         if n > 1 && shared > 0 && !self.cached_with_state(id) {
-            let prompt = self.decisions[&id].prompts[0][..shared].to_vec();
-            let (lora, lora_key) = {
+            let (prompt, images, lora, lora_key) = {
                 let d = &self.decisions[&id];
-                (d.lora.clone(), d.lora_key.clone())
+                // The parent reads the shared start, with the pictures that
+                // stand in it.
+                let prompt = d.prompts[0][..shared].to_vec();
+                let images: Vec<ImageSpan> =
+                    d.images[0].iter().filter(|span| span.first < shared as u32).cloned().collect();
+                (prompt, images, d.lora.clone(), d.lora_key.clone())
             };
-            self.enqueue_part(id, prompt, Role::Parent { decision: id }, lora, lora_key);
+            self.enqueue_part(id, prompt, images, Role::Parent { decision: id }, lora, lora_key);
         } else {
             self.enqueue_forks(id);
         }
@@ -175,8 +185,9 @@ impl Conductor {
             return false;
         };
         // A prompt is looked up without its last token: the shared start and
-        // one token of the first question.
-        let names: Vec<u64> = d.prompts[0][..=d.shared].iter().map(|t| u64::from(*t)).collect();
+        // one token of the first question. The cells of pictures are named by
+        // the pictures, as in any prompt: their tokens are all pad tokens.
+        let names = cell_names(&d.prompts[0][..=d.shared], &d.images[0]);
         let chain = cache.chain_for(&names, &d.lora_key);
         let probe = cache.probe(&mut self.pool, None, &chain, &names);
         let resume = &probe.resume;
@@ -193,28 +204,31 @@ impl Conductor {
     /// Puts the forks of decision `id` in line.
     fn enqueue_forks(&mut self, id: RequestId) {
         let Some(decision) = self.decisions.get(&id) else { return };
-        let forks: Vec<(Vec<u32>, Role)> = (0..decision.questions.len())
+        let forks: Vec<(Vec<u32>, Vec<ImageSpan>, Role)> = (0..decision.questions.len())
             .map(|question| {
                 let role = Role::Fork {
                     decision: id,
                     question,
                     labels: decision.labels[question].clone(),
                 };
-                (decision.prompts[question].clone(), role)
+                (decision.prompts[question].clone(), decision.images[question].clone(), role)
             })
             .collect();
         let (lora, lora_key) = (decision.lora.clone(), decision.lora_key.clone());
-        for (prompt, role) in forks {
-            self.enqueue_part(id, prompt, role, lora.clone(), lora_key.clone());
+        for (prompt, images, role) in forks {
+            self.enqueue_part(id, prompt, images, role, lora.clone(), lora_key.clone());
         }
     }
 
     /// Puts a request of decision `id` in line: `prompt`, read and not
-    /// continued.
+    /// continued. `images` are its pictures at their cells: the ones its
+    /// computed rows take (a fork whose shared start is cached computes none
+    /// of the picture's rows).
     fn enqueue_part(
         &mut self,
         id: RequestId,
         prompt: Vec<u32>,
+        images: Vec<ImageSpan>,
         role: Role,
         lora: Vec<f32>,
         lora_key: Vec<u64>,
@@ -235,7 +249,7 @@ impl Conductor {
             id: part,
             prompt,
             boundaries: Vec::new(),
-            images: Vec::new(),
+            images,
             max_tokens: Some(1),
             stop: Watch::new(&[], None),
             sampling: Sampling::default(),

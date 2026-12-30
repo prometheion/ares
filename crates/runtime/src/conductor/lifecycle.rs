@@ -97,14 +97,7 @@ impl Conductor {
             self.stats.counters.requests_displaced += 1;
         }
         // The names of the cells: an image's by the image and its row.
-        let mut names: Vec<u64> = prompt.iter().map(|t| u64::from(*t)).collect();
-        for span in &images {
-            for j in 0..span.image.rows() {
-                if let Some(name) = names.get_mut((span.first + j) as usize) {
-                    *name = cell_name(&span.image.name, j);
-                }
-            }
-        }
+        let names = cell_names(&prompt, &images);
         let spans = Spans::new(images);
         // A request without a seed gets one of its own.
         let seed = (self.clock.now_ns() ^ id.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
