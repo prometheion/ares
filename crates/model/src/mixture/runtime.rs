@@ -775,6 +775,12 @@ impl<B: MixtureGpu> Mixture<B> {
         Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// For tests with [`WorkerLag::BetweenLooks`](super::WorkerLag::BetweenLooks): whether the
+    /// worker has reached its hold; `None` before the parts are open.
+    pub fn between_looks(&self) -> Option<bool> {
+        Some(self.flow.get()?.between_looks.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Per part, what its layers took and waited in the passes read so far (what the choice of
     /// the hand-over from one part to the next rests on); `None` before the parts are open.
     pub fn pass_stage_costs(&self) -> Option<Vec<StageReport>> {

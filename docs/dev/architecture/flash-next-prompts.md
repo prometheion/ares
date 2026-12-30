@@ -466,9 +466,11 @@ every other request waiting for seconds.
     wrong (`a_worker_late_to_read_its_input_in_the_first_layer_of_a_pass_changes_no_bit`). It was worst
     with a worker that holds experts only, which sends nothing in that layer: a made-up model on a warm
     engine, no thread held back, answered 15 of 1264 prompts wrong (2026-12-30).
-  - The mixer decides for both whether a piece runs. The worker folds its shared expert's gated
-    output into its experts' output, keeps its experts' input per row, and takes the mixer's picks of
-    every row (with their weights) from the host.
+  - The mixer decides for both whether a piece runs. A worker that sees the pause looks once more whether
+    the mixer let the piece run before it paused: a piece left out has both devices wait for each other
+    (`a_pause_that_overtakes_the_workers_look_leaves_no_piece_of_a_pass_out`). The worker folds its
+    shared expert's gated output into its experts' output, keeps its experts' input per row, and takes
+    the mixer's picks of every row (with their weights) from the host.
   - One page-locked buffer and one event serve every layer. A count of the layers whose copies the
     mixer's thread has enqueued says whose they are (`Enqueued` in `mixture/misses.rs`): a count
     behind a layer means its picks are still to come; its own, that the event says; beyond it, that

@@ -74,6 +74,10 @@ pub enum WorkerLag {
     /// pieces; a pass of the own rows that only copies the far slots runs free. For a test
     /// that needs a request to cut into the pass whatever the load.
     AwaitAsk,
+    /// Once, where the worker has seen that the mixer has not let the first piece of a pass run,
+    /// it stands still until the pass has paused. The mixer lets that piece run only then, and
+    /// after it stands still as with [`WorkerLag::AwaitAsk`]: it pauses before the second piece.
+    BetweenLooks,
 }
 
 /// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the
