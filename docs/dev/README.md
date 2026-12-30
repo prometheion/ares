@@ -227,7 +227,7 @@ variable, the same in every crate:
 | `ARES_TEST_DEEPSEEK41` | DeepSeek-V4.1-Flash's first part (`DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf`, all metadata and no tensor), for the configuration (`deepseek41_real`) |
 | `ARES_TEST_MISTRAL5_NANO` | Mistral 5 Nano, the first part of its split file (`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`), for the CPU reference (`nemochonk_real`), the server (`real_nemochonk`) and the tokenizer's tests |
 | `ARES_TEST_MISTRAL5_NANO_MTP` | Mistral 5 Nano's MTP block alone (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`), for the same test |
-| `ARES_TEST_MISTRAL5_MMPROJ` | Mistral 5 Nano's image projector (`mmproj-BF16.gguf`), for the header (`nemochonk_vision_real`) and tower (`nemochonk_vision_device`) tests |
+| `ARES_TEST_MISTRAL5_MMPROJ` | Mistral 5 Nano's image projector (`mmproj-BF16.gguf`), for `real_images`, the header (`nemochonk_vision_real`) and tower (`nemochonk_vision_device`) tests |
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
 | `ARES_TEST_MUSE_IQ2` | Muse Glimmer 1.5 30B in IQ2_XXS (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, one card), which `real_images` serves with its projector on CUDA and on Vulkan, and `real_cache` past its attention window |
 | `ARES_TEST_MUSE_MMPROJ` | Muse Glimmer's image projector (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`), for the tower's tests and `real_images` |

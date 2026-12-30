@@ -4,15 +4,16 @@
 //! (`ares-model`, `tests/qwen3vl_device.rs`, holds their rows to the exact reference and to each
 //! other). The 35B's image test on both backends is in `real_qwen4.rs`. Muse Glimmer 1.5 30B
 //! reads the same picture through its own projector (`muse-glimmer-1.5`, #428), on both
-//! backends too.
+//! backends too, and Mistral 5 Nano through its pixtral projector.
 //!
 //! Needs `ARES_TEST_QWEN38_27B_IQ2` (Qwen3.8-27B in IQ2_XXS, which fits one card with the tower)
 //! and `ARES_TEST_QWEN3VL_27B` (its projector, `mmproj-F16.gguf`); for Glimmer
 //! `ARES_TEST_MUSE_IQ2` (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, which fits one card) and
-//! `ARES_TEST_MUSE_MMPROJ` (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`); and `ARES_TEST_CUDA=1`
-//! and/or `ARES_TEST_VULKAN=1` for the backends to run; `ARES_TEST_DEVICE` names the device
-//! (default 0) and `ARES_TEST_PORT` the first of the ports on 127.0.0.1 the tests listen on
-//! (default 18971).
+//! `ARES_TEST_MUSE_MMPROJ` (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`); for Mistral 5 Nano
+//! `ARES_TEST_MISTRAL5_NANO` and `ARES_TEST_MISTRAL5_MMPROJ` (`mmproj-BF16.gguf`); and
+//! `ARES_TEST_CUDA=1` and/or `ARES_TEST_VULKAN=1` for the backends to run; `ARES_TEST_DEVICE`
+//! names the device (default 0) and `ARES_TEST_PORT` the first of the ports on 127.0.0.1 the
+//! tests listen on (default 18971).
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 ARES_TEST_VULKAN=1 ARES_TEST_QWEN38_27B_IQ2=Qwen3.8-27B-UD-IQ2_XXS.gguf \
@@ -153,6 +154,19 @@ fn muse_glimmer_reads_an_image_on_cuda_and_on_vulkan() {
     // home bit for bit (`muse_glimmer_vision_device` in ares-model).
     let asking = Asking { chat_var: "reasoning_effort=low", max_tokens: 400, vram: false };
     reads_the_picture(&model, &projector, asking, 3);
+}
+
+/// Mistral 5 Nano reads the picture through its pixtral projector, at the least reasoning its
+/// template has. Its tower's weights stay in RAM: the 49.7 GiB model and the tower do not share
+/// one card's VRAM with a context here.
+#[test]
+fn mistral_5_nano_reads_an_image_on_cuda_and_on_vulkan() {
+    let Some((model, projector)) = files("ARES_TEST_MISTRAL5_NANO", "ARES_TEST_MISTRAL5_MMPROJ")
+    else {
+        return;
+    };
+    let asking = Asking { chat_var: "reasoning_effort=low", max_tokens: 400, vram: false };
+    reads_the_picture(&model, &projector, asking, 6);
 }
 
 /// The model reads the picture on every backend that is enabled, the tower's weights in RAM
