@@ -124,6 +124,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`codacus-notes.md`](studies/codacus-notes.md) | 2026-11-09 | Notes from reading TheCodacus' llama.cpp fork |
 | [`kvarn-notes.md`](studies/kvarn-notes.md) | 2026-11-09 | Notes on KVarN (beellama.cpp) and TurboQuant K/V formats |
 | [`runmyai-notes.md`](studies/runmyai-notes.md) | 2026-11-09 | Notes on Run My AI (TokenWing) from its web page, before its source was open |
+| [`profile-inventory.md`](studies/profile-inventory.md) | 2026-12-30 | Where prompt and agent-run time goes on Ares and beside it: cross-engine gaps, stage by stage, rows a launch, tried and dropped, open levers, several agents, contradictions and missing measurements |
 
 ## Tests
 
