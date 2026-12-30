@@ -825,6 +825,7 @@ pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
     if crate::names::model_missing(options).is_some() {
         return Ok(());
     }
+    let asked = options;
     let mut options = options.clone();
     if crate::names::projector_missing(&options).is_some() {
         options.mmproj = None;
@@ -840,6 +841,7 @@ pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
     if !is_implemented(&architecture) {
         return Err(LoadError::Architecture(architecture));
     }
+    crate::names::projector_fits(asked, &architecture)?;
     check_ngram_table(&gguf, options, &architecture)?;
     let tokenizer =
         ares_tokenizer::Tokenizer::from_gguf(&gguf).map_err(|e| LoadError::Model(e.to_string()))?;

@@ -286,7 +286,8 @@ about as often as without one, though the block reads its cells as the pad token
 | Three longer ones | 67 % of 1114 | 72 % of 1148 |
 | A text without a picture | 68 % of 210 | 61 % of 228 |
 
-The answers part from those without drafts at near ties, as they do without a picture (above).
+The answers part from those without drafts at near ties, as they do without a picture (above). Drafts behind a
+picture were not run on Vulkan.
 
 **The attention on tiles** in shared memory (`tower_attention_tile_d128`, for devices without cooperative matrices), the
 load's check of 2001 patches and 16 heads, old and new kernel three times in turn: with the query in f16 pairs

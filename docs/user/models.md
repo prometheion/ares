@@ -475,7 +475,7 @@ projectors of their own:
   1024 rows an image unless `--image-max-tokens` says more;
 - Mistral 5 Nano: `mmproj-BF16.gguf`, projector type `pixtral`, which `--mmproj mistral-5-nano`
   fetches into `--models-dir`. An image is stretched to whole cells of 28 x 28 pixels, its longest
-  side at most 1540, and each cell is a token, with one more at the end of each line: 1331 tokens
+  side at most 1540, and each cell is a token, with one more at the end of each line but the last: 1331 tokens
   for 1000 x 1000 pixels, at most 3079.
 
 The projector of another model is refused. Without it, a request with an image is refused. Images come as data

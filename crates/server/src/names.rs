@@ -152,6 +152,18 @@ pub(crate) fn named_mmproj(
     }
 }
 
+/// Refuses the projector `--mmproj` names by model name where the model's `architecture` says it
+/// is another model's.
+pub(crate) fn projector_fits(options: &LoadOptions, architecture: &str) -> Result<(), LoadError> {
+    match named_mmproj(options)? {
+        Some((named, _)) if named.architecture != architecture => Err(refuse(format!(
+            "--mmproj {}: it is the projector of {} ({}), and the model file is of {architecture}",
+            named.name, named.title, named.architecture
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// What of a model by name is still to be fetched or checked, in words; `None` for a model by path,
 /// one whose files are ready, and one that cannot be fetched either (which the load then says).
 pub(crate) fn missing(options: &LoadOptions) -> Option<String> {

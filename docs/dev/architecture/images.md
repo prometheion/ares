@@ -321,8 +321,8 @@ kernel tests of both backends hold the three row kernels to the host's twins in
 name a weight with no tile kernel or beyond f16's range, a matrix whose padded inputs meet unpadded
 rows, and an output width that is not a multiple of 4.
 
-**The projector by name.** The hub table's `Named::mmproj` holds Mistral 5 Nano's official
-projector: `mmproj-BF16.gguf` of `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` at revision
+**The projector by name.** The hub table's `Named::mmproj` holds Mistral 5 Nano's projector:
+`mmproj-BF16.gguf` of `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` at revision
 `230bd63684ec5070de38c6feecec8ce2767de429` (3,375,479,264 bytes, checked by its
 sha256). `--mmproj mistral-5-nano` resolves through `names::named_mmproj`; `load::fetch` fetches
 the file into the models directory with its sha256 checked, and `names::resolve` replaces
@@ -431,10 +431,12 @@ An image goes from a request to the rows of a step through five places, each wit
   `[IMG]` for each merged cell of a line, `[IMG_BREAK]` between two lines (`nx * ny + ny - 1` rows
   in all, break rows included) and `[IMG_END]` as a token after it, with no opening marker
   (`vision::PIXTRAL_MARKERS`).
-- The rows of all images are counted by the size rule against the context before one is prepared.
+- The rows of all images are counted by the size rule before one is prepared, against the most tokens
+  the engine holds of a request (the context, `--max-request-context` and the page pool).
 - The projector resizes it by the size rule (`--image-max-tokens`, 8 to 4096 rows, 4096 by
   default; 3025 merged cells for Pixtral's, up to 3079 rows with its break rows) and names it: the
-  SHA-256 of the projector file's identity, the resized size and the pixels. Pixtral's `f32` pixels
+  SHA-256 of the projector file's identity, the resized size and the resized pixels; for Pixtral's, of
+  the picture as it came with its size, and the resized size. Pixtral's `f32` pixels
   would be four times the bytes of a picture it hardly enlarges (27 MiB instead of 6.7 for 1540 x
   1540), in memory `--ram` does not count, so the picture stays as it came, shared with the request, and
   the first unit of its tower job resizes it, over at most eight threads; one that shrinks to less

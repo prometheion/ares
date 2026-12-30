@@ -760,7 +760,7 @@ pub const OPTIONS: &[Opt] = &[
         "<ram|vram>",
         "Where the projector's weights stay between images: ram, page-locked inside --ram \
          and uploaded block by block for every new image, or vram, which the context gives \
-         up (about 0.9 GiB for Qwen's, 3.1 GiB for Mistral 5 Nano's) [default: ram]",
+         up (about 0.9 GiB for Qwen's, 3.6 GiB for Mistral 5 Nano's) [default: ram]",
     ),
     Opt::model(
         "--image-max-tokens",

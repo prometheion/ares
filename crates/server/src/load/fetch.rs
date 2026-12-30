@@ -44,20 +44,14 @@ pub(super) fn fetch(
 /// Fetches the image projector `--mmproj` names by model name, where it is not ready.
 fn projector(hub: &Hub, options: &LoadOptions, stop: &AtomicBool) -> Result<(), LoadError> {
     let Some((named, single)) = names::named_mmproj(options)? else { return Ok(()) };
+    // A model by path says by its architecture whose projector it takes.
+    if options.named.is_none() {
+        let gguf = super::open(options)?;
+        names::projector_fits(options, gguf.architecture().ok_or(LoadError::NoArchitecture)?)?;
+    }
     let dir = names::dir(options)?;
     if dir.kept(&single.source, &single.file) == Kept::Ready {
         return Ok(());
-    }
-    // A model by path says by its architecture that the projector is another's.
-    let architecture = match options.named {
-        Some(_) => None,
-        None => Gguf::open(&options.model).ok().and_then(|g| g.architecture().map(str::to_owned)),
-    };
-    if let Some(architecture) = architecture.filter(|found| found != named.architecture) {
-        return Err(refuse(format!(
-            "--mmproj {}: it is the projector of {} ({}), and the model file is of {architecture}",
-            named.name, named.title, named.architecture
-        )));
     }
     tracing::info!(
         "{}: fetching its projector {} ({} of {} at {}, sha256 checked) into {}",
@@ -464,6 +458,10 @@ mod tests {
         w.options.model = path;
         let error = w.fetch().unwrap_err();
         assert!(error.contains("the model file is of qwen35"), "{error}");
+        // And one that cannot be opened is an error of its own.
+        w.options.model = w.options.model.with_file_name("none.gguf");
+        let error = w.fetch().unwrap_err();
+        assert!(error.contains("cannot open the model"), "{error}");
         assert_eq!(w.server.requests(), Vec::<String>::new());
     }
 
