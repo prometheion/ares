@@ -14,11 +14,15 @@
 
 pub mod config;
 pub mod image;
+pub mod plan;
+pub mod projector;
 pub mod reference;
 pub mod synthetic;
 pub mod weights;
 
 pub use config::Config;
-pub use image::{Order, Row, target_size};
+pub use image::{Order, Row, target_size, target_size_with_limit};
+pub use plan::{MatrixTypes, Plan, ScratchPlan, Unit, UnitKind};
+pub use projector::{DEFAULT_MAX_CELLS, Projector};
 pub use reference::{Arithmetic, Reference, Rows, Stage};
 pub use weights::Weights;

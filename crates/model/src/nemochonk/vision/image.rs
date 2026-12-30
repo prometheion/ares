@@ -52,6 +52,21 @@ pub const IMG_END: &str = "[IMG_END]";
 /// 2116 tokens (`tools/mtmd/mtmd-model.h:297-300`), where 1540 x 1540 becomes
 /// 1288 x 1288; Ares keeps the maker's 3025 and gives 1540 x 1540.
 pub fn target_size(config: &Config, width: usize, height: usize) -> Result<(usize, usize)> {
+    target_size_with_limit(config, usize::MAX / config.align(), width, height)
+}
+
+/// [`target_size`], then cut to at most `max_cells` merged cells (`align` x `align` pixels each)
+/// as llama.cpp's `calc_size_preserved_ratio` and `limit_long_edge` do with
+/// `image_max_pixels = max_cells * align^2` (`tools/mtmd/mtmd-image.cpp:183-233`): when the
+/// aligned size covers more, both sides are scaled by the square root of the excess and rounded
+/// down to a whole number of cells (at least one), and the longer side is cut to the most cells
+/// that fit the shorter one.
+pub fn target_size_with_limit(
+    config: &Config,
+    max_cells: usize,
+    width: usize,
+    height: usize,
+) -> Result<(usize, usize)> {
     let image = |problem: &str| Error::Image { width, height, problem: problem.to_owned() };
     if width == 0 || height == 0 {
         return Err(image("has no pixels"));
@@ -70,7 +85,19 @@ pub fn target_size(config: &Config, width: usize, height: usize) -> Result<(usiz
     }
     let align = config.align();
     let up = |side: usize| side.div_ceil(align) * align;
-    Ok((up(w), up(h)))
+    let (mut cw, mut ch) = (up(w), up(h));
+    let max_pixels = max_cells.saturating_mul(align).saturating_mul(align);
+    if max_cells > 0 && cw.saturating_mul(ch) > max_pixels {
+        let beta = ((w as f64 * h as f64) / max_pixels as f64).sqrt();
+        let floor = |side: usize| (side as f64 / beta) as usize / align * align;
+        cw = floor(w).max(align);
+        ch = floor(h).max(align);
+        if cw.saturating_mul(ch) > max_pixels {
+            let (long, short) = if cw > ch { (&mut cw, ch) } else { (&mut ch, cw) };
+            *long = (max_pixels / short / align * align).max(align);
+        }
+    }
+    Ok((cw, ch))
 }
 
 /// The filter of one direction of the OpenCV bicubic resize: for each output

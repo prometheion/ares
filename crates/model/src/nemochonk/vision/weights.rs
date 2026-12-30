@@ -12,7 +12,8 @@
 
 use ares_gguf::Gguf;
 
-use crate::files::{Matrix, Table};
+pub use crate::files::Matrix;
+use crate::files::Table;
 use crate::nemochonk::vision::config::Config;
 use crate::qwen3vl::error::Result;
 

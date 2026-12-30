@@ -74,6 +74,7 @@ impl Model for Pictures {
                         pixels: Vec::new(),
                         nx,
                         ny,
+                        breaks: false,
                         positions: ares_runtime::ImagePositions::Grid,
                     }),
                 });

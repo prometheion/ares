@@ -57,6 +57,9 @@ pub struct ImageInput {
     /// Its rows: `nx` across, `ny` down.
     pub nx: u32,
     pub ny: u32,
+    /// Whether a row between two lines of cells is a row of the image (after every line but
+    /// the last), as Mistral 5 Nano's projector writes it.
+    pub breaks: bool,
     /// How its rows take rotary positions.
     pub positions: ImagePositions,
 }
@@ -97,9 +100,11 @@ pub(crate) fn short_name(name: &ImageName) -> String {
 }
 
 impl ImageInput {
-    /// The image's rows, which is the cells it takes.
+    /// The image's rows, which is the cells it takes: `nx * ny`, and with [`ImageInput::breaks`]
+    /// one break row after every line but the last, `nx * ny + ny - 1`.
     pub fn rows(&self) -> u32 {
-        self.nx * self.ny
+        let cells = self.nx * self.ny;
+        if self.breaks { cells + self.ny.saturating_sub(1) } else { cells }
     }
 
     /// What the image advances the rotary position by.
@@ -295,6 +300,7 @@ mod tests {
             pixels: Vec::new(),
             nx,
             ny,
+            breaks: false,
             positions: ImagePositions::Grid,
         })
     }

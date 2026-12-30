@@ -975,6 +975,7 @@ fn the_dense_qwen4_reads_an_images_rows_at_their_rotary_positions_as_the_referen
             pixels: Vec::new(),
             nx,
             ny,
+            breaks: false,
             positions: ares_runtime::ImagePositions::Grid,
         }),
     }]);

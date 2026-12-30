@@ -159,6 +159,7 @@ impl Projector {
             pixels,
             nx: (tw / align) as u32,
             ny: (th / align) as u32,
+            breaks: false,
             positions: ImagePositions::Sequential,
         })
     }
