@@ -8,8 +8,9 @@
 //!
 //! * **A request** is `state` (any JSON, null when left out), `model` (the
 //!   served model's id, or `jev-latest`, the API's default name, for the one
-//!   model the server serves, which also serves every other name) and a map
-//!   of `questions`, each with a `type`
+//!   model the server serves, which also serves every other name), optional
+//!   `images` (a list of data URLs or bare base64 strings, as Flide takes
+//!   them) and a map of `questions`, each with a `type`
 //!   (`choice`, `score` or `noul`), `instructions` (any JSON, optional) and
 //!   `criteria`: a map of option to description for a choice (1 to 256), a
 //!   list of levels for a score (1 to 256), `{"true", "false"}` descriptions
@@ -32,8 +33,12 @@
 //!   other routes for everything else. The query takes Flide's `debias` (a
 //!   whole number) and `debug` (a boolean), checked and not used: a chat model
 //!   has no calibration.
-//! * **Images** (`images`, `files`) are refused with 422 as Flide refuses them
-//!   for a model that reads text only: this route reads text.
+//! * **Images** (`images`) stand ahead of the state in every question's prompt,
+//!   as Flide's `next_token` format puts them. Their checks and one budget are
+//!   the chat routes' and cover the whole body of a batch; a model with a
+//!   vision tower (`--mmproj`) reads them once for all the questions of a
+//!   request, and a model without one refuses them with Flide's words. `files`
+//!   is refused in words that name it.
 //!
 //! There is no streaming: the API has none.
 

@@ -475,6 +475,7 @@ Flide works unchanged.
 | Field | Meaning |
 | --- | --- |
 | `state` | what the questions are about: text, or any JSON (written into the prompt as Python's `json.dumps` writes it); null when left out |
+| `images` | the pictures the questions are about, as Flide takes them: a list of data URLs (`data:image/png;base64,...`) or base64 strings, placed ahead of the state in every question's prompt; the chat routes' checks hold (at most 64 images and 256 MiB of decoded RGB pixels over the body of a batch, remote URLs are not fetched), and a model without a vision tower (`--mmproj`) refuses them with 422 `images: this model reads text only` |
 | `model` | the model's id or an alias; `jev-latest`, none or any other name: the one model the server serves (with several, none is a 422 that lists the ids, and `jev-latest` or another name no model has a 404) |
 | `questions` | a map of question id to `{"type", "instructions", "criteria"}`: `choice` with `criteria` a map of option to description (1 to 256 options), `score` with a list of levels (1 to 256), `noul` with `{"true", "false"}` descriptions (optional); `instructions` (any JSON) optional |
 | `requests` | instead of `state` and `questions`: a list of up to 1024 such requests, answered together; one that fails fails them all |
@@ -483,22 +484,24 @@ The answer is `{"model", "answers", "usage", "meta"}`: a `choice` has the chosen
 key, the `probabilities` of all options and a `confidence`; a `score` the
 expected level (`score`), the `legend` as sent, the `probabilities` and a
 `confidence`; a `noul` the probability of yes (`noul`). Numbers have six
-places. `usage` counts `input_tokens` (the shared state once and every
-question's rest) and one `output_tokens` a question; `meta` says how the model
-read it (`prefix_tokens` shared, `branches`, `cached_tokens` of the state from
-the prompt cache). Several requests answer `{"model", "results": [...]}`.
+places. `usage` counts `input_tokens` (the shared pictures and state once and
+every question's rest) and one `output_tokens` a question; `meta` says how the
+model read it (`prefix_tokens` shared, `branches`, `cached_tokens` of the state
+from the prompt cache). Several requests answer `{"model", "results": [...]}`.
 
-Every question is a prompt of its own: the state, a blank line, the question
-with its options labeled (A to Z and two-letter labels, `yes`/`no`, 0 to 9),
-thinking off, read at the first token of the reply as vLLM's and Flide's
-`/v1/systemone` read a chat model. The questions share the state: it is
-computed once (or found in the prompt cache) and forked into the questions.
-Errors are Flide's: 422 with `{"detail": [{"loc", "msg", "type"}]}` for a
-request that cannot be served as written, 404 for a model that is not served
-(with several models served), 429 with `Retry-After` when the line is full, else `{"detail": "..."}`. The
-query takes `debias` and `debug`, which a chat model has no use for. Images
-are refused (422); there is no streaming. Every answer carries
-`x-typesafe-request-id` (the client's, or one of the server's).
+Every question is a prompt of its own: the request's pictures, then the state,
+a blank line, the question with its options labeled (A to Z and two-letter
+labels, `yes`/`no`, 0 to 9), thinking off, read at the first token of the reply
+as vLLM's and Flide's `/v1/systemone` read a chat model. The questions share
+the pictures and the state: they are computed once (or found in the prompt
+cache) and forked into the questions, and the image tower reads a decision's
+pictures once. Errors are Flide's: 422 with `{"detail": [{"loc", "msg",
+"type"}]}` for a request that cannot be served as written, 404 for a model that
+is not served (with several models served), 429 with `Retry-After` when the
+line is full, else `{"detail": "..."}`. The query takes `debias` and `debug`,
+which a chat model has no use for. `files` is refused (422, in words that name
+`files`); there is no streaming. Every answer carries `x-typesafe-request-id`
+(the client's, or one of the server's).
 
 ## Streaming
 

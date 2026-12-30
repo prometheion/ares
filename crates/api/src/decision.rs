@@ -11,12 +11,12 @@
 //! A model that was not trained to decide is asked the way Flide's
 //! `next_token` format asks a chat model, in its default style (`vllm`, the
 //! rendering of vLLM's `/v1/systemone`): every question is a prompt of its own,
-//! one user turn holding the state, a blank line and the question with its
-//! options labeled, thinking off, and the answer is read at the first token of
-//! the reply, over the tokens of the question's labels
-//! ([`Question::render`], [`Question::answer`]). The questions of a request
-//! share the state as the start of their prompts, so the engine computes it
-//! once and forks it into the questions.
+//! one user turn with the request's pictures first and then the state, a blank
+//! line and the question with its options labeled, thinking off, and the answer
+//! is read at the first token of the reply, over the tokens of the question's
+//! labels ([`Question::render`], [`Question::answer`]). The questions of a
+//! request share the pictures and the state as the start of their prompts, so
+//! the engine computes them once and forks them into the questions.
 //!
 //! Ported from Flide (<https://github.com/OmniJev/Flide>, Apache-2.0), commit
 //! caffe660df88db747d6da9f95f7d6759fea38698: the limits and checks of
