@@ -59,6 +59,9 @@ pub enum WorkerLag {
     Overtaken,
     /// It stands still from this layer on.
     Stuck(usize),
+    /// In the first layer it stands still for so long in every micro-batch, between its wait for the
+    /// experts' input and the kernel that reads it: time for the mixer to send the next one's.
+    Input(Duration),
     /// By layers, on the last part: after the first micro-batch of its first group, it
     /// stands still until the engine has been asked something and the device before has
     /// filled the link with the next group's parcels; then it goes on to pause, with those

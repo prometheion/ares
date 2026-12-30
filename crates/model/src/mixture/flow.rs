@@ -179,9 +179,12 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks<B>>)>>,
     /// The passes that took a loan so far: each is numbered by it.
     pub(super) pass_count: AtomicU64,
-    /// Both devices on every layer, at the end of a pass (its number): per micro-batch, what
-    /// happens once the mixer has read the worker's share of the last layer's output.
-    pub(super) pass_reads: Mutex<(u64, Vec<Arc<B::Event>>)>,
+    /// Both devices on every layer, what happens once a part has read what the other sent it of a
+    /// micro-batch, where the next one's goes to the same place and nothing else holds it back:
+    /// a worker the experts' input of the pass's first layer, the mixer the workers' shares of the
+    /// last layer's output.
+    pub(super) pass_inputs: Mutex<PassReads<B::Event>>,
+    pub(super) pass_reads: Mutex<PassReads<B::Event>>,
     /// Per part: what its layers took in the passes read so far (`runtime/hand_over.rs`).
     pub(super) pass_stage: Mutex<Vec<StageCost>>,
     /// Whether the parts hold a range of layers each, and how a pass goes from one to the next
@@ -222,6 +225,34 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// Says when everything above has been dropped: the slots in VRAM, the RAM tier and the
     /// far pools. It stays the last field.
     pub(super) gone: DropLatch,
+}
+
+/// Per part, the number of a pass, and per micro-batch the event behind which that part has read what
+/// another sent it. Each part has a list of its own: several workers read the same rows, each in its
+/// own time.
+pub(super) struct PassReads<E>(Vec<(u64, Vec<Arc<E>>)>);
+
+impl<E> PassReads<E> {
+    pub(super) fn new(parts: usize) -> Self {
+        Self((0..parts).map(|_| (0, Vec::new())).collect())
+    }
+
+    /// Part `part` has enqueued its read of micro-batch `m` in the pass numbered `generation`, behind
+    /// which `read` happens.
+    pub(super) fn mark(&mut self, part: usize, generation: u64, m: usize, read: E) {
+        let reads = &mut self.0[part];
+        if reads.0 != generation {
+            *reads = (generation, Vec::new());
+        }
+        debug_assert_eq!(reads.1.len(), m, "a part marks its reads in order");
+        reads.1.push(Arc::new(read));
+    }
+
+    /// What happens behind that read, once `part` has enqueued it.
+    pub(super) fn of(&self, part: usize, generation: u64, m: usize) -> Option<Arc<E>> {
+        let (of, reads) = &self.0[part];
+        reads.get(m).filter(|_| *of == generation).cloned()
+    }
 }
 
 /// What lets the kernels of a part go that wait on its device for the flags the other part's
@@ -361,7 +392,8 @@ impl<B: MixtureGpu> Flow<B> {
             pass_go: AtomicU64::new(0),
             pass_picks: Mutex::new(None),
             pass_count: AtomicU64::new(0),
-            pass_reads: Mutex::new((0, Vec::new())),
+            pass_inputs: Mutex::new(PassReads::new(parts)),
+            pass_reads: Mutex::new(PassReads::new(parts)),
             pass_stage: Mutex::new(vec![StageCost::default(); parts]),
             by_layers: false,
             hand_over: HandOver::Measured,
@@ -1496,6 +1528,26 @@ mod tests {
         fn yielding<T>(_: fn(&Flow) -> &Yielding<T>) {}
         yielding(|flow| &flow.feed);
         yielding(|flow| &flow.ngram);
+    }
+
+    /// Three parts on every layer: two workers read each micro-batch, each in its own time, and the
+    /// mixer waits for the read of each. With one list for all, the third mark was out of order, and
+    /// the mixer took one worker's read for the other's.
+    #[test]
+    fn each_worker_of_a_pass_marks_its_own_reads() {
+        let mut reads = PassReads::new(3);
+        reads.mark(1, 7, 0, "worker 1, micro-batch 0");
+        reads.mark(1, 7, 1, "worker 1, micro-batch 1");
+        assert_eq!(reads.of(2, 7, 0), None, "worker 2 has read nothing yet");
+        reads.mark(2, 7, 0, "worker 2, micro-batch 0");
+        assert_eq!(reads.of(1, 7, 1).as_deref(), Some(&"worker 1, micro-batch 1"));
+        assert_eq!(reads.of(2, 7, 0).as_deref(), Some(&"worker 2, micro-batch 0"));
+        assert_eq!(reads.of(2, 7, 1), None, "worker 2 has not read micro-batch 1 yet");
+        // The next pass: what a part marked in the one before does not count.
+        assert_eq!(reads.of(1, 8, 0), None);
+        reads.mark(1, 8, 0, "the next pass");
+        assert_eq!(reads.of(1, 8, 0).as_deref(), Some(&"the next pass"));
+        assert_eq!(reads.of(1, 7, 0), None);
     }
 
     #[test]

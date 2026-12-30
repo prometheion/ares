@@ -724,6 +724,9 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// The page-locked buffers a pass sends its inbox from, taken when the part
     /// is opened ([`Part::prepare_passes`]) and kept by the first pass.
     pass_ring: Vec<(B::PinnedBuffer, DevicePtr, B::Event)>,
+    /// For a test: how long the thread of a worker stands still in the next layer it enqueues before
+    /// it reads the experts' input ([`Part::read_input_late`]).
+    input_late: Option<std::time::Duration>,
     /// What a part that runs the model's MTP block needs besides a layer.
     mtp: Option<mtp::State<B>>,
     /// The pruning of the routers of a part that routes.
@@ -1225,6 +1228,7 @@ impl<B: MixtureGpu> Part<B> {
             wide_state,
             pass: None,
             pass_ring: Vec::new(),
+            input_late: None,
             mtp: None,
             prune: None,
             predict,
@@ -3162,6 +3166,12 @@ impl<B: MixtureGpu> Part<B> {
         })
     }
 
+    /// For a test ([`WorkerLag::Input`](super::WorkerLag::Input)): the thread of this worker stands
+    /// still for `late` in the next layer it enqueues, before it reads the experts' input.
+    pub(super) fn read_input_late(&mut self, late: std::time::Duration) {
+        self.input_late = Some(late);
+    }
+
     /// A layer on a worker: its share of the two halves, each between two
     /// exchanges with the mixer.
     fn worker_layer(
@@ -3205,6 +3215,9 @@ impl<B: MixtureGpu> Part<B> {
         let gate = layer.moe.shared.map(|sh| (self.w.mat(&sh.inp), m_values, self.at(s.s)));
         let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
+        if let Some(late) = self.input_late.take() {
+            std::thread::sleep(late);
+        }
         self.prepare_arrival(env.stream, rows)?;
         self.moe(env, i, &layer.moe, false)?;
         // In a pass the shared expert's gated output is in the experts' output already.

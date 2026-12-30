@@ -14,6 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
+- With both cards on every layer, a long prompt could give a wrong answer (#0)
+
 ### Other
 
 ## 0.1.0 - 2026-12-29
