@@ -676,11 +676,7 @@ impl<B: MixtureGpu> Flow<B> {
         }
         let n = feed.layout().shapes[at].n_experts;
         let guessed = |e: &u32| routing.owns(layer, *e) && feed.store.in_ram(at, *e);
-        let mut experts: Vec<u32> = (0..n).filter(guessed).collect();
-        // The hottest first: they are the likeliest, and those the link brings when the CPU takes
-        // the experts few rows pick.
-        let heat = feed.store.heat().layer(at);
-        experts.sort_by(|a, b| heat[*b as usize].total_cmp(&heat[*a as usize]));
+        let experts: Vec<u32> = (0..n).filter(guessed).collect();
         let each = (u64::from(rows) * u64::from(self.top_k) / u64::from(n.max(1))).max(1);
         let named = vec![u32::try_from(each).unwrap_or(u32::MAX); experts.len()];
         feed.store.transit_guess(at, &experts, Some(&named)).map_err(|e| invalid(e.to_string()))
