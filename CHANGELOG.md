@@ -14,6 +14,7 @@ the release's notes.
 
 ### Bug fixes
 
+- A model on a file system without direct reads (a RAM disk) no longer ends in a "misaligned address" on a CUDA card that reads experts in RAM (#564)
 - A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
 - A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
 

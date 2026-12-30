@@ -8,7 +8,8 @@ mod expert_rig;
 use std::time::{Duration, Instant};
 
 use ares_cuda::{MAX_BATCH, RouteGroup};
-use expert_rig::{LAYERS, LENS, Rig, byte, recent_first, rig_in_ram};
+use ares_io::Config;
+use expert_rig::{LAYERS, LENS, Rig, byte, recent_first, rig_in_ram, rig_in_ram_reading};
 
 /// The groups of a decode step of one row that picks `experts`.
 fn groups(experts: &[u32]) -> Vec<RouteGroup> {
@@ -97,6 +98,28 @@ fn a_miss_is_read_where_it_lies_in_ram_and_is_not_uploaded() {
     let stats = rig.store.take_stats();
     assert_eq!(stats.uploads, 0, "{stats:?}");
     assert_eq!(stats.far_reads, 4 * LAYERS as u64, "{stats:?}");
+}
+
+#[test]
+fn a_file_read_through_the_page_cache_leaves_its_experts_aligned_for_the_kernels() {
+    // Such a file is read from any byte to any byte (a block of 1): the kernels' loads of 16
+    // bytes need the matrices on boundaries of their own all the same (the mixture's tests on a
+    // `tmpfs` ended with CUDA's "misaligned address").
+    let reader = Config { direct: false, ..Config::default() };
+    let mut rig = rig_in_ram_reading(3, 4, None, reader, |_| {});
+    rig.store.begin_step().unwrap();
+    route(&mut rig, 1, &[3, 5]);
+    rig.settle();
+    for layer in 0..LAYERS {
+        for expert in [3, 5] {
+            assert_read_in_ram(&rig, layer, expert);
+            let record = rig.store.device(0).far_record(layer, expert).unwrap();
+            for at in [record.gate, record.up, record.down] {
+                assert_eq!(at % 16, 0, "layer {layer} expert {expert}: {record:?}");
+            }
+        }
+    }
+    rig.store.end_step().unwrap();
 }
 
 #[test]
