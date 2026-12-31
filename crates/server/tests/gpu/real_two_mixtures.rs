@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::common::process::{Server, ares};
 use ares_core::GgmlType;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
+use ares_testing::picks::{TokenPick, assert_close};
 use serde_json::json;
 
 /// How long anything may take before a test fails instead of hanging: the load of a large file
@@ -28,6 +29,12 @@ const LIMIT: Duration = Duration::from_secs(600);
 /// What the process holds of its own beside the engines' books of the RAM limit: the devices'
 /// contexts, the heap, the threads' stacks.
 const RAM_BESIDE: u64 = 3 << 30;
+
+/// How far a repeated answer may move in log-probability, in nats, when its prompt resumes from
+/// the prompt cache: the cached rows are replayed and the last row computed alone, which moved
+/// the log-probabilities here by at most 0.10 nats across the top 20 alternatives (0.17 along
+/// the 12 tokens with Q8_0 experts). `real_cache` uses the same limit (measured up to 0.14 nats).
+const SAME_ANSWER: f32 = 2e-1;
 
 /// A made-up mixture at the kernels' sizes with a byte vocabulary the server's tokenizer reads.
 fn made_up(seed: u64) -> Synthetic {
@@ -62,12 +69,16 @@ fn write(dir: &Path, name: &str, model: &Synthetic, types: (GgmlType, GgmlType))
     path
 }
 
-fn ask(server: &Server, model: &str) -> serde_json::Value {
+/// What the model answered, as its tokens with their log-probabilities and the most probable
+/// alternatives at each place.
+fn ask(server: &Server, model: &str) -> Vec<TokenPick> {
     let body = json!({ "model": model, "prompt": "a b c d e f g h", "max_tokens": 12,
-                       "temperature": 0 });
+                       "temperature": 0, "n_probs": crate::common::PICK_TOP });
     let reply = server.post("/v1/completions", &body);
     assert_eq!(reply.status, 200, "{model}: {}", reply.body);
-    reply.json()
+    let reply = reply.json();
+    let content = reply["choices"][0]["logprobs"]["content"].as_array().expect("the picks");
+    crate::common::picks_of(content)
 }
 
 #[test]
@@ -107,13 +118,18 @@ fn two_mixtures_are_loaded_at_once_share_one_pool_and_answer_without_a_load_betw
     // The first, then the second beside it: nothing is unloaded for it.
     let a = ask(&server, "first");
     assert_eq!(server.state("first"), "loaded");
+    // The watch over the devices' memory looks every 50 ms: let it see the first model's expert
+    // slots before the second load plans its room against them.
+    std::thread::sleep(Duration::from_millis(100));
     let b = ask(&server, "second");
     assert_eq!(server.state("first"), "loaded", "the second was loaded beside the first");
     assert_eq!(server.state("second"), "loaded");
-    // Both answer, in turn, with no load between them, and greedily the same as before.
+    // Both answer, in turn, with no load between them, as before. A repeated prompt comes from
+    // the prompt cache, computed in other pieces (its cached rows replayed and its last row
+    // alone), so a near tie may part; compare the tokens by their probabilities.
     for _ in 0..3 {
-        assert_eq!(ask(&server, "first")["choices"][0]["text"], a["choices"][0]["text"]);
-        assert_eq!(ask(&server, "second")["choices"][0]["text"], b["choices"][0]["text"]);
+        assert_close("first beside second", &ask(&server, "first"), &a, SAME_ANSWER);
+        assert_close("second beside the first", &ask(&server, "second"), &b, SAME_ANSWER);
     }
     let log = server.logged().to_vec();
     let loads = log.iter().filter(|l| l.contains("the engine started in ")).count();
