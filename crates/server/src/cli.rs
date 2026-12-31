@@ -1648,6 +1648,65 @@ mod tests {
         );
     }
 
+    fn self_check_options_named(text: &str) -> Vec<String> {
+        let mut named = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("--") {
+            let after = &rest[at + 2..];
+            let len = after
+                .bytes()
+                .take_while(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'
+                })
+                .count();
+            if len > 0 {
+                named.push(format!("--{}", &after[..len]));
+            }
+            rest = &after[len..];
+        }
+        named
+    }
+
+    #[test]
+    fn the_self_check_help_and_user_pages_name_the_options_it_takes() {
+        let takes: Vec<String> = SELF_CHECK_TAKES.iter().map(|flag| (*flag).to_owned()).collect();
+        let help = ares_server::options::find("--self-check").unwrap().0.help;
+        let after = help.split_once("takes only ").expect("help names the options it takes").1;
+        let (list, _) = after.split_once(" (").expect("help ends the list before its note");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let page = |name: &str| {
+            let path = manifest.join("../../docs/user").join(name);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+        };
+        let options_page = page("options.md");
+        let row = options_page
+            .lines()
+            .find(|line| line.contains("--self-check <") && line.contains("takes only"))
+            .expect("options.md has the --self-check row");
+        let after = row.split_once("takes only ").expect("options.md lists them").1;
+        let (list_options, _) = after.split_once(';').expect("options.md ends the list");
+        let self_check_page = page("self-check.md");
+        let row = self_check_page
+            .lines()
+            .find(|line| line.starts_with("| Other options |"))
+            .expect("self-check.md has the Other options row");
+        let after = row.split_once("facts of the machine: ").expect("self-check.md lists them").1;
+        let (list_self_check, _) =
+            after.split_once(". Every other").expect("self-check.md ends the list");
+        for (source, text) in [
+            ("options.rs --self-check help", list),
+            ("docs/user/options.md", list_options),
+            ("docs/user/self-check.md", list_self_check),
+        ] {
+            let named = self_check_options_named(text);
+            assert_eq!(
+                named, takes,
+                "{source} names {named:?}, while SELF_CHECK_TAKES is {takes:?}\n  text: {text}"
+            );
+        }
+    }
+
     fn self_check(args: &[&str], variables: &[(&str, &str)]) -> SelfCheck {
         match with(args, variables) {
             Ok(Command::SelfCheck(check)) => *check,

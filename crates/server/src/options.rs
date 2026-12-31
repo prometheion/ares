@@ -1882,4 +1882,272 @@ mod tests {
             assert!(crate::load::is_implemented(architecture), "{architecture}");
         }
     }
+
+    /// The cells of a Markdown table row, with `\|` kept as a literal pipe.
+    fn table_cells(line: &str) -> Vec<String> {
+        let mut cells = Vec::new();
+        let mut cell = String::new();
+        let mut chars = line.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.peek() == Some(&'|') {
+                chars.next();
+                cell.push('|');
+            } else if c == '|' {
+                cells.push(cell.trim().to_owned());
+                cell.clear();
+            } else {
+                cell.push(c);
+            }
+        }
+        cells.push(cell.trim().to_owned());
+        if cells.first().is_some_and(|cell| cell.is_empty()) {
+            cells.remove(0);
+        }
+        if cells.last().is_some_and(|cell| cell.is_empty()) {
+            cells.pop();
+        }
+        cells
+    }
+
+    /// The text between backticks in `cell`, in order.
+    fn backticked(cell: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut rest = cell;
+        while let Some(open) = rest.find('`') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('`') else { break };
+            tokens.push(after[..close].trim().to_owned());
+            rest = &after[close + 1..];
+        }
+        tokens
+    }
+
+    fn name_and_placeholder(token: &str) -> (&str, Option<&str>) {
+        match token.find(char::is_whitespace) {
+            Some(at) => (&token[..at], Some(token[at..].trim())),
+            None => (token, None),
+        }
+    }
+
+    /// One row of an `| Option | Meaning | ... |` table of `docs/user/options.md`.
+    struct PageOption {
+        line: usize,
+        raw: String,
+        meaning: String,
+        default: String,
+        flag: String,
+        short: Option<String>,
+        off: Option<String>,
+        choices: Vec<String>,
+    }
+
+    fn page_option(line_number: usize, cells: &[String], raw: &str) -> PageOption {
+        let first = cells[0].clone();
+        let meaning = cells.get(1).cloned().unwrap_or_default();
+        let default = cells.last().cloned().unwrap_or_default();
+        let mut flag = None;
+        let mut short = None;
+        let mut off = None;
+        let mut placeholder = None;
+        for token in backticked(&first) {
+            let (name, value) = name_and_placeholder(&token);
+            if name.starts_with("--") {
+                if flag.is_none() {
+                    flag = Some(name.to_owned());
+                    placeholder = value.map(str::to_owned);
+                } else {
+                    off = Some(name.to_owned());
+                }
+            } else if name.starts_with('-') {
+                short = Some(name.to_owned());
+            }
+        }
+        let mut choices = Vec::new();
+        if let Some(value) = &placeholder {
+            let inner = value.trim_start_matches('<').trim_end_matches('>');
+            if inner.contains('|') {
+                choices = inner.split('|').map(|word| word.trim().to_owned()).collect();
+            }
+        }
+        PageOption {
+            line: line_number,
+            raw: raw.trim().to_owned(),
+            meaning,
+            default,
+            flag: flag.expect("an option row's first cell names a long option"),
+            short,
+            off,
+            choices,
+        }
+    }
+
+    /// The choice words a page gives as `` `word`: ... `` in a row's Meaning cell,
+    /// for options whose placeholder does not list them.
+    fn choices_from_meaning(meaning: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = meaning;
+        while let Some(open) = rest.find('`') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('`') else { break };
+            let word = after[..close].trim();
+            let tail = &after[close + 1..];
+            if tail.starts_with(':') {
+                found.push(word.to_owned());
+            }
+            rest = tail;
+        }
+        found
+    }
+
+    fn options_page() -> String {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/user/options.md");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+    }
+
+    /// A default is compared only where both sides give one plain value, not a
+    /// sentence or a phrase.
+    fn plain_value(text: &str) -> Option<&str> {
+        let text = text.trim();
+        let text = if text.len() >= 2 && text.starts_with('`') && text.ends_with('`') {
+            &text[1..text.len() - 1]
+        } else {
+            text
+        };
+        (!text.is_empty() && !text.chars().any(char::is_whitespace)).then_some(text)
+    }
+
+    #[test]
+    fn the_options_page_and_the_option_table_agree() {
+        let text = options_page();
+        let mut rows = Vec::new();
+        let mut in_option_table = false;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim_end_matches('\r');
+            if !trimmed.trim_start().starts_with('|') {
+                in_option_table = false;
+                continue;
+            }
+            let cells = table_cells(trimmed);
+            if cells.len() >= 2 && cells[0] == "Option" {
+                in_option_table = true;
+                continue;
+            }
+            if in_option_table && cells.len() >= 3 && cells[0].starts_with('`') {
+                rows.push(page_option(index + 1, &cells, trimmed));
+            }
+        }
+        let mut errors = Vec::new();
+        let mismatch = |opt: &Opt, row: &PageOption, what: String| {
+            format!(
+                "{}: {what}\n  options.rs help: {}\n  options.md:{}: {}",
+                opt.flag, opt.help, row.line, row.raw
+            )
+        };
+        for row in &rows {
+            let Some(opt) = OPTIONS.iter().find(|opt| opt.flag == row.flag) else {
+                errors.push(format!(
+                    "{}: in docs/user/options.md line {} but not in OPTIONS\n  options.md:{}: {}",
+                    row.flag, row.line, row.line, row.raw
+                ));
+                continue;
+            };
+            if opt.short != row.short.as_deref() {
+                errors.push(mismatch(
+                    opt,
+                    row,
+                    format!(
+                        "short form differs: OPTIONS has {:?}, page has {:?}",
+                        opt.short, row.short
+                    ),
+                ));
+            }
+            if opt.off != row.off.as_deref() {
+                errors.push(mismatch(
+                    opt,
+                    row,
+                    format!(
+                        "off spelling differs: OPTIONS has {:?}, page has {:?}",
+                        opt.off, row.off
+                    ),
+                ));
+            }
+            let page_choices = if row.choices.is_empty() && !opt.choice_words().is_empty() {
+                choices_from_meaning(&row.meaning)
+            } else {
+                row.choices.clone()
+            };
+            let option_choices = opt.choice_words();
+            if !option_choices.is_empty() || !page_choices.is_empty() {
+                let mut sorted_option: Vec<&str> = option_choices.clone();
+                sorted_option.sort_unstable();
+                let mut sorted_page = page_choices.clone();
+                sorted_page.sort_unstable();
+                if sorted_option != sorted_page {
+                    errors.push(mismatch(
+                        opt,
+                        row,
+                        format!(
+                            "choices differ: OPTIONS has {:?}, page has {:?}",
+                            option_choices, page_choices
+                        ),
+                    ));
+                }
+            }
+            if let Some(help_default) = opt.stated_default()
+                && let (Some(a), Some(b)) = (plain_value(help_default), plain_value(&row.default))
+                && a != b
+            {
+                errors.push(mismatch(
+                    opt,
+                    row,
+                    format!("default differs: OPTIONS has {a:?}, page has {b:?}"),
+                ));
+            }
+        }
+        for opt in OPTIONS {
+            if !rows.iter().any(|row| row.flag == opt.flag) {
+                errors.push(format!(
+                    "{}: in OPTIONS but has no row in docs/user/options.md\n  options.rs help: {}",
+                    opt.flag, opt.help
+                ));
+            }
+        }
+        // Every option spelling in a table is a real option, except the example of
+        // how an option is written and the off spelling, which belongs to its option's row.
+        let exceptions = ["--name", "--no-reasoning-preserve"];
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('|') {
+                continue;
+            }
+            let cells = table_cells(trimmed);
+            let Some(first) = cells.first() else { continue };
+            if !first.starts_with('`') {
+                continue;
+            }
+            let Some(token) = backticked(first).into_iter().next() else { continue };
+            let (name, _) = name_and_placeholder(&token);
+            let flag = name.split('=').next().unwrap_or(name);
+            if !flag.starts_with('-')
+                || exceptions.contains(&flag)
+                || OPTIONS
+                    .iter()
+                    .any(|opt| opt.flag == flag || opt.short == Some(flag) || opt.off == Some(flag))
+            {
+                continue;
+            }
+            let found = find(flag).is_some();
+            if !found {
+                errors.push(format!(
+                    "{flag}: named in docs/user/options.md line {} but not an option\n  options.md:{}: {}",
+                    index + 1,
+                    index + 1,
+                    trimmed
+                ));
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
 }
