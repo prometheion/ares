@@ -234,6 +234,7 @@ async fn respond(
     // last completion takes the request itself: the prompt and the tools are
     // not held while the replies run (#401).
     let mut runs = Vec::with_capacity(parsed.n as usize);
+    let tool_names = parsed.tool_names.clone();
     let mut template = Some(parsed.request);
     for i in 0..parsed.n {
         let mut request = if i + 1 == parsed.n {
@@ -250,7 +251,10 @@ async fn respond(
         let progress = parsed.stream && parsed.progress;
         let live = parsed.stream && parsed.timings_per_token;
         runs.push(
-            Generation::start(app, &lease, request, sorter)?.reporting(progress).timing(live),
+            Generation::start(app, &lease, request, sorter, tool_names.clone())
+                .await?
+                .reporting(progress)
+                .timing(live),
         );
     }
     let response = if parsed.stream {

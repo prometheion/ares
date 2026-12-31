@@ -19,7 +19,7 @@ use common::*;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 struct Server {
@@ -296,6 +296,42 @@ async fn a_second_signal_ends_running_requests_and_tells_their_clients() {
     assert_eq!(stream.chunks.last().unwrap()["error"]["code"], "cancelled");
 }
 
+/// A server that stops answers a client whose prompt is still being
+/// tokenized in the engine, and the accepted request is cancelled once the
+/// engine takes it (#402).
+#[tokio::test]
+async fn a_server_that_stops_answers_a_client_whose_prompt_is_tokenized() {
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let config = Config { shutdown_grace: Duration::from_millis(100), ..Config::default() };
+    let server = start(&engine, config).await;
+
+    let mut client = TcpStream::connect(server.addr).await.unwrap();
+    client
+        .write_all(&request_bytes("POST", "/v1/chat/completions", &chat_body(json!({}))))
+        .await
+        .unwrap();
+    eventually("the request to reach the engine", || engine.submitted().len() == 1).await;
+    assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
+
+    server.stop().await.unwrap();
+
+    let mut raw = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
+        .await
+        .expect("the server answered the client")
+        .unwrap();
+    assert!(read > 0, "the client got no reply");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("cancelled"), "{text}");
+    assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
+
+    gate.open();
+    eventually("the cancel", || engine.cancelled().len() == 1).await;
+    assert_eq!(engine.cancelled(), [engine.submitted()[0].id]);
+}
+
 #[tokio::test]
 async fn an_error_status_line_reaches_a_real_client() {
     let engine =
@@ -393,6 +429,46 @@ async fn a_decision_is_answered_on_its_own_connection_while_a_stream_is_open() {
     server.stop().await.unwrap();
 }
 
+/// The compile places are one per process, so the tests that hold both take turns.
+static COMPILE_TESTS: Mutex<()> = Mutex::const_new(());
+
+/// A client that leaves while its compile is still going must not free its compile place: at
+/// most two compiles run at once, also for abandoned requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoned_compiles_stay_at_two() {
+    let _serial = COMPILE_TESTS.lock().await;
+    let body = chat_body(json!({"response_format": {"type": "json_schema",
+        "json_schema": {"name": "x", "schema": {"type": "object"}}}}));
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let server = start(&engine, Config::default()).await;
+    let mut clients = Vec::new();
+    for i in 0..12 {
+        let mut client = TcpStream::connect(server.addr).await.unwrap();
+        client.write_all(&request_bytes("POST", "/v1/chat/completions", &body)).await.unwrap();
+        if i < 2 {
+            eventually("the request to reach the engine", || engine.submitted().len() == i + 1)
+                .await;
+        } else {
+            // The old code freed a place when a client left and let this request in; the fixed
+            // code waits for a place until the compile (held in the blocking closure) ends.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(100),
+                eventually("the abandoned request to submit", || engine.submitted().len() == i + 1),
+            )
+            .await;
+        }
+        clients.push(client);
+        drop(clients.remove(0));
+    }
+    let most = engine.submitted().len();
+    gate.open();
+    assert!(most <= 2, "{most} compiles run at once");
+    drop(clients);
+    server.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_connection_that_closes_during_a_decision_cancels_it() {
     let engine = MockEngine::deciding(DecisionPlan::Script(vec![DecisionStep::UntilCancelled]));
@@ -437,4 +513,147 @@ async fn shutdown_lets_a_running_decision_finish() {
     assert_eq!(reply.json()["answers"]["angry"]["noul"], 0.5);
     tokio::time::timeout(Duration::from_secs(10), server.task).await.unwrap().unwrap().unwrap();
     assert!(engine.cancelled().is_empty());
+}
+
+fn asks(message: &str) -> String {
+    chat_body(
+        json!({"messages": [{"role": "user", "content": message}], "response_format": {"type": "json_schema",
+        "json_schema": {"name": "x", "schema": {"type": "object"}}}}),
+    )
+}
+
+async fn send_stream(addr: SocketAddr, path: &str, body: &str) -> TcpStream {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&request_bytes("POST", path, body)).await.unwrap();
+    client
+}
+
+fn submitted_names(engine: &MockEngine) -> Vec<String> {
+    engine
+        .submitted()
+        .iter()
+        .map(|request| {
+            let text = format!("{:?}", request.prompt);
+            ["msg-one", "msg-two", "msg-three", "msg-four", "msg-five", "msg-plain"]
+                .iter()
+                .find(|name| text.contains(**name))
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Both places held: a waiting client that leaves never compiles, while a plain request and a
+/// decision pass, and the two remaining structured requests run once the gate opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compile_places_hold_structured_requests_while_plain_and_decisions_pass() {
+    let _serial = COMPILE_TESTS.lock().await;
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let server = start(&engine, Config::default()).await;
+    let mut kept = Vec::new();
+    for (i, name) in ["msg-one", "msg-two"].iter().enumerate() {
+        kept.push(send_stream(server.addr, "/v1/chat/completions", &asks(name)).await);
+        eventually("in the engine", || engine.submitted().len() == i + 1).await;
+    }
+    let leaving = send_stream(server.addr, "/v1/chat/completions", &asks("msg-three")).await;
+    // No condition shows that a request is waiting for a compile place before the gate opens.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    kept.push(send_stream(server.addr, "/v1/chat/completions", &asks("msg-four")).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _plain = send_stream(
+        server.addr,
+        "/v1/chat/completions",
+        &chat_body(json!({"messages": [{"role": "user", "content": "msg-plain"}]})),
+    )
+    .await;
+    eventually("a plain request passes", || engine.submitted().len() == 3).await;
+    kept.push(send_stream(server.addr, "/v1/chat/completions", &asks("msg-five")).await);
+    let _decision = send_stream(server.addr, "/v1/systemone", &decision(json!({}))).await;
+    eventually("a decision passes", || engine.decided().len() == 1).await;
+    drop(leaving);
+    // No condition shows that hyper noticed the closed connection while the request waits.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.open();
+    eventually("the others", || engine.submitted().len() == 5).await;
+    for client in &mut kept {
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    // Both places come free at once, so the last two may overtake each other.
+    let mut names = submitted_names(&engine);
+    names[3..].sort();
+    assert_eq!(names, ["msg-one", "msg-two", "msg-plain", "msg-five", "msg-four"]);
+    server.stop().await.unwrap();
+}
+
+/// A server that stops answers a request waiting for a compile place as cancelled and gives the
+/// two places back when the gate opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_stops_answers_a_waiting_compile() {
+    let _serial = COMPILE_TESTS.lock().await;
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let server =
+        start(&engine, Config { shutdown_grace: Duration::from_millis(100), ..Config::default() })
+            .await;
+    let _one = send_stream(server.addr, "/v1/chat/completions", &asks("msg-one")).await;
+    let _two = send_stream(server.addr, "/v1/chat/completions", &asks("msg-two")).await;
+    eventually("two in the engine", || engine.submitted().len() == 2).await;
+    let mut waiting = send_stream(server.addr, "/v1/chat/completions", &asks("msg-three")).await;
+    // No condition shows that a request is waiting for a compile place before shutdown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.stop().await.unwrap();
+    let mut raw = Vec::new();
+    waiting.read_to_end(&mut raw).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&raw).contains("cancelled"),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    gate.open();
+    eventually("both cancelled", || engine.cancelled().len() == 2).await;
+    assert_eq!(engine.submitted().len(), 2);
+}
+
+/// A panic in the engine thread holding a compile place gives both places back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_gives_the_compile_places_back() {
+    let _serial = COMPILE_TESTS.lock().await;
+    let gate = Gate::default(); // never opened: the engine's gate times out and panics after 10 s
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let server = start(&engine, Config::default()).await;
+    let mut held = vec![
+        send_stream(server.addr, "/v1/chat/completions", &asks("msg-one")).await,
+        send_stream(server.addr, "/v1/chat/completions", &asks("msg-two")).await,
+    ];
+    eventually("two in the engine", || engine.submitted().len() == 2).await;
+    for client in &mut held {
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut raw))
+            .await
+            .expect("the panicking engine answered")
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 500"), "{text}");
+    }
+    let opened = Gate::default();
+    opened.open();
+    engine.hold_submissions(&opened);
+    let mut client = send_stream(server.addr, "/v1/chat/completions", &asks("msg-three")).await;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut raw))
+        .await
+        .expect("the places are free")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
+    server.stop().await.unwrap();
 }

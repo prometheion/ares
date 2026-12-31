@@ -28,6 +28,8 @@ the release's notes.
 - With both cards on every layer, a long prompt could give a wrong answer (#631)
 - With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
 - Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
+- A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#630)
+- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 
 ### Other
 

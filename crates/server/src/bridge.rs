@@ -69,8 +69,9 @@
 //! that goes away cancels it the same way, by dropping the handler's future,
 //! which drops the [`CancelGuard`].
 
+use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_api::{
@@ -78,10 +79,11 @@ use ares_api::{
     EngineStats, Event, EventSink, FinishReason, GenerateRequest, Progress, RequestId, TokenProbs,
     Usage,
 };
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use crate::error::ApiError;
 use crate::metrics::latency::{Latency, Took};
+use crate::models::Lease;
 use crate::running;
 
 /// What a request produces, minus the failures.
@@ -354,6 +356,65 @@ impl Drop for CancelGuard {
     }
 }
 
+/// Hands a request to the engine on one of tokio's blocking threads: the engine renders and
+/// tokenizes the whole prompt and compiles its grammar before it answers, and on a worker the
+/// other requests and streams of that worker would wait with it (#402).
+///
+/// The guard comes back armed. When the client goes away meanwhile, the caller's future is
+/// dropped, and tokio drops what the task returns: the guard then cancels the request that the
+/// engine has just accepted.
+async fn hand_over(
+    lease: &Lease,
+    id: RequestId,
+    structured: bool,
+    tool_names: Vec<String>,
+    submit: impl FnOnce(&dyn Engine) -> Result<(), ares_api::EngineError> + Send + 'static,
+) -> Result<CancelGuard, ApiError> {
+    // The compile place comes before the turn, and both live in the blocking closure so that a
+    // client that leaves does not free them while the compile and tokenization still run.
+    let place = compile_place(structured).await;
+    let turn = SUBMISSIONS.clone().acquire_owned().await.expect("nothing closes it");
+    let held = lease.clone();
+    let (accepted, _held) = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        let _turn = turn;
+        let engine = held.engine().clone();
+        let accepted = submit(&*engine).map(|()| CancelGuard { engine, id, armed: true });
+        // In this order: the guard cancels before the model is let go.
+        (accepted, held)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("the submission of the request was lost: {e}")))?;
+    accepted.map_err(|e| {
+        let e = crate::tools::compact_tool_error(&tool_names, e);
+        ApiError::from_engine(&**lease.engine(), e)
+    })
+}
+
+/// Turns to hand a request to the engine, far below the 512 threads of the
+/// pool: bodies, statistics and loads of models keep threads of the same pool,
+/// and a request waits for its turn without a thread (#402).
+static SUBMISSIONS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let processors = std::thread::available_parallelism().map_or(4, NonZero::get);
+    Arc::new(Semaphore::new((2 * processors).min(128)))
+});
+
+/// The most grammars compiled at once in one process: a compile can take up to 797 MiB.
+const MOST_COMPILES: usize = 2;
+
+/// Compiling place for requests with a structure, taken inside [`hand_over`] before its turn of
+/// [`SUBMISSIONS`]; requests without a grammar never wait for it.
+static COMPILES: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MOST_COMPILES)));
+
+async fn compile_place(structured: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if structured {
+        Some(COMPILES.clone().acquire_owned().await.expect("nothing closes it"))
+    } else {
+        None
+    }
+}
+
 /// A request that the engine has accepted.
 /// How often a request that waits for its engine looks whether the engine
 /// has failed without telling it (a step its watchdog found stuck).
@@ -485,21 +546,22 @@ impl Run {
     /// Hands `request` to the engine. `buffer` is the number of events that
     /// may wait for the handler (at least 1); with `log_text` the reply's text
     /// goes into the log at its end.
-    pub fn start(
-        engine: &Arc<dyn Engine>,
+    pub async fn start(
+        lease: &Lease,
         request: GenerateRequest,
         buffer: usize,
-        flight: &Arc<Flight>,
         stop: Stop,
         log_text: bool,
+        tool_names: Vec<String>,
     ) -> Result<Self, ApiError> {
+        let structured = request.structure.is_some();
         let id = request.id;
         let model = request.model.clone();
         let seed = request.sampling.seed;
         // One extra slot for the terminal event, see the module documentation.
         let (tx, rx) = mpsc::channel(buffer.max(1) + 1);
         let overflow = Arc::new(Overflow::default());
-        let seat = Seat::take(flight);
+        let seat = Seat::take(lease.flight());
         let marks = Arc::new(Marks {
             started: Instant::now(),
             first: AtomicU64::new(0),
@@ -529,13 +591,11 @@ impl Run {
             tx.try_send(event).is_ok()
         });
 
-        engine.submit(request, sink).map_err(|e| ApiError::from_engine(&**engine, e))?;
-        running::began(id, &model);
-        Ok(Self {
+        let mut run = Self {
             rx,
             overflow,
-            guard: CancelGuard { engine: engine.clone(), id, armed: true },
-            engine: engine.clone(),
+            guard: CancelGuard { engine: lease.engine().clone(), id, armed: false },
+            engine: lease.engine().clone(),
             marks,
             seat,
             stop,
@@ -543,7 +603,23 @@ impl Run {
             seed,
             text: log_text.then(String::new),
             told: Told::default(),
-        })
+        };
+        let submitted = tokio::select! {
+            biased;
+            submitted = hand_over(lease, id, structured, tool_names, move |engine| engine.submit(request, sink)) => submitted,
+            // The task cancels what the engine still accepts.
+            error = run.stop.raised() => return Err(error),
+        };
+        match submitted {
+            Ok(guard) => run.guard = guard,
+            Err(error) => {
+                // The engine never had it: there is no end to tell.
+                run.told.ended = true;
+                return Err(error);
+            }
+        }
+        running::began(id, &run.model);
+        Ok(run)
     }
 
     /// The next piece of the response, or the reason there will be none.
@@ -994,13 +1070,14 @@ impl std::fmt::Debug for DecisionRun {
 
 impl DecisionRun {
     /// Hands `request` to the engine.
-    pub fn start(
-        engine: &Arc<dyn Engine>,
+    pub async fn start(
+        lease: &Lease,
         request: DecisionRequest,
-        stop: Stop,
+        mut stop: Stop,
     ) -> Result<Self, ApiError> {
         let id = request.id;
         let model = request.model.clone();
+        let started = Instant::now();
         let (tx, rx) = oneshot::channel();
         // A send fails only when the handler is gone, and then there is
         // nobody to tell.
@@ -1008,15 +1085,13 @@ impl DecisionRun {
             let _ = tx.send(outcome);
         });
 
-        engine.decide(request, sink).map_err(|e| ApiError::from_engine(&**engine, e))?;
-        Ok(Self {
-            rx,
-            guard: CancelGuard { engine: engine.clone(), id, armed: true },
-            engine: engine.clone(),
-            started: Instant::now(),
-            stop,
-            model,
-        })
+        let guard = tokio::select! {
+            biased;
+            guard = hand_over(lease, id, false, Vec::new(), move |engine| engine.decide(request, sink)) => guard?,
+            // The task cancels what the engine still accepts.
+            error = stop.raised() => return Err(error),
+        };
+        Ok(Self { rx, guard, engine: lease.engine().clone(), started, stop, model })
     }
 
     /// Waits for the answers, or the reason there will be none.
@@ -1081,6 +1156,42 @@ mod tests {
         assert!(told.due(s(6.5), 0.6));
         assert!(told.due(s(16.5), 0.61), "after 10 s whatever it did");
         assert!(!told.due(s(30.0), 1.0), "the end is the request's own line");
+    }
+
+    #[tokio::test]
+    async fn compile_places_only_wait_requests_with_a_grammar_and_a_leaving_client_never_compiles()
+    {
+        let first = compile_place(true).await.expect("a free place");
+        let second = compile_place(true).await.expect("a second free place");
+        // A request without a grammar is answered at once while both places are taken.
+        let mut no_grammar = Box::pin(compile_place(false));
+        let answered = tokio::select! {
+            biased;
+            place = &mut no_grammar => place.is_none(),
+            _ = std::future::ready(()) => false,
+        };
+        assert!(answered, "a request without a grammar must not wait");
+        // A request with a grammar waits, and dropping its future (client leaving) leaves it
+        // uncompiled after the places are free again.
+        let compiled = Arc::new(AtomicBool::new(false));
+        let flag = compiled.clone();
+        let mut waiting = Box::pin(async move {
+            let _place = compile_place(true).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let still_waiting = tokio::select! {
+            biased;
+            _ = &mut waiting => false,
+            _ = std::future::ready(()) => true,
+        };
+        assert!(still_waiting, "the request with a grammar must wait while both places are taken");
+        drop(waiting);
+        drop(first);
+        drop(second);
+        assert!(!compiled.load(Ordering::SeqCst), "a client that left must never compile");
+        let again1 = compile_place(true).await.expect("a free place");
+        let again2 = compile_place(true).await.expect("another free place");
+        drop((again1, again2));
     }
 
     /// A reply's speed is in the log from its 100th token, at most once in 3 s

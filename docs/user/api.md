@@ -377,8 +377,17 @@ binds the answer after it.
 
 A schema with a number a grammar cannot hold is refused by name: an integer past 2^53
 that is not exact as a double in `const` or `enum` (give such an id as a string), a
-`maximum` below the 64-bit integers, or `multipleOf` of more than 1048576 together. This
-holds for the schemas of tools too.
+`maximum` below the 64-bit integers, or `multipleOf` of more than 1048576 together. For tools,
+that `multipleOf` total counts every different value over all their arguments and tools once (a
+value repeated costs once).
+
+A schema whose merged copies would take more than 100 MiB, or whose patterns merged into one
+string make one derivative pass 4096 branches, is refused with an error that names the schema
+copies or the merged patterns. Comparing `patternProperties` costs the cube of their number in
+an object; one schema may spend 32 million on that sum over all its objects (200 in one object
+compile; 64 in each of a thousand objects is refused as too many to compare). At most two
+grammars are compiled at once in a process, also when clients leave: a place is held until the
+compile has ended, and while the prompt is tokenized.
 
 ## Images
 

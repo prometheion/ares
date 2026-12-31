@@ -1342,6 +1342,97 @@ fn schemas_with_too_many_options_of_their_own_are_refused_by_name() {
     }
 }
 
+/// `count` tools whose one argument has the `multipleOf` `first - index`.
+fn numbered_tools(count: usize, first: u64) -> Vec<Json> {
+    (0..count)
+        .map(|index| {
+            schema(json!({
+                "type": "object",
+                "properties": {"a": {"type": "integer", "multipleOf": first - index as u64}},
+            }))
+        })
+        .collect()
+}
+
+fn lark_of(format: &ToolFormat, schemas: &[Json]) -> Result<String, Error> {
+    let names: Vec<String> = (0..schemas.len()).map(|at| format!("t{at}")).collect();
+    let tools: Vec<_> = names
+        .iter()
+        .zip(schemas)
+        .map(|(name, schema)| Callable { name, parameters: Some(schema) })
+        .collect();
+    CallRule { format, tools: &tools, parallel: true, triggered: false }.lark()
+}
+
+/// The bound on `multipleOf` is for one schema; every argument of the tagged form and
+/// every tool in the JSON form is a schema of its own, so the values over the whole request add
+/// up. Equal values count once.
+#[test]
+fn multiple_of_adds_up_over_the_arguments_and_tools() {
+    let toy = toy();
+    let two_args = schema(json!({
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer", "multipleOf": 700_001},
+            "b": {"type": "integer", "multipleOf": 700_003},
+        },
+    }));
+    let error = lark_of(&format(), std::slice::from_ref(&two_args)).expect_err("arguments add up");
+    assert!(
+        matches!(&error, Error::Schema(m) if m.contains("arguments") && m.contains("multipleOf")),
+        "{error:?}"
+    );
+    // Two tools in the tagged form, and in the JSON form where each tool is one schema.
+    for format in [format(), json_format()] {
+        let error = lark_of(&format, &numbered_tools(2, 700_001)).expect_err("tools add up");
+        assert!(
+            matches!(&error, Error::Schema(m) if m.contains("tools") && m.contains("multipleOf")),
+            "{format:?}: {error:?}"
+        );
+    }
+    // The same value in eight tools is one remainder set and compiles.
+    let same: Vec<Json> = (0..8)
+        .map(|_| {
+            schema(json!({"type": "object", "properties": {
+                "a": {"type": "integer", "multipleOf": 200_000},
+            }}))
+        })
+        .collect();
+    let lark = lark_of(&format(), &same).expect("equal values count once");
+    toy.compiler.compile(Source::Lark(&lark)).expect("the grammar compiles");
+}
+
+#[test]
+fn the_issue_shapes_of_multiple_of_over_tools_are_refused() {
+    let one_tool_many = |count: usize| -> Vec<Json> {
+        let properties: serde_json::Map<_, _> = (0..count)
+            .map(|at| (format!("a{at}"), json!({"type": "integer", "multipleOf": 1_048_576 - at})))
+            .collect();
+        vec![schema(json!({"type": "object", "properties": properties}))]
+    };
+    for count in [4, 24] {
+        let error = lark_of(&format(), &one_tool_many(count)).expect_err("one tool's arguments");
+        assert!(matches!(&error, Error::Schema(m) if m.contains("arguments")), "{error:?}");
+    }
+    // Eight tools, each with one tool-wide remainder, and sixteen tools with ten remainders each.
+    let error = lark_of(&format(), &numbered_tools(8, 1_048_576)).expect_err("eight tools");
+    assert!(matches!(&error, Error::Schema(m) if m.contains("tools")), "{error:?}");
+    let many: Vec<Json> = (0..16)
+        .map(|at| {
+            let properties: serde_json::Map<_, _> = (0..10)
+                .map(|j| {
+                    (format!("m{j}"), json!({"type": "integer", "multipleOf": 104_857 - at - j}))
+                })
+                .collect();
+            schema(json!({"type": "object", "properties": {
+                "q": {"type": "object", "properties": properties},
+            }}))
+        })
+        .collect();
+    let error = lark_of(&format(), &many).expect_err("sixteen tools");
+    assert!(matches!(&error, Error::Schema(m) if m.contains("tools")), "{error:?}");
+}
+
 /// A JSON argument whose string holds the closing tag ends at the tag only outside the string.
 #[test]
 fn a_tagged_json_value_may_hold_the_closing_tag_inside_a_string() {
