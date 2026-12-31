@@ -83,6 +83,8 @@ pub struct Runtime {
     /// The model's LoRA adapters and their current global scales.
     lora: Option<LoraModel>,
     lora_scales: Arc<Mutex<Vec<f32>>>,
+    /// What the parts reserved of each device when they were opened ([`Executor::vram_booked`]).
+    vram_booked: Vec<(u32, u64)>,
 }
 
 /// One request the engine holds; gives its place up when the sink that
@@ -166,6 +168,7 @@ impl Runtime {
             });
         }
         let asks = executor.asks();
+        let vram_booked = executor.vram_booked();
         let lora = model.lora();
         let lora_scales = Arc::new(Mutex::new(
             lora.as_ref()
@@ -246,6 +249,7 @@ impl Runtime {
             labels: OnceLock::new(),
             lora,
             lora_scales,
+            vram_booked,
         })
     }
 
@@ -818,6 +822,10 @@ impl Engine for Runtime {
         Ok(self.lora_adapters())
     }
 
+    fn vram_held(&self) -> Vec<(u32, u64)> {
+        vram_held(&self.vram_booked, &self.model.vram_beside_booked())
+    }
+
     fn stats(&self) -> Option<EngineStats> {
         let snapshot = self.snapshot_quick()?;
         let c = &snapshot.counters;
@@ -885,6 +893,20 @@ impl Engine for Runtime {
             far_blocks: self.model.far_block_stats().unwrap_or_default(),
         })
     }
+}
+
+/// What a model holds of each device, in the order of the ordinals: what its parts reserved
+/// (`booked`) and what it holds `beside` that, less than 0 for what it has given back.
+fn vram_held(booked: &[(u32, u64)], beside: &[(u32, i64)]) -> Vec<(u32, u64)> {
+    let mut held = std::collections::BTreeMap::<u32, u64>::new();
+    for &(ordinal, bytes) in booked {
+        *held.entry(ordinal).or_default() += bytes;
+    }
+    for &(ordinal, bytes) in beside {
+        let device = held.entry(ordinal).or_default();
+        *device = device.saturating_add_signed(bytes);
+    }
+    held.into_iter().collect()
 }
 
 /// The labels a decision reads the options of `model` by: each label's token
@@ -995,4 +1017,20 @@ fn thinking(
     }
     let interrupt = structure.and_then(|s| s.interrupt.as_ref()).map(|i| i.text.clone());
     Thinking { inside, open, close, interrupt }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vram_held;
+
+    #[test]
+    fn the_vram_held_follows_what_the_experts_give_and_take_on_each_device() {
+        let booked = [(1, 500), (0, 1000)];
+        assert_eq!(vram_held(&booked, &[]), [(0, 1000), (1, 500)]);
+        // The tier gave 300 back on one device and took 100 more on the other, and a drafter
+        // has a device of its own.
+        let beside = [(0, -300), (1, 100), (2, 40)];
+        assert_eq!(vram_held(&booked, &beside), [(0, 700), (1, 600), (2, 40)]);
+        assert_eq!(vram_held(&[], &[]), []);
+    }
 }

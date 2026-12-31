@@ -46,7 +46,8 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
     // The engine may wait for the end of its step before it answers.
     let flight = lease.flight().clone();
     let drafting = drafting_gauges(lease.drafting()) + &load_gauges(&lease);
-    let stats = tokio::task::spawn_blocking(move || lease.engine().stats()).await.ok().flatten();
+    let read = move || (lease.engine().stats(), lease.engine().vram_held());
+    let (stats, vram) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     let latency = &flight.latency;
     match stats {
         Some(stats) => {
@@ -55,6 +56,7 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
             text(
                 loaded_gauge(true)
                     + &drafting
+                    + &vram_gauges(&vram)
                     + &stats_text(&stats)
                     + &flight
                     + &latency.render()
@@ -65,18 +67,26 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
     }
 }
 
-/// What the model's load left to know (#312): the VRAM it took of each device when the load
-/// ended, how long the load took, and the RAM its engine may use.
-fn load_gauges(lease: &crate::models::Lease) -> String {
-    let loaded = lease.loaded_in();
+/// The VRAM the model's engine holds of each device now, by its own books (#312).
+fn vram_gauges(held: &[(u32, u64)]) -> String {
+    if held.is_empty() {
+        return String::new();
+    }
     let mut text = String::from(
-        "# HELP ares_vram_bytes VRAM the model took of the device when its load ended\n# TYPE \
+        "# HELP ares_vram_bytes VRAM the model's engine holds of the device now, by its own \
+         books: what its parts reserved, with the experts' slots as they are\n# TYPE \
          ares_vram_bytes gauge\n",
     );
-    for (device, bytes) in &loaded.vram {
+    for (device, bytes) in held {
         text.push_str(&format!("ares_vram_bytes{{device=\"{device}\"}} {bytes}\n"));
     }
-    text + &format!(
+    text
+}
+
+/// What the model's load left to know (#312): how long it took, and the RAM its engine may use.
+fn load_gauges(lease: &crate::models::Lease) -> String {
+    let loaded = lease.loaded_in();
+    format!(
         "# HELP ares_last_load_seconds How long the model's load took\n# TYPE \
          ares_last_load_seconds gauge\nares_last_load_seconds {:.3}\n# HELP ares_ram_limit_bytes \
          The most RAM the model's engine may use (its share of --ram)\n# TYPE \

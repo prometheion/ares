@@ -293,6 +293,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) seat: Option<Arc<PoolSeat>>,
     pub(super) vram_allowed: Vec<AtomicU64>,
     pub(super) vram_seen: Mutex<Vec<VramHeld>>,
+    /// What the tier of experts held of each part's device when the parts reserved it in their
+    /// ledgers ([`Flow::books_settled`]).
+    pub(super) vram_booked: Vec<u64>,
     /// Both devices on every layer: per part, the way out of its kernels that
     /// wait for the other part's ([`Flow::release_waiters`]), while the part is
     /// open.
@@ -491,6 +494,7 @@ impl<B: MixtureGpu> Flow<B> {
             seat: None,
             vram_allowed: (0..parts).map(|_| AtomicU64::new(u64::MAX)).collect(),
             vram_seen: Mutex::new(Vec::new()),
+            vram_booked: Vec::new(),
             exits: (0..parts).map(|_| Mutex::new(None)).collect(),
             host: HostClock::default(),
             layers_ahead: AtomicU64::new(0),
@@ -596,6 +600,23 @@ impl<B: MixtureGpu> Flow<B> {
             .collect();
         *self.vram_seen.lock().unwrap_or_else(|e| e.into_inner()) = held.clone();
         held
+    }
+
+    /// The tier of experts holds what the parts' ledgers have booked for it: before anything may
+    /// make it give or take.
+    pub(super) fn books_settled(&mut self) {
+        self.vram_booked = self.vram().iter().map(|v| v.held).collect();
+    }
+
+    /// What the tier of experts has taken of every device since the parts' ledgers booked it,
+    /// by the devices' ordinals; less than 0 for what it has given back.
+    pub(super) fn vram_since_booked(&self) -> Vec<(u32, i64)> {
+        let now = self.vram();
+        debug_assert_eq!(now.len(), self.vram_booked.len(), "the books were settled at the start");
+        now.iter()
+            .zip(&self.vram_booked)
+            .map(|(v, booked)| (v.ordinal, v.held as i64 - *booked as i64))
+            .collect()
     }
 
     /// The tier of experts in VRAM follows what the watch over the devices'

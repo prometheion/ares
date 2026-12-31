@@ -751,6 +751,16 @@ impl Mesh {
         self.members.iter().map(|m| &m.device)
     }
 
+    /// The bytes of device memory the mesh holds on device `rank`: where the others' partials
+    /// arrive, and on [`Route::Peer`] the zone they read its own from.
+    pub fn device_bytes(&self, rank: usize) -> u64 {
+        let zone = match (&self.fabric, self.route) {
+            (Some(fabric), Route::Peer) => fabric.zone_bytes,
+            _ => 0,
+        };
+        self.members[rank].inbox.as_ref().map_or(0, DeviceBuffer::len) + zone
+    }
+
     /// Enqueues the sum of the devices' partial results: afterwards each
     /// `partials[i]`, `n` f32 values on device `i`, holds the sum of all of
     /// them. `streams[i]` is device `i`'s stream; work enqueued on it later
@@ -1214,6 +1224,12 @@ impl Lane {
             }
         }
         Ok(lane)
+    }
+
+    /// The bytes of device memory the ring takes, on the receiving device (whose memory the
+    /// zone of [`Route::Peer`] is too).
+    pub fn device_bytes(&self) -> u64 {
+        u64::from(self.slots) * self.slot_bytes()
     }
 
     /// The number of parcels the ring holds.

@@ -210,6 +210,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.expert_counts()
     }
 
+    fn vram_beside_booked(&self) -> Vec<(u32, i64)> {
+        self.inner.vram_beside_booked()
+    }
+
     fn far_pages(&self) -> Option<FarPages> {
         self.inner.far_pages()
     }

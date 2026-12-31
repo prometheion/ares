@@ -22,6 +22,8 @@ pub trait Mesh<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     fn new(devices: &[B::Device], max_values: u32) -> Result<Self>;
     /// The mesh with `slots` slots of `slot_bytes` bytes for every device's parcels.
     fn with_slots(self, slots: u32, slot_bytes: u64) -> Result<Self>;
+    /// The bytes of device memory the mesh holds on device `rank`.
+    fn device_bytes(&self, rank: usize) -> u64;
     /// Lets go of the kernels that wait on a device for a peer's flag.
     fn release_waiters(&self) -> Result<()>;
     /// [`Mesh::release_waiters`] until `stream` has run what it holds, or `patience` ran out
@@ -49,6 +51,8 @@ pub trait Mesh<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
 #[allow(clippy::missing_safety_doc)]
 pub trait Lane<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     fn new(mesh: &B::Mesh, from: usize, to: usize, slots: u32, max_values: u32) -> Result<Self>;
+    /// The bytes of device memory the lane holds, on the receiving device.
+    fn device_bytes(&self) -> u64;
     unsafe fn send_f32(&self, sender: &B::Stream, src: DevicePtr, n: u32) -> Result<B::Parcel>;
     unsafe fn receive(&self, receiver: &B::Stream, parcel: &B::Parcel) -> Result<DevicePtr>;
     fn release(&self, receiver: &B::Stream, parcel: B::Parcel) -> Result<()>;

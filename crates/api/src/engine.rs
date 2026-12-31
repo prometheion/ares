@@ -182,6 +182,14 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// The bytes of VRAM the engine holds of each device now, by the device's ordinal and by
+    /// the engine's own books: what its parts reserved, with the experts' slots as they are now.
+    /// What the driver takes for itself is not in it. Empty for an engine that keeps no such
+    /// books. Never waits for a step.
+    fn vram_held(&self) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
+
     /// Ends the thinking of the running request `id` now: its reply goes on
     /// with the tokens that end the thinking, as a spent budget of thinking
     /// tokens ends it (llama.cpp's control `reasoning_end`). `Ok(false)` when

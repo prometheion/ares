@@ -807,6 +807,14 @@ pub trait Model: Send + Sync + 'static {
         None
     }
 
+    /// The VRAM the model holds now beside what its parts reserved in the runtime's ledgers when
+    /// they were opened, by the device's ordinal: what the tier of experts has taken since (less
+    /// than 0: given back), and what a drafter took of a device of its own. Never waits for a
+    /// step. The default holds what was reserved.
+    fn vram_beside_booked(&self) -> Vec<(u32, i64)> {
+        Vec::new()
+    }
+
     /// What the copies in VRAM of the far blocks of K and V did since the engine started, for
     /// a model that keeps such copies; `None` for any other.
     fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {

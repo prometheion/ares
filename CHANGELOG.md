@@ -24,6 +24,7 @@ the release's notes.
 - Mistral 5 Nano (`nemochonk`), by name as `mistral-5-nano` (#603)
 - Mistral 5 Nano drafts with its MTP block, which is fetched, on CUDA and Vulkan, on one card and split by layers (#609)
 - Mistral 5 Nano reads images with `--mmproj mistral-5-nano`, which fetches its projector, on CUDA and Vulkan (#614)
+- `ares_vram_bytes` in `/metrics` follows a mixture's expert slots while the model serves, by the engine's own books, without the driver's own memory (#625)
 
 ### Performance
 
@@ -80,6 +81,7 @@ the release's notes.
 - A study: a better input for the early routers names a third to a half more of the experts that only the drive holds (#607)
 - The server's tests with real models expect what the server does today, and `ares_expert_read_in_place_total` is documented (#634)
 - The unused `--mtp-window` option and the MTP links' window code are gone (#0)
+- A study: a cache of n-gram rows larger than 16 MiB saves reads on agent runs up to about 256 MiB, but made no run faster on an RTX 4080; the replay that shows it is an example of `ares-io` (#635)
 
 ## 0.1.0 - 2026-12-29
 
