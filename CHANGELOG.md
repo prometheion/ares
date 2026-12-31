@@ -14,7 +14,7 @@ the release's notes.
 
 ### Bug fixes
 
-- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#0)
+- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#633)
 
 ### Other
 
