@@ -58,7 +58,7 @@ Beside them: #161 (a turn asked again resumes at its prompt's end), #342 (prompt
 ### 3. What it finds
 
 - Cheap changes with a clear gain are built at once.
-- **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. New approaches are welcome even where they rewrite much of it. Ideas are tested against recorded agent runs before they are built.
+- **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. What it is for: the throughput of parallel requests, and the work done for the RAM held. New approaches are welcome even where they rewrite much of it, and the search for them runs beside the profile. Ideas are tested against recorded agent runs before they are built.
 
 ### 4. More models
 
