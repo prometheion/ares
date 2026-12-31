@@ -2883,10 +2883,15 @@ struct SavedSpread {
 impl SavedSpread {
     /// The split kept for `model` on `devices`, if there is one for them.
     fn read<B: MixtureGpu>(dir: &Path, model: &Path, devices: &[B::Device]) -> Option<Self> {
-        let kept = split::Kept::read(dir, model)?;
+        let file = split::file(dir, model);
+        let kept = split::Kept::read(&file)?;
+        Self::parse(&kept, devices.len(), &split::names::<B>(devices))
+    }
+
+    /// The split `kept` holds for `devices` devices whose names line is `devices_key`.
+    fn parse(kept: &split::Kept, devices: usize, devices_key: &str) -> Option<Self> {
         let file = kept.file().to_path_buf();
-        let identities = split::identities::<B>(devices);
-        if devices.len() < 2 || kept.value("devices")? != identities.as_str() {
+        if devices < 2 || kept.value("devices")? != devices_key {
             return None;
         }
         if kept.value("split") == Some("layers") {
@@ -2925,7 +2930,7 @@ impl SavedSpread {
             }
         };
         let choice = TensorChoice { mixer, core_share, shared_on_mixer, worker_shares };
-        if !(choice.mixer < devices.len() && (0.0..=1.0).contains(&choice.core_share)) {
+        if !(choice.mixer < devices && (0.0..=1.0).contains(&choice.core_share)) {
             damaged("the mixer or the core share is outside the devices");
             return None;
         }
@@ -2939,15 +2944,16 @@ impl SavedSpread {
         devices: &[B::Device],
         choice: Option<&TensorChoice>,
     ) {
+        let file = split::file(dir, model);
         let text = match choice {
-            None => format!("devices {}\nsplit layers\n", split::identities::<B>(devices)),
+            None => format!("devices {}\nsplit layers\n", split::names::<B>(devices)),
             Some(choice) => {
                 let worker_shares: Vec<String> =
                     choice.worker_shares.iter().map(|s| s.to_string()).collect();
                 format!(
                     "devices {}\nmixer {}\ncore_share {}\nshared_on_mixer {}\nworker_shares \
                      {}\n",
-                    split::identities::<B>(devices),
+                    split::names::<B>(devices),
                     choice.mixer,
                     choice.core_share,
                     choice.shared_on_mixer,
@@ -2955,7 +2961,7 @@ impl SavedSpread {
                 )
             }
         };
-        split::write(dir, model, &text);
+        split::write(&file, &text);
     }
 
     fn spread(&self) -> Spread {
@@ -3646,6 +3652,36 @@ mod tests {
         let wish =
             plan::default_wish(config.n_ctx as u32, config.default_context, named_options.parallel);
         assert_eq!(named_plan.near_longest(wish), 131_072);
+    }
+
+    /// #626 round 2: a mixture's split file as 0.1.0 wrote it (the devices' names alone, no
+    /// UUIDs) is still read, both for devices on every layer and for a split by layers.
+    #[test]
+    fn a_mixture_split_file_of_0_1_0_is_read() {
+        let dir = TempDir::new("mixture-split-old");
+        let model = dir.file("model.gguf", b"the name of the file is all the split file goes by");
+        let devices = "RTX 4070, RTX 3060";
+        let file = split::file(dir.path(), &model);
+        std::fs::write(
+            &file,
+            format!(
+                "devices {devices}\nmixer 0\ncore_share 0.5\nshared_on_mixer false\n\
+                 worker_shares 0.25,0.25\n"
+            ),
+        )
+        .unwrap();
+        let kept = split::Kept::read(&file).expect("the file of 0.1.0");
+        let saved = SavedSpread::parse(&kept, 2, devices).expect("a tensor split of 0.1.0 is read");
+        let choice = saved.choice.expect("a tensor split");
+        assert_eq!(choice.mixer, 0);
+        assert_eq!(choice.core_share, 0.5);
+        assert!(!choice.shared_on_mixer);
+        assert_eq!(choice.worker_shares, vec![0.25, 0.25]);
+        std::fs::write(&file, format!("devices {devices}\nsplit layers\n")).unwrap();
+        let kept = split::Kept::read(&file).expect("the file of 0.1.0");
+        let saved =
+            SavedSpread::parse(&kept, 2, devices).expect("a split by layers of 0.1.0 is read");
+        assert!(saved.choice.is_none());
     }
 
     /// A model whose experts are narrower than its width cannot put every device on every layer:

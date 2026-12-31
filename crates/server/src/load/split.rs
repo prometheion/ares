@@ -1,7 +1,7 @@
-//! Splits of the devices a load measured, kept next to the prompt cache's stores in
-//! `<model>.split`: a mixture's placement over the devices, and a dense model's shares (#626).
-//! The split is part of the prompt cache's fingerprint, so a load takes the one of the load
-//! before and finds its store on the SSD.
+//! Splits of the devices a load measured, kept next to the prompt cache's stores: a mixture's
+//! placement over the devices in `<model>.split`, and a dense model's shares in
+//! `<model>-<hash>.split`, one file per key (#626). The split is part of the prompt cache's
+//! fingerprint, so a load takes the one of the load before and finds its store on the SSD.
 
 use std::path::{Path, PathBuf};
 
@@ -9,10 +9,21 @@ use ares_model::mixture::MixtureGpu;
 
 use super::join;
 
-/// The file of the kept split of `model` in the prompt cache's directory `dir`.
+/// The stem of the split files of `model`.
+fn stem(model: &Path) -> String {
+    model.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned())
+}
+
+/// The file of the kept split of `model` in the prompt cache's directory `dir` (a mixture's).
 pub(super) fn file(dir: &Path, model: &Path) -> PathBuf {
-    let stem = model.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy());
-    dir.join(format!("{stem}.split"))
+    dir.join(format!("{}.split", stem(model)))
+}
+
+/// The file of the kept dense split of `model` in `dir` for the key `key`: the stem and the
+/// first 12 hexadecimal digits of the key's hash, so set-ups of one model file keep their own.
+pub(super) fn keyed_file(dir: &Path, model: &Path, key: &str) -> PathBuf {
+    let hash = super::drafters::hash_of(key);
+    dir.join(format!("{}-{}.split", stem(model), &hash[..12]))
 }
 
 /// One device's identity for a key: its name and UUID, not its place alone, which another
@@ -23,9 +34,10 @@ pub(super) fn identity<B: MixtureGpu>(device: &B::Device) -> String {
     format!("{name} {uuid}")
 }
 
-/// The identity of each of `devices` in the load's order.
-pub(super) fn identities<B: MixtureGpu>(devices: &[B::Device]) -> String {
-    join(devices.iter().map(identity::<B>), ", ")
+/// The name of each of `devices` in the load's order: what a mixture's split file of 0.1.0
+/// holds.
+pub(super) fn names<B: MixtureGpu>(devices: &[B::Device]) -> String {
+    join(devices.iter().map(|device| B::identity(device).0), ", ")
 }
 
 /// A kept split file's `key value` lines.
@@ -35,11 +47,10 @@ pub(super) struct Kept {
 }
 
 impl Kept {
-    /// Reads the split of `model` in `dir`; `None` when there is no file. An unreadable or
-    /// damaged file is logged and ignored, never an error.
-    pub(super) fn read(dir: &Path, model: &Path) -> Option<Self> {
-        let file = file(dir, model);
-        let text = match std::fs::read_to_string(&file) {
+    /// Reads the split file at `file`; `None` when there is none. An unreadable or damaged file
+    /// is logged and ignored, never an error.
+    pub(super) fn read(file: &Path) -> Option<Self> {
+        let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
@@ -62,7 +73,7 @@ impl Kept {
             };
             lines.push((key.to_owned(), value.trim().to_owned()));
         }
-        Some(Self { file, lines })
+        Some(Self { file: file.to_path_buf(), lines })
     }
 
     pub(super) fn file(&self) -> &Path {
@@ -75,11 +86,11 @@ impl Kept {
     }
 }
 
-/// Writes `text` as the split of `model` in `dir`. A file that cannot be written costs the next
-/// load the measurement, which the log says.
-pub(super) fn write(dir: &Path, model: &Path, text: &str) {
-    let file = file(dir, model);
-    if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&file, text)) {
+/// Writes `text` as the split file `file`. A file that cannot be written costs the next load
+/// the measurement, which the log says.
+pub(super) fn write(file: &Path, text: &str) {
+    let parent = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+    if let Err(error) = parent.and_then(|()| std::fs::write(file, text)) {
         tracing::warn!(
             "the split of the devices could not be kept in {} ({error}): the next load measures \
              its own, and the prompt cache's state on SSD of this one is not read there unless \

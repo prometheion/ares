@@ -295,8 +295,8 @@ impl Pipeline for DenseLoad<'_> {
         super::log_rope(options, trained, file, scalable, served);
         let longest = context.min(served);
         let pages = plan::pool_pages(context, parallel);
-        if let (Some(dir), Some(text)) = (options.cache.as_deref(), to_keep) {
-            split::write(dir, &options.model, &text);
+        if let Some((file, text)) = to_keep {
+            split::write(&file, &text);
         }
         log_split(&held, split, why_split, &spread, why_shares);
         log_context(
@@ -971,8 +971,8 @@ impl Planning<'_> {
 
     /// The shares of `devices` under `split`: the ones kept in the prompt cache's directory for
     /// `key`, where there are and fit the memory of this load as it is, else chosen as the load
-    /// chooses them. The last value is the text to keep for shares chosen now, where the
-    /// directory is given and the operator named no shares.
+    /// chooses them. The last value is the file and text to keep for shares chosen now, where
+    /// the directory is given and the operator named no shares.
     fn spread_of(
         &self,
         options: &LoadOptions,
@@ -980,7 +980,7 @@ impl Planning<'_> {
         devices: &[DeviceFacts],
         split: SplitKind,
         key: &SplitKey,
-    ) -> Result<(Spread, &'static str, Option<String>), LoadError> {
+    ) -> Result<(Spread, &'static str, ToKeep), LoadError> {
         if split == SplitKind::Single {
             let (spread, why) = self.spread(options, site, devices, split)?;
             return Ok((spread, why, None));
@@ -1009,7 +1009,12 @@ impl Planning<'_> {
             }
         }
         let (spread, why) = self.spread(options, site, devices, split)?;
-        let to_keep = keep.and_then(|_| KeptSplit::text(key, &spread));
+        let to_keep = match (keep, KeptSplit::text(key, &spread)) {
+            (Some(dir), Some(text)) => {
+                Some((split::keyed_file(dir, &options.model, &key.text()), text))
+            }
+            _ => None,
+        };
         Ok((spread, why, to_keep))
     }
 
@@ -1824,16 +1829,20 @@ fn drafter_key(part: &Options) -> String {
     if parts.is_empty() { "none".to_owned() } else { parts.join("; ") }
 }
 
-/// A dense split kept in `<model>.split` in the prompt cache's directory: for which key and the
-/// shares it holds.
+/// The file and text to write for the shares a load chose now.
+type ToKeep = Option<(PathBuf, String)>;
+
+/// A dense split kept in `<model>-<hash>.split` in the prompt cache's directory: for which key
+/// and the shares it holds.
 struct KeptSplit {
     file: PathBuf,
     spread: Spread,
 }
 
 impl KeptSplit {
-    /// Reads the split kept in `dir` for `key` and `devices` of `split`, if there is one. Another
-    /// key is ignored; a damaged file is ignored with a warning; neither is an error.
+    /// Reads the split kept in `dir` for `key` and `devices` of `split`, if there is one. A key
+    /// that matches no file is simply none kept; a damaged file is ignored with a warning;
+    /// neither is an error.
     fn read(
         dir: &Path,
         model: &Path,
@@ -1841,13 +1850,9 @@ impl KeptSplit {
         split: SplitKind,
         devices: usize,
     ) -> Option<Self> {
-        let kept = split::Kept::read(dir, model)?;
+        let file = split::keyed_file(dir, model, &key.text());
+        let kept = split::Kept::read(&file)?;
         if !key.matches(&kept) {
-            tracing::info!(
-                "plan: the split kept in {} is for another model, devices or options: the \
-                 shares are chosen anew",
-                kept.file().display()
-            );
             return None;
         }
         match Self::parse(&kept, split, devices) {
@@ -3529,13 +3534,14 @@ mod tests {
     /// measured at this load differs; the plan's line says they are kept, not measured.
     #[test]
     fn a_kept_split_is_taken_although_the_measured_rate_differs() {
-        let (dir, model, gguf, options, part, key, wide) = kept_case("dense-kept-rate");
+        let (_dir, _model, gguf, options, part, key, wide) = kept_case("dense-kept-rate");
         let plan = dense_planning(&gguf, &part, &options);
         let site = site();
         let (first, why, pending) =
             plan.spread_of(&options, &site, &wide, SplitKind::Tensor, &key).unwrap();
         assert_eq!(why, "by the copy rate measured at load");
-        split::write(dir.path(), &model, &pending.expect("the split is kept"));
+        let (file, text) = pending.expect("the split is kept");
+        split::write(&file, &text);
         let equal = vec![
             DeviceFacts { ordinal: 0, bandwidth: 1.0, ..wide[0].clone() },
             DeviceFacts { ordinal: 1, bandwidth: 1.0, ..wide[1].clone() },
@@ -3556,7 +3562,8 @@ mod tests {
         let plan = dense_planning(&gguf, &part, &options);
         let site = site();
         let saved = Spread::Tensor(vec![0.8, 0.2]);
-        split::write(dir.path(), &model, &KeptSplit::text(&key, &saved).unwrap());
+        let saved_file = split::keyed_file(dir.path(), &model, &key.text());
+        split::write(&saved_file, &KeptSplit::text(&key, &saved).unwrap());
         let equal = vec![
             DeviceFacts { ordinal: 0, bandwidth: 1.0, ..wide[0].clone() },
             DeviceFacts { ordinal: 1, bandwidth: 1.0, ..wide[1].clone() },
@@ -3630,9 +3637,64 @@ mod tests {
                 plan.spread_of(&options, &site, &equal, variant.split, &variant).unwrap();
             assert_ne!(why, "kept from an earlier load", "{what}: {why}");
             assert_ne!(spread, saved, "{what}: the shares were measured anew");
-            let pending = pending.unwrap_or_else(|| panic!("{what}: the new shares are kept"));
-            assert!(pending.starts_with(&variant.text()), "{what}: {pending}");
+            let (file, text) = pending.unwrap_or_else(|| panic!("{what}: the new shares are kept"));
+            assert_eq!(file, split::keyed_file(dir.path(), &model, &variant.text()), "{what}");
+            assert!(text.starts_with(&variant.text()), "{what}: {text}");
         }
+        assert!(saved_file.exists());
+    }
+
+    /// #626 round 2: two set-ups of one model file in one cache folder keep their shares in
+    /// files of their own and each load takes its own, in turn.
+    #[test]
+    fn two_keys_in_one_folder_each_take_their_own() {
+        let (dir, model, gguf, options, part, key_a, wide) = kept_case("dense-kept-two-keys");
+        let plan = dense_planning(&gguf, &part, &options);
+        let site = site();
+        let key_b = SplitKey { context: key_a.context + 4096, ..key_a.clone() };
+        let file_a = split::keyed_file(dir.path(), &model, &key_a.text());
+        let file_b = split::keyed_file(dir.path(), &model, &key_b.text());
+        assert_ne!(file_a, file_b);
+        let name = file_a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("model-") && name.ends_with(".split"), "{name}");
+        assert_eq!(name.len(), "model-".len() + 12 + ".split".len(), "{name}");
+        let rate_a = vec![
+            DeviceFacts { ordinal: 0, bandwidth: 4.0, ..wide[0].clone() },
+            DeviceFacts { ordinal: 1, bandwidth: 1.0, ..wide[1].clone() },
+        ];
+        let rate_b = vec![
+            DeviceFacts { ordinal: 0, bandwidth: 1.0, ..wide[0].clone() },
+            DeviceFacts { ordinal: 1, bandwidth: 4.0, ..wide[1].clone() },
+        ];
+        let (spread_a, why_a, pending_a) =
+            plan.spread_of(&options, &site, &rate_a, SplitKind::Tensor, &key_a).unwrap();
+        assert_eq!(why_a, "by the copy rate measured at load");
+        let (kept_a, text_a) = pending_a.expect("key A keeps its shares");
+        assert_eq!(kept_a, file_a);
+        split::write(&kept_a, &text_a);
+        let (spread_b, _, pending_b) =
+            plan.spread_of(&options, &site, &rate_b, SplitKind::Tensor, &key_b).unwrap();
+        let (kept_b, text_b) = pending_b.expect("key B keeps its shares");
+        assert_eq!(kept_b, file_b);
+        split::write(&kept_b, &text_b);
+        assert_ne!(spread_a, spread_b);
+        let equal = vec![
+            DeviceFacts { ordinal: 0, bandwidth: 1.0, ..wide[0].clone() },
+            DeviceFacts { ordinal: 1, bandwidth: 1.0, ..wide[1].clone() },
+        ];
+        for _ in 0..2 {
+            let (got_a, why_a, pending_a) =
+                plan.spread_of(&options, &site, &equal, SplitKind::Tensor, &key_a).unwrap();
+            assert_eq!(got_a, spread_a);
+            assert_eq!(why_a, "kept from an earlier load");
+            assert!(pending_a.is_none());
+            let (got_b, why_b, pending_b) =
+                plan.spread_of(&options, &site, &equal, SplitKind::Tensor, &key_b).unwrap();
+            assert_eq!(got_b, spread_b);
+            assert_eq!(why_b, "kept from an earlier load");
+            assert!(pending_b.is_none());
+        }
+        assert!(file_a.exists() && file_b.exists());
     }
 
     /// #626: kept shares that no longer fit the devices' memory as it is are not taken; the
@@ -3657,13 +3719,14 @@ mod tests {
                 ..wide[1].clone()
             },
         ];
-        split::write(dir.path(), &model, &KeptSplit::text(&key, &saved).unwrap());
+        let file = split::keyed_file(dir.path(), &model, &key.text());
+        split::write(&file, &KeptSplit::text(&key, &saved).unwrap());
         let (spread, why, pending) =
             plan.spread_of(&options, &site, &tight, SplitKind::Tensor, &key).unwrap();
         assert_ne!(why, "kept from an earlier load");
         assert_ne!(spread, saved);
-        let pending = pending.expect("the new shares are kept");
-        split::write(dir.path(), &model, &pending);
+        let (kept_file, text) = pending.expect("the new shares are kept");
+        split::write(&kept_file, &text);
         let (again, why, pending) =
             plan.spread_of(&options, &site, &tight, SplitKind::Tensor, &key).unwrap();
         assert_eq!(again, spread);
@@ -3677,7 +3740,7 @@ mod tests {
         let (dir, model, gguf, options, part, key, wide) = kept_case("dense-kept-damaged");
         let plan = dense_planning(&gguf, &part, &options);
         let site = site();
-        let file = split::file(dir.path(), &model);
+        let file = split::keyed_file(dir.path(), &model, &key.text());
         let (expected, why) = plan.spread(&options, &site, &wide, SplitKind::Tensor).unwrap();
         for text in [
             "not a line of pairs\n".to_owned(),
