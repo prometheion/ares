@@ -1671,7 +1671,13 @@ mod tests {
     fn the_self_check_help_and_user_pages_name_the_options_it_takes() {
         let takes: Vec<String> = SELF_CHECK_TAKES.iter().map(|flag| (*flag).to_owned()).collect();
         let help = ares_server::options::find("--self-check").unwrap().0.help;
-        let after = help.split_once("takes only ").expect("help names the options it takes").1;
+        let after = help
+            .split_once("takes only ")
+            .expect(
+                "options.rs --self-check help no longer has the list of the self-check's options \
+                 in the form the test reads: \"takes only \"",
+            )
+            .1;
         let (list, _) = after.split_once(" (").expect("help ends the list before its note");
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let page = |name: &str| {
@@ -1684,14 +1690,26 @@ mod tests {
             .lines()
             .find(|line| line.contains("--self-check <") && line.contains("takes only"))
             .expect("options.md has the --self-check row");
-        let after = row.split_once("takes only ").expect("options.md lists them").1;
+        let after = row
+            .split_once("takes only ")
+            .expect(
+                "docs/user/options.md no longer has the list of the self-check's options in the \
+                 form the test reads: \"takes only \"",
+            )
+            .1;
         let (list_options, _) = after.split_once(';').expect("options.md ends the list");
         let self_check_page = page("self-check.md");
         let row = self_check_page
             .lines()
             .find(|line| line.starts_with("| Other options |"))
             .expect("self-check.md has the Other options row");
-        let after = row.split_once("facts of the machine: ").expect("self-check.md lists them").1;
+        let after = row
+            .split_once("facts of the machine: ")
+            .expect(
+                "docs/user/self-check.md no longer has the list of the self-check's options in \
+                 the form the test reads: \"facts of the machine: \"",
+            )
+            .1;
         let (list_self_check, _) =
             after.split_once(". Every other").expect("self-check.md ends the list");
         for (source, text) in [

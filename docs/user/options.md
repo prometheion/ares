@@ -330,7 +330,8 @@ turned into an underscore, in capitals.
 | `--no-reasoning-preserve` | `ARES_REASONING_PRESERVE=false` |
 
 - `ARES_CONFIG=<FILE>` names the config file when the command line names none.
-- An option that may repeat (`--chat-var`, `--lora`, `--lora-scaled`) takes one value from the environment.
+- An option that may repeat (`--chat-var`, `--lora`, `--lora-scaled`) takes one value from the
+  environment.
 - Variables without the `ARES_` prefix are never read: a shell's `CTX` or
   `CONTEXT` changes nothing.
 - A value is checked as on the command line, and an error names the variable.

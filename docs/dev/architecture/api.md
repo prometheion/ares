@@ -598,8 +598,8 @@ arguments (5 µs, 53 µs at most).
 
 These models sometimes write `<tool_call>` while still thinking, without `</think>`. When tools may
 be called (`auto`, `required`, a named function) the marker ends the reasoning where it stands, as
-llama-server does for these templates (llama.cpp's `thinking_end_tags`, `common/chat.cpp`). The marker is the detected
-`ToolFormat`'s trigger and the tags are the detected thinking's.
+llama-server does for these templates (`thinking_end_tags` in llama.cpp's `common/chat.cpp`). The
+marker is the detected `ToolFormat`'s trigger and the tags are the detected thinking's.
 
 - **The engine.** The request's structure names the marker as an interrupt
   ([Structured output](structured-output.md#a-text-that-ends-the-reasoning)) with the call rule.

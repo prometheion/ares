@@ -13,7 +13,7 @@ build does not run ([overview.md, "Scope"](overview.md#scope)).
   device), so a machine without `nvcc` builds the server for Vulkan.
 - The shader compiler (`glslc`) is needed to build, not to run; `build.rs` compiles every
   `shaders/*.comp` and the generated variants, and lists them in the generated
-  `$OUT_DIR/shader_images.rs`, which `weights.rs:25` includes.
+  `$OUT_DIR/shader_images.rs`, which `weights.rs` includes.
 
 Per-GPU numbers: [`experiments/vulkan-kernels.md`](../experiments/vulkan-kernels.md),
 [`vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md),
@@ -98,8 +98,8 @@ bottom-of-pipe one ends every batch.
   changes; model and sampler commands), its waits and the conductor's time between steps, and log
   a line every `STEPS` steps (#182: a line whose recording is mostly submitting points at the
   driver).
-- A kernel is named by its shader (the image's name in the generated `shader_images.rs`, its variant after `#`),
-  its entry point where not `main`, and its specialization constants.
+- A kernel is named by its shader (the image's name in the generated `shader_images.rs`, its variant
+  after `#`), its entry point where not `main`, and its specialization constants.
 
 `ARES_TEST_VULKAN_STEP=<levers>` (the server's; `ares_vulkan::turn_off_step_levers`) turns off
 step levers by name to time each with one build: `barriers` (every source in every barrier),
