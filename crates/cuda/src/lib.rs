@@ -54,6 +54,10 @@ mod tower;
 pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
+pub use ares_core::attention::{
+    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttnItem, AttnRow,
+    CacheFormat, ENTRY_CELLS, FAR_ENTRY, PlanLayout,
+};
 pub use ares_core::dflash::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     DflashTreeNode, Ring, Selector,
@@ -66,11 +70,9 @@ pub use ares_core::tower::{HeadShape, PositionGrid};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
-    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
-    AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
-    FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters,
-    PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanBuffers, PlanConfig, PlanLayout,
-    Planner,
+    AttendBuffers, AttentionKernels, AttnShape, CacheGeometry, FAR_BLOCK_CELLS,
+    FAR_BLOCKS_PER_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters, PROMPT_BLOCKS_PER_MULTIPROCESSOR,
+    PROMPT_WAVES, Plan, PlanBuffers, PlanConfig, Planner,
 };
 pub use calls::{HipCalls, count_hip_calls, take_hip_calls};
 pub use device::{

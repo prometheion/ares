@@ -132,6 +132,10 @@ mod tower;
 mod transfer;
 mod weights;
 
+pub use ares_core::attention::{
+    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttnItem, AttnRow,
+    CacheFormat, ENTRY_CELLS, FAR_ENTRY, PlanLayout,
+};
 pub use ares_core::dflash::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     DflashTreeNode, Ring, Selector,
@@ -144,9 +148,8 @@ pub use ares_core::tower::{HeadShape, PositionGrid};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
-    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
-    AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
-    FAR_ENTRY, FarTable, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
+    AttendBuffers, AttentionKernels, AttnShape, CacheGeometry, FarTable, Plan, PlanBuffers,
+    PlanConfig, Planner,
 };
 pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress, Wait,

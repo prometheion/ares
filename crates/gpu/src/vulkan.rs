@@ -1556,21 +1556,10 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     }
 }
 
-fn cache_format(f: CacheFormat) -> ares_vulkan::CacheFormat {
-    match f {
-        CacheFormat::F16 => ares_vulkan::CacheFormat::F16,
-        CacheFormat::Q8 => ares_vulkan::CacheFormat::Q8,
-        CacheFormat::Q7 => ares_vulkan::CacheFormat::Q7,
-        CacheFormat::Q6 => ares_vulkan::CacheFormat::Q6,
-        CacheFormat::Q5 => ares_vulkan::CacheFormat::Q5,
-        CacheFormat::Q4 => ares_vulkan::CacheFormat::Q4,
-    }
-}
-
 fn geometry(g: &CacheGeometry) -> ares_vulkan::CacheGeometry {
     ares_vulkan::CacheGeometry {
-        k: cache_format(g.k),
-        v: cache_format(g.v),
+        k: g.k,
+        v: g.v,
         head_dim: g.head_dim,
         kv_heads: g.kv_heads,
         kv_total: g.kv_total,
@@ -1709,7 +1698,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
                 vk(src),
                 rows,
                 head_dim,
-                cache_format(format),
+                format,
                 use_mean,
                 vk(mean_out),
                 vk(rows_out),
@@ -2951,16 +2940,6 @@ mod tests {
             (crate::SelectionRule::WholeBlocks, ares_vulkan::SelectionRule::WholeBlocks),
         ] {
             assert_eq!(vk_selection(from), to);
-        }
-        for (from, to) in [
-            (CacheFormat::F16, ares_vulkan::CacheFormat::F16),
-            (CacheFormat::Q8, ares_vulkan::CacheFormat::Q8),
-            (CacheFormat::Q7, ares_vulkan::CacheFormat::Q7),
-            (CacheFormat::Q6, ares_vulkan::CacheFormat::Q6),
-            (CacheFormat::Q5, ares_vulkan::CacheFormat::Q5),
-            (CacheFormat::Q4, ares_vulkan::CacheFormat::Q4),
-        ] {
-            assert_eq!(cache_format(from), to);
         }
     }
 

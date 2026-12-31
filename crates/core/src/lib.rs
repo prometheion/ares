@@ -7,6 +7,7 @@
 //! makes "does it fit" a question answered before anything is allocated
 //! ([`ledger`]) and the one timing loop of the measurements at load ([`timing`]).
 
+pub mod attention;
 pub mod dflash;
 pub mod error;
 pub mod experts;
@@ -19,6 +20,11 @@ pub mod timing;
 pub mod tower;
 pub mod units;
 
+pub use attention::{
+    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttnItem, AttnRow,
+    CacheFormat, ENTRY_CELLS, FAR_ENTRY, ITEM_CAUSAL, ITEM_CONVERTED, ITEM_FINAL, ITEM_SLIDING,
+    ITEM_TENSOR, PlanLayout,
+};
 pub use dflash::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     DflashTreeNode, Ring, Selector,
