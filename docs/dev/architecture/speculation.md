@@ -186,7 +186,7 @@ smallest of up to three):
   of experts the round needs, so it waits for them however few rows it has: on the 35B 27 ms more behind a prompt of
   1000 to 4000 rows and 80 ms more behind a longer one, where the second round behind it has hardly any or
   14 ms. One such step of 215 ms had a row believed 38 to 44 ms, not 13, for a whole reply
-  ([qwen4-35b.md](../experiments/qwen4-35b.md#drafts-with-several-requests-at-once)).
+  ([qwen4-35b.md](../experiments/qwen4-35b.md#drafts-with-several-requests-at-once-2026-12-31)).
 
 **A size that has not run for 256 measurements of the table is old:**
 
@@ -355,7 +355,8 @@ Its default on the 27B is the rows of one launch of the few-row weight kernels
 (`ares_cuda::MAX_BATCH`, 8): inside a launch a longer window costs rows but no weights, and the
 table measured at load says what a second launch costs, so a longer window is only worth reserving
 for text that is copied for many tokens in a row. On the mixtures it is 4 (at most 8), where a
-rejected draft costs what a token costs. Everything below the window is the policy's: a window of 8
+rejected draft costs what a token costs: 8 is faster for one request behind a long prompt and slower for
+two at once ([qwen4-35b.md](../experiments/qwen4-35b.md#drafts-with-several-requests-at-once-2026-12-31)). Everything below the window is the policy's: a window of 8
 rows is a possible chain of 7 links, and a step uses as many as pay.
 
 A step's cost is not a line (`base + per_row * rows`): the ninth row costs a launch, which the

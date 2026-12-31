@@ -3091,8 +3091,8 @@ for tests that no server option reaches (weight products in f16, sums in f32).
 ## Longer windows (2026-12-31)
 
 RTX 5060 Ti 16 GB, `UD-Q4_K_XL` unless named, `--context 262144 --kv q8 --ram 24G --parallel 1` for
-one request (four requests at once use `--parallel 4`), greedy, max 512 tokens. New MTP and none
-rows are from build 12631e86e (#624); DFlash rows are from build abea15b6d. Texts: code LRU cache,
+one request, greedy, max 512 tokens. MTP and none rows are from build 12631e86e (#624), DFlash rows from
+abea15b6d. Texts: code LRU cache,
 code edit, JSON list, English prose, German prose, tool call, and code behind 19 029 tokens.
 `--draft-vocab` is `qwen35-general.txt` without its `# tokenizer:` line; every DFlash plan line
 names `tap attn_input` and its Q8_0 file. Mistral 5 Nano used `--ram 44G` and its own Q8_0 MTP
@@ -3119,17 +3119,85 @@ prose wrote 78 to 84 tokens/s with a drafter against 89 without; those rows are 
 | Mistral 5 Nano MTP 4 | 56.0 | 65.2 | 55.5 | 48.3 | 58.5 | 51.9 | 51.1 | 55.2 | 234 | 1.55 | 61 | 4.7 | 26.4 | 2674 | 484 |
 | Mistral 5 Nano MTP 8 | 57.2 | 65.5 | 56.6 | 48.2 | 56.2 | 51.0 | 51.4 | 55.2 | 231 | 1.69 | 57 | 5.2 | 27.3 | 2660 | 484 |
 
-| four requests or long prompts | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| long prompts | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| four requests: none | 188.2 | 192 | 4.00 | - | 0.0 | 21.3 | 5660 | 567 |
-| four requests: MTP 4 | 172.4 | 227 | 4.28 | 77 | 4.4 | 23.6 | 5320 | 594 |
-| four requests: MTP 8 | 168.8 | 211 | 4.07 | 78 | 5.2 | 23.1 | 5320 | 594 |
-| four requests: MTP 8 + list | 168.9 | 178 | 4.15 | 81 | 2.6 | 23.6 | 5320 | 594 |
-| four requests: DFlash incoai 8 | 161.6 | 166 | 4.37 | 83 | 4.0 | 24.7 | 4980 | 826 |
 | long prompts: none | 57.2 | 2905 | 1.00 | - | 0.0 | 17.5 | 5960 | 339 |
 | long prompts: MTP 8 | 76.0 | 2880 | 2.83 | 56 | 6.2 | 31.5 | 5640 | 372 |
 | long prompts: DFlash incoai 8 | 80.4 | 1852 | 2.75 | 55 | 4.4 | 31.2 | 5280 | 604 |
 
-MTP takes cap 8 (106.8 against 104.8 tokens/s on UD-Q4_K_XL; level on Nano, 0.9% down on IQ3).
-DFlash2 takes cap 8 (107.5 against 95.5; drafting 3.7 to 3.9 ms). Best one request MTP 8 + list,
-four requests none (188.2 against 172.4), long prompts MTP 8 (76.0 decode at 2880 prompt tokens/s).
+MTP is a little faster with 8 rows than with 4 (106.8 against 104.8 tokens/s on UD-Q4_K_XL; level on Nano, 0.9% down on
+IQ3). DFlash2 is clearly so (107.5 against 95.5; drafting 3.7 to 3.9 ms). Best for one request is MTP 8 + list, for long
+prompts MTP 8 (76.0 decode at 2880 prompt tokens/s). Four requests at once, and why the default stays at 4, are in the
+next section.
+
+## Drafts with several requests at once (2026-12-31)
+
+RTX 5060 Ti 16 GB, `UD-Q4_K_XL`, `--context 262144 --kv q8 --ram 24G --parallel 4`, greedy, builds 12631e86e (#624) and
+this branch. The runs above had four requests of 512 tokens at 188.2 tokens/s without a drafter and at 172.4 with the MTP
+block. That is not the price of a round that drafts.
+
+**What the four requests measured.** Without drafts replies of one length end together. With drafts the replies that
+draft well end first, and the others go on with one to three rows a step. From the step logs of those runs, tokens/s:
+
+| | while all four run | from the first end on | whole |
+| --- | --- | --- | ---: |
+| none, two runs | 181.8, 195.2 | - | 188.5 |
+| MTP, six runs (window 4 and 8, with the list) | 183.7 (173.6 to 191.0) | 141.8 (134.3 to 160.0) | 170.4 |
+
+The time while four run is 2.5 % slower, the whole 9.6 %. An average over all steps hides it: 40 to 224 of about 490 steps had a
+drafting step before them, so its 4.4 ms do not belong to each. Replies of 300 to 760 tokens, one behind the other on
+each of four connections (three loads each, before the change below):
+
+| | none | MTP, window 4 |
+| --- | --- | --- |
+| four at once, while all run | 175.4 (173.9 to 177.6) | 173.5 (171.2 to 176.9) |
+| two at once | 123.7 (122.4 to 124.6) | 141.3 (138.6 to 143.3) |
+| one request, mean of five texts | 74.7 (74.0 to 75.6) | 99.4 (99.2 to 99.6) |
+| four agents (`tools/agent-load.py`), turns a minute | 16.61 (16.32 to 16.86) | 16.33 (16.06 to 16.58) |
+
+**Where the drafter's gain goes.** Its memory. The same work on four connections, two loads each:
+
+| | expert slots | tokens/s |
+| --- | ---: | --- |
+| no drafter | 5680 | 174.4, 175.0 |
+| the block loaded, `"draft": false` in every request | 5320 | 160.3, 165.1 |
+| no drafter, `--vram 14.45G` | 5160 | 153.2, 157.7 |
+
+The 360 slots the block takes cost about 7 %, and its drafts bring about that back (171 to 174 tokens/s in the loads
+below), so with four requests the two set-ups are level. Agents also lose a little in their prompts: 40 000 rows took 7.2 to
+8.5 s in four loads with the block and 6.2 in one without.
+
+**What the policy believed wrongly** was the price of a round behind a prompt. The prompt's step takes the slots of experts
+the round needs. In eight traces the first round was 27 ms dearer than its size behind a prompt of 1000 to 4000 rows and 80 ms
+behind a longer one, the second 0 and 14 ms. It counted as a step of its size: one row took 215 ms behind 19 000 tokens and was
+believed 38 to 44 for the whole reply, not 13, and with what the refill made of a cell's cost a third row was believed too dear
+for a second link. The chains stayed at one draft that was right nine times in ten. That round teaches no price now. The form
+was chosen among six in two sets of three loads a form; the table is a set of its own, four loads each in turn, none left
+out, tokens/s. The six long texts were added when the fault had been seen, so they show it at its largest:
+
+| | before, window 4 | now, window 4 | now, window 8 |
+| --- | --- | --- | --- |
+| one request, mean of five texts (one behind 19 000 tokens) | 100.4 (99.4 to 101.9) | 103.1 (101.2 to 105.6) | 105.9 (103.0 to 108.9) |
+| one behind 9500 to 19 000 tokens, mean of six | 108.1 (105.8 to 109.8) | 119.0 (117.6 to 120.9) | 128.6 (125.1 to 131.8) |
+| two at once | 139.8 (138.5 to 141.2) | 138.2 (136.9 to 139.9) | 135.9 (133.9 to 137.9) |
+| four at once | 171.1 (167.8 to 174.0) | 174.4 (173.4 to 175.8) | 174.0 (172.7 to 175.0) |
+| four agents (three loads), turns a minute | 16.73 (16.65 to 16.85) | 16.58 (16.35 to 16.95) | 16.96 (16.80 to 17.09) |
+| Mistral 5 Nano (`--ram 44G`, two loads): one request, the five texts | 55.5 (55.4 to 55.5) | 55.7 (55.6 to 55.8) | 55.1 (54.9 to 55.4) |
+| Nano: one behind 9500 to 19 000 tokens, mean of three | 59.9 (59.1 to 60.6) | 60.2 (59.0 to 61.4) | 58.6 (58.3 to 59.0) |
+| Nano: four at once | 93.2 (92.5 to 93.8) | 94.2 (94.1 to 94.2) | 93.6 (93.1 to 94.1) |
+
+With window 4 replies behind long prompts gain 10 % on the 35B. No other line is shown to differ, and Nano gains nothing. With window 8 they
+gain 19 %, and two requests at once are 2.8 % slower, more than loads differ by.
+
+**Tried and left out**, on the same machine, three loads each against the old rule: prices over 32 steps instead of eight
+(a plain step was believed 6.6 % too dear in the rounds that drafted and then 0.5 % too cheap, and nothing got faster); no
+term for the cells in a mixture's rounds, which has part in the same fault (alone 101.0 tokens/s behind long prompts against
+110.4, with this change 115.2 against 119.0 without it); and the three together. A simulation had the three
+together as the best.
+
+**The window stays at 4.** With this change 8 rows write replies behind long prompts 8 % faster than 4 on this file and are
+level with four requests (174.0 against 174.4) and for the agents, but two at once are 1.7 % slower. IQ3_XXS, where 8 was
+0.9 % slower before, has not been measured with this change, and Nano has two loads, which show no gain. Whoever serves one
+request at a time takes `--window 8`.
+
+Not measured: a second machine or card, Vulkan, AMD, IQ3_XXS, and a third load of Nano (the machine was switched off). A dense model's prices do not change.

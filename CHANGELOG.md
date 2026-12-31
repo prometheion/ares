@@ -43,6 +43,7 @@ the release's notes.
 - The CPU computes experts in MXFP4 (Mistral 5 Nano) with a kernel of their own (#605)
 - Models with more than 8 query heads a KV head read K and V in RAM faster on CUDA, 12 to 15 times on an RTX 5060 Ti: Mistral 5 Nano keeps more experts in VRAM there and decodes 7 to 9 % faster at short lengths; cold prompts past 100K tokens are read 1.5 % slower (#606)
 - Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#624)
+- Drafts of a mixture behind a long prompt no longer stop at one a round: on an RTX 5060 Ti Qwen4-35B (UD-Q4_K_XL) writes replies behind 9500 to 19 000 tokens about 10 % faster (#0)
 - A load on Vulkan makes five pipelines fewer (#620)
 - Prompts of Mistral 5 Nano whose experts are not all in VRAM are read 1.2 to 2.7 times as fast on an RTX 5060 Ti (300 tokens 1.2, 1000 to 2000 1.8, 6000 2.7, 24 500 1.5 times); four agents take twice as many turns a minute there, and 13 % more on Qwen4-35B: the CPU has a kernel for many rows of an expert and helps at every length, and a pass computes each expert for all its rows at once. Prompts of Flash-Next are read 2 to 3 % slower at `--ram 12G`, since the CPU's job now counts in the limit (#636)
 - Sparse attention in mixtures scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#636)
