@@ -14,6 +14,12 @@ the release's notes.
 
 ### Bug fixes
 
+### Other
+
+## 0.1.1 - 2026-12-31
+
+### Bug fixes
+
 - A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
 - The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
@@ -30,8 +36,6 @@ the release's notes.
 - Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
 - A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#630)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
-
-### Other
 
 ## 0.1.0 - 2026-12-29
 
