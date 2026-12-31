@@ -98,6 +98,39 @@ fn a_text_resumes_from_ssd_in_another_engine_with_the_same_tokens() {
     e.consistent();
 }
 
+/// A slow drive (`SsdConfig::before_write`) still gets the whole plan of the stop, newest
+/// conversation first, and the next start finds every conversation.
+#[test]
+fn a_slow_drive_gets_the_stop_plan_whole_and_the_next_start_finds_it() {
+    let dir = TempDir::new("slow-stop");
+    let model = model(1, |_| {});
+    let slow = SsdGate(Arc::new(|| std::thread::sleep(Duration::from_millis(2))));
+    let at = SsdConfig { before_write: Some(slow), ..store(&dir.0) };
+    let (older, newer) = (text_of(11, 200), text_of(12, 200));
+    let e = engine(&model, config(256, 8, Some(at)));
+    let first = e.ask(&older, 20);
+    let second = e.ask(&newer, 20);
+    drop(e);
+    // Every conversation of the plan went through the slow drive.
+    let s = stored(&model, &dir.0);
+    assert!(s.store_pages >= 30, "{s:?}");
+    assert!(s.store_states >= 8, "{s:?}");
+
+    // The next start finds both conversations, and the newest resumes from its end.
+    let e = engine(&model, config(256, 8, Some(store(&dir.0))));
+    let newer_turn = format!("{newer}{}{}", second.run.text, text_of(13, 40));
+    let b = e.ask(&newer_turn, 20);
+    assert_eq!(b.run.text, fresh(&newer_turn, 20));
+    assert!(b.report.cached_tokens >= 219, "{:?}", b.report);
+    assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
+    let older_turn = format!("{older}{}{}", first.run.text, text_of(14, 40));
+    let c = e.ask(&older_turn, 20);
+    assert_eq!(c.run.text, fresh(&older_turn, 20));
+    assert!(c.report.cached_tokens >= 219, "{:?}", c.report);
+    assert_eq!(c.report.replayed_rows, 0, "{:?}", c.report);
+    e.consistent();
+}
+
 #[test]
 fn what_the_devices_gave_up_comes_back_from_ssd() {
     let dir = TempDir::new("evicted");
