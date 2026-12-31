@@ -42,8 +42,10 @@
 //! A model whose steps wait for what they fetch (experts that no tier of
 //! VRAM holds) has a dearest step that is not late: it is the step that
 //! fetched, and the rows that fetched are what a size costs. Its prices take
-//! the plain mean of the last eight ([`Estimate::Mean`]); the rules for old
-//! sizes are the same.
+//! the plain mean ([`Estimate::Mean`]); the rules for old sizes are the same.
+//! For rounds that mean is over the last 32 ([`KEPT_OF_BURSTS`]): such steps
+//! come in bursts, and a round that drafts leaves the price of the plain step
+//! as the last burst had it.
 //!
 //! Between two measured row counts the price is interpolated, below the
 //! smallest it is the smallest, above the largest it goes on with the slope of
@@ -55,12 +57,22 @@
 //! the rows cost with next to no context, so what a step takes beyond them is
 //! what its cells cost ([`PriceTable::per_cell_ms`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::timing::{ContextFit, ExcessFit, Load};
 
 /// How many measurements of a count are kept.
 const KEPT: usize = 8;
+
+/// The same for the rounds of a model whose steps wait for what they fetch.
+/// What a step misses goes with the text, so dear steps come together: the
+/// plain steps of the 35B with four sequences took 23.3 ms, and the means of
+/// eight in a row were 1.8 ms apart, of what a draft is chosen by. The windows
+/// get drafts when the plain step looks dear, and while they do it does not
+/// run and stays as dear as its last measurements were. Over eight of them it
+/// was believed 6.6 % too dear in the rounds that drafted, over 32 it was 0.5 %
+/// too cheap.
+const KEPT_OF_BURSTS: usize = 32;
 
 /// After this many measurements of a curve without one of its own, a count's
 /// price is old: held between its neighbours', and tried again by whoever
@@ -78,8 +90,8 @@ pub enum Estimate {
     /// work on the machine held up moves nothing.
     #[default]
     WithoutLargest,
-    /// The plain mean of the last eight: for a model whose steps wait for
-    /// what they fetch, where the dearest step is the size's own cost.
+    /// The plain mean: for a model whose steps wait for what they fetch, where
+    /// the dearest step is the size's own cost.
     Mean,
 }
 
@@ -87,8 +99,7 @@ pub enum Estimate {
 #[derive(Clone, Debug)]
 struct Point {
     /// The last measurements, oldest first.
-    samples: [f64; KEPT],
-    len: usize,
+    samples: VecDeque<f64>,
     /// The measurements of the curve before the newest of this count.
     at: u64,
     /// The count was old and has been measured once since: it is tried once
@@ -98,34 +109,31 @@ struct Point {
 
 impl Point {
     fn of(ms: f64, at: u64) -> Self {
-        let mut samples = [0.0; KEPT];
-        samples[0] = ms;
-        Self { samples, len: 1, at, again: false }
+        Self { samples: VecDeque::from([ms]), at, again: false }
     }
 
-    fn push(&mut self, ms: f64) {
-        if self.len == KEPT {
-            self.samples.copy_within(1.., 0);
-            self.len -= 1;
+    /// One more measurement, of which the last `kept` stay.
+    fn push(&mut self, ms: f64, kept: usize) {
+        if self.samples.len() == kept {
+            self.samples.pop_front();
         }
-        self.samples[self.len] = ms;
-        self.len += 1;
+        self.samples.push_back(ms);
     }
 
     /// The smallest of up to three measurements (an old price and the trials
     /// beside it), and from four on their mean as `estimate` says.
     fn price(&self, estimate: Estimate) -> f64 {
-        let samples = &self.samples[..self.len];
+        let (samples, len) = (&self.samples, self.samples.len());
         let (smallest, largest) = samples
             .iter()
             .fold((f64::INFINITY, 0.0f64), |(low, high), ms| (low.min(*ms), high.max(*ms)));
-        if self.len <= 3 {
+        if len <= 3 {
             return smallest;
         }
         let sum = samples.iter().sum::<f64>();
         match estimate {
-            Estimate::WithoutLargest => (sum - largest) / (self.len - 1) as f64,
-            Estimate::Mean => sum / self.len as f64,
+            Estimate::WithoutLargest => (sum - largest) / (len - 1) as f64,
+            Estimate::Mean => sum / len as f64,
         }
     }
 }
@@ -133,22 +141,30 @@ impl Point {
 /// A price by a count (rows of a step, links of a chain), measured at some
 /// counts and interpolated between them, that follows the measurements and
 /// gives up on none of its counts (see the module).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Curve {
     points: BTreeMap<u32, Point>,
     /// The measurements taken.
     seen: u64,
     estimate: Estimate,
+    /// How many measurements of a count are kept.
+    kept: usize,
+}
+
+impl Default for Curve {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Curve {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_estimate(Estimate::default())
     }
 
     /// A curve whose measurements make a price as `estimate` says.
     pub fn with_estimate(estimate: Estimate) -> Self {
-        Self { estimate, ..Self::default() }
+        Self { points: BTreeMap::new(), seen: 0, estimate, kept: KEPT }
     }
 
     /// The measured counts and their prices.
@@ -213,10 +229,10 @@ impl Curve {
             // it, and a machine that got faster lowers it at once.
             (Some(point), Some(old)) => {
                 *point = Point { again: true, ..Point::of(old, seen) };
-                point.push(ms);
+                point.push(ms, self.kept);
             }
             (Some(point), None) => {
-                point.push(ms);
+                point.push(ms, self.kept);
                 point.at = seen;
                 point.again = false;
             }
@@ -308,8 +324,12 @@ impl PriceTable {
     /// A table whose rows are priced as `estimate` says ([`Estimate::Mean`]
     /// for a model whose steps wait for what they fetch).
     pub fn with_estimate(estimate: Estimate) -> Self {
+        let kept = match estimate {
+            Estimate::WithoutLargest => KEPT,
+            Estimate::Mean => KEPT_OF_BURSTS,
+        };
         Self {
-            rows: Curve::with_estimate(estimate),
+            rows: Curve { kept, ..Curve::with_estimate(estimate) },
             load: Curve::new(),
             excess: ExcessFit::new(DECAY),
             context: Some(ContextFit::new(DECAY)),
@@ -320,9 +340,10 @@ impl PriceTable {
     /// says. A model whose steps wait for what they fetch runs few of them, and
     /// a fit of three numbers over the first few reads what one of them waited
     /// for as the cost of its cells; that cost is small beside the waiting, and
-    /// the rows' own price has it.
+    /// the rows' own price has it. Its sizes are not weighed against each other
+    /// from round to round, so few of their measurements are enough.
     pub fn for_prompts(estimate: Estimate) -> Self {
-        let table = Self::with_estimate(estimate);
+        let table = Self { rows: Curve::with_estimate(estimate), ..Self::with_estimate(estimate) };
         match estimate {
             Estimate::WithoutLargest => table,
             Estimate::Mean => Self { context: None, ..table },
@@ -767,6 +788,20 @@ mod tests {
         // mean is what the size gives its tokens over.
         assert!((trimmed.ms(4).unwrap() - (30.0 * 6.0 + 120.0) / 7.0).abs() < 1e-9);
         assert!((plain.ms(4).unwrap() - 52.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_rounds_of_a_mixture_remember_more_than_one_burst_and_its_prompts_do_not() {
+        let after_a_burst = |mut table: PriceTable| {
+            let mut step = |ms| table.observe(Load { rows: 4, cells: 0 }, ms);
+            (0..40).for_each(|_| step(22.0));
+            (0..8).for_each(|_| step(26.0));
+            table.rows_ms(4).unwrap()
+        };
+        assert_eq!(after_a_burst(PriceTable::with_estimate(Estimate::Mean)), 23.0);
+        assert_eq!(after_a_burst(PriceTable::for_prompts(Estimate::Mean)), 26.0);
+        // Steps that wait for nothing differ by what else the machine does, not in bursts.
+        assert_eq!(after_a_burst(PriceTable::new()), 26.0);
     }
 
     #[test]

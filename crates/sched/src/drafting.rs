@@ -292,7 +292,7 @@ fn expected_chain_ms(chain: &Curve, passes: &[(f64, f64)], links: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Offer;
+    use crate::{Estimate, Offer, PriceTable};
 
     /// What a step of `rows` rows costs: a millisecond a row, and 6 more from row `edge` on, as
     /// where a launch of the weights ends.
@@ -489,6 +489,33 @@ mod tests {
         // A drafter that ends no chain by bars has the ones it was given.
         policy.by_bars[0] = false;
         assert_eq!(bars(&policy, &own, 4), policy.needs[0][..4]);
+    }
+
+    #[test]
+    fn a_burst_of_dear_steps_starts_no_drafts_that_pay_only_against_it() {
+        // Four sequences of a mixture on one card: a step of their four rows takes 22 ms and each
+        // row more 3.5. A draft of one of them, right eight times in ten, brings 4.8 tokens in
+        // 28 ms, less than four in 22.
+        let mut table = PriceTable::with_estimate(Estimate::Mean);
+        (4..=8).for_each(|rows| table.measured(rows, 22.0 + 3.5 * f64::from(rows - 4)));
+        let step = |table: &mut PriceTable, ms| table.observe(Load { rows: 4, cells: 0 }, ms);
+        (0..32).for_each(|_| step(&mut table, 22.0));
+        // Eight steps in a row miss more experts. Against these alone the draft would pay, and
+        // while it is made no step says that they are over.
+        (0..8).for_each(|_| step(&mut table, 25.5));
+        let offers = [Offer::chain(1, &[0.8, 0.8, 0.8])];
+        let quiet = Wish { reads: 0, together: true, offers: &[] };
+        let wishes = [Wish { offers: &offers, ..quiet }, quiet, quiet, quiet];
+        let mut policy = sure_drafter(4);
+        let passes = policy.passes();
+        let price = |load: Load| table.trial_ms(load);
+        let choices = policy.choose_windows(&wishes, &price, 4, &passes, 0.6, 4);
+        assert!(choices.iter().all(|choice| choice.drafter.is_none()), "{choices:?}");
+        // Steps that stay dear are followed.
+        (0..32).for_each(|_| step(&mut table, 27.0));
+        let price = |load: Load| table.trial_ms(load);
+        let choices = policy.choose_windows(&wishes, &price, 4, &passes, 0.6, 4);
+        assert_eq!(choices[0].drafter, Some(1));
     }
 
     #[test]
