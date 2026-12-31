@@ -783,37 +783,105 @@ async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
     eprintln!("RES served with {which}");
     let mut server = Server::start(&model, Some(&template)).await;
     // The same conversation, the client sending back only what `content` said.
+    let first = server.reported;
     let answers = conversation(&mut server, Kind::Long, false).await;
 
     for turn in 1..3 {
         let (before, now) = (&answers[turn - 1], &answers[turn]);
+        let at = turn + 1;
+        let (kept, traced) = server.kept(first + turn - 1);
+        assert_eq!(
+            traced as u64,
+            before.prompt() + before.completion(),
+            "turn {at}: the trace holds {traced} tokens, not the {} of the turn before",
+            before.prompt() + before.completion()
+        );
         // The template writes an empty block where the prompt of the turn before had
-        // "<think>\n", so the new prompt parts from that sequence at the end of the
-        // old prompt: its last token, the newline, is one token with the next. A
-        // page is cached whole or not at all, so what is cached is the whole pages
-        // before that, and the rest of the old prompt is computed again with the new
-        // message. (The reply the model generated is not in the new prompt, so it is
-        // not computed again; it is gone.)
-        let parts = before.prompt() - 1;
-        assert_eq!(now.cached(), parts / u64::from(PAGE) * u64::from(PAGE), "turn {}", turn + 1);
-        assert_eq!(u64::from(now.report.computed_rows), now.prompt() - now.cached());
-        assert!(u64::from(now.report.computed_rows) >= parts % u64::from(PAGE));
+        // "<think>\n", so the new prompt parts from that sequence at the old prompt's end
+        // (with the real tokenizer its last token, the newline, is one token with the
+        // next, so it repeats all but one of the prompt's tokens). The cache matches the
+        // whole pages before that and the cells of the last tail page that the prompt
+        // repeats too, so it holds every repeated token. The tail's state was saved at
+        // the end of the generated reply, beyond where this prompt parts, so the rows
+        // after the last page checkpoint are replayed from it. (The reply the model
+        // generated is not in the new prompt, so it is not computed again; it is gone.)
+        let parts = kept as u64;
+        let checkpoint = parts / u64::from(PAGE) * u64::from(PAGE);
+        assert_eq!(
+            now.cached(),
+            parts,
+            "turn {at}: the prompt repeats {parts} tokens, and the cache holds the shared \
+             cells of the last tail page too, not only whole pages"
+        );
+        assert_eq!(
+            u64::from(now.report.replayed_rows),
+            parts - checkpoint,
+            "turn {at}: the replay is the rows from the page checkpoint at {checkpoint} to the \
+             {parts} cached cells"
+        );
+        assert_eq!(
+            u64::from(now.report.computed_rows),
+            now.prompt() - now.cached(),
+            "turn {at}: only the rows that are not cached are computed"
+        );
     }
 }
 
 #[tokio::test]
 async fn with_its_own_template_the_model_cannot_continue_from_its_replies_whatever_is_sent_back() {
     let Some(model) = crate::common::content_model_file() else { return };
+    let real = model.is_real();
     let mut server = Server::start(&model, None).await;
     // The template writes the thinking of a turn into the prompt only after the
     // last user message: in the next request the reply is an earlier turn.
     let answers = conversation(&mut server, Kind::Long, true).await;
     for turn in 1..3 {
         let (before, now) = (&answers[turn - 1], &answers[turn]);
-        // The prompt of the turn before ended with "assistant\n<think>\n"; this one
-        // has the reply without its thinking after "assistant\n". Whole pages only.
-        let parts = before.prompt() - 2;
-        assert_eq!(now.cached(), parts / u64::from(PAGE) * u64::from(PAGE), "turn {}", turn + 1);
-        assert_eq!(u64::from(now.report.computed_rows), now.prompt() - now.cached());
+        let at = turn + 1;
+        if real {
+            // The model's own template keeps the thinking of earlier turns (the server
+            // starts with preserve_reasoning on), so the prompt repeats the sequence of
+            // the turn before whole but its last token, which is generated and never
+            // computed. The tail of the last page holds those cells with its state at
+            // their end, so every repeated token is cached and no row is replayed.
+            let kept = before.prompt() + before.completion() - 1;
+            assert_eq!(
+                now.cached(),
+                kept,
+                "turn {at}: the template keeps the reply, so the prompt repeats the {kept} \
+                 computed tokens of the turn before"
+            );
+            assert_eq!(
+                now.report.replayed_rows, 0,
+                "turn {at}: the tail's state is at the end the prompt repeats: {:?}",
+                now.report
+            );
+        } else {
+            // The synthetic qwen35 model's template drops the thinking of earlier turns:
+            // the prompt of the turn before ended with "assistant\n<think>\n" and this one
+            // has the reply without its thinking after "assistant\n", so it repeats the
+            // prompt but its last two tokens. The cache matches the cells shared in the
+            // last tail page too, and the rows after the last page checkpoint are
+            // replayed from its state.
+            let parts = before.prompt() - 2;
+            let checkpoint = parts / u64::from(PAGE) * u64::from(PAGE);
+            assert_eq!(
+                now.cached(),
+                parts,
+                "turn {at}: the prompt repeats {parts} tokens, and the cache holds the shared \
+                 cells of the last tail page too, not only whole pages"
+            );
+            assert_eq!(
+                u64::from(now.report.replayed_rows),
+                parts - checkpoint,
+                "turn {at}: the replay is the rows from the page checkpoint at {checkpoint} to \
+                 the {parts} cached cells"
+            );
+        }
+        assert_eq!(
+            u64::from(now.report.computed_rows),
+            now.prompt() - now.cached(),
+            "turn {at}: only the rows that are not cached are computed"
+        );
     }
 }
