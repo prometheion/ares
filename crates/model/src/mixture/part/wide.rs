@@ -63,19 +63,14 @@ pub(crate) const CPU_ACT_BYTES: u64 = 32 << 20;
 
 /// The most rows whose sums the CPU gives back in one piece: the page-locked buffer holds two
 /// pieces, the device one.
-const SUMS_ROWS: u32 = 1024;
-
-/// The rows of a piece of sums in steps in which the CPU takes part up to `cpu_rows` rows.
-pub(super) fn sums_rows(cpu_rows: u32) -> u32 {
-    cpu_rows.min(SUMS_ROWS)
-}
+pub(super) const SUMS_ROWS: u32 = 1024;
 
 /// Page-locked bytes for the CPU's part of wide steps of up to `rows` rows of `n` values:
-/// the rows' activations as the CPU reads them (int8 codes and their scales) and two pieces of their
-/// sums.
-pub(super) fn cpu_host_bytes(n: u64, rows: u32) -> u64 {
+/// the rows' activations as the CPU reads them (int8 codes and their scales) and two pieces of `piece`
+/// rows of their sums.
+pub(super) fn cpu_host_bytes(n: u64, rows: u32, piece: u32) -> u64 {
     let act = ares_runtime::expert_store::cpu::act_bytes(n as usize, rows as usize) as u64;
-    act.next_multiple_of(64) + 2 * u64::from(sums_rows(rows)) * n * 4
+    act.next_multiple_of(64) + 2 * u64::from(piece) * n * 4
 }
 
 /// Bytes of the record of a wide step: a header, then the ids and the weights of the picks.
@@ -272,7 +267,7 @@ impl<B: MixtureGpu> State<B> {
         let float_width =
             float_width(streams.is_some(), u64::from(streams.unwrap_or(0)), u64::from(n));
         let cpu_rows = opts.wide_cpu_rows(width as u64);
-        let sums_rows = sums_rows(cpu_rows);
+        let sums_rows = opts.cpu_sums_rows(width as u64);
         let act_bytes = ares_runtime::expert_store::cpu::act_bytes(width, cpu_rows as usize);
         Ok(Self {
             precision: opts.precision,

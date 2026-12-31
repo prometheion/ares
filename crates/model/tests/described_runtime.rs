@@ -15,7 +15,9 @@ use std::time::Duration;
 use ares_api::{LogprobRequest, Sampling, TokenProbs};
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
-use ares_model::mixture::{HandOver, Mixture, MixtureGpu, ModelOptions, Options, Spread};
+use ares_model::mixture::{
+    HandOver, Mixture, MixtureGpu, ModelOptions, Options, PassPieces, Spread,
+};
 use ares_model::synthetic::{Case, made_up};
 use ares_runtime::expert_store::Serve;
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
@@ -274,81 +276,106 @@ fn prompts_of_described_mixtures_start_as_the_reference_on_vulkan() {
     }
 }
 
+/// How [`first_tokens`] reads its prompts.
+struct Reading {
+    /// Prompts of up to so many rows layer by layer; 0: in steps of 32 rows.
+    pass_rows: u32,
+    pieces: PassPieces,
+    /// Every expert in a slot; else slots for half of them, and the CPU computes the misses.
+    in_vram: bool,
+    /// The cells of a sequence.
+    cells: u32,
+}
+
+/// The probabilities of the first token behind each of `prompts`, read as `how` says by the model
+/// of `case` on one device, and what the wide steps found.
+fn first_tokens<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
+    (case, path): &(Case, PathBuf),
+    prompts: &[Vec<u32>],
+    how: &Reading,
+) -> (Vec<TokenProbs>, ares_model::mixture::WideStats) {
+    let gguf = Gguf::open(path).unwrap();
+    let (shape, tensors) = case.describe(&gguf);
+    let experts = tensors.layers.iter().filter_map(|layer| layer.ffn.routed());
+    let experts: u64 = experts.map(|moe| moe.n_expert() as u64 * moe.expert_bytes()).sum();
+    let pages = how.cells.div_ceil(128) + 8;
+    let opts = ModelOptions {
+        part: Options {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            max_rows: 32,
+            own_rows: 32,
+            logit_rows: 8,
+            window_rows: 8,
+            max_slots: 2,
+            cells: how.cells,
+            pool_pages: pages,
+            pieces: how.pieces,
+            ..Options::default()
+        },
+        headroom: 512 << 20,
+        spread: Spread::Layers,
+        reserve: Some(0),
+        cpu_workers: Some(2),
+        pass_rows: how.pass_rows,
+        serve: if how.in_vram { Serve::Stream } else { Serve::Cpu },
+        slot_bytes: (!how.in_vram).then_some(experts / 2),
+        ..ModelOptions::default()
+    };
+    let devices = vec![D::open(0)];
+    let row = case.architecture(&gguf);
+    let words = byte_tokenizer(None);
+    let model = Mixture::described(row, gguf, words, "made", &devices, opts, how.cells).unwrap();
+    let model = Arc::new(model);
+    let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: 2, ..Default::default() };
+    let wrapped: Arc<dyn Model> = Arc::new(Wrapped::new(model.clone()).words().cache(false));
+    let mut gpu = GpuConfig::new(&config, &*wrapped);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
+    let ask = |id, prompt: &[u32]| {
+        let greedy = Sampling {
+            temperature: Some(0.0),
+            logprobs: Some(LogprobRequest { top: 20, after_chain: false }),
+            ..Sampling::default()
+        };
+        let answer = submit_sampled(&runtime, id, prompt, 1, greedy);
+        let answer = answer.recv_timeout(Duration::from_secs(120)).expect("an answer in time");
+        answer.unwrap().probs[0].clone()
+    };
+    // Every expert in a slot, or else in RAM, where the CPU finds them.
+    let all = shape.experts().count as u32;
+    model.fill(&mut |_| (0..all).collect()).expect("the parts are open").expect("the tiers fill");
+    let answers = prompts.iter().zip(1..).map(|(prompt, id)| ask(id, prompt)).collect();
+    let wide = model.wide_stats().expect("the parts are open");
+    runtime.shutdown();
+    (answers, wide)
+}
+
+/// Six prompts of `rows` tokens for the model of `case`.
+fn six_prompts((case, path): &(Case, PathBuf), rows: usize) -> Vec<Vec<u32>> {
+    let vocab = case.describe(&Gguf::open(path).unwrap()).0.n_vocab as u64;
+    let prompt = |seed| {
+        let mut rng = Rng(seed);
+        (0..rows).map(|_| rng.below(vocab) as u32).collect()
+    };
+    (1..=6).map(prompt).collect()
+}
+
 /// A layer whose routers run in front of its mixers has its experts computed beside them. With every
 /// expert in a slot they are done before the last micro-batch is enqueued, and that one still
 /// writes its rows of the layer's output: the experts' sums go in behind it. Until 2026-12-30 they went
 /// in as soon as they were there, and the later rows had none of them: a wrong first token,
-/// 0.7 to 1.5 of the RMS from the same prompt in steps, and wrong keys and values behind it.
+/// 0.4 to 1.5 of the RMS from the same prompt in steps, and wrong keys and values behind it.
 fn passes_with_every_expert_in_vram<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
-    for (case, path) in &described() {
-        let gguf = Gguf::open(path).unwrap();
-        let shape = case.describe(&gguf).0;
-        let prompts: Vec<Vec<u32>> = (1..=6)
-            .map(|seed| {
-                let mut rng = Rng(seed);
-                (0..640).map(|_| rng.below(shape.n_vocab as u64) as u32).collect()
-            })
-            .collect();
-        let read = |pass_rows: u32| -> Vec<TokenProbs> {
-            let gguf = Gguf::open(path).unwrap();
-            let opts = ModelOptions {
-                part: Options {
-                    kv: (CacheFormat::Q8, CacheFormat::Q8),
-                    max_rows: 32,
-                    own_rows: 32,
-                    logit_rows: 8,
-                    window_rows: 8,
-                    max_slots: 2,
-                    cells: CELLS,
-                    pool_pages: PAGES,
-                    ..Options::default()
-                },
-                headroom: 512 << 20,
-                spread: Spread::Layers,
-                reserve: Some(0),
-                cpu_workers: Some(2),
-                pass_rows,
-                serve: Serve::Stream,
-                ..ModelOptions::default()
-            };
-            let devices = vec![D::open(0)];
-            let row = case.architecture(&gguf);
-            let words = byte_tokenizer(None);
-            let model =
-                Mixture::described(row, gguf, words, "made", &devices, opts, CELLS).unwrap();
-            let model = Arc::new(model);
-            let config = RuntimeConfig {
-                pages: PAGES,
-                cells_per_page: 128,
-                max_slots: 2,
-                ..Default::default()
-            };
-            let wrapped: Arc<dyn Model> =
-                Arc::new(Wrapped::new(model.clone()).words().cache(false));
-            let mut gpu = GpuConfig::new(&config, &*wrapped);
-            gpu.ram_limit += 256 << 20;
-            gpu.vram_headroom = 512 << 20;
-            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
-            let all = shape.experts().count as u32;
-            model.fill(&mut |_| (0..all).collect()).expect("open").expect("the tiers fill");
-            let first = |(id, prompt): (usize, &Vec<u32>)| {
-                let greedy = Sampling {
-                    temperature: Some(0.0),
-                    logprobs: Some(LogprobRequest { top: 20, after_chain: false }),
-                    ..Sampling::default()
-                };
-                let answer = submit_sampled(&runtime, id as u64 + 1, prompt, 1, greedy);
-                let answer = answer.recv_timeout(Duration::from_secs(120)).expect("in time");
-                answer.unwrap().probs[0].clone()
-            };
-            let answers = prompts.iter().enumerate().map(first).collect();
-            runtime.shutdown();
-            answers
-        };
+    for model in &described() {
+        let prompts = six_prompts(model, 640);
+        let pieces = PassPieces::default();
+        let how = |pass_rows| Reading { pass_rows, pieces, in_vram: true, cells: CELLS };
+        let read = |pass_rows| first_tokens::<D>(model, &prompts, &how(pass_rows)).0;
         let (steps, pass) = (read(0), read(CELLS));
         let off: Vec<f64> = pass.iter().zip(&steps).map(|(a, b)| apart(a, b)).collect();
-        eprintln!("RES {}, every expert in VRAM: passes are {off:.3?} from steps", case.name);
-        assert!(off.iter().all(|off| *off < 0.05), "{}: {off:.3?}", case.name);
+        eprintln!("RES {}, every expert in VRAM: passes are {off:.3?} from steps", model.0.name);
+        assert!(off.iter().all(|off| *off < 0.05), "{}: {off:.3?}", model.0.name);
     }
 }
 
@@ -359,6 +386,78 @@ fn a_pass_with_every_expert_in_vram_answers_as_steps_do() {
     }
     if vulkan_enabled() {
         passes_with_every_expert_in_vram::<ares_vulkan::Device>();
+    }
+}
+
+/// A pass works in pieces: chunks of its rows, launches of as many pairs as the buffer of the hidden values
+/// holds, plans written to a buffer in turn, and the sums of the CPU, which go to the device a
+/// thousand rows at a time from two halves of a buffer. A prompt of 2500 rows has the CPU's sums in
+/// three pieces and its share past 2048 rows; with small pieces it has dozens of each kind. Every
+/// answer is that of the same prompt in steps, which have none of them.
+///
+/// The CPU and the device round apart, and which of them computes an expert goes by the time, so the
+/// answers are not the same numbers. What they may differ by is the median of six prompts, by model: up
+/// to 0.01, 0.1 and 0.15 of the RMS as they are, on CUDA and Vulkan (2026-12-31). With a piece of the sums left out or added
+/// twice, a half of their buffer written too early, or the output of one of the CPU's tasks lost it is
+/// 0.1 to 0.4, up to 0.6 and 0.5 to 1.4.
+fn passes_in_pieces<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
+    const ROWS: u32 = 2500;
+    let whole = PassPieces::default();
+    let small = PassPieces {
+        chunk_rows: 200,
+        launch_hidden: 64 << 10,
+        plan_stage: 24 << 10,
+        sums_rows: 48,
+    };
+    let mut wrong = Vec::new();
+    for model in &described() {
+        let name = &model.0.name;
+        let bound = match name {
+            name if name.contains("sigmoid") => 0.03,
+            name if name.contains("softplus") => 0.2,
+            _ => 0.35,
+        };
+        let prompts = six_prompts(model, ROWS as usize);
+        let read = |pass_rows, pieces| {
+            let how = Reading { pass_rows, pieces, in_vram: false, cells: 4096 };
+            first_tokens::<D>(model, &prompts, &how)
+        };
+        let (steps, _) = read(0, whole);
+        for (what, pieces) in [("whole", whole), ("small", small)] {
+            let (pass, wide) = read(4096, pieces);
+            let mut off: Vec<f64> = pass.iter().zip(&steps).map(|(a, b)| apart(a, b)).collect();
+            off.sort_by(f64::total_cmp);
+            let median = (off[2] + off[3]) / 2.0;
+            eprintln!(
+                "RES {name}, {what} pieces: passes are {median:.4} from steps ({off:.4?}); {} layers, {} \
+                 experts on the CPU, {} pairs",
+                wide.layers, wide.cpu_experts, wide.cpu_pairs
+            );
+            assert!(
+                wide.cpu_experts > 0 && wide.cpu_pairs > 6 * u64::from(ROWS),
+                "{name}: {wide:?}"
+            );
+            // In steps a prompt is 79 times the layers of the model.
+            assert!(wide.layers < 200, "{name}: a prompt was no single pass: {wide:?}");
+            if median > bound {
+                wrong.push(format!("{name}, {what} pieces: {median:.4} of {off:.4?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_pass_in_pieces_answers_as_steps_do() {
+    if enabled() {
+        passes_in_pieces::<ares_cuda::Device>();
+    }
+}
+
+#[test]
+fn a_pass_in_pieces_answers_as_steps_do_on_vulkan() {
+    if vulkan_enabled() {
+        passes_in_pieces::<ares_vulkan::Device>();
     }
 }
 

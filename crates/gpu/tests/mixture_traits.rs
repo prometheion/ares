@@ -484,9 +484,16 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
         type Kernels<B> = <B as Gpu>::ExpertRowKernels;
         let held = Kernels::<B>::planned_hidden_bytes(&shape, rows, n_pairs);
         let hidden = s.zeros(held);
-        let plan =
-            ares_gpu::PlannedRows { at: s.at(at), pairs: n_pairs, items: items.len() as u32, tile };
+        let (at, items) = (s.at(at), items.len() as u32);
+        let plan = ares_gpu::PlannedRows { at, pairs: n_pairs, items, tile, held };
         let (table, act, hidden) = (s.at(table).into(), s.at(act), s.at(hidden));
+        // SAFETY: as below; it is refused before anything is launched.
+        let short = unsafe {
+            let short = ares_gpu::PlannedRows { held: shape.pairs_hidden_bytes(1), ..plan };
+            let to = s.at(planned_sum);
+            experts.planned_experts(&s.stream, &shape, rows, short, table, act, hidden, to)
+        };
+        assert!(short.is_err(), "a buffer for one pair and a plan of {n_pairs}");
         // SAFETY: the plan is of the layout its numbers say, the buffers of the rows' and its sizes.
         unsafe {
             experts

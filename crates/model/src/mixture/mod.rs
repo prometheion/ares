@@ -65,8 +65,8 @@ pub use mtp::{BlockBytes, BlockPlan, MtpDrafted, MtpReport, MtpTimes};
 pub use open::PartReport;
 pub use options::{HandOver, InRam, ModelOptions, Spread, WorkerLag, insist_on_in_ram};
 pub use part::{
-    ExpertAt, MtpWindow, Options, PAGE_ENTRY, PHASES, Part, PartSetup, Phase, Ports, Profile,
-    StepEnv, pause_mtp_window,
+    ExpertAt, MtpWindow, Options, PAGE_ENTRY, PHASES, Part, PartSetup, PassPieces, Phase, Ports,
+    Profile, StepEnv, pause_mtp_window,
 };
 pub use placement::{
     DeviceMemory, DevicePlan, PartPlan, Placement, TensorChoice, TensorPlan, ram_tier_bytes,

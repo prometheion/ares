@@ -858,7 +858,7 @@ impl Frame {
             s.hidden_rows = take!(expert_shape.rows_hidden_bytes(whole));
             s.experts_f16 = take!(expert_shape.rows_activation_bytes(whole));
             s.experts_sum = take!(expert_shape.rows_sum_bytes(whole));
-            s.cpu_sums = take!(u64::from(wide::sums_rows(opts.wide_cpu_rows(width))) * width * 4);
+            s.cpu_sums = take!(u64::from(opts.cpu_sums_rows(width)) * width * 4);
         }
         // A wide step on lent VRAM: every row of a prompt reads the cells of its
         // own pick, so a layer's K and V beyond VRAM are copied to VRAM once for
@@ -950,7 +950,7 @@ impl Frame {
             wide_ids_bytes: wide_ahead
                 * (4 * u64::from(expert_shape.top_k) * u64::from(wide_rows)).next_multiple_of(64),
             wide_cpu_host: if opts.max_rows > MAX_BATCH {
-                wide::cpu_host_bytes(width, opts.wide_cpu_rows(width))
+                wide::cpu_host_bytes(width, opts.wide_cpu_rows(width), opts.cpu_sums_rows(width))
             } else {
                 0
             },
@@ -1058,7 +1058,7 @@ impl Frame {
     }
 
     /// Bytes of page-locked host memory the part holds: the route records
-    /// and rows of its layers with experts, the step's inputs, the mirror of the
+    /// and rows of its layers with experts, the step's inputs, those of a pass, the mirror of the
     /// tables and the status word.
     pub(crate) fn pinned_bytes(&self, opts: &Options) -> u64 {
         (self.record_stride + self.act_host_stride + self.addr_stage) * self.moe_layers
@@ -1068,7 +1068,17 @@ impl Frame {
             + self.tables_bytes(opts)
             + self.exact_host
             + self.wide_cpu_host
+            + self.pass_host(opts)
             + 16
+    }
+
+    /// Bytes of the page-locked buffers of a part that reads prompts layer by layer
+    /// (`Part::prepare_passes`): the ring of the inboxes and the plans of the rounds.
+    fn pass_host(&self, opts: &Options) -> u64 {
+        if opts.pass_rows == 0 {
+            return 0;
+        }
+        super::PASS_RING as u64 * self.inbox.host_len + opts.pieces.plan_stage as u64
     }
 
     /// Bytes of the tables of a part: the sequences' rows of K/V entries and of the indexer's

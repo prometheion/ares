@@ -1993,7 +1993,7 @@ mod tests {
             })
             .collect();
         let null = ares_gpu::DevicePtr::NULL;
-        PassAt { chunks, hidden: null, plan: null, pairs: 0, far_stage: None }
+        PassAt { chunks, hidden: null, hidden_bytes: 0, plan: null, pairs: 0, far_stage: None }
     }
 
     #[test]

@@ -216,8 +216,8 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()>;
-    /// The bytes [`ExpertRowKernels::planned_experts`] needs for the hidden values of `pairs`
-    /// pairs of `n_rows` rows.
+    /// The bytes [`ExpertRowKernels::planned_experts`] needs for the hidden values of up to `pairs`
+    /// pairs of up to `n_rows` rows: no fewer need more.
     fn planned_hidden_bytes(shape: &ExpertShape, n_rows: u32, pairs: u32) -> u64;
     unsafe fn planned_experts(
         &self,

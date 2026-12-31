@@ -783,7 +783,10 @@ impl<B: MixtureGpu> Mixture<B> {
             .max()
             .unwrap_or(0);
         build.pass_sizes = (0..n)
-            .map(|d| PassSizes::of::<B>(c, self.placement.part(c, d).role).with_far(far_entry(d)))
+            .map(|d| {
+                let role = self.placement.part(c, d).role;
+                PassSizes::of::<B>(c, role, self.opts.part.pieces).with_far(far_entry(d))
+            })
             .collect();
         // The scratch of a step wider than the own rows, as each device's slots lend it: what
         // the loan of a pass keeps at the end of each piece when its micro-batches are wider

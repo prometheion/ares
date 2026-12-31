@@ -1724,6 +1724,8 @@ pub struct PlannedRows {
     pub items: u32,
     /// The most pairs of an item, one of [`ROWS_TILES`].
     pub tile: u32,
+    /// The bytes of the buffer the pairs' hidden values are written to.
+    pub held: u64,
 }
 
 impl PlannedRows {
@@ -1731,7 +1733,7 @@ impl PlannedRows {
     pub fn made(shape: &ExpertShape, at: DevicePtr, n_rows: u32, tile: u32) -> Self {
         let pairs = n_rows.saturating_mul(shape.top_k);
         let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
-        Self { at, pairs, items, tile }
+        Self { at, pairs, items, tile, held: shape.rows_hidden_bytes(n_rows) }
     }
 }
 
@@ -2218,7 +2220,13 @@ impl ExpertRowKernels {
     ) -> Result<()> {
         shape.check_rows()?;
         let index = tile_index(plan.tile)?;
-        let PlannedRows { at: plan_at, pairs, items, tile } = plan;
+        let PlannedRows { at: plan_at, pairs, items, tile, held } = plan;
+        let needed = shape.pairs_hidden_bytes(u64::from(pairs));
+        if needed > held {
+            let what =
+                format!("the values of {pairs} pairs take {needed} bytes, the buffer has {held}");
+            return Err(invalid("hidden values", what));
+        }
         check_align("expert addresses", addresses.at, 8)?;
         check_align("plan", plan_at, 16)?;
         check_align("activations", act, 16)?;
@@ -2306,7 +2314,7 @@ impl ExpertRowKernels {
     ) -> Result<()> {
         shape.check_rows()?;
         let index = tile_index(plan.tile)?;
-        let PlannedRows { at: plan_at, pairs, items, tile } = plan;
+        let PlannedRows { at: plan_at, pairs, items, tile, .. } = plan;
         check_align("expert addresses", addresses.at, 8)?;
         check_align("plan", plan_at, 16)?;
         check_align("activations", act, 16)?;
@@ -2373,7 +2381,8 @@ impl ExpertRowKernels {
 
     /// [`ExpertRowKernels::rows_experts`] for the pairs of `plan`, which the host may have written:
     /// `act` and `sum` are those of `n_rows` rows, among which the plan's rows are, and `hidden` holds
-    /// [`ExpertRowKernels::planned_hidden_bytes`].
+    /// `plan.held` bytes ([`ExpertRowKernels::planned_hidden_bytes`]). A plan whose hidden values take more is
+    /// refused.
     ///
     /// # Safety
     ///

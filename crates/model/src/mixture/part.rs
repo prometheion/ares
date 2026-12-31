@@ -87,7 +87,9 @@ use mailbox::Mailbox;
 pub(super) use mtp::own_bytes;
 #[cfg(test)]
 pub use pass::ChunkAt;
-pub use pass::{MicroPlan, PASS_RING, PassAt, PassLayout, PassSizes, chunks_of, micro_batches_at};
+pub use pass::{
+    MicroPlan, PASS_RING, PassAt, PassLayout, PassPieces, PassSizes, chunks_of, micro_batches_at,
+};
 use regions::{LIST_CORE, LIST_MOE, LIST_RECORD};
 
 use super::board::Board;
@@ -211,6 +213,8 @@ pub struct Options {
     /// The buffers of the CPU's share are sized for passes of up to [`Options::cpu_rows`] rows
     /// too.
     pub pass_rows: u32,
+    /// How large the pieces of a pass are: for tests.
+    pub pieces: PassPieces,
     /// Bytes the drafters take on the device with the output head beside the model: the MTP
     /// block, whose experts stay resident there, and a DFlash drafter. A split by layers counts
     /// them on the device that takes the head, so that every device's share of its layers'
@@ -291,6 +295,7 @@ impl Default for Options {
             head_order: None,
             cpu_rows: u32::MAX,
             pass_rows: 0,
+            pieces: PassPieces::default(),
             drafter_bytes: 0,
             mtp_block: None,
             mtp_window: MtpWindow::default(),
@@ -312,6 +317,11 @@ impl Options {
             Precision::Exact => 0,
             _ => self.cpu_rows.min(self.max_rows.max(self.pass_rows)).min(held as u32),
         }
+    }
+
+    /// The rows of a piece of the CPU's sums ([`PassPieces::sums_rows`]).
+    pub(crate) fn cpu_sums_rows(&self, width: u64) -> u32 {
+        self.wide_cpu_rows(width).min(self.pieces.sums_rows)
     }
 
     /// The most rows of a step on the part's own scratch.

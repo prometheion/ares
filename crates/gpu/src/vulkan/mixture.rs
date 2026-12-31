@@ -540,7 +540,8 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
     ) -> Result<()> {
         let shape = vk_expert_shape(shape);
         // The shaders count the items by the layout's most, not by the plan's own.
-        let plan = ares_vulkan::PlannedRows { at: vk(plan.at), pairs: plan.pairs, tile: plan.tile };
+        let crate::PlannedRows { at, pairs, tile, held, .. } = plan;
+        let plan = ares_vulkan::PlannedRows { at: vk(at), pairs, tile, held };
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::ExpertRowKernels::planned_experts(

@@ -30,6 +30,7 @@ use std::time::Duration;
 use ares_api::{ExpertCounts, ExpertStats};
 use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
+use ares_runtime::expert_store::cpu::RowsJob;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
 use ares_runtime::{
     DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec,
@@ -325,8 +326,19 @@ impl<B: MixtureGpu> Mixture<B> {
                 (frame.moe_layers * layout.per_layer as u64)
                     * layout.shapes[0].host_share_bytes(opts.part.max_rows.min(MAX_BATCH))
             };
+            // What the CPU's job for a layer of a pass takes, one at a time: ordinary memory, which
+            // the engine needs to run as well.
+            let job = if opts.serve == Serve::Stream || frame.moe_layers == 0 {
+                0
+            } else {
+                let width = layout.shapes[0].n_embd;
+                let rows = opts.part.wide_cpu_rows(u64::from(width)) as usize;
+                let threads = || std::thread::available_parallelism().map_or(1, |n| n.get());
+                let workers = opts.cpu_workers.unwrap_or_else(threads);
+                RowsJob::most_bytes(width as usize, rows, workers) as u64
+            };
             // The entries the store copies through are a ring of 256 KiB.
-            pinned += frame.pinned_bytes(&opts.part) + shares + (256 << 10);
+            pinned += frame.pinned_bytes(&opts.part) + shares + job + (256 << 10);
             // A peer without peer access to the part writes to it through host memory.
             if placement.tensor.as_ref().is_some_and(|t| t.route_of(index) == ares_gpu::Route::Host)
             {

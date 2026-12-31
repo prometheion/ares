@@ -56,6 +56,31 @@ pub const CHUNK_ROWS: u32 = 8192;
 /// fit; ten picks of 4096 values take 82.5 KiB, the pairs of 1290 rows a launch.
 const LAUNCH_HIDDEN: u64 = 104 << 20;
 
+/// How large the pieces are a pass works in. The engine runs the default; a test of a small model
+/// names smaller ones, so that a short prompt has several of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassPieces {
+    /// [`CHUNK_ROWS`].
+    pub chunk_rows: u32,
+    /// The most bytes of the hidden values of a launch: 104 MiB.
+    pub launch_hidden: u64,
+    /// The page-locked bytes the plans of the rounds are written to in turn: 4 MiB.
+    pub plan_stage: usize,
+    /// The most rows of the CPU's sums that go to the device at a time: 1024.
+    pub sums_rows: u32,
+}
+
+impl Default for PassPieces {
+    fn default() -> Self {
+        Self {
+            chunk_rows: CHUNK_ROWS,
+            launch_hidden: LAUNCH_HIDDEN,
+            plan_stage: PLAN_STAGE,
+            sums_rows: wide::SUMS_ROWS,
+        }
+    }
+}
+
 /// The most micro-batches of a chunk.
 const CHUNK_MICRO: u32 = 16;
 
@@ -224,6 +249,7 @@ pub struct PassSizes {
     /// The bytes of one layer's converted entry of a page beyond VRAM on the part, 0 when
     /// none is (`blocks/far.rs`): the copy of a layer's far slots takes this per slot.
     far_entry: u64,
+    pieces: PassPieces,
 }
 
 /// Where the routed experts' sums of a chunk's rows lie ([`Part::pass_sums`]).
@@ -245,7 +271,7 @@ const BUFFERS: usize = 6;
 
 impl PassSizes {
     /// The sizes on a part of `role` of the model `c`.
-    pub(crate) fn of<B: MixtureGpu>(c: &Shape, role: Role) -> Self {
+    pub(crate) fn of<B: MixtureGpu>(c: &Shape, role: Role, pieces: PassPieces) -> Self {
         Self {
             streams: role != Role::Worker,
             wide: c.wide() as u64,
@@ -257,6 +283,7 @@ impl PassSizes {
             shape: c.experts().shape(c.n_embd, GgmlType::IQ2_S, GgmlType::Q2_0),
             hidden_bytes: B::ExpertRowKernels::planned_hidden_bytes,
             far_entry: 0,
+            pieces,
         }
     }
 
@@ -286,13 +313,13 @@ impl PassSizes {
     /// The most rows of a chunk of a pass in micro-batches of up to `own` rows: [`CHUNK_ROWS`],
     /// or sixteen micro-batches, where those are fewer rows.
     pub fn chunk_rows(&self, own: u32) -> u32 {
-        CHUNK_ROWS.min(CHUNK_MICRO * own.max(1))
+        self.pieces.chunk_rows.min(CHUNK_MICRO * own.max(1))
     }
 
     /// The most pairs a launch of the experts computes of a chunk of `rows` rows: all of them, or as many
     /// as [`LAUNCH_HIDDEN`] holds the hidden values of.
     fn launch_pairs(&self, rows: u32) -> u32 {
-        let held = LAUNCH_HIDDEN / self.shape.pairs_hidden_bytes(1).max(1);
+        let held = self.pieces.launch_hidden / self.shape.pairs_hidden_bytes(1).max(1);
         let least = ares_gpu::ROWS_TILES[ares_gpu::ROWS_TILES.len() - 1];
         (u64::from(rows) * u64::from(self.shape.top_k)).min(held).max(u64::from(least)) as u32
     }
@@ -327,6 +354,7 @@ pub struct PassLayout {
     rows: Vec<u32>,
     /// The hidden values and the plan of a launch, and the most pairs it has.
     hidden: u64,
+    hidden_bytes: u64,
     plan: u64,
     pairs: u32,
     /// The copy of one layer's far slots: its offset and its slots.
@@ -359,7 +387,9 @@ impl PassLayout {
         let chunks = offsets.as_chunks::<BUFFERS>().0.to_vec();
         let [.., hidden, plan] = *offsets else { return None };
         let pairs = sizes.launch_pairs(most);
-        Some(Self { chunks, rows: rows.to_vec(), hidden, plan, pairs, far_stage, held })
+        let hidden_bytes = sizes.hidden(most);
+        let rows = rows.to_vec();
+        Some(Self { chunks, rows, hidden, hidden_bytes, plan, pairs, far_stage, held })
     }
 
     /// Where the pieces start in the layout: piece `k` where the pieces before it end, as
@@ -403,6 +433,7 @@ impl PassLayout {
             chunks,
             hidden: address(self.hidden),
             plan: address(self.plan),
+            hidden_bytes: self.hidden_bytes,
             pairs: self.pairs,
             far_stage,
         }
@@ -460,8 +491,10 @@ pub struct ChunkAt {
 #[derive(Clone, Debug)]
 pub struct PassAt {
     pub chunks: Vec<ChunkAt>,
-    /// The hidden values and the plan of the experts a launch computes, and the most pairs it has.
+    /// The hidden values of the experts a launch computes and the bytes there are for them, its plan, and the
+    /// most pairs it has.
     pub hidden: DevicePtr,
+    pub hidden_bytes: u64,
     pub plan: DevicePtr,
     pub pairs: u32,
     /// The copy of one layer's far slots, and its slots ([`Part::pass_stage`]).
@@ -576,7 +609,7 @@ impl<B: MixtureGpu> Part<B> {
         if self.pass.is_some() || !self.pass_ring.is_empty() {
             return Ok(());
         }
-        self.pass_plans = Some(PlanStage::new(&self.device, PLAN_STAGE)?);
+        self.pass_plans = Some(PlanStage::new(&self.device, self.opts.pieces.plan_stage)?);
         // Mapped for the device: the inbox goes up by the device's cores reading it
         // (`pass_enter`).
         self.pass_ring = (0..PASS_RING)
@@ -1231,6 +1264,7 @@ impl<B: MixtureGpu> Part<B> {
         }
         let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let (plan_at, hidden, plans) = (state.at.plan, state.at.hidden, &mut state.plans);
+        let held = state.at.hidden_bytes;
         for (c, picks) in chunks.iter().zip(picks.iter()) {
             batches(picks, &experts, state.at.pairs, |batch| {
                 let pairs = batch.pairs.len() as u32;
@@ -1249,6 +1283,7 @@ impl<B: MixtureGpu> Part<B> {
                     pairs,
                     items: batch.items.len() as u32,
                     tile: batch.tile,
+                    held,
                 };
                 let table = self.w.experts(&moe, plan_at.offset(table_at as u64));
                 // SAFETY: the loan holds the plan and the hidden values of `pairs` pairs, one launch
@@ -1345,6 +1380,7 @@ mod tests {
                 shape,
                 hidden_bytes: |shape, _, pairs| shape.pairs_hidden_bytes(u64::from(pairs)),
                 far_entry: 0,
+                pieces: PassPieces::default(),
             }
         };
         let (qwen35b, flash) = (sizes(512, 8, 2048), sizes(640, 10, 2560));
@@ -1486,6 +1522,7 @@ mod tests {
             },
             hidden_bytes: |shape, _, pairs| shape.pairs_hidden_bytes(u64::from(pairs)),
             far_entry: 0,
+            pieces: PassPieces::default(),
         };
         let chunks = [1024, 512];
         let plain = PassLayout::new(&sizes, &chunks, &[], 100).unwrap();
