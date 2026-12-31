@@ -168,7 +168,7 @@ or 40) have not run, splits and placements over them included.
 | --- | --- |
 | `--devices CUDA0,CUDA1` | the devices to use and their order, by name (`ares --list-devices`) or by the driver's number (`0,1`); default all, the fastest first |
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
-| `--shares 0.625,0.375` | each device's share of the weights under a split; for Flash-Next and Qwen4 35B-A3B only with `--split layer`, each device's share of the layers. Default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured); a mixture's split by layers times a few splits at load and keeps the fastest ([options.md](options.md#where-the-model-goes)) |
+| `--shares 0.625,0.375` | each device's share of the weights under a split; for Flash-Next and Qwen4 35B-A3B only with `--split layer`, each device's share of the layers. Default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured); a mixture's split by layers times a few splits at load and keeps the fastest ([options.md](options.md#where-the-model-goes)). With `--cache` a dense model keeps the shares it measures in `<model>.split` in that directory and takes them again at the next load while the model, the cards, the backend and the options are the same, as far as they fit the memory |
 
 On two or more cards, at the first start and before the drafters are compared, the first load of a
 mixture whose split and devices no option names tries the ways it can be spread: over all the cards

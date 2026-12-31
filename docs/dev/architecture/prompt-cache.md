@@ -369,7 +369,10 @@ It covers everything besides the tokens that changes the stored bytes:
   width, so a start that finds less free VRAM and takes narrower steps misses what the other kept;
   `--ubatch-size` fixes the width;
 - the page size, and which heads of every block each device holds (bytes are stored per
-  device, so another split or other shares are another store);
+  device, so another split or other shares are another store). So that a restart finds the store
+  of the load before, a dense model split over several cards keeps the shares it measured in
+  `<model>.split` in the cache directory, keyed by the model, the cards, the backend and the
+  options the shares depend on, and takes them again while they fit the memory (#626);
 - the LoRA configuration a request applies, when the model was loaded with adapters: each
   adapter's file fingerprint and the scale of every adapter (`ares_runtime::lora::lora_key`,
   where `0.0` and `-0.0` are the same scale), which extends the chain's root, so different
