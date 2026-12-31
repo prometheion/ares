@@ -49,7 +49,6 @@ use ares_core::Ledger;
 use ares_gpu::{DevicePtr, MAX_BATCH};
 use ares_runtime::ModelError;
 
-use super::super::indexer_of;
 use super::core;
 use super::{
     ActivationForm, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid, wide,
@@ -171,14 +170,6 @@ impl<B: MixtureGpu> Part<B> {
                 "an MTP block runs links of up to {MAX_BATCH} rows, not {}, in steps of at \
                  least as many rows, not {}",
                 opts.logit_rows, opts.max_rows
-            )));
-        }
-        let window = opts.mtp_window.cells;
-        if window > 0 && window < indexer_of(c).dense_limit() as u32 {
-            return Err(invalid(format!(
-                "an MTP block's links over a window of {window} cells, fewer than the {} cells \
-                 a row reads in whole",
-                indexer_of(c).dense_limit()
             )));
         }
         // The block's K and V are in 4 bits, whatever the model's, and lie where

@@ -935,10 +935,6 @@ mod tests {
             run(&["--model=m", "--expert-prune=skip:1"]).model.load.expert_prune,
             Some(ExpertPrune { rule: PruneRule::Skip, from_rank: 1 })
         );
-        // The MTP links over a window of the newest cells: off unless asked for (#327).
-        assert!(!run(&["--model=m"]).model.load.mtp_window);
-        assert!(run(&["--model=m", "--mtp-window", "on"]).model.load.mtp_window);
-        assert!(!run(&["--model=m", "--mtp-window=off"]).model.load.mtp_window);
         // The prompt cache on SSD: off without a directory, and a size of its own.
         let load = run(&["--model=m"]).model.load;
         assert_eq!((load.cache, load.cache_size), (None, None));
@@ -1086,6 +1082,19 @@ mod tests {
             (&["--model=m", "--draft-trees", "on"][..], "--draft-trees"),
             (&["--model=m", "--draft-trees=off"], "--draft-trees=off"),
             (&["--draft-trees", "--model=m"], "--draft-trees"),
+        ] {
+            assert_eq!(parse_strs(args), Err(unknown(name)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn mtp_window_has_no_option() {
+        // The MTP links have no window option: the name is an unknown option like any other.
+        assert!(options::find("--mtp-window").is_none());
+        for (args, name) in [
+            (&["--model=m", "--mtp-window", "on"][..], "--mtp-window"),
+            (&["--model=m", "--mtp-window=off"], "--mtp-window=off"),
+            (&["--mtp-window", "--model=m"], "--mtp-window"),
         ] {
             assert_eq!(parse_strs(args), Err(unknown(name)), "{args:?}");
         }
@@ -1310,7 +1319,6 @@ mod tests {
             (&["--expert-prune", "similar"], "--expert-prune"),
             (&["--expert-prune", "skip:0"], "--expert-prune"),
             (&["--expert-prune", "drop:8"], "--expert-prune"),
-            (&["--mtp-window", "yes"], "--mtp-window"),
         ] {
             match parse_strs(args) {
                 Err(CliError::InvalidValue { flag: named, .. }) => assert_eq!(named, flag),
@@ -1501,6 +1509,7 @@ mod tests {
             ("model /m.gguf\n", ":1: 'model /m.gguf' is not a key"),
             ("model = /m.gguf\nctx-size = 1\n", ":2: Ares has no option 'ctx-size': the context"),
             ("model = /m.gguf\ndraft-trees = on\n", ":2: Ares has no option 'draft-trees'"),
+            ("model = /m.gguf\nmtp-window = on\n", ":2: Ares has no option 'mtp-window'"),
             ("model = /m.gguf\nhelp = true\n", ":2: 'help' is not an option to keep in a file"),
             (
                 "model = /m.gguf\nno-reasoning-preserve = true\n",

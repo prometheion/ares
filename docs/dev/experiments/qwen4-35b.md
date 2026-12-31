@@ -2066,7 +2066,7 @@ three in round 3; the branch's faster 508K run at 0.6 came where main's chains h
 the window is off by default; the indexer's picks stay the
 links' attention at every context length. The option stays for longer contexts and other cards,
 where the indexer's scores over every pooled key cost a link more (about 1.1 ms at 768K on an RTX
-4080).
+4080); the option has since been removed.
 
 ## Prompt speed: the inbox by the cores, equal passes, a loan's experts in RAM (2026-12-15, branch `model/prompts-2`, #304, #248)
 
