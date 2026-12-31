@@ -3088,62 +3088,48 @@ for tests that no server option reaches (weight products in f16, sums in f32).
 - llama.cpp ran on its CPU path in chunks of 64 tokens. On one text, chunks of 512 (its default)
   changed 9 of 158 first choices; the KL of that shape and of its CUDA path was not measured.
 
-## Longer windows (2026-12-30, branch `study/longer-windows`)
+## Longer windows (2026-12-31, branch `study/longer-windows`)
+RTX 5060 Ti 16 GB, `UD-Q4_K_XL`, `--context 262144 --kv q8 --ram 24G --parallel 1`, greedy, max 512.
+Build abea15b6d: DFlash2, none, MTP 8+list, lists, 4/247; 24dd04c9: MTP 4/8, IQ3. 2 rounds opposite
+(one: DFlash 4, RadixArk 8). List `qwen35-general` no tokenizer; DFlash plan: tap attn_input, Q8_0.
 
-RTX 5060 Ti 16 GB, `UD-Q4_K_XL`, `--context 262144 --kv q8 --ram 24G --parallel 1`, release build of
-commit 531e97f7 with the DFlash tap fix (`dflash/feature-tap`), greedy, thinking off, max 512
-tokens, one exclusive hold a setup, two rounds in opposite order. Texts: code (LRU cache; edit a
-function), regular JSON list, English and German prose, tool call, code behind 19 029 tokens.
-`--draft-vocab` is `qwen35-general.txt` without its `# tokenizer:` line. The plan line of every
-DFlash hold names `tap attn_input (from the model)` and the Q8_0 file (`incoai`); sha256 matched on
-PC and host. MTP rows are from 24dd04c9 in two rounds; DFlash rows are from 531e97f7 in one round.
-
-**RTX 5060 Ti, UD-Q4_K_XL**, tokens/s (mean of rounds; DFlash one round):
-
+**RTX 5060 Ti, UD-Q4_K_XL**, tokens/s (mean of rounds):
 | tokens/s | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| none | 77.8 | 78.8 | 78.4 | 77.4 | 87.7 | 60.5 | 58.4 |
+| none | 79.4 | 80.9 | 80.5 | 78.5 | 89.0 | 58.3 | 59.8 |
 | MTP 4 | 122.9 | 125.2 | 139.9 | 78.5 | 84.1 | 76.1 | 86.2 |
-| MTP 6 | 123.1 | 132.0 | 135.8 | 77.6 | 83.0 | 78.9 | 98.0 |
 | MTP 8 | 121.6 | 127.1 | 140.0 | 76.0 | 84.5 | 76.2 | 98.9 |
-| MTP 8 + list | 137.8 | 136.8 | 158.4 | 82.9 | 82.7 | 81.8 | 104.8 |
-| DFlash incoai 4 | 122.3 | 129.1 | 122.9 | 79.9 | 82.4 | 80.4 | 77.1 |
-| DFlash incoai 8 | 126.8 | 129.9 | 161.1 | 80.3 | 79.9 | 70.3 | 89.4 |
-| DFlash incoai 8 + list | 133.8 | 132.5 | 163.5 | 89.2 | 84.4 | 80.5 | 92.1 |
-| MTP + DFlash 8 | 136.1 | 134.1 | 150.8 | 79.7 | 75.1 | 73.3 | 93.1 |
+| MTP 8 + list | 139.4 | 134.4 | 160.2 | 82.0 | 82.1 | 85.0 | 105.2 |
+| DFlash incoai 4 | 118.8 | 117.4 | 127.3 | 80.7 | 78.7 | 69.8 | 75.6 |
+| DFlash incoai 8 | 141.4 | 127.3 | 152.6 | 83.2 | 82.4 | 75.4 | 89.8 |
+| DFlash incoai 8 + list | 146.2 | 140.9 | 161.2 | 84.7 | 83.0 | 72.6 | 86.3 |
+| MTP + DFlash 8 + list | 147.2 | 137.4 | 153.1 | 79.0 | 79.2 | 71.3 | 85.2 |
+| DFlash RadixArk 8 | 127.9 | 130.1 | 140.1 | 78.3 | 79.6 | 68.9 | 89.6 |
 
-**Other cards**, tokens/s (host IQ3_XXS two rounds; RTX 4070 Swift IQ3_XXS one round):
+|**Other cards** IQ3 MTP 4/8|code LRU|code edit|JSON list|EN prose|DE prose|tool call|19k code|
+|---|---|---|---|---|---|---|---|
+|5060Ti IQ3|158.3/149.2|158.2/147.4|198.4/192.5|106.8/98.7|105.5/101.3|113.2/115.7|101.6/111.8|
+|4070 IQ3|159.5/146.7|168.3/155.0|175.7/196.7|115.0/106.1|114.2/116.7|125.4/141.9|135.2/140.1|
 
-| tokens/s | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 5060Ti IQ3 MTP 4 | 158.3 | 158.2 | 198.4 | 106.8 | 105.5 | 113.2 | 101.6 |
-| 5060Ti IQ3 MTP 8 | 149.2 | 147.4 | 192.5 | 98.7 | 101.3 | 115.7 | 111.8 |
-| 4070 IQ3 MTP 4 | 159.5 | 168.3 | 175.7 | 115.0 | 114.2 | 125.4 | 135.2 |
-| 4070 IQ3 MTP 8 | 146.7 | 155.0 | 196.7 | 106.1 | 116.7 | 141.9 | 140.1 |
-
-**Step costs** (UD-Q4_K_XL, median of texts; 4-at-once rows are total tokens/s):
-
-| setup | tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB | prompt tok/s |
+**Step costs** (median; 4 req mean; 247: `--ram 48G --context 65536`, two fresh 32k prompts):
+| setup | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| none | 74.1 | 1.00 | - | 0.0 | 13.0 | 5880 | 432 | 472 |
-| MTP 4 | 101.8 | 2.41 | 68 | 5.2 | 20.1 | 5600 | 464 | 454 |
-| MTP 6 | 104.1 | 3.45 | 66 | 6.7 | 22.2 | 5640 | 464 | 468 |
-| MTP 8 | 103.5 | 3.67 | 61 | 8.0 | 24.6 | 5640 | 464 | 474 |
-| MTP 8 + list | 112.2 | 3.44 | 61 | 4.8 | 24.5 | 5560 | 464 | 443 |
-| DFlash incoai 4 | 99.2 | 2.57 | 74 | 3.8 | 20.7 | 5160 | 696 | 433 |
-| DFlash incoai 8 | 105.4 | 3.44 | 69 | 4.0 | 22.5 | 5280 | 697 | 441 |
-| DFlash incoai 8 + list | 110.9 | 3.23 | 68 | 3.1 | 22.0 | 5280 | 697 | 443 |
-| MTP + DFlash 8 | 106.0 | 3.72 | 67 | 4.2 | 23.7 | 5000 | 697 | 430 |
-| 4 at once: DFlash 4 | 139.9 | 4.60 | 78 | 3.8 | 29.5 | 5040 | 826 | 266 |
+| none | 75.2 | 503 | 1.00 | - | 0.0 | 12.5 | 5920 | 432 |
+| MTP 4 | 101.8 | 454 | 2.41 | 68 | 5.2 | 20.1 | 5600 | 464 |
+| MTP 8 | 103.5 | 474 | 3.67 | 61 | 8.0 | 24.6 | 5640 | 464 |
+| MTP 8 + list | 112.6 | 460 | 3.41 | 61 | 4.5 | 23.1 | 5640 | 464 |
+| DFlash incoai 4 | 95.5 | 431 | 2.52 | 71 | 3.7 | 20.9 | 5280 | 697 |
+| DFlash incoai 8 | 107.5 | 424 | 3.33 | 67 | 3.9 | 22.3 | 5220 | 696 |
+| DFlash incoai 8 + list | 110.7 | 456 | 3.34 | 65 | 2.9 | 23.3 | 5280 | 697 |
+| MTP + DFlash 8 + list | 107.5 | 433 | 3.42 | 67 | 3.4 | 22.8 | 4980 | 696 |
+| DFlash RadixArk 8 | 102.1 | 404 | 3.54 | 69 | 4.0 | 23.6 | 5160 | 696 |
+| 4 req: MTP 8 | 158.9 | 178 | 4.25 | 74 | 5.6 | 24.6 | 5400 | 594 |
+| 4 req: DFlash incoai 8 | 161.6 | 166 | 4.37 | 83 | 4.0 | 24.7 | 4980 | 826 |
+| 4 req: both 8 | 151.6 | 165 | 4.65 | 82 | 4.1 | 27.2 | 4680 | 826 |
+| 247: none | 55.4 | 2884 | 1.00 | - | 0.0 | 17.8 | 5960 | 339 |
+| 247: MTP 8 | 77.8 | 2884 | 3.15 | 57 | 7.8 | 34.2 | 5640 | 372 |
+| 247: DFlash incoai 8 | 80.4 | 1852 | 2.75 | 55 | 4.4 | 31.2 | 5280 | 604 |
+| 247: both 8 | 71.2 | 1870 | 3.00 | 53 | 9.1 | 33.6 | 5000 | 604 |
 
-Prompt speed: median of the seven texts; the 19k prompt reads faster than the short ones. Replies
-parted between rounds and setups as before (six of seven 4070 pairs). Second rounds of DFlash,
-RadixArk 8, 4-at-once DFlash 8 and both 8, and the 247 setup did not run: the host's production
-model held the card. For MTP the drafting step grows with the links (5.2 to 8.0 ms from window 4 to
-8, tokens a step 2.41 to 3.61), so its cap is best left at 4 (or 6; window 8 adds no tokens/s
-outside 19k code). DFlash2 costs no more drafting time at window 8 (3.8 to 4.0 ms, tokens a step
-2.57 to 3.44, and up to +30 % tokens/s on JSON), so its cap should be 8; the draft list (3.1 ms
-drafting) helps code and JSON. Running both brings the highest tokens a step (3.72 at 5000 slots and
-697 MiB buffers) and up to 136 tokens/s on code, but no clear tokens/s gain over DFlash2 alone on
-these one-round texts.
-
+Use window 4 for MTP (drafting 5.2 to 8.0 ms) and 8 for DFlash2 (3.7 to 3.9 ms). Best: one request
+MTP 8+list, four DFlash incoai 8, long MTP 8. DFlash's 32k decode now beats MTP, prompt 36% slower.
