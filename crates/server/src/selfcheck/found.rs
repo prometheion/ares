@@ -295,6 +295,8 @@ fn look(file: &Path) -> Result<Option<Candidate>, String> {
         Some(Role::FlashNext) if MtpWeights::is_block_file(&gguf) => Role::FlashNextDrafter,
         // Qwen4 35B-A3B's block alone: every quant carries the block it drafts with.
         Some(Role::Qwen4) if MtpWeights::is_block_file(&gguf) => return Ok(None),
+        // The 27B's block alone under the model's architecture: no model.
+        Some(Role::Dense) if ares_model::qwen35::is_mtp_file(&gguf) => return Ok(None),
         Some(role) => role,
         None => return Ok(None),
     };
@@ -343,6 +345,12 @@ mod tests {
         model("qwen35", 65, 5120)
             .u32("qwen35.nextn_predict_layers", 1)
             .write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf"))
+            .unwrap();
+        // Its block alone under the model's architecture, as Hugging Face has it: no model.
+        model("qwen35", 65, 5120)
+            .u32("qwen35.nextn_predict_layers", 1)
+            .tensor_f32("blk.64.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("mtp-Qwen3.8-27B.gguf"))
             .unwrap();
         model("llama", 32, 4096).write(dir.join("llama.gguf")).unwrap();
         // Flash-Next, and its MTP block alone under the model's architecture: as unsloth ships it
@@ -434,9 +442,9 @@ mod tests {
             drafters,
             ["0123-mtp-unsloth-q4.gguf", "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", "packed.gguf"]
         );
-        // The block of Qwen4 35B-A3B alone (its own file and the one Ares wrote) and the dense
-        // Qwen4 are passed over with the broken files.
-        assert_eq!(found.passed_over.len(), 6, "{:?}", found.passed_over);
+        // The blocks of the 27B and of Qwen4 35B-A3B alone (its own file and the one Ares wrote)
+        // and the dense Qwen4 are passed over with the broken files.
+        assert_eq!(found.passed_over.len(), 7, "{:?}", found.passed_over);
         assert!(found.of(Role::Dense)[0].known && !found.of(Role::Dense)[2].known);
     }
 

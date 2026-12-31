@@ -1432,3 +1432,31 @@ fn the_issue_shapes_of_multiple_of_over_tools_are_refused() {
     let error = lark_of(&format(), &many).expect_err("sixteen tools");
     assert!(matches!(&error, Error::Schema(m) if m.contains("tools")), "{error:?}");
 }
+
+/// A JSON argument whose string holds the closing tag ends at the tag only outside the string.
+#[test]
+fn a_tagged_json_value_may_hold_the_closing_tag_inside_a_string() {
+    let toy = toy();
+    let mut format = format();
+    format.param_close = "</parameter>".into();
+    let tool_schema = schema(json!({
+        "type": "object",
+        "properties": {"cfg": {"type": ["array", "object"]}},
+        "required": ["cfg"],
+    }));
+    let tools = [Callable { name: "f", parameters: Some(&tool_schema) }];
+    let lark = CallRule { format: &format, tools: &tools, parallel: false, triggered: false }
+        .lark()
+        .expect("a grammar");
+    for value in [
+        r#"["x</parameter>y"]"#,
+        r#"{"s": "a", "n": 1, "arr": ["x</parameter>y"]}"#,
+        r#"{"s": "say \"</parameter>\" now"}"#,
+        r#"{"k</parameter>v": 1}"#,
+    ] {
+        let text = format!(
+            "<tool_call>\n<function=f>\n<parameter=cfg>\n{value}</parameter></function>\n</tool_call>"
+        );
+        assert!(is_sentence(&toy, &lark, &text), "{value}\n{lark}");
+    }
+}

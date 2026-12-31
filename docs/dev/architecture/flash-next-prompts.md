@@ -437,9 +437,19 @@ every other request waiting for seconds.
   - At the pass's end the worker's shares of the last layer's output go one by one, each behind an
     event the mixer records once it has read the one before, since the mixer has one buffer for them
     (#72: they crossed there, and the MTP block followed a mix).
-  - The mixer decides for both whether a piece runs. The worker folds its shared expert's gated
-    output into its experts' output, keeps its experts' input per row, and takes the mixer's picks of
-    every row (with their weights) from the host.
+  - A worker has one buffer too, for the rows the mixer sends it. From the second layer on the mixer
+    waits for the worker's output of the layer before, which comes behind the worker's read of the
+    micro-batch before. The first layer has no such output, so there the worker records an event behind
+    its read of each micro-batch, and the mixer sends the next one's rows behind the events of all
+    workers. Without it a worker whose thread was late read a mix of two micro-batches, and the answer was
+    wrong (`a_worker_late_to_read_its_input_in_the_first_layer_of_a_pass_changes_no_bit`). It was worst
+    with a worker that holds experts only, which sends nothing in that layer: a made-up model on a warm
+    engine, no thread held back, answered 89 of 987 prompts wrong (2026-12-30).
+  - The mixer decides for both whether a piece runs. A worker that sees the pause looks once more whether
+    the mixer let the piece run before it paused: a piece left out has both devices wait for each other
+    (`a_pause_that_overtakes_the_workers_look_leaves_no_piece_of_a_pass_out`). The worker folds its
+    shared expert's gated output into its experts' output, keeps its experts' input per row, and takes
+    the mixer's picks of every row (with their weights) from the host.
   - One page-locked buffer and one event serve every layer. A count of the layers whose copies the
     mixer's thread has enqueued says whose they are (`Enqueued` in `mixture/misses.rs`): a count
     behind a layer means its picks are still to come; its own, that the event says; beyond it, that

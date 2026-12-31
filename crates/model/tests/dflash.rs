@@ -21,7 +21,8 @@ use ares_gpu::{
     Vulkan, WeightLayout,
 };
 use ares_model::dflash::{
-    Cells, Config, Drafter, DrafterSetup, Error, PassSeq, Reference, Weights,
+    Cells, Config, Drafter, DrafterSetup, Error, PassSeq, Reference, Tap, TapChoice, TapSource,
+    Weights,
 };
 
 mod common;
@@ -92,6 +93,25 @@ fn a_drafter_with_a_scale_or_cap_of_its_logits_is_refused_by_name() {
     }
 }
 
+/// llama.cpp's converter writes keys that change nothing: a scale of 1 and the rotary embedding of
+/// a whole head. Such a file loads; a rotary embedding of a part of a head is refused.
+#[test]
+fn keys_that_change_nothing_are_taken() {
+    let dir = common::TempDir::new("dflash-neutral");
+    let load = |rotary: u32| {
+        let bytes = common::dflash::small(false)
+            .f32("dflash.logit_scale", 1.0)
+            .u32("dflash.rope.dimension_count", rotary)
+            .build();
+        let gguf = Gguf::open(dir.file(&format!("rotary-{rotary}.gguf"), &bytes)).unwrap();
+        Config::from_gguf(&gguf)
+    };
+    assert_eq!(load(64).unwrap().head_dim, 64);
+    let e = load(32).unwrap_err();
+    assert!(matches!(e, Error::Variant { .. }), "{e}");
+    assert!(e.to_string().contains("a part of a head"), "{e}");
+}
+
 #[test]
 fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
     if let Some(path) = file("ARES_TEST_DFLASH_27B") {
@@ -152,6 +172,86 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
             other => panic!("the DSpark drafter was not refused as a variant: {other:?}"),
         }
     }
+}
+
+/// The file's `dflash.target_feature_tap` names the tap, refused by name where unknown; without
+/// it the target chooses: Qwen4-35B-A3B reads the mixed attention input, every other model the
+/// residual, and a dense target refuses an attention input from a file.
+#[test]
+fn the_target_feature_tap_is_read_and_chosen_by_the_target() {
+    use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+
+    let dir = common::TempDir::new("dflash-tap");
+    let file = |key: Option<&str>| -> Vec<u8> {
+        let mut builder = common::dflash::small(false);
+        if let Some(key) = key {
+            builder = builder.str("dflash.target_feature_tap", key);
+        }
+        builder.build()
+    };
+    for (key, want) in [
+        (None, None),
+        (Some("layer_input"), Some(Tap::LayerInput)),
+        (Some("attn_input"), Some(Tap::AttentionInput)),
+    ] {
+        let name = format!("tap-{}.gguf", key.unwrap_or("none"));
+        let gguf = Gguf::open(dir.file(&name, &file(key))).unwrap();
+        assert_eq!(Config::from_gguf(&gguf).unwrap().tap, want, "{key:?}");
+    }
+    let gguf = Gguf::open(dir.file("tap-bad.gguf", &file(Some("hidden_state")))).unwrap();
+    let e = Config::from_gguf(&gguf).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            Error::File(ares_model::files::FileError::BadKey { key, .. })
+                if key == "dflash.target_feature_tap"
+        ),
+        "{e}"
+    );
+    assert!(e.to_string().contains("hidden_state"), "{e}");
+
+    let shape_of = |name: &str, made: Made| -> (usize, bool) {
+        let synthetic = Synthetic { shape: made, ..Synthetic::small(1) };
+        let gguf = Gguf::open(dir.file(name, &synthetic.bytes())).unwrap();
+        let config = ares_model::qwen4exp::Config::from_gguf(&gguf).unwrap();
+        (config.n_ctx, !config.is_dense())
+    };
+    let qwen4_35b = shape_of("qwen4-35b.gguf", Made { n_ctx: 1_048_576, ..Made::small() });
+    let flash_next = shape_of("flash-next.gguf", Made { n_ctx: 262_144, ..Made::small() });
+    let dense = shape_of("dense.gguf", Made::small_dense());
+
+    let config = |key: Option<&str>| -> Config {
+        let gguf = Gguf::open(dir.file(&format!("for-{}.gguf", key.unwrap_or("none")), &file(key)))
+            .unwrap();
+        Config::from_gguf(&gguf).unwrap()
+    };
+    let plain = config(None);
+    assert_eq!(
+        plain.tap_for(qwen4_35b.0, qwen4_35b.1).unwrap(),
+        TapChoice { tap: Tap::AttentionInput, source: TapSource::Model }
+    );
+    assert_eq!(
+        plain.tap_for(flash_next.0, flash_next.1).unwrap(),
+        TapChoice { tap: Tap::LayerInput, source: TapSource::Model }
+    );
+    assert_eq!(
+        plain.tap_for(dense.0, dense.1).unwrap(),
+        TapChoice { tap: Tap::LayerInput, source: TapSource::Model }
+    );
+    let layer_input = config(Some("layer_input"));
+    assert_eq!(
+        layer_input.tap_for(qwen4_35b.0, qwen4_35b.1).unwrap(),
+        TapChoice { tap: Tap::LayerInput, source: TapSource::File }
+    );
+    let attention_input = config(Some("attn_input"));
+    assert_eq!(
+        attention_input.tap_for(qwen4_35b.0, qwen4_35b.1).unwrap(),
+        TapChoice { tap: Tap::AttentionInput, source: TapSource::File }
+    );
+    let e = attention_input.tap_for(dense.0, dense.1).unwrap_err();
+    assert!(matches!(e, Error::Target { .. }), "{e}");
+    let said = e.to_string();
+    assert!(said.contains("dense") && said.contains("attn_input"), "{said}");
 }
 
 /// A drafter whose file says `attention.causal` is read so, and in its pass a row of the block

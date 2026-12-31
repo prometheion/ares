@@ -116,8 +116,9 @@ enum State {
     /// In a value that is written as a JSON string; `open` once its opening
     /// quote is out.
     String { open: bool },
-    /// In a value that is JSON as the model writes it.
-    Json,
+    /// In a value that is JSON as the model writes it: where inside a string
+    /// the text is.
+    Json { in_string: bool, escaped: bool },
     /// In a value that is a string or JSON: it is read whole, then told.
     Either(ValueTypes),
     /// In a call that drifted from the format, of the tool of this name: it
@@ -264,7 +265,7 @@ impl CallSplitter {
             State::Name => self.name(parts),
             State::Arguments => self.arguments(parts),
             State::String { open } => self.string(parts, open),
-            State::Json => self.json(parts),
+            State::Json { in_string, escaped } => self.json(parts, in_string, escaped),
             State::Either(kinds) => self.either(parts, kinds),
             State::Drifted => self.drifted(parts),
             State::JsonDrifted => self.json_drifted(parts),
@@ -748,7 +749,7 @@ impl CallSplitter {
                 } else if kinds.has_string() {
                     State::Either(kinds)
                 } else {
-                    State::Json
+                    State::Json { in_string: false, escaped: false }
                 };
                 true
             }
@@ -803,13 +804,33 @@ impl CallSplitter {
         closed
     }
 
-    fn json(&mut self, parts: &mut Vec<Part>) -> bool {
-        let (text, closed) = self.value();
-        self.fragment(parts, &text);
-        if closed {
-            self.state = State::Arguments;
+    /// The JSON value up to its closing tag, by [`scan_json_value`].
+    fn json(&mut self, parts: &mut Vec<Part>, in_string: bool, escaped: bool) -> bool {
+        let tags = JsonValueTags {
+            closing: &self.format.param_close,
+            next: &self.format.param_open,
+            call_close: &self.format.call_close,
+        };
+        let scan = scan_json_value(&self.buffer, &tags, in_string, escaped, self.finished);
+        match scan {
+            JsonScan::End { value_end, after } => {
+                let text = self.buffer[..value_end].to_owned();
+                self.fragment(parts, &text);
+                self.buffer.drain(..after);
+                self.state = State::Arguments;
+                true
+            }
+            JsonScan::More { value_end, in_string, escaped } => {
+                let text = self.buffer[..value_end].to_owned();
+                self.fragment(parts, &text);
+                self.buffer.drain(..value_end);
+                if self.finished {
+                    self.buffer.clear();
+                }
+                self.state = State::Json { in_string, escaped };
+                false
+            }
         }
-        closed
     }
 
     fn either(&mut self, parts: &mut Vec<Part>, kinds: ValueTypes) -> bool {
@@ -837,6 +858,93 @@ impl CallSplitter {
         self.state = State::Arguments;
         true
     }
+}
+
+/// The tags that say where a JSON argument of a call ends and what follows
+/// it: the tag that closes the argument, the tag that opens the next
+/// argument and the tag that closes the call.
+pub(crate) struct JsonValueTags<'a> {
+    pub closing: &'a str,
+    pub next: &'a str,
+    pub call_close: &'a str,
+}
+
+/// What a scan of a JSON value found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonScan {
+    /// The value ends before the closing tag at `value_end`; the tag and any
+    /// white space after it end at `after`.
+    End { value_end: usize, after: usize },
+    /// No end yet: the value so far is the buffer up to `value_end`, and the
+    /// scanner state after it is `in_string` and `escaped`.
+    More { value_end: usize, in_string: bool, escaped: bool },
+}
+
+/// Scans the start of `buffer` as a JSON value of a call argument, from the
+/// state `in_string` and `escaped` and whether the reply has ended.
+///
+/// Outside a string the closing tag ends the value at any depth. Inside a
+/// string it ends the value where what follows it, white space skipped,
+/// begins as the form goes on: the next argument's opening tag or the end of
+/// the call. Otherwise it is part of the string. A raw line break inside a
+/// string is no JSON and counts as outside it. A tag whose following text is
+/// not there yet waits, and at the end of the reply ends the value.
+pub(crate) fn scan_json_value(
+    buffer: &str,
+    tags: &JsonValueTags<'_>,
+    in_string: bool,
+    escaped: bool,
+    finished: bool,
+) -> JsonScan {
+    let (mut in_string, mut escaped) = (in_string, escaped);
+    let mut at = 0usize;
+    while at < buffer.len() {
+        let rest = &buffer[at..];
+        let c = rest.chars().next().expect("the rest is not empty");
+        if in_string && (c == '\n' || c == '\r') {
+            in_string = false;
+            escaped = false;
+        }
+        if !in_string {
+            if rest.starts_with(tags.closing) {
+                return JsonScan::End { value_end: at, after: at + tags.closing.len() };
+            }
+            if tags.closing.starts_with(rest) {
+                return JsonScan::More { value_end: at, in_string, escaped };
+            }
+        } else if rest.starts_with(tags.closing) {
+            let tag_end = at + tags.closing.len();
+            let after_tag = &buffer[tag_end..];
+            let space = after_tag.len() - after_tag.trim_start_matches(is_space).len();
+            let tail = &after_tag[space..];
+            let after = tag_end + space;
+            if tail.starts_with(tags.next) || tail.starts_with(tags.call_close) {
+                return JsonScan::End { value_end: at, after };
+            }
+            if tail.is_empty() || tags.next.starts_with(tail) || tags.call_close.starts_with(tail) {
+                if finished {
+                    return JsonScan::End { value_end: at, after };
+                }
+                return JsonScan::More { value_end: at, in_string, escaped };
+            }
+        } else if tags.closing.starts_with(rest) {
+            return JsonScan::More { value_end: at, in_string, escaped };
+        }
+        at += c.len_utf8();
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            escaped = false;
+        }
+    }
+    JsonScan::More { value_end: buffer.len(), in_string, escaped }
 }
 
 /// What text held as calls of the JSON form without their marker is.

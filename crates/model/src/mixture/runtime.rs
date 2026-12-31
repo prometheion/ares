@@ -147,6 +147,8 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     mtp: Option<Arc<Gguf>>,
     /// A DFlash drafter, when it drafts.
     dflash: Option<Arc<crate::dflash::File>>,
+    /// The tap the DFlash drafter reads of this model.
+    dflash_tap: crate::dflash::Tap,
     mtp_report: Mutex<Option<MtpReport>>,
     mtp_watch: Arc<Mutex<Watch>>,
     /// The device the drafter runs on when it is not the head's (`pipeline::away`), and
@@ -347,6 +349,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             declared,
             mtp: None,
             dflash: None,
+            dflash_tap: crate::dflash::Tap::LayerInput,
             mtp_report: Mutex::new(None),
             mtp_watch: Arc::default(),
             draft_device: None,
@@ -525,13 +528,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Err(e) = file.config.fits(c.n_embd, c.n_layer, c.n_vocab) {
             return choice(e.to_string());
         }
-        // A DFlash drafter reads the residual of a step's rows, so a model placed for prompts
+        let tap =
+            file.config.tap_for(c.n_ctx, true).map_err(|e| OpenError::Choice(e.to_string()))?;
+        // A DFlash drafter reads taps of a step's rows, so a model placed for prompts
         // read layer by layer (its frames and its slot plan sized for passes) cannot take it:
         // the parts would open with the larger frames of a lent step, which the placement did
         // not count.
         if self.opts.part.pass_rows > 0 {
             return choice(format!(
-                "the DFlash drafter reads the residual of a step's rows, which a prompt read layer \
+                "the DFlash drafter reads taps of a step's rows, which a prompt read layer \
                  by layer does not give: the model was placed for passes of {} rows, open it \
                  with no pass rows",
                 self.opts.part.pass_rows
@@ -545,6 +550,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             );
         }
         self.dflash = Some(file);
+        self.dflash_tap = tap.tap;
         Ok(self)
     }
 
@@ -715,6 +721,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// For tests with [`WorkerLag::BetweenLooks`](super::WorkerLag::BetweenLooks): whether the
+    /// worker has reached its hold; `None` before the parts are open.
+    pub fn between_looks(&self) -> Option<bool> {
+        Some(self.flow.get()?.between_looks.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Per part, what its layers took and waited in the passes read so far (what the choice of
     /// the hand-over from one part to the next rests on); `None` before the parts are open.
     pub fn pass_stage_costs(&self) -> Option<Vec<StageReport>> {
@@ -883,7 +895,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// Whether the model on `devices` devices reads a prompt wider than the parts' own
     /// scratch layer by layer: asked for, with micro-batches the many-row kernels take, K and
     /// V without an exact pool (whose tiles convert per step for every layer at once), no
-    /// DFlash drafter (which reads the residual of a step's rows at some layers), and a
+    /// DFlash drafter (which reads taps of a step's rows at some layers), and a
     /// placement the pass is built for.
     fn reads_layer_by_layer(&self) -> bool {
         self.opts.part.pass_rows > self.opts.part.own_rows()

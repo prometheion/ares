@@ -545,7 +545,7 @@ pub type Now = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 /// The records of one fingerprint on disk.
 pub struct PageStore {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
     config: Config,
     segments: BTreeMap<u32, Segment>,
     pages: HashMap<[u8; 16], Location>,
@@ -941,7 +941,7 @@ impl PageStore {
 
         let mut store = Self {
             dir: dir.clone(),
-            _lock: lock,
+            lock,
             config,
             segments: BTreeMap::new(),
             pages: HashMap::new(),
@@ -1524,6 +1524,9 @@ impl Drop for PageStore {
             cut(&segment.file, segment.len);
         }
         self.chores().run();
+        // A program started while the store was open may still hold the lock's open file until its
+        // exec; the unlock lets go of it there too.
+        let _ = self.lock.unlock();
     }
 }
 
