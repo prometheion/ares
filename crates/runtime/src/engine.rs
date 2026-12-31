@@ -145,6 +145,7 @@ impl Runtime {
                 model.devices()
             )));
         }
+        crate::LateWriters::before_allocating(config.ssd.as_ref().map(|ssd| ssd.dir.as_path()));
         let mut card = model.card();
         // The bound of one request, which the model's context is told as: what a client reads of
         // it (`/v1/models`, `/props`) is the room a request has.
@@ -292,6 +293,7 @@ impl Runtime {
     where
         D::Gpu: Backend,
     {
+        crate::LateWriters::before_allocating(config.ssd.as_ref().map(|ssd| ssd.dir.as_path()));
         let executor =
             GpuExecutor::<D::Gpu>::start_following(model.clone(), devices, gpu, machine)?;
         Self::start(model, Box::new(executor), config)

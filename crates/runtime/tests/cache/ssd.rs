@@ -195,6 +195,188 @@ fn shutdown_returns_while_the_gate_holds_the_writer_and_the_store_gets_the_plan(
     e.consistent();
 }
 
+/// A gate of the writer that can be opened by the test, or never.
+struct WriterGate(Arc<(Mutex<usize>, Condvar)>);
+
+impl WriterGate {
+    /// Allows `records` records through, then holds the writer.
+    fn open_for(records: usize) -> Self {
+        Self(Arc::new((Mutex::new(records), Condvar::new())))
+    }
+
+    fn gate(&self) -> SsdGate {
+        let gate = self.0.clone();
+        SsdGate(Arc::new(move || {
+            let (left, changed) = &*gate;
+            let mut left = left.lock().unwrap();
+            while *left == 0 {
+                left = changed.wait(left).unwrap();
+            }
+            *left = left.saturating_sub(1);
+        }))
+    }
+
+    fn open(&self) {
+        let (left, changed) = &*self.0;
+        *left.lock().unwrap() = usize::MAX;
+        changed.notify_all();
+    }
+
+    fn shut(&self) {
+        let (left, changed) = &*self.0;
+        *left.lock().unwrap() = 0;
+        changed.notify_all();
+    }
+}
+
+impl Drop for WriterGate {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// A reload of the same store waits for the late writer and then finds every record.
+#[test]
+fn a_reload_waits_for_its_late_writer_and_finds_everything() {
+    let dir = TempDir::new("reload-wait");
+    let model = model(1, |_| {});
+    let gate = WriterGate::open_for(0);
+    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
+    let e = engine(&model, config(256, 8, Some(at)));
+    let first = text_of(301, 200);
+    let a = e.ask(&first, 20);
+    e.rt.shutdown();
+    drop(e);
+
+    let second = format!("{first}{}{}", a.run.text, text_of(302, 40));
+    let (done, result) = mpsc::channel();
+    let (model, dir, asked) = (model.clone(), dir.0.clone(), second.clone());
+    let loading = std::thread::spawn(move || {
+        let e = engine(&model, config(256, 8, Some(store(&dir))));
+        let answer = e.ask(&asked, 20);
+        let _ = done.send((answer.run.text, answer.report));
+        e.consistent();
+    });
+    // The store is still locked by its late writer: the reload waits.
+    assert!(
+        result.recv_timeout(Duration::from_millis(150)).is_err(),
+        "the reload did not wait for its late writer"
+    );
+    gate.open();
+    let (text, report) = result.recv_timeout(Duration::from_secs(10)).expect("the reload finished");
+    loading.join().unwrap();
+    assert_eq!(text, fresh(&second, 20));
+    assert_eq!(report.cached_tokens, 219, "{report:?}");
+    assert_eq!(report.replayed_rows, 0, "{report:?}");
+}
+
+/// A reload cuts a late writer whose drive never opens after the limit, opens its store, and has
+/// the newest conversation whole.
+#[test]
+fn a_reload_cuts_a_late_writer_that_never_opens_and_opens_the_store() {
+    let dir = TempDir::new("reload-cut");
+    let model = model(1, |_| {});
+    // Enough records for the newest of three conversations (about 23) and not all three (about 69).
+    let gate = WriterGate::open_for(40);
+    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
+    let e = engine(&model, config(256, 8, Some(at)));
+    let mut texts: Vec<String> = (0..3).map(|i| text_of(320 + i, 200)).collect();
+    let mut answers = Vec::new();
+    for text in &texts {
+        answers.push(e.ask(text, 20).run.text);
+    }
+    for (text, answer) in texts.iter_mut().zip(&answers) {
+        *text += answer;
+        *text += &text_of(330, 40);
+    }
+    e.rt.shutdown();
+    drop(e);
+    // The newest conversation is whole on the store before the writer is cut.
+    let newest = texts[2].clone();
+    let asked = newest.clone();
+    let (model, dir) = (model.clone(), dir.0.clone());
+    let (done, result) = mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        let e = engine(&model, config(256, 8, Some(store(&dir))));
+        let s = e.snapshot();
+        let answer = e.ask(&asked, 20);
+        let _ = done.send((s.counters.ssd.enabled, s.ssd_problem, answer.run.text, answer.report));
+        e.consistent();
+    });
+    let (enabled, problem, text, report) =
+        result.recv_timeout(Duration::from_secs(20)).expect("the reload after the cut");
+    opening.join().unwrap();
+    assert!(enabled, "{problem:?}");
+    assert_eq!(text, fresh(&newest, 20));
+    assert!(report.cached_tokens >= 219, "{report:?}");
+    assert_eq!(report.replayed_rows, 0, "{report:?}");
+}
+
+/// When the collect runs out of its time, the newest conversation is whole on the drive.
+#[test]
+fn with_the_collect_limit_hit_the_newest_conversation_is_whole() {
+    let dir = TempDir::new("collect-limit");
+    let model = model(1, |_| {});
+    let gate = WriterGate::open_for(usize::MAX);
+    let at = SsdConfig {
+        before_write: Some(gate.gate()),
+        stop_limit: Duration::from_secs(20),
+        ..store(&dir.0)
+    };
+    let e = engine(&model, config(256, 8, Some(at)));
+    let older = text_of(351, 200);
+    let newer = text_of(352, 200);
+    let _ = e.ask(&older, 20);
+    let second = e.ask(&newer, 20);
+    gate.shut();
+    let begun = std::time::Instant::now();
+    e.rt.shutdown();
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "the collect took {:.1} s",
+        begun.elapsed().as_secs_f64()
+    );
+    drop(e);
+    gate.open();
+    let next = format!("{newer}{}{}", second.run.text, text_of(353, 40));
+    let e = engine(&model, config(256, 8, Some(store(&dir.0))));
+    let b = e.ask(&next, 20);
+    assert_eq!(b.run.text, fresh(&next, 20));
+    assert_eq!(b.report.cached_tokens, 219, "{:?}", b.report);
+    assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
+    e.consistent();
+}
+
+/// Another load waits for the late writers of the process before it starts its engine.
+#[test]
+fn another_load_waits_for_the_late_writer_before_it_allocates() {
+    let first_dir = TempDir::new("another-first");
+    let first_model = model(1, |_| {});
+    let gate = WriterGate::open_for(0);
+    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&first_dir.0) };
+    let e = engine(&first_model, config(256, 8, Some(at)));
+    let first = text_of(341, 200);
+    let _ = e.ask(&first, 20);
+    e.rt.shutdown();
+    drop(e);
+
+    let (done, started) = mpsc::channel();
+    let second = store(&first_dir.0);
+    let other = model(2, |_| {});
+    let loading = std::thread::spawn(move || {
+        let e = engine(&other, config(256, 8, Some(second)));
+        let _ = done.send(());
+        drop(e);
+    });
+    assert!(
+        started.recv_timeout(Duration::from_millis(150)).is_err(),
+        "another engine allocated before the late writer let go"
+    );
+    gate.open();
+    started.recv_timeout(Duration::from_secs(10)).expect("the second engine started");
+    loading.join().unwrap();
+}
+
 #[test]
 fn what_the_devices_gave_up_comes_back_from_ssd() {
     let dir = TempDir::new("evicted");

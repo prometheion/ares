@@ -84,8 +84,9 @@
 //! that is gone is made again. None of it reaches a request.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -329,8 +330,31 @@ pub struct SsdCounters {
     pub states_behind: u64,
 }
 
+/// The store of a level, which a cut of the late writer may take out while the engine's
+/// books and an abandoned writer thread keep the shared record of the level.
+struct StoreSlot(Option<PageStore>);
+
+impl StoreSlot {
+    fn present(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl Deref for StoreSlot {
+    type Target = PageStore;
+    fn deref(&self) -> &PageStore {
+        self.0.as_ref().expect("the store is open")
+    }
+}
+
+impl DerefMut for StoreSlot {
+    fn deref_mut(&mut self) -> &mut PageStore {
+        self.0.as_mut().expect("the store is open")
+    }
+}
+
 struct Shared {
-    store: Mutex<PageStore>,
+    store: Mutex<StoreSlot>,
     root: PathBuf,
     fingerprint: Fingerprint,
     config: ares_store::Config,
@@ -340,11 +364,21 @@ struct Shared {
     queue: WriteQueue,
     before_write: Option<SsdGate>,
     before_read: Option<SsdGate>,
+    /// A record's whole write, and a cut that syncs and takes the store after it.
+    writing: Mutex<()>,
+    /// The writer is inside a record's bytes now, after its gate.
+    recording: AtomicBool,
+    /// The writer is in a test gate (`before_write`) before its record.
+    in_gate: AtomicBool,
 }
 
 impl Shared {
-    fn store(&self) -> MutexGuard<'_, PageStore> {
+    fn store(&self) -> MutexGuard<'_, StoreSlot> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn present(&self) -> bool {
+        self.store().present()
     }
 
     /// Writes one record. Returns the bytes it takes on the drive, 0 when the
@@ -357,6 +391,18 @@ impl Shared {
         depth: u32,
         parts: &[TransitPart],
     ) -> ares_store::Result<u64> {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.present() {
+            return Ok(0);
+        }
+        struct Recording<'a>(&'a AtomicBool);
+        impl Drop for Recording<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.recording.store(true, Ordering::Release);
+        let _recording = Recording(&self.recording);
         let lens: Vec<u32> = parts.iter().map(|part| part.len as u32).collect();
         let io: Vec<Part<'_>> =
             parts.iter().map(|p| Part { buf: &p.mem, len: p.len, tag: p.tag }).collect();
@@ -406,7 +452,13 @@ impl Shared {
     /// Carries out what the store decided about its files, with the store
     /// unlocked.
     fn chores(&self) {
-        let chores = self.store().chores();
+        let chores = {
+            let mut store = self.store();
+            if !store.present() {
+                return;
+            }
+            store.chores()
+        };
         chores.run();
     }
 
@@ -416,7 +468,13 @@ impl Shared {
         let ares_store::Error::Io { source, .. } = error else { return false };
         match source.raw_os_error() {
             Some(libc::ENOSPC) | Some(libc::EDQUOT) => {
-                let freed = self.store().make_room(self.config.segment_bytes);
+                let freed = {
+                    let mut store = self.store();
+                    if !store.present() {
+                        return false;
+                    }
+                    store.make_room(self.config.segment_bytes)
+                };
                 self.chores();
                 freed > 0
             }
@@ -429,7 +487,7 @@ impl Shared {
     fn reopen(&self) -> bool {
         match PageStore::open(&self.root, self.fingerprint, self.config) {
             Ok(fresh) => {
-                let old = std::mem::replace(&mut *self.store(), fresh);
+                let old = std::mem::replace(&mut *self.store(), StoreSlot(Some(fresh)));
                 drop(old);
                 true
             }
@@ -441,12 +499,44 @@ impl Shared {
     /// directory has vanished since is opened anew: what it wrote since then
     /// is lost, and what it writes from now on is not.
     fn sync(&self) {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_locked();
+    }
+
+    fn sync_locked(&self) {
+        if !self.present() {
+            return;
+        }
         self.chores();
-        let flush = self.store().flush();
+        if !self.present() {
+            return;
+        }
+        let flush = { self.store().flush() };
         let _ = flush.sync();
         if !self.root.join(self.fingerprint.hex()).exists() {
             self.reopen();
         }
+    }
+
+    /// Waits for a record under way to end, syncs, puts the plan's order into the store and
+    /// lets it go: a cut must not leave the store locked to a writer held before its gate.
+    fn close_store(&self, plan: &[(Kind, ChainHash)]) {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_locked();
+        {
+            let mut store = self.store();
+            if store.present() {
+                store.used_in_order(plan.iter().copied());
+                let chores = store.chores();
+                drop(store);
+                chores.run();
+            }
+        }
+        let old = {
+            let mut store = self.store();
+            store.0.take()
+        };
+        drop(old);
     }
 }
 
@@ -519,7 +609,9 @@ fn write_one(
 ) -> bool {
     let WriteJob { kind, hash, parent, depth, parts, .. } = job;
     if let Some(gate) = &shared.before_write {
+        shared.in_gate.store(true, Ordering::Release);
         (gate.0)();
+        shared.in_gate.store(false, Ordering::Release);
     }
     let begun = Instant::now();
     let bytes = shared.write(kind, hash, parent, depth, &parts).ok();
@@ -839,7 +931,7 @@ impl Ssd {
             }
         };
         let shared = Arc::new(Shared {
-            store: Mutex::new(store),
+            store: Mutex::new(StoreSlot(Some(store))),
             root: config.dir.clone(),
             fingerprint,
             config: limits,
@@ -847,6 +939,9 @@ impl Ssd {
             queue: WriteQueue::default(),
             before_write: config.before_write.clone(),
             before_read: config.before_read.clone(),
+            writing: Mutex::new(()),
+            recording: AtomicBool::new(false),
+            in_gate: AtomicBool::new(false),
         });
         let (day_done, from_day) = mpsc::channel();
         let (writer_done, from_writer) = mpsc::channel();
@@ -1028,7 +1123,7 @@ impl Ssd {
 
     /// Whether the store has a record of `kind` under `hash`, written.
     pub(super) fn stored(&self, kind: Kind, hash: ChainHash) -> bool {
-        self.shared.store().contains(kind, hash)
+        self.shared.present() && self.shared.store().contains(kind, hash)
     }
 
     /// The pages and tails the store has after the page `hash`.

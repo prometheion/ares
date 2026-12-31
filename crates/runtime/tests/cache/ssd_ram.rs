@@ -11,14 +11,14 @@
 //! The books follow a machine whose available memory and clock are the
 //! test's, so "the machine has no room for checkpoints" is a line of a test.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ares_runtime::testing::TestMachine;
 use ares_runtime::{
-    Machine, PinnedRam, RecordView, Rule, RuntimeConfig, SsdConfig, StateCopyKind, SyntheticConfig,
-    SyntheticModel,
+    Machine, PinnedRam, RecordView, Rule, RuntimeConfig, SsdConfig, SsdGate, StateCopyKind,
+    SyntheticConfig, SyntheticModel,
 };
 
 use super::*;
@@ -102,6 +102,50 @@ fn engine(
 /// Whether the record carries the save of a checkpoint.
 fn saves(record: &RecordView<'_>) -> bool {
     (0..record.state_copies()).any(|i| record.state_copy(i).kind == StateCopyKind::Save)
+}
+
+/// Another engine's RAM plan is the same whether or not a late writer still holds buffers.
+#[test]
+fn another_engines_ram_plan_counts_the_late_buffers_as_free() {
+    let rule = Rule {
+        period: Duration::ZERO,
+        reserve: 0,
+        speed: 0,
+        latency: Duration::ZERO,
+        piece: 1,
+        ..Rule::default()
+    };
+    let available = 32 << 10;
+    let want = 11 * CHECKPOINT + FLOOR;
+    let (place, pages) = (3 * CHECKPOINT, FLOOR);
+    let baseline = {
+        let machine = TestMachine::with_rule(available, rule);
+        let ram = PinnedRam::following(RAM_LIMIT, machine.machine());
+        ram.want_cache(want, place, pages);
+        ram.cache_allowance()
+    };
+    let machine = Arc::new(TestMachine::with_rule(available, rule));
+    let dir = TempDir::new("plan-late");
+    let shut = Arc::new((Mutex::new(true), Condvar::new()));
+    let gate = shut.clone();
+    let before_write = SsdGate(Arc::new(move || {
+        let (shut, changed) = &*gate;
+        drop(changed.wait_while(shut.lock().unwrap(), |shut| *shut).unwrap());
+    }));
+    let at = SsdConfig { before_write: Some(before_write), ..store(&dir.0) };
+    let e = engine(&model(), config(Some(at)), machine.machine(), None);
+    let text = text_of(81, 300);
+    e.ask(&text, 20);
+    e.rt.shutdown();
+    drop(e);
+    // The late writer holds page buffers of the old engine, whose books the machine no longer
+    // counts in another load's plan.
+    let new = PinnedRam::following(RAM_LIMIT, machine.machine());
+    new.want_cache(want, place, pages);
+    assert_eq!(new.cache_allowance(), baseline);
+    let (shut, changed) = &*shut;
+    *shut.lock().unwrap() = false;
+    changed.notify_all();
 }
 
 #[test]

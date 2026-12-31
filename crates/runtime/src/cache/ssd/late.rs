@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -22,6 +23,10 @@ use super::{COLLECT_LIMIT, Shared, SsdCounters, SsdLog, WriteDone};
 
 /// How long a store's next open waits for its late writer before cutting it.
 pub(super) const RELOAD_PATIENCE: Duration = Duration::from_secs(10);
+/// How long another load waits for the late writers before cutting them.
+const LOAD_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a cut waits for a writer held in a test gate before it takes the store away.
+const GATE_PATIENCE: Duration = Duration::from_secs(1);
 
 /// What the late writer changes while the engine has already gone: the level's counters and the
 /// day's bytes, kept where an engine that is still held (in a test) reads them.
@@ -38,7 +43,10 @@ struct State {
 
 /// One late writer, as the registry and the callers that wait for it see it.
 pub(crate) struct LateWriter {
+    /// The store's directory, by which the registry keys it.
     dir: PathBuf,
+    /// The cache directory the store lies in.
+    root: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -91,10 +99,12 @@ fn active() -> Vec<Arc<LateWriter>> {
 }
 
 impl LateTask {
-    /// The late writer of `task` for the store at `dir`, in the registry of the process.
-    pub(super) fn spawn(dir: PathBuf, task: LateTask) -> Arc<LateWriter> {
+    /// The late writer of `task` for the store at `dir` under `root`, in the registry of the
+    /// process.
+    pub(super) fn spawn(dir: PathBuf, root: PathBuf, task: LateTask) -> Arc<LateWriter> {
         let control = Arc::new(LateWriter {
             dir,
+            root,
             state: Mutex::new(State { cut: false, done: false }),
             changed: Condvar::new(),
             thread: Mutex::new(None),
@@ -180,6 +190,53 @@ impl LateWriters {
         }
         // Remove and join what ended, so that the store is let go before the caller opens it.
         let _ = active();
+    }
+
+    /// Waits for the late writers of the cache directory `cache` (all of the process when
+    /// `None`) before another load allocates its tier or its pool, up to [`LOAD_PATIENCE`], then
+    /// cuts what is left.
+    pub(crate) fn before_allocating(cache: Option<&Path>) {
+        let deadline = Instant::now() + LOAD_PATIENCE;
+        loop {
+            let entries: Vec<Arc<LateWriter>> = (active().into_iter())
+                .filter(|entry| cache.is_none_or(|dir| entry.root == dir))
+                .collect();
+            if entries.is_empty() {
+                return;
+            }
+            let mut cut = false;
+            for entry in &entries {
+                let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !state.done {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        cut = true;
+                        break;
+                    }
+                    let (next, timeout) = entry
+                        .changed
+                        .wait_timeout(state, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                    if timeout.timed_out() && !state.done {
+                        cut = true;
+                        break;
+                    }
+                }
+                if cut {
+                    break;
+                }
+            }
+            if cut {
+                for entry in &entries {
+                    entry.cut();
+                }
+                for entry in &entries {
+                    entry.wait();
+                }
+                return;
+            }
+        }
     }
 
     /// Waits for every late writer in the process to end: each cuts itself at its own limit.
@@ -335,6 +392,7 @@ fn run(mut task: LateTask, control: Arc<LateWriter>) {
     task.shared.queue.close();
     let mut cut_done = false;
     let mut told = false;
+    let mut gate_since: Option<Instant> = None;
     loop {
         let now = Instant::now();
         if (control.is_cut() || now >= task.deadline) && !cut_done {
@@ -350,6 +408,29 @@ fn run(mut task: LateTask, control: Arc<LateWriter>) {
             drop(dropped);
             task.tell_cut(states, pages, now >= task.deadline);
             told = true;
+        }
+        if cut_done {
+            if task.shared.in_gate.load(Ordering::Acquire) {
+                let since = *gate_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= GATE_PATIENCE {
+                    // A test gate that never opens: the writer is not inside a record's bytes,
+                    // so the store can be synced and let go for the next load to open it.
+                    task.shared.close_store(&task.plan);
+                    {
+                        let mut stats = task.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        while let Ok(done) = task.from_day.try_recv() {
+                            stats.day.looked(done);
+                        }
+                        stats.writing = 0;
+                        stats.day.sync(day::now(), true);
+                    }
+                    drop(task);
+                    control.finish();
+                    return;
+                }
+            } else {
+                gate_since = None;
+            }
         }
         let wait = match cut_done {
             true => Duration::from_millis(20),

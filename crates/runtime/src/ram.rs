@@ -65,7 +65,7 @@ mod machine;
 mod ordinary;
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
@@ -447,7 +447,10 @@ pub(crate) struct Shared {
     /// The tier of experts' seat in the pool of the process's expert tiers.
     seat: Mutex<Option<Arc<PoolSeat>>>,
     /// The engine shares the cap of [`Machine::set_cap`] with the others that share it.
-    shares: std::sync::atomic::AtomicBool,
+    shares: AtomicBool,
+    /// The engine has gone and only late buffers keep these books: the machine does not count
+    /// its wants or what it holds, as another load plans the late buffers' RAM as free.
+    retired: AtomicBool,
 }
 
 impl Shared {
@@ -468,6 +471,10 @@ impl Shared {
         } else {
             format!("the limit is {}; {}", Bytes(books.limit), books.holders())
         }
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     pub(crate) fn shares(&self) -> bool {
@@ -644,7 +651,8 @@ impl PinnedRam {
                 floor_places: AtomicU32::new(2),
                 devices: Mutex::new(Vec::new()),
                 seat: Mutex::new(None),
-                shares: std::sync::atomic::AtomicBool::new(false),
+                shares: AtomicBool::new(false),
+                retired: AtomicBool::new(false),
             }),
         }
     }
@@ -662,6 +670,12 @@ impl PinnedRam {
     /// The most the engine may lock.
     pub fn limit(&self) -> u64 {
         self.books().limit
+    }
+
+    /// The engine has gone: only late buffers keep these books. The machine no longer counts
+    /// them in another load's plan, as the late writer lets them go before that load allocates.
+    pub(crate) fn retire(&self) {
+        self.shared.retired.store(true, Ordering::Release);
     }
 
     /// The engine shares its machine's cap ([`Machine::set_cap`]) with the other engines that

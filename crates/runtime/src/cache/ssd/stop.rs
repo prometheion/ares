@@ -173,6 +173,7 @@ impl Cache {
         ssd.handed_off = true;
         let late = late::LateTask::spawn(
             store_dir,
+            ssd.shared.root.clone(),
             late::LateTask {
                 shared: ssd.shared.clone(),
                 from_writer,
@@ -187,6 +188,9 @@ impl Cache {
                 stats,
             },
         );
+        if let Some(books) = &self.books {
+            books.retire();
+        }
         Some(late)
     }
 
