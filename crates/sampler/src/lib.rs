@@ -6,6 +6,8 @@
 //! - [`SampleParams`] (the settings of a sequence) and [`SampleRow`] (what the
 //!   kernels read for one row), the corrections and the masks that rows carry,
 //!   and the records the kernels write back;
+//! - [`SamplePlan`] (the steps of a pick for the rows of a batch) and [`SampleBatch`]
+//!   (one device's view of the rows), which the device layers share;
 //! - the [arithmetic](arith) that a pick is made of, which a backend repeats
 //!   operation by operation so that its records equal the host's bit for bit;
 //! - [`sample_reference`], the pick of a row written from its definition;

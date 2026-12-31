@@ -1,8 +1,8 @@
 //! Attention over the stored K/V formats (`ares_cuda::AttentionKernels`) and its plan.
 //!
-//! The formats and rows are the shared plain data of `ares-core`; the geometry and buffers are
-//! `ares-cuda`'s, and the planner, its configuration and its plan are each backend's own (their
-//! items have other shapes), behind the traits here.
+//! The formats, geometry, rows and plan layout are the shared plain data of `ares-core`; the
+//! buffers are `ares-cuda`'s, and the planner, its configuration and its plan are each backend's
+//! own (their items have other shapes), behind the traits here.
 
 use std::ops::Range;
 

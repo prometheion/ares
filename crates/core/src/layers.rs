@@ -81,8 +81,9 @@ impl KeptRows {
 }
 
 /// The step record: header, segments, tokens, positions and output rows in the
-/// layout the layer kernels read. Upload [`StepRecord::as_bytes`] to a device
-/// buffer (16-byte aligned) and pass its address to the kernels.
+/// layout `kernels/layer_step.cuh` and `shaders/layer_common.glsl` read. Upload
+/// [`StepRecord::as_bytes`] to a device buffer (16-byte aligned) and pass its
+/// address to the kernels.
 #[derive(Clone, Debug)]
 pub struct StepRecord {
     bytes: Vec<u8>,
