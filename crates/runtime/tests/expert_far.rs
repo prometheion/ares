@@ -8,7 +8,9 @@ mod expert_rig;
 use std::time::{Duration, Instant};
 
 use ares_cuda::{MAX_BATCH, RouteGroup};
-use expert_rig::{LAYERS, LENS, Rig, byte, recent_first, rig_in_ram};
+use ares_io::Config;
+use ares_runtime::expert_store::{FillOrder, FillPace};
+use expert_rig::{EXPERTS, LAYERS, LENS, Rig, byte, recent_first, rig_in_ram, rig_in_ram_reading};
 
 /// The groups of a decode step of one row that picks `experts`.
 fn groups(experts: &[u32]) -> Vec<RouteGroup> {
@@ -97,6 +99,28 @@ fn a_miss_is_read_where_it_lies_in_ram_and_is_not_uploaded() {
     let stats = rig.store.take_stats();
     assert_eq!(stats.uploads, 0, "{stats:?}");
     assert_eq!(stats.far_reads, 4 * LAYERS as u64, "{stats:?}");
+}
+
+#[test]
+fn a_file_read_through_the_page_cache_leaves_its_experts_aligned_for_the_kernels() {
+    // Such a file is read from any byte to any byte (a block of 1): the kernels' loads of 16
+    // bytes need the matrices on boundaries of their own all the same (the mixture's tests on a
+    // `tmpfs` ended with CUDA's "misaligned address").
+    let reader = Config { direct: false, ..Config::default() };
+    let mut rig = rig_in_ram_reading(3, 4, None, reader, |_| {});
+    rig.store.begin_step().unwrap();
+    route(&mut rig, 1, &[3, 5]);
+    rig.settle();
+    for layer in 0..LAYERS {
+        for expert in [3, 5] {
+            assert_read_in_ram(&rig, layer, expert);
+            let record = rig.store.device(0).far_record(layer, expert).unwrap();
+            for at in [record.gate, record.up, record.down] {
+                assert_eq!(at % 16, 0, "layer {layer} expert {expert}: {record:?}");
+            }
+        }
+    }
+    rig.store.end_step().unwrap();
 }
 
 #[test]
@@ -269,4 +293,40 @@ fn a_layer_of_few_ram_slots_uploads_what_its_records_cannot_hold() {
     assert_step_ends(&mut rig, 2, &[0, 1, 2, 3, 8, 9]);
     let stats = rig.store.take_stats();
     assert!(stats.uploads > 0, "{stats:?}");
+}
+
+/// Fills the first `count` experts of every layer into VRAM.
+fn fill_first(rig: &mut Rig, count: u32) {
+    let first: Vec<(usize, Vec<u32>)> =
+        (0..LAYERS).map(|layer| (layer, (0..count).collect())).collect();
+    let mut fill = rig.store.plan_listed_fill(&first, FillOrder::File);
+    while !fill.is_done() {
+        rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+        rig.quiet();
+    }
+}
+
+#[test]
+fn a_fill_brings_every_expert_through_ram_slots_that_steps_filled_with_records() {
+    // Four RAM slots a layer, and a VRAM slot for every expert. The first steps teach no heat, as
+    // a load's first steps do, so nothing is promoted: their picks stay in RAM, a record names
+    // each, and no slot is left for the reads of the fill that comes before the next step.
+    let mut rig = rig_in_ram(u64::from(EXPERTS), 4, None, |config| config.vram_reserve = 0);
+    rig.store.learn(false);
+    publish_first(&mut rig, 4);
+    rig.store.learn(true);
+    assert!((0..LAYERS).all(|layer| (0..4).all(|e| rig.store.is_published(layer, e))));
+    fill_first(&mut rig, EXPERTS);
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.held(layer).0, EXPERTS as usize, "layer {layer}: in VRAM");
+    }
+    // The next step finds each in VRAM, and no record stays of one that is there.
+    rig.store.begin_step().unwrap();
+    assert_eq!(route(&mut rig, 9, &[0, 3, EXPERTS - 1]), 0);
+    rig.settle();
+    for layer in 0..LAYERS {
+        assert!((0..EXPERTS).all(|e| !rig.store.is_published(layer, e)), "layer {layer}");
+        rig.assert_usable(layer, EXPERTS - 1);
+    }
+    rig.store.end_step().unwrap();
 }

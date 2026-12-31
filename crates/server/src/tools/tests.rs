@@ -926,3 +926,257 @@ fn a_call_does_not_go_to_another_tool_behind_the_dot() {
         assert_eq!(called(name, offered), call(name, "{\"text\":5}"), "{name}");
     }
 }
+
+/// A tagged format whose closing tag has no line break, so a JSON string can
+/// hold it.
+fn tagged_close() -> ToolFormat {
+    let mut format = format();
+    format.param_close = "</parameter>".into();
+    format
+}
+
+#[test]
+fn a_tagged_json_value_may_hold_the_closing_tag_inside_a_string() {
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "cfg": {"type": ["array", "object"]},
+            "n": {"type": "integer"},
+        },
+        "required": ["cfg", "n"],
+    }))
+    .unwrap();
+    let tools: HashMap<String, Json> = [("f".to_owned(), schema)].into();
+    let split = |text: &str, cuts: &[usize]| {
+        let mut splitter = CallSplitter::new(tagged_close(), tools.clone(), true, "call_".into());
+        let mut sorted = Sorted::default();
+        let mut from = 0;
+        for &cut in cuts.iter().chain([&text.len()]) {
+            sorted.take(splitter.push(&text[from..cut]));
+            from = cut;
+        }
+        sorted.take(splitter.finish());
+        (sorted, splitter.unread())
+    };
+    let values = [
+        r#"["x</parameter>y"]"#.to_owned(),
+        r#"{"s": "a", "n": 1, "arr": ["x</parameter>y"]}"#.to_owned(),
+        r#"{"s": "say \"</parameter>\" now"}"#.to_owned(),
+        r#"{"k</parameter>v": 1}"#.to_owned(),
+    ];
+    for value in values {
+        let text = format!(
+            "<tool_call>\n<function=f>\n<parameter=cfg>\n{value}</parameter>\
+             <parameter=n>\n3</parameter></function>\n</tool_call>"
+        );
+        let want: Value = serde_json::from_str(&value).unwrap();
+        let whole = split(&text, &[]);
+        assert_eq!(whole.1, 0, "{value}");
+        assert_eq!(whole.0.content, "", "{value}");
+        assert_eq!(whole.0.calls.len(), 1, "{value}");
+        let args: Value = serde_json::from_str(&whole.0.calls[0].2).unwrap();
+        assert_eq!(args, json!({"cfg": want, "n": 3}), "{value}");
+        let every = every_cut(&text);
+        assert_eq!(split(&text, &every), whole, "{value} cut everywhere");
+        for step in [2, 3, 5] {
+            let cuts: Vec<usize> = every.iter().copied().step_by(step).collect();
+            assert_eq!(split(&text, &cuts), whole, "{value} every {step}");
+        }
+    }
+}
+
+#[test]
+fn a_tagged_json_value_whose_string_is_unfinished_at_the_end_leaves_the_call_open() {
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"cfg": {"type": ["array", "object"]}},
+        "required": ["cfg"],
+    }))
+    .unwrap();
+    let tools: HashMap<String, Json> = [("f".to_owned(), schema)].into();
+    let text = "<tool_call>\n<function=f>\n<parameter=cfg>\n{\"s\": \"unfinished";
+    let mut splitter = CallSplitter::new(tagged_close(), tools, true, "call_".into());
+    let mut sorted = Sorted::default();
+    sorted.take(splitter.push(text));
+    sorted.take(splitter.finish());
+    assert_eq!(sorted.content, "");
+    assert_eq!(calls(&sorted), [call("f", "{\"cfg\":{\"s\": \"unfinished")]);
+    assert_eq!(splitter.unread(), 1);
+}
+
+fn tagged_json_tools() -> HashMap<String, Json> {
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "cfg": {"type": ["array", "object"]},
+            "ok": {"type": "boolean"},
+        },
+        "required": ["cfg"],
+    }))
+    .unwrap();
+    [("f".to_owned(), schema.clone()), ("g".to_owned(), schema)].into()
+}
+
+fn tagged_json_sorted(
+    format: &ToolFormat,
+    tools: &HashMap<String, Json>,
+    text: &str,
+    cuts: &[usize],
+) -> (Sorted, usize) {
+    let mut splitter = CallSplitter::new(format.clone(), tools.clone(), true, "call_".into());
+    let mut sorted = Sorted::default();
+    let mut from = 0;
+    for &cut in cuts.iter().chain([&text.len()]) {
+        sorted.take(splitter.push(&text[from..cut]));
+        from = cut;
+    }
+    sorted.take(splitter.finish());
+    (sorted, splitter.unread())
+}
+
+fn tagged_one(body: &str) -> String {
+    format!("<tool_call>\n<function=f>\n{body}</function>\n</tool_call>")
+}
+
+const TAGGED_SECOND_CALL: &str = "<tool_call>\n<function=g>\n<parameter=cfg>\n[1]</parameter>\
+                                  <parameter=ok>\ntrue</parameter></function>\n</tool_call>";
+
+fn damaged_json_values() -> Vec<(String, String)> {
+    vec![
+        ("forgotten bracket".into(), r#"{"a": [1, 2"#.into()),
+        ("forgotten quote".into(), r#"{"a": "5"#.into()),
+        ("odd quote".into(), r#"5" pipe"#.into()),
+        ("odd quote".into(), r#"it"s"#.into()),
+        ("raw line break in a string".into(), "{\"a\": \"5\nmore".into()),
+    ]
+}
+
+#[test]
+fn a_tagged_damaged_json_value_ends_at_its_closing_tag() {
+    let format = tagged_close();
+    let tools = tagged_json_tools();
+    let split = |text: &str, cuts: &[usize]| tagged_json_sorted(&format, &tools, text, cuts);
+    for (what, value) in damaged_json_values() {
+        // Followed by another parameter.
+        let text = tagged_one(&format!(
+            "<parameter=cfg>\n{value}</parameter><parameter=ok>\ntrue</parameter>"
+        ));
+        let want = format!("{{\"cfg\":{value},\"ok\":true}}");
+        let whole = split(&text, &[]);
+        assert_eq!((whole.0.content.as_str(), whole.1), ("", 0), "{what}: {text:?}");
+        assert_eq!(calls(&whole.0), [call("f", &want)], "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+
+        // Followed by the end of the call.
+        let text = tagged_one(&format!("<parameter=cfg>\n{value}</parameter>"));
+        let want = format!("{{\"cfg\":{value}}}");
+        let whole = split(&text, &[]);
+        assert_eq!((whole.0.content.as_str(), whole.1), ("", 0), "{what}: {text:?}");
+        assert_eq!(calls(&whole.0), [call("f", &want)], "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+
+        // Followed by a second call.
+        let text = format!("{text}\n{TAGGED_SECOND_CALL}");
+        let whole = split(&text, &[]);
+        assert_eq!(whole.0.calls.len(), 2, "{what}: {text:?}");
+        assert_eq!(whole.0.calls[0].1, "f", "{what}: {text:?}");
+        assert_eq!(whole.0.calls[0].2, want, "{what}: {text:?}");
+        assert_eq!(whole.0.calls[1].1, "g", "{what}: {text:?}");
+        assert_eq!(whole.0.calls[1].2, "{\"cfg\":[1],\"ok\":true}", "{what}: {text:?}");
+        assert_eq!(whole.1, 0, "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+
+        // Followed by text.
+        let text = format!("{text} Done.");
+        let whole = split(&text, &[]);
+        assert_eq!(whole.0.calls.len(), 2, "{what}: {text:?}");
+        assert_eq!(whole.0.content, " Done.", "{what}: {text:?}");
+        assert_eq!(whole.1, 0, "{what}: {text:?}");
+        assert_eq!(split(&text, &every_cut(&text)), whole, "{what} at every cut: {text:?}");
+    }
+}
+
+/// A string that holds the closing tag followed by the end of the call as
+/// text falls to the end of the value and of the call: what follows the tag
+/// begins as the form goes on, so it is taken for the call's end.
+#[test]
+fn a_string_holding_the_closing_tag_and_the_call_end_falls_to_the_call_end() {
+    let format = tagged_close();
+    let close = format.param_close.clone();
+    let call_close = format.call_close.clone();
+    let value = format!("{{\"s\": \"x{close}{call_close}\"}}");
+    let text = format!("<tool_call>\n<function=f>\n<parameter=cfg>\n{value}{close}{call_close}");
+    let tools = tagged_json_tools();
+    let whole = tagged_json_sorted(&format, &tools, &text, &[]);
+    assert_eq!(whole.1, 0);
+    assert_eq!(calls(&whole.0), [call("f", "{\"cfg\":{\"s\": \"x}")]);
+    assert_eq!(whole.0.content, format!("\"}}{close}{call_close}"));
+    assert_eq!(
+        tagged_json_sorted(&format, &tools, &text, &every_cut(&text)),
+        whole,
+        "at every cut"
+    );
+}
+
+#[test]
+fn random_damaged_json_calls_stream_whole_and_keep_the_next_call() {
+    let mut rng = Lcg(0x5eed_1234);
+    let format = tagged_close();
+    let tools = tagged_json_tools();
+    let pieces = ["a", "1", " ", ",", ":", "\"", "[", "]", "{", "}"];
+    let damaged_kinds = ["{\"a\": [1, 2", "{\"a\": \"5", "it\"s", "5\" pipe", "{\"a\": \"5\nmore"];
+    for round in 0..5000 {
+        let tag = format.param_close.clone();
+        let value = match rng.below(6) {
+            0 => format!("[\"x{tag}y\"]"),
+            1 => format!("{{\"k{tag}v\": 1}}"),
+            2 => format!("[\"x{tag}y\"]"),
+            3 => {
+                let mut value = damaged_kinds[rng.below(damaged_kinds.len())].to_owned();
+                for _ in 0..rng.below(3) {
+                    value.push_str(pieces[rng.below(pieces.len())]);
+                }
+                value
+            }
+            4 => {
+                let mut value = damaged_kinds[rng.below(damaged_kinds.len())].to_owned();
+                value.push_str(pieces[rng.below(pieces.len())]);
+                value
+            }
+            _ => format!("[{}]", rng.below(100)),
+        };
+        let with_ok = rng.below(2) == 0;
+        let before = ["", "Sure.\n\n", "I look.\n"][rng.below(3)];
+        let after = ["", "\nDone.", " Done."][rng.below(3)];
+        let want = if with_ok {
+            format!("{{\"cfg\":{value},\"ok\":true}}")
+        } else {
+            format!("{{\"cfg\":{value}}}")
+        };
+        let first_body = if with_ok {
+            format!("<parameter=cfg>\n{value}</parameter><parameter=ok>\ntrue</parameter>")
+        } else {
+            format!("<parameter=cfg>\n{value}</parameter>")
+        };
+        let text = format!(
+            "{before}{}{after}",
+            format_args!("{}{}", tagged_one(&first_body), format!("\n{TAGGED_SECOND_CALL}"))
+        );
+        let whole = tagged_json_sorted(&format, &tools, &text, &[]);
+        assert_eq!(whole.0.calls.len(), 2, "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[0].1, "f", "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[0].2, want, "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[1].1, "g", "round {round}: {text:?}");
+        assert_eq!(whole.0.calls[1].2, "{\"cfg\":[1],\"ok\":true}", "round {round}: {text:?}");
+        assert_eq!(whole.1, 0, "round {round}: {text:?}");
+        let mut cuts: Vec<usize> = (0..rng.below(5))
+            .map(|_| rng.below(text.len()))
+            .filter(|at| *at > 0 && text.is_char_boundary(*at))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        cuts.truncate(3);
+        let cut = tagged_json_sorted(&format, &tools, &text, &cuts);
+        assert_eq!(cut, whole, "round {round}: {text:?} cut at {cuts:?}");
+    }
+}

@@ -2,8 +2,7 @@
 //!
 //! Chat templates are written for Python's Jinja and run by llama.cpp's own
 //! interpreter, which differs from both Python and MiniJinja in many small
-//! ways: `{{ true }}` prints `True`, `{{ none }}` prints nothing, `|length` of a
-//! string counts bytes. A prompt
+//! ways: `{{ true }}` prints `True`, `{{ none }}` prints nothing. A prompt
 //! that differs in one character is a different model input, so this module
 //! does not run templates with the defaults of MiniJinja. It runs them in an
 //! environment that has only the filters, tests, functions and methods defined
@@ -619,22 +618,15 @@ fn format_value(out: &mut minijinja::Output, _state: &State, value: &Value) -> R
     std::fmt::Write::write_str(out, &text).map_err(|_| Error::from(ErrorKind::WriteFailure))
 }
 
-/// A number as llama.cpp's `{{ n }}` writes it. Integers in decimal; floats with
-/// six decimals and the trailing zeros cut, keeping one.
+/// A number as Python and llama.cpp write it: integers in decimal, other
+/// numbers with all the digits that read back as the same value.
 fn number_text(value: &Value) -> Result<String, Error> {
     if value.is_integer() {
         return Ok(value.to_string());
     }
     let f =
         f64::try_from(value.clone()).map_err(|_| unsupported("a number out of range".into()))?;
-    let mut text = format!("{f:.6}");
-    while text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.push('0');
-    }
-    Ok(text)
+    Ok(float_repr(f))
 }
 
 /// White space as Python's `str.isspace()` has it, which is what `strip` and `|trim` cut
@@ -673,7 +665,7 @@ fn strip_bytes(text: &str, left: bool, right: bool, chars: Option<&str>) -> Resu
 }
 
 /// `|trim`. Other values than strings are turned into text first, the way
-/// llama.cpp writes them in a template (a float with six decimals, cut).
+/// llama.cpp writes them in a template.
 fn trim(value: &Value) -> Result<Value, Error> {
     let text = match value.kind() {
         ValueKind::String | ValueKind::Undefined | ValueKind::Bool | ValueKind::None => {
@@ -866,8 +858,13 @@ fn default(
 fn length(value: Value) -> Result<usize, Error> {
     match value.kind() {
         ValueKind::Undefined => Ok(0),
-        // llama.cpp counts the bytes of a string.
-        ValueKind::String => Ok(value.as_str().unwrap_or_default().len()),
+        // The characters of a string, as Python counts them, and what a slice cuts at: a
+        // template that slices a text by its length cuts it where it means to. llama.cpp counts
+        // bytes in both.
+        ValueKind::String => {
+            let text = value.as_str().unwrap_or_default();
+            Ok(if text.is_ascii() { text.len() } else { text.chars().count() })
+        }
         ValueKind::Seq | ValueKind::Map => Ok(value.len().unwrap_or(0)),
         kind => Err(unsupported(format!("the filter length on a {kind}"))),
     }
