@@ -609,6 +609,16 @@ RadixArk measured an AL of 4.35 in SGLang (T=1, NVFP4 target): whether the mean 
 streams is what the drafter was trained on is not known (its capture is in a branch of SGLang
 this survey does not have), and these numbers do not decide it.
 
+**The tap (2026-12-30, #544).** Since the drafter landed (2026-12-07, branch
+`model/dflash2-qwen4`), Ares gave it the mean of the four hyper-connection streams before each
+target layer. The 35B drafters (RadixArk's and incoai's) were trained on the mixed attention input
+instead (llama.cpp#33695, commit 6d44fea7e); since this date the 35B's drafter reads that by
+default, while Flash-Next's keeps the mean. Measured with the mean, and so stale: the drafts right
+at the first load (0.93 of three as it is, 0.96 in Q4, 0.81 in Q2) and the Q4 and Q2 forms and the
+"as it is" choice kept from it; the DFlash counts of "Drafts change no token" (118 drafts verified
+and 45 accepted on one card, 31 and 14 on two) and the DFlash and MTP-and-DFlash rows of the speed
+table below.
+
 **The drafter on the card** (the ledger at the load, one card; the scratch and the ring are the
 same for every type): weights 753.9 MiB as it is (BF16), 212.3 MiB in Ares's Q4 and 124.0 MiB in
 its Q2, beside 658.2 MiB of scratch, 40.2 MiB of keys and values of the last window and 0.3 MiB of
@@ -641,7 +651,7 @@ below 1.5 with the drafters' first loads done beforehand is owed.
 
 The drafter costs the card 754 MiB of weights, 658 MiB of scratch and 40 MiB of ring (3 040 slots
 for experts against 3 920 without a drafter, 3 760 with the MTP block, 2 920 with both), and a
-prompt is no longer read layer by layer (the drafter reads every step's residual), which would cost
+prompt is no longer read layer by layer (the drafter reads taps of every step), which would cost
 the prompt, as the table hints. Whether its drafts pay that back on one card these runs do not
 decide: every decode with it was slower than without, but under the load above; with acceptance as
 low as at the first load, it is not likely.

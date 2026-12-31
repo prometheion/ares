@@ -171,6 +171,19 @@ pub fn rig_in_ram(
     rig
 }
 
+/// [`rig_in_ram`] with a reader of the file made with `reader`.
+pub fn rig_in_ram_reading(
+    vram_slots: u64,
+    ram_slots: u64,
+    pieces: Option<(usize, usize)>,
+    reader: Config,
+    tune: impl FnOnce(&mut StoreConfig),
+) -> Rig {
+    let mut rig = build(vram_slots, ram_slots, pieces, reader, None, None, true, tune);
+    rig.store.read_in_ram(0, true).unwrap();
+    rig
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build(
     vram_slots: u64,

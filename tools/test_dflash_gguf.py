@@ -5,6 +5,7 @@
 """
 import importlib.util
 import os
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +73,69 @@ class DrafterShape(unittest.TestCase):
                 dflash_gguf.drafter_shape(config(top={key: value}, inner={key: none}))
                 with self.assertRaisesRegex(dflash_gguf.Refused, what):
                     dflash_gguf.drafter_shape(config(top={key: none}, inner={key: value}))
+
+    def test_the_feature_tap_is_read_and_defaults_for_the_35b(self):
+        self.assertIsNone(dflash_gguf.drafter_shape(config())["tap"])
+        for mode, tap in [("hc_mean", "layer_input"), ("attn_mix", "attn_input")]:
+            self.assertEqual(
+                dflash_gguf.drafter_shape(config(inner={"feature_tap_mode": mode}))["tap"], tap
+            )
+        with self.assertRaisesRegex(dflash_gguf.Refused, "feature_tap_mode"):
+            dflash_gguf.drafter_shape(config(inner={"feature_tap_mode": "residual"}))
+        self.assertIsNone(dflash_gguf.feature_tap({}, False))
+        self.assertEqual(dflash_gguf.feature_tap({}, True), "attn_input")
+        self.assertEqual(
+            dflash_gguf.feature_tap({"feature_tap_mode": "hc_mean"}, True), "layer_input"
+        )
+        self.assertTrue(dflash_gguf.target_is_35b("qwen4exp", 1_048_576, 256))
+        self.assertFalse(dflash_gguf.target_is_35b("qwen4exp", 262_144, 512))
+        self.assertFalse(dflash_gguf.target_is_35b("qwen4exp", 1_048_576, 0))
+        self.assertFalse(dflash_gguf.target_is_35b("qwen4exp", 1_048_576, None))
+        self.assertFalse(dflash_gguf.target_is_35b("qwen35", 1_048_576, 8))
+
+    def test_causal_in_dflash_config_and_use_swa(self):
+        self.assertTrue(dflash_gguf.drafter_shape(config())["causal"])
+        self.assertFalse(
+            dflash_gguf.drafter_shape(config(inner={"causal": False}))["causal"]
+        )
+        self.assertTrue(
+            dflash_gguf.drafter_shape(
+                config(top={"is_causal": True}, inner={"causal": False})
+            )["causal"]
+        )
+        full = ["full_attention"] * 2
+        self.assertEqual(
+            dflash_gguf.drafter_shape(config(top={"layer_types": full}, inner={"use_swa": True}))[
+                "window"
+            ],
+            64,
+        )
+        self.assertEqual(
+            dflash_gguf.drafter_shape(
+                config(top={"layer_types": full}, inner={"use_swa": True, "swa_window_size": 128})
+            )["window"],
+            128,
+        )
+        with self.assertRaisesRegex(dflash_gguf.Refused, "sliding window"):
+            dflash_gguf.drafter_shape(config(top={"layer_types": full}))
+
+    def test_llama_converter_variants_that_would_be_wrong_are_refused(self):
+        for inner, what in [
+            ({"selector_softcap_mode": "after_correction"},
+             "selector soft cap after correction"),
+            ({"selector_softcap_mode": "elsewhere"}, "unknown selector_softcap_mode"),
+            ({"attention_bias": True}, "biases in attention"),
+            ({"has_embed_tokens": True}, "an embedding table of its own"),
+        ]:
+            with self.subTest(inner=inner):
+                with self.assertRaisesRegex(dflash_gguf.Refused, what):
+                    dflash_gguf.drafter_shape(config(inner=inner))
+        dflash_gguf.drafter_shape(config(inner={"selector_softcap_mode": "before_correction"}))
+        with tempfile.TemporaryDirectory() as directory:
+            dflash_gguf.check_source(dflash_gguf.Path(directory))
+            open(os.path.join(directory, "mask_embedding.pt"), "wb").close()
+            with self.assertRaisesRegex(dflash_gguf.Refused, "mask_embedding.pt"):
+                dflash_gguf.check_source(dflash_gguf.Path(directory))
 
 
 if __name__ == "__main__":
