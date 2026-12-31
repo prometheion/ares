@@ -7,6 +7,7 @@
 //! makes "does it fit" a question answered before anything is allocated
 //! ([`ledger`]) and the one timing loop of the measurements at load ([`timing`]).
 
+pub mod dflash;
 pub mod error;
 pub mod experts;
 pub mod ggml_type;
@@ -18,6 +19,10 @@ pub mod timing;
 pub mod tower;
 pub mod units;
 
+pub use dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
+    DflashTreeNode, Ring, Selector,
+};
 pub use error::Invalid;
 pub use experts::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 pub use ggml_type::GgmlType;

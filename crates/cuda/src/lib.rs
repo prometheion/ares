@@ -54,6 +54,10 @@ mod tower;
 pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
+pub use ares_core::dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
+    DflashTreeNode, Ring, Selector,
+};
 pub use ares_core::layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
     StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
@@ -75,9 +79,8 @@ pub use device::{
     peer_access,
 };
 pub use dflash::{
-    DFLASH_ATTEND_CHUNK, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK,
-    DFLASH_MAX_TOP_K, DFLASH_TOP_CHUNK, DflashKernels, DflashSelect, DflashSeq, DflashTreeNode,
-    Ring, Selector, dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
+    DFLASH_ATTEND_CHUNK, DFLASH_ATTEND_QUERIES, DFLASH_TOP_CHUNK, DflashKernels,
+    dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 pub use driver::{
     DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_needed,
