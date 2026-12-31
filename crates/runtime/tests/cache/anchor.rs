@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ares_api::{GenerateRequest, LostState};
-use ares_runtime::{FarPages, PinnedRam, SsdGate};
+use ares_runtime::{ExpertsWorth, FarPages, PinnedRam, SsdGate};
 
 use super::*;
 
@@ -180,6 +180,70 @@ fn a_tier_that_takes_the_places_while_a_prompt_is_read_leaves_its_anchor() {
             assert!(cached + PAGE > 1892, "inside {inside}, step {at}: {cached} found");
             let most = if inside { PAGE } else { 2 * SPACING + PAGE };
             assert!(replayed <= most, "inside {inside}, step {at}: {replayed} replayed");
+            e.consistent();
+        }
+    }
+}
+
+/// A prompt that shares only the first part of a long one, beside a tier of experts that wants all
+/// the RAM there is: where a checkpoint inside the prompt spares more than the experts in its
+/// bytes, there is a place for one beyond the floor's, and the rows since that one are replayed.
+/// Until #483 the places of the floor went to the prompt's end, the reply's and the last message's
+/// start, and all the rows that both prompts share were replayed.
+#[test]
+fn a_prompt_that_shares_a_part_of_a_long_one_resumes_inside_it() {
+    for (inside, slots) in [(true, 1), (true, 2), (true, 4), (false, 1), (false, 2), (false, 4)] {
+        // What a byte of the experts spares a step, in seconds.
+        for (experts, stays) in [(1e-30, true), (1.0, false)] {
+            for share in [900, 1100, 1300, 1500] {
+                let ram = PinnedRam::new(4 << 20);
+                ram.want_experts(1 << 40, 0);
+                let slot = [(1u64 << 40, experts)].into();
+                ram.set_experts_worth(Some(ExpertsWorth { slots: slot, drive: 0.0 }));
+                let e = floor_with(inside, slots, ram, |host| host);
+                let text = text_of(36, 1900);
+                e.ask(&text, 10);
+                let other = format!("{}{}", &text[..share], text_of(37, 400));
+                let got = e.ask(&other, 10);
+                let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
+                let case = format!("inside {inside}, {slots} slots, {share} shared, {experts}");
+                assert!(cached + PAGE > share as u32, "{case}: {cached} found");
+                if stays {
+                    assert!(replayed <= share as u32 * 2 / 3, "{case}: {replayed} replayed");
+                } else if slots == 1 {
+                    // The experts are worth more: the floor is all there is.
+                    assert!(replayed + PAGE > share as u32, "{case}: {replayed} replayed");
+                }
+                assert_eq!(got.run.text, fresh_run(long(inside), &other, 10).text, "{case}");
+                // The place inside the prompt is not one of those its end needs.
+                let again = e.ask(&format!("{text}{}", text_of(38, 12)), 10);
+                let report = again.report;
+                assert!(report.replayed_rows <= report.cached_tokens, "{case}: {report:?}");
+                e.consistent();
+            }
+        }
+    }
+}
+
+/// Where the room holds fewer checkpoints than a prompt passes, those inside it stay spread over
+/// it: a prompt that shares any part of it replays about the rows between two of them. Until #483
+/// the last ones stayed, and one that shared the first half replayed all of that half.
+#[test]
+fn the_few_places_inside_a_long_prompt_stay_spread_over_it() {
+    for inside in [true, false] {
+        for share in [700, 1000, 1500, 2000, 2600] {
+            // Experts worth more than any place want all but the room of eight.
+            let ram = PinnedRam::new(4 << 20);
+            ram.want_experts((4 << 20) - 8 * CHECKPOINT, 0);
+            let slots = [(1u64 << 40, 1.0)].into();
+            ram.set_experts_worth(Some(ExpertsWorth { slots, drive: 0.0 }));
+            let e = floor_with(inside, 1, ram, |host| host);
+            let text = text_of(36, 3000);
+            e.ask(&text, 10);
+            let got = e.ask(&format!("{}{}", &text[..share], text_of(37, 400)), 10).report;
+            let case = format!("inside {inside}, {share} shared: {got:?}");
+            assert!(got.cached_tokens + PAGE > share as u32, "{case}");
+            assert!(got.replayed_rows <= 600, "{case}");
             e.consistent();
         }
     }

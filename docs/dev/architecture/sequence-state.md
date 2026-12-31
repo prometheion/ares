@@ -162,6 +162,12 @@ conversation comes back, and a short text is often one question and nothing afte
 | any other of the newest conversation, and one that later checkpoints have passed | 1/16 | an earlier turn |
 
 - The newest conversation's first three rows are not divided by (1 + n)².
+- Of the plain checkpoints of the newest prompt (its last row in the table) the one goes whose loss
+  costs a prompt that parts anywhere from this one the fewest rows: those from the checkpoint before
+  it, times those up to the next one or to the prompt's end (`Cache::spread`, #483). So they stay
+  spread over the prompt, and one that comes in is taken only where it spreads them better. Until then
+  the last ones stayed. A wide step takes all its places before it runs, so only its last checkpoint
+  before the prompt's last message counts as that one; the others are plain.
 - For a message longer than the spacing of checkpoints (a document with a question at its end) and for
   a plain text, "before the last message" is the last checkpoint at least
   `checkpoint_boundary_interval` before the prompt's end.
@@ -403,29 +409,34 @@ generation, on `POST /v1/systemone` for every model. The request, the answers an
 chat model is asked are Flide's (https://github.com/OmniJev/Flide; its `next_token` format in
 style `vllm`, the rendering of vLLM's endpoint).
 
-- Every question is a prompt of its own: one user turn with the state, a blank line, and the
-  question with its options labeled (A to Z, then the two-letter labels that are one token;
-  `yes` and `no`; 0 to 9), thinking off.
+- Every question is a prompt of its own: one user turn with the request's pictures, ahead, then
+  the state, a blank line, and the question with its options labeled (A to Z, then the two-letter
+  labels that are one token; `yes` and `no`; 0 to 9), thinking off. Flide's limits on a
+  request's tokens count the rows of its pictures.
 - The answer is the softmax of the labels' logits at the first token of the reply
   (`ares_api::Question::render` and `answer`).
-- The questions of a request share the state as the start of their prompts. Flide's exact state
-  forking is done with the prefix cache (`conductor/decisions.rs`):
+- The questions of a request share the pictures and the state as the start of their prompts.
+  Flide's exact state forking is done with the prefix cache (`conductor/decisions.rs`):
 
 | Part | What it does |
 | --- | --- |
-| The parent | the shared start runs as a request of its own that reads its prompt and ends. Like every request it leaves its pages, its partly used last page and its end state in the cache (`Conductor::keep`); a state read before is found there like any prompt. |
-| The forks | each question is a request whose prompt is the whole question. It shares the parent's pages, copies the partly used page before its first write, restores the checkpoint (an exact copy of the delta-rule matrices and convolution windows at the end of the shared start: the fork of Flide's Gated DeltaNet layers) and computes only its own rows. Forks are ordinary prompts: they share steps with each other and with generation, as many at once as there are slots, shortest first. |
+| The parent | the shared start (the pictures and the state) runs as a request of its own that reads its prompt and ends, carrying the pictures at their cells. Like every request it leaves its pages, its partly used last page and its end state in the cache (`Conductor::keep`); a state read before is found there like any prompt. |
+| The forks | each question is a request whose prompt is the whole question, with its pictures at their cells. It shares the parent's pages, copies the partly used page before its first write, restores the checkpoint (an exact copy of the delta-rule matrices and convolution windows at the end of the shared start: the fork of Flide's Gated DeltaNet layers) and computes only its own rows; a fork whose shared start is in the cache computes none of the picture's rows. Forks are ordinary prompts: they share steps with each other and with generation, as many at once as there are slots, shortest first. |
 | The read | a fork's last row is wanted; the step returns the logits of the label tokens there, before the sampler changes any (the record's *scores*, gathered on the device that holds each token's column: `record.rs`). The fork then ends and leaves nothing in the cache: no checkpoint (it would cut the fork's step, cost a copy and serve nobody) and no pages (without a checkpoint they would shadow the parent's for the same question asked again, since a lookup takes the longest path of pages and replays from its last checkpoint). |
 
+- A picture's cells hold the model's pad token, the same for two pictures of one size. The names
+  of the cells in the prefix cache are the picture's and the row's (`ares_runtime::cell_name`),
+  as for chat requests (`Spans`, `Submission::images`, `image.rs`), so a cached start never
+  serves another picture.
 - A question alone gets the same logits up to the rounding of its rows' steps
   ([Rounding](#rounding)): parent and forks are computed from the same pages and state a request
   of the whole prompt would read.
 - When the cache cannot hold what the parent left, a fork restores an earlier checkpoint and
-  replays, or computes from its first token: the answers are the same, only the work is not
-  shared.
-- A decision of one question has no parent, nor has one whose shared start the cache holds with
-  its end state (an agent's next question about a state read before): its forks start from it
-  at once.
+  replays, or computes from its first token with the pictures at their cells: the answers are
+  the same, only the work is not shared.
+- A decision of one question has no parent and carries its pictures itself, nor has one whose
+  shared start the cache holds with its end state (an agent's next question about a state read
+  before): its forks start from it at once.
 - The parts of a decision are requests the conductor makes (ids with the top bit set); request
   counts and the accounting of what requests produce leave them out.
 - On the 27B at the owner's production settings (two slots) a decision answers 1.5 to 1.9 times

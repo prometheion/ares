@@ -3,7 +3,7 @@
 //! take, and what reading a row of a prompt takes ([`crate::cache::Cache::weigh`]).
 
 use super::{Conductor, PartKind};
-use crate::cache::Steps;
+use crate::cache::{Cache, Running, Steps};
 
 /// The rows of prompts after which what was measured before counts half.
 const RECENT_ROWS: f64 = 65_536.0;
@@ -44,14 +44,26 @@ impl Conductor {
     /// Weighs the prompt cache against the experts, where a request has started or ended or many
     /// steps have run since the last time. Between steps, before the cache gives anything up.
     pub(super) fn weigh_the_cache(&mut self) {
-        let Some(cache) = self.cache.as_mut().filter(|cache| cache.weighing_is_due(self.step_no))
-        else {
-            return;
-        };
+        let a_row = self.prompt_pace.a_row();
+        let due = |cache: &&mut Cache| cache.weighing_is_due(self.step_no) || cache.unpriced(a_row);
+        let Some(cache) = self.cache.as_mut().filter(due) else { return };
         let reads = self.slots.iter().flatten().filter(|a| !a.generating());
         let rows: u32 = reads.map(|a| a.prefill_left()).sum();
         let prompts = f64::from(rows) / f64::from(self.max_rows.max(1));
-        let a_row = self.prompt_pace.a_row();
-        cache.weigh(&self.pool, &Steps { ran: self.step_no, prompts, a_row });
+        let running = (self.slots.iter().flatten())
+            .filter(|a| a.enters_cache())
+            .map(|a| {
+                let step_rows = f64::from(self.max_rows.max(1));
+                let left = f64::from(a.prefill_left()) / step_rows;
+                let said = a.cells.len().saturating_sub(a.prompt_len.into());
+                Running {
+                    owner: a.owner,
+                    reads: a.prefill_left() > 0,
+                    away: left + said as f64,
+                    step_rows,
+                }
+            })
+            .collect();
+        cache.weigh(&self.pool, &Steps { ran: self.step_no, prompts, a_row, running });
     }
 }

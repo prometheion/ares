@@ -57,6 +57,13 @@
 //! - 1 for any other, and 1/16 for one of the newest conversation or one that
 //!   later requests have passed.
 //!
+//! Of the plain ones of one prompt, the one goes whose loss costs least where a later
+//! prompt parts anywhere from it ([`Cache::spread`]): the rows before it up to the next
+//! checkpoint times those after it. So they stay spread over the prompt. By the length of the
+//! text alone the last ones stayed, and a prompt that shared the first half of a long one
+//! replayed all of that half (#483). How many there is room for beyond the floor is weighed
+//! against the experts ([`super::weigh`]).
+//!
 //! A checkpoint that comes in and is likely to spare less than all there are is
 //! not taken, but for an anchor: a new conversation would replay its text at each
 //! turn while older ones hold the places. Of several in one step only the first is
@@ -348,6 +355,24 @@ impl Cache {
         }
     }
 
+    /// The rows of the prompt of `owner`, which runs, after where it resumed.
+    pub(super) fn prompt_rows(&self, owner: Owner) -> Option<u64> {
+        let turn = self.anchors.turn(owner).filter(|turn| !turn.ended)?;
+        let from = turn.from.map_or(0, |from| self.position(from));
+        Some(turn.prompt_len.saturating_sub(from))
+    }
+
+    /// The checkpoints inside the prompt of `owner` beside its anchor and the one before its last
+    /// message, which have places of the floor.
+    pub(super) fn held_inside(&self, owner: Owner) -> u64 {
+        let Some(turn) = self.anchors.turn(owner) else { return 0 };
+        let ranks = self.index.checkpoint_ranks(&self.policy);
+        let inside = (ranks.iter())
+            .filter(|rank| rank.by == Some(owner) && rank.position < turn.prompt_len)
+            .count() as u64;
+        inside.saturating_sub(2)
+    }
+
     /// The requests that have started since something was used last, that at `last_used` by the
     /// index's clock.
     fn started_since(&self, last_used: u64) -> u64 {
@@ -421,6 +446,15 @@ impl Cache {
                     .max_by_key(|rank| (rank.position <= turn.parts_at, rank.position))
                     .map(|rank| rank.hash)
             });
+        // What a conversation goes on from.
+        let special = |rank: &CheckpointRank| {
+            let hash = Some(rank.hash);
+            rank.root
+                || hash == resumed
+                || hash == before
+                || turns.iter().any(|turn| turn.at == hash || turn.from == hash)
+                || ends.iter().any(|(_, end)| *end == rank.hash)
+        };
         let page = u64::from(self.cells_per_page);
         let worth = |rank: &CheckpointRank| {
             let hash = Some(rank.hash);
@@ -449,14 +483,52 @@ impl Cache {
         };
         let wanted = |rank: &CheckpointRank| self.anchors.wants(rank.hash);
         let anchor = |hash| turns.iter().any(|turn| turn.at == Some(hash));
+        // One of the newest conversation that no turn is known to resume from. Those of one long
+        // prompt count as aged for the ones after them, which says nothing here.
+        let plain = |rank: &CheckpointRank| {
+            newest.is_some_and(|turn| rank.by == Some(turn.owner))
+                && !(special(rank) || wanted(rank))
+        };
+        // What goes for nothing is what later requests have left behind, not what lies inside the
+        // prompt used last.
+        let left = |rank: &CheckpointRank| rank.aged && !plain(rank);
+        // Memory that goes back does so by the chunk: the chunk goes whose best checkpoint is worth
+        // least, one after another. Those worth least of all lie anywhere, and a trim that took
+        // them gave up most of what there was before a chunk was empty.
+        let chunk_of =
+            (self.books.as_ref()).filter(|_| new.is_none()).and_then(PinnedRam::chunk_of_place);
+        let mut chunks: HashMap<usize, (bool, u64)> = HashMap::new();
+        if let Some(chunk_of) = &chunk_of {
+            let mut held: HashSet<u32> = self.places_in_use().collect();
+            for rank in &ranks {
+                let place = rank.checkpoint.0 as u32;
+                held.remove(&place);
+                let most = chunks.entry(chunk_of(place)).or_default();
+                *most = (*most).max((wanted(rank), worth(rank)));
+            }
+            // One that holds something else too does not go.
+            for place in held {
+                chunks.insert(chunk_of(place), (true, u64::MAX));
+            }
+        }
+        let chunk = |rank: &CheckpointRank| {
+            let chunk = chunk_of.as_ref().map(|chunk_of| chunk_of(rank.checkpoint.0 as u32));
+            chunk.map(|chunk| (chunks[&chunk], chunk))
+        };
         // The first of the least: the ranking's order among equals.
-        let (least, first) = (ranks.iter())
+        let ((_, least), first) = (ranks.iter())
             .filter(|rank| why != For::Trim || !self.anchors.landed.contains(&rank.hash))
             .filter(|rank| {
-                why != For::Free || (rank.aged && resumed != Some(rank.hash) && !anchor(rank.hash))
+                why != For::Free || (left(rank) && resumed != Some(rank.hash) && !anchor(rank.hash))
             })
-            .map(|rank| ((wanted(rank), worth(rank)), rank))
+            .map(|rank| ((chunk(rank), (wanted(rank), worth(rank))), rank))
             .min_by_key(|(least, _)| *least)?;
+        // Of the plain ones of a prompt the one goes that leaves the others spread best.
+        let spread = (newest.filter(|_| why != For::Free && chunk_of.is_none() && plain(first)))
+            .and_then(|turn| self.spread(turn, new, &ranks, plain));
+        if let Some(spread) = spread {
+            return spread;
+        }
         let goes = match new {
             None => why != For::Free || !least.0,
             Some(Newcomer { what: Incoming::Awaited, .. }) => true,
@@ -467,6 +539,51 @@ impl Cache {
             Some(new) => least <= (false, self.worth_new(new, &ranks)),
         };
         goes.then_some(*first)
+    }
+
+    /// Of the checkpoints of `turn`'s prompt that are `plain`, and `new` where it is one too, the
+    /// one whose loss makes a prompt that parts anywhere from this one replay the fewest rows
+    /// more: those from the checkpoint before it, times the places up to the next one, or to the
+    /// prompt's end, where such a prompt may part. `Some(None)` when that is `new`; `None` when
+    /// there is nothing to choose from.
+    fn spread(
+        &self,
+        turn: &Turn,
+        new: Option<Newcomer>,
+        ranks: &[CheckpointRank],
+        plain: impl Fn(&CheckpointRank) -> bool,
+    ) -> Option<Option<CheckpointRank>> {
+        let new = new.filter(|new| new.by == turn.owner && new.at < turn.prompt_len);
+        let from = turn.from.map_or(0, |from| self.position(from));
+        let there = (ranks.iter())
+            .filter(|rank| rank.by == Some(turn.owner) || Some(rank.hash) == turn.from)
+            .map(|rank| rank.position);
+        // Those of the step that is planned: they have places and are not in the index yet.
+        let due = (self.due.iter())
+            .filter(|due| due.by == turn.owner && !self.reserved.is_empty())
+            .map(|due| due.at);
+        let mut all: Vec<u64> = there
+            .chain(due)
+            .chain(new.map(|new| new.at))
+            .chain([from, turn.prompt_len])
+            .filter(|at| *at <= turn.prompt_len)
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let costs = |at: u64| {
+            let i = all.partition_point(|other| *other < at);
+            let before = i.checked_sub(1).map_or(0, |i| all[i]);
+            let after = all.get(i + 1).copied().unwrap_or(turn.prompt_len);
+            (at - before) * (after - at)
+        };
+        let least = (ranks.iter())
+            .filter(|rank| plain(rank) && rank.position < turn.prompt_len)
+            .min_by_key(|rank| costs(rank.position))?;
+        // Every checkpoint that comes in is taken over a level on SSD.
+        let stays = new
+            .filter(|new| new.what == Incoming::Plain && self.ssd.is_none())
+            .is_some_and(|new| costs(new.at) < costs(least.position));
+        Some((!stays).then_some(*least))
     }
 
     /// Whether a checkpoint comes back once it has gone: the drive has it, or gets it then

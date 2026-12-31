@@ -1153,8 +1153,7 @@ pub(super) fn mixture(gguf: &Gguf) -> bool {
 /// What a verdict on the drafters of a load holds for: the build of Ares, the devices and what of
 /// their memory the load may take, the split, the context, the sequences, the formats of K and V
 /// and of the indexer's pooled keys (the one served: a verdict measured with f32 keys does not
-/// stand for f16, which spares VRAM and decode time), and `--mtp-window` where it is on (named only
-/// then, so that the verdicts of before it stand).
+/// stand for f16, which spares VRAM and decode time).
 pub(super) fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
     // `ram` is what the operator named, for the model or for the server, never what other models
     // leave of it (`DeviceLoader::load`): that is another number for every set of them. A model that
@@ -1173,7 +1172,7 @@ pub(super) fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
         .flatten();
     format!(
         "ares {} devices {} split {:?} shares {:?} ram {:?} vram {} context {:?}{} \
-         parallel {:?} kv {:?} keys {:?} window {:?} vocabulary {:?}{}",
+         parallel {:?} kv {:?} keys {:?} window {:?} vocabulary {:?}",
         env!("CARGO_PKG_VERSION"),
         hardware(options),
         options.split,
@@ -1189,7 +1188,6 @@ pub(super) fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
         crate::plan::SERVED_KEYS,
         options.window,
         options.draft_vocabulary,
-        if options.mtp_window { " mtp-window on" } else { "" },
     )
 }
 

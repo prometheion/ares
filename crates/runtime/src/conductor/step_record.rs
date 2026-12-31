@@ -72,6 +72,7 @@ impl Conductor {
     pub(super) fn reserve_inner(&mut self) {
         self.inner.clear();
         let Some(cache) = &mut self.cache else { return };
+        cache.plan_saves();
         // Those a conversation goes on from come before the others.
         let mut due: Vec<_> = (self.inner_due.iter().rev())
             .filter(|(slot, _)| self.parts.iter().any(|p| p.slot == *slot))
@@ -85,6 +86,17 @@ impl Conductor {
             Incoming::Before | Incoming::Root => 1,
             _ => 2,
         });
+        // Of those before a prompt's last message the last one is where another message parts. The
+        // step takes all its places before it runs, and as such the others would push out what the
+        // steps before it left, which lies spread over the prompt (#483). That is only for taking
+        // places: the commit asks again what each is ([`Cache::incoming`]).
+        let mut last = Vec::new();
+        for (.., owner, incoming) in due.iter_mut().filter(|d| d.3 == Incoming::Before) {
+            match last.contains(owner) {
+                true => *incoming = Incoming::Plain,
+                false => last.push(*owner),
+            }
+        }
         for (slot, position, owner, incoming) in due {
             let (place, dropped) = cache.reserve(incoming, owner, position);
             self.stats.counters.checkpoints_dropped += u64::from(dropped);
@@ -185,10 +197,14 @@ impl Conductor {
         // The sequences a check found wrong in the step: their requests end after the step's
         // bookkeeping, the others go on.
         let faulted = self.faulted();
+        // The first round behind a prompt fetches the experts the prompt's step took the
+        // slots of, however few rows it has: what it takes is no price of its size.
+        let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+        let behind_prompt = std::mem::replace(&mut self.prompt_ran, prompt) && !prompt;
+        let refills = behind_prompt && self.model.steps_wait_for_fetches();
         // A step the model paused, or one that went on where it was paused, did
         // part of its rows' work.
-        if observe && !self.output.paused {
-            let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+        if observe && !self.output.paused && !refills {
             let prices = if prompt { &mut self.prompt_prices } else { &mut self.prices };
             prices.observe(load, step_ms);
         }

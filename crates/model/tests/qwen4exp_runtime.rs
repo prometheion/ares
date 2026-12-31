@@ -27,8 +27,8 @@ use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
 use ares_model::mixture::{HandOver, StageReport};
 use ares_model::mixture::{
-    Mixture, MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Rows, Session,
-    SessionOptions, Spread, Wanted, WorkerLag,
+    Mixture, MixtureGpu, ModelOptions, MtpDrafted, Options, Rows, Session, SessionOptions, Spread,
+    Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::reference::Observer;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
@@ -1754,7 +1754,7 @@ where
         assert!(stats.scratch_loans >= 1, "{what}: no pass lent VRAM");
         runtime.shutdown();
         let judged =
-            chains_against_the_reference_at(&path, &draft_path(1), &chains, &prompt, &answer, None);
+            chains_against_the_reference_at(&path, &draft_path(1), &chains, &prompt, &answer);
         let reference = reference_answer_at(&path, &prompt, 16);
         let leading = answer.iter().zip(&reference).take_while(|(a, b)| *a == *b).count();
         let share = agreeing(&judged);
@@ -1833,8 +1833,7 @@ where
     let restored = runtime.snapshot().expect("the runtime runs").counters.checkpoints_restored;
     let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
     runtime.shutdown();
-    let judged =
-        chains_against_the_reference_at(&path, &draft_path(1), &chains, &turn, &answer, None);
+    let judged = chains_against_the_reference_at(&path, &draft_path(1), &chains, &turn, &answer);
     let share = agreeing(&judged);
     eprintln!(
         "LENT IDLE {on}: {} chains, first links {} of {} the reference's, {} near ties, {} \
@@ -4313,26 +4312,7 @@ fn chains_against_the_reference(
     prompt: &[u32],
     answer: &[u32],
 ) -> Judged {
-    chains_against_the_reference_over(seed, chains, prompt, answer, None)
-}
-
-/// [`chains_against_the_reference`] where the block's links attend over the newest `newest`
-/// cells of their sequence, when given (#327), in the reference as on the device.
-fn chains_against_the_reference_over(
-    seed: u64,
-    chains: &[ares_model::mixture::MtpDrafted],
-    prompt: &[u32],
-    answer: &[u32],
-    newest: Option<usize>,
-) -> Judged {
-    chains_against_the_reference_at(
-        &gguf_path(seed),
-        &draft_path(seed),
-        chains,
-        prompt,
-        answer,
-        newest,
-    )
+    chains_against_the_reference_at(&gguf_path(seed), &draft_path(seed), chains, prompt, answer)
 }
 
 /// [`chains_against_the_reference`] for the model file at `path` and the MTP block file at
@@ -4343,17 +4323,13 @@ fn chains_against_the_reference_at(
     chains: &[ares_model::mixture::MtpDrafted],
     prompt: &[u32],
     answer: &[u32],
-    newest: Option<usize>,
 ) -> Judged {
     let gguf = Gguf::open(path).unwrap();
     let file = Gguf::open(draft).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let head = MtpWeights::load(&file, &c).unwrap();
-    let reference = match newest {
-        Some(cells) => Reference::new(&c, &w).newest_cells(c.n_layer, cells),
-        None => Reference::new(&c, &w),
-    };
+    let reference = Reference::new(&c, &w);
     let tokens: Vec<u32> = prompt.iter().chain(answer).copied().collect();
     let trunk = reference.window(&SequenceState::new(&c), &tokens, LogitRows::All).unwrap();
     // How far the model's own picks on the device are the reference's from
@@ -4504,119 +4480,19 @@ fn the_mtp_block_drafts_what_the_reference_drafts_on_vulkan() {
     drafts_what_the_reference_drafts("Vulkan", runtime, &model);
 }
 
-/// The MTP block's links over a window of the newest cells (#327): past the window each link
-/// reads the newest cells of its sequence and nothing else, without the indexer's scores and
-/// selection, and drafts what the reference's chain drafts when its block reads the same cells:
-/// with every page in VRAM, and with page 0 alone there and the window held by copies of the
-/// block's far blocks, the prompt read in steps or in a pass that the block follows. A prompt of
-/// three pages, a window of 64 cells (the made-up model's dense limit is 11).
-#[test]
-fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it() {
-    if !enabled() {
-        return;
-    }
-    let prompt = prompt(300, 3);
-    let cells = 64;
-    for (near, copies, pass) in [(None, 0, false), (Some(1), 1024, false), (Some(1), 1024, true)] {
-        let window = MtpWindow { cells, copies };
-        let (runtime, model) = start_window(1, Placement::One, (near, pass), window);
-        drafts_what_the_reference_drafts_over(
-            &format!("a window of {cells}, near pages {near:?}, a pass {pass}"),
-            runtime,
-            &model,
-            &prompt,
-            (Some(cells as usize), !pass),
-        );
-    }
-}
-
-/// [`the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it`] on one Vulkan
-/// device (`ARES_TEST_VULKAN`), which keeps no copies of far blocks: with page 0 alone in VRAM
-/// the window is read where it lies. The prompt is read in steps, or in a pass the block follows.
-#[test]
-fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_on_vulkan() {
-    let Some(device) = common::gpu::vulkan() else { return };
-    let prompt = prompt(300, 3);
-    let cells = 64;
-    let window = MtpWindow { cells, copies: 0 };
-    for near in [None, Some(1)] {
-        let (runtime, model) =
-            start_window_on(vec![device.clone()], 1, Placement::One, (near, false), window);
-        drafts_what_the_reference_drafts_over(
-            &format!("Vulkan, a window of {cells}, near pages {near:?}"),
-            runtime,
-            &model,
-            &prompt,
-            (Some(cells as usize), true),
-        );
-        // After a pass, whose residual drifts further from the reference's, the share of the
-        // links tells, as in `the_mtp_block_follows_a_prompt_read_layer_by_layer`: one first link
-        // of 37 fell 0.227 of the RMS behind here, past a near tie (0.19) and far from a wrong
-        // token (0.62).
-        let run = |pass_rows| {
-            let devices = vec![device.clone()];
-            chains_at_every_step_on(devices, Placement::One, pass_rows, 16, near, window)
-        };
-        let (stepped, passed) = (run(0), run(512));
-        let (after_steps, after_pass) = (agreeing(&stepped.judged), agreeing(&passed.judged));
-        eprintln!(
-            "RES Vulkan, a window of {cells}, near pages {near:?}: links agreeing {after_pass:.3} \
-             after a pass, {after_steps:.3} after steps"
-        );
-        assert!(passed.loans >= 1, "near pages {near:?}: no pass ran");
-        assert!(passed.judged.compared[0] >= 20, "near pages {near:?}: too few chains");
-        assert!(
-            after_pass + 0.05 >= after_steps,
-            "near pages {near:?}: after the pass {after_pass:.3} of the links agree with the \
-             reference, after steps {after_steps:.3}"
-        );
-    }
-}
-
-/// [`start_drafting_unpriced`] in one placement whose MTP block's links attend over `window`,
-/// with the pages from `near` on beyond VRAM when given, and a prompt read in a pass when
-/// `pass` says so (steps of 16 rows on the parts' own scratch, passes of up to 512).
-fn start_window(
-    seed: u64,
-    placement: Placement,
-    (near, pass): (Option<u32>, bool),
-    window: MtpWindow,
-) -> (Runtime, Arc<Mixture>) {
-    start_window_on(open_devices(placement), seed, placement, (near, pass), window)
-}
-
-/// [`start_window`] on `devices` of any backend, the ones `placement` names.
-fn start_window_on<D: GpuDevice>(
-    devices: Vec<D>,
-    seed: u64,
-    placement: Placement,
-    (near, pass): (Option<u32>, bool),
-    window: MtpWindow,
-) -> (Runtime, Arc<Mixture<D::Gpu>>)
-where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
-{
-    start_window_files_on(
-        devices,
-        (&gguf_path(seed), &draft_path(seed)),
-        placement,
-        (near, pass),
-        window,
-    )
-}
-
-/// [`start_window_on`] for the model in the file `files.0` and the MTP block in `files.1`.
+/// The model in the file `files.0` and the MTP block in `files.1`, with the pages from `near` on
+/// beyond VRAM when given, and a prompt read in a pass when `pass` says so (steps of 16 rows on
+/// the parts' own scratch, passes of up to 512).
 fn start_window_files_on<D: GpuDevice>(
     devices: Vec<D>,
     files: (&std::path::Path, &std::path::Path),
     placement: Placement,
     (near, pass): (Option<u32>, bool),
-    window: MtpWindow,
 ) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
-    start_window_files_sized(devices, files, placement, (near, pass), window, None)
+    start_window_files_sized(devices, files, placement, (near, pass), None)
 }
 
 /// [`start_window_files_on`] with `slot_bytes` bytes of expert slots in VRAM per device when
@@ -4626,7 +4502,6 @@ fn start_window_files_sized<D: GpuDevice>(
     files: (&std::path::Path, &std::path::Path),
     placement: Placement,
     (near, pass): (Option<u32>, bool),
-    window: MtpWindow,
     slot_bytes: Option<u64>,
 ) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
@@ -4647,7 +4522,6 @@ where
         opts.serve = Serve::Stream;
     }
     opts.part.near_pages = near;
-    opts.part.mtp_window = window;
     let inner = open_mixture(gguf, Some(files.1), &devices, opts, CELLS);
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
@@ -4676,33 +4550,18 @@ fn drafts_what_the_reference_drafts<B: MixtureGpu>(
     runtime: Runtime,
     model: &Mixture<B>,
 ) {
-    drafts_what_the_reference_drafts_over(what, runtime, model, &prompt(21, 3), (None, true));
-}
-
-/// [`drafts_what_the_reference_drafts`] for `prompt`, the block's links over the newest
-/// `newest` cells when given, in the reference as on the device (#327); `all_hit`: every pick of
-/// the answer found its expert in a slot (no pass took them).
-fn drafts_what_the_reference_drafts_over<B: MixtureGpu>(
-    what: &str,
-    runtime: Runtime,
-    model: &Mixture<B>,
-    prompt: &[u32],
-    (newest, all_hit): (Option<usize>, bool),
-) {
     warm(model);
     model.take_mtp_chains();
-    let answer = ask(&runtime, 1, prompt, 40);
-    // A pass's loan takes expert slots, whose experts are then missed.
-    if all_hit {
-        assert_nothing_missed(model, "an answer with drafts and filled tiers");
-    }
+    let prompt = prompt(21, 3);
+    let answer = ask(&runtime, 1, &prompt, 40);
+    assert_nothing_missed(model, "an answer with drafts and filled tiers");
     let chains = model.take_mtp_chains();
     let counters = runtime.snapshot().expect("the runtime is running").counters;
     let report = model.mtp_report().expect("the model has an MTP block");
     let times = model.mtp_times();
     runtime.shutdown();
     let Judged { compared, agreed, tied, far, flipped, wrong } =
-        chains_against_the_reference_over(1, &chains, prompt, &answer, newest);
+        chains_against_the_reference(1, &chains, &prompt, &answer);
     eprintln!(
         "RES {what}: {} chains of {} links in all; against the reference per link {agreed:?} of \
          {compared:?}, {tied:?} near ties and {far:?} farther ({flipped} first links read \
@@ -4850,20 +4709,18 @@ struct EveryStep {
 }
 
 fn chains_at_every_step(placement: Placement, pass_rows: u32) -> EveryStep {
-    let window = MtpWindow::default();
-    chains_at_every_step_on(open_devices(placement), placement, pass_rows, 16, None, window)
+    chains_at_every_step_on(open_devices(placement), placement, pass_rows, 16, None)
 }
 
 /// [`chains_at_every_step`] on `devices` of any backend, the ones `placement` names, with steps
-/// of `own` rows in the parts' own scratch, the K and V of the pages from `near` on in host memory
-/// when given, and the block's links over `window`.
+/// of `own` rows in the parts' own scratch, and the K and V of the pages from `near` on in host
+/// memory when given.
 fn chains_at_every_step_on<D: GpuDevice>(
     devices: Vec<D>,
     placement: Placement,
     pass_rows: u32,
     own: u32,
     near: Option<u32>,
-    window: MtpWindow,
 ) -> EveryStep
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -4874,7 +4731,6 @@ where
     let mut opts = options(placement, n_layer, 16, MAX_ROWS, own);
     opts.pass_rows = pass_rows;
     opts.part.near_pages = near;
-    opts.part.mtp_window = window;
     // Every miss uploaded: which ones the CPU would take depends on the times it measures, and
     // its 8-bit rows move a made-up model's near ties.
     opts.serve = Serve::Stream;
@@ -4902,8 +4758,7 @@ where
     let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
     let rows = model.max_rows();
     runtime.shutdown();
-    let newest = (window.cells > 0).then_some(window.cells as usize);
-    let judged = chains_against_the_reference_over(1, &chains, &prompt, &answer, newest);
+    let judged = chains_against_the_reference(1, &chains, &prompt, &answer);
     eprintln!(
         "MTP-PASS {placement:?}, {}: {} chains; against the reference per link {:?} of {:?}, {:?} \
          near ties and {:?} farther",
@@ -4977,8 +4832,7 @@ fn the_mtp_block_follows_a_prompt_read_layer_by_layer_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
     const SLACK: f64 = 0.05;
     let run = |pass_rows, own, near| {
-        let (devices, window) = (vec![device.clone()], MtpWindow::default());
-        chains_at_every_step_on(devices, Placement::One, pass_rows, own, near, window)
+        chains_at_every_step_on(vec![device.clone()], Placement::One, pass_rows, own, near)
     };
     let expected = agreeing(&run(0, 16, None).judged);
     for (pass_rows, own, near) in
@@ -6676,7 +6530,6 @@ fn an_mtp_tree_in_a_mixture_verifies_like_a_chain() {
         (&gguf, &draft),
         Placement::One,
         (None, false),
-        MtpWindow::default(),
     );
     mtp_tree_answers_unchanged(runtime, &model, "on CUDA");
 }
@@ -6688,13 +6541,8 @@ fn an_mtp_tree_in_a_mixture_verifies_like_a_chain() {
 fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
     let (gguf, draft) = tree_files(44);
-    let (runtime, model) = start_window_files_on(
-        vec![device.clone()],
-        (&gguf, &draft),
-        Placement::One,
-        (None, false),
-        MtpWindow::default(),
-    );
+    let (runtime, model) =
+        start_window_files_on(vec![device.clone()], (&gguf, &draft), Placement::One, (None, false));
     mtp_tree_answers_unchanged(runtime, &model, "on Vulkan");
 }
 
@@ -6714,7 +6562,6 @@ fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_with_experts_beyond_vram() {
         (&gguf, &draft),
         Placement::One,
         (None, false),
-        MtpWindow::default(),
         Some(TREE_SLOT_BYTES),
     );
     assert!(!fill_every_slot(&model), "every expert has a slot: the test would prove nothing");

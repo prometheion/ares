@@ -2,7 +2,7 @@
 
 mod common;
 
-use ares_tokenizer::{EncodeOptions, Error, TokenKind};
+use ares_tokenizer::{ControlTexts, EncodeOptions, Error, TokenKind, Tokenizer};
 use common::*;
 
 fn plain() -> EncodeOptions {
@@ -378,7 +378,121 @@ fn a_break_before_a_one_character_control_token_keeps_it_plain() {
     types.push(3);
     let t = tiny().tokens(texts).types(types).load("onechar").unwrap();
     let id = N_TOKENS as u32;
+    let template = t.compile_template("<|im_start|>").unwrap();
     assert_eq!(t.encode("☃", parsing()), [id]);
-    assert_eq!(t.encode_with_plain_breaks("☃", parsing(), &[0]), bytes("☃"));
-    assert_eq!(t.encode_with_plain_breaks("☃", parsing(), &[3]), [id]);
+    assert_eq!(t.encode_with_plain_breaks("☃", parsing(), &[0], template.guarded()), bytes("☃"));
+    assert_eq!(t.encode_with_plain_breaks("☃", parsing(), &[3], template.guarded()), [id]);
+}
+
+/// A vocabulary with control tokens, user-defined markers, a run of spaces and a word.
+fn guarded_tokenizer() -> Tokenizer {
+    let mut texts = token_texts();
+    for text in ["<tool_call>", "</tool_call>", "<tool_response>", "   ", "tool"] {
+        texts.push(text.to_owned());
+    }
+    let mut types = token_types();
+    types.extend([4; 5]);
+    texts.push("<unk>".to_owned());
+    types.push(2);
+    tiny().tokens(texts).types(types).load("guarded").unwrap()
+}
+
+fn guarded_texts(guarded: &ControlTexts) -> Vec<String> {
+    let mut texts: Vec<String> = guarded.texts().into_iter().map(str::to_owned).collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn the_guarded_set_of_a_template_is_its_control_tokens_and_the_user_defined_ones_it_writes() {
+    let t = guarded_tokenizer();
+    let a = t.compile_template("<|im_start|><tool_call>   tool</tool_call>").unwrap();
+    let b = t.compile_template("<|im_start|><tool_response>   tool").unwrap();
+    let id = |text: &str| t.special_token_id(text).unwrap_or_else(|| panic!("no token {text:?}"));
+
+    for text in ["<|im_start|>", "<|im_end|>", "<unk>", "<tool_call>", "</tool_call>"] {
+        assert!(a.guarded().contains(id(text)), "{text}");
+    }
+    for text in ["<tool_response>", "   ", "tool", "<think>", "</think>"] {
+        assert!(!a.guarded().contains(id(text)), "{text}");
+    }
+    for text in ["<|im_start|>", "<|im_end|>", "<unk>", "<tool_response>"] {
+        assert!(b.guarded().contains(id(text)), "{text}");
+    }
+    for text in ["<tool_call>", "</tool_call>", "   ", "tool"] {
+        assert!(!b.guarded().contains(id(text)), "{text}");
+    }
+
+    let mut want_a = vec![
+        "<|im_end|>".to_owned(),
+        "<|im_start|>".to_owned(),
+        "<tool_call>".to_owned(),
+        "</tool_call>".to_owned(),
+        "<unk>".to_owned(),
+    ];
+    want_a.sort();
+    assert_eq!(guarded_texts(a.guarded()), want_a);
+    let mut want_b = vec![
+        "<|im_end|>".to_owned(),
+        "<|im_start|>".to_owned(),
+        "<tool_response>".to_owned(),
+        "<unk>".to_owned(),
+    ];
+    want_b.sort();
+    assert_eq!(guarded_texts(b.guarded()), want_b);
+    assert_ne!(guarded_texts(a.guarded()), guarded_texts(b.guarded()));
+
+    let text = "a <tool_call> b";
+    assert_eq!(t.control_break_positions(text, &[], a.guarded()), [text.find('>').unwrap()]);
+    assert!(t.control_break_positions(text, &[], b.guarded()).is_empty());
+    let text = "a <tool_response> b";
+    assert!(t.control_break_positions(text, &[], a.guarded()).is_empty());
+    assert_eq!(t.control_break_positions(text, &[], b.guarded()), [text.find('>').unwrap()]);
+    for text in ["   ", "tool"] {
+        assert!(t.control_break_positions(text, &[], a.guarded()).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn every_break_position_keeps_a_guarded_marker_plain_and_cuts_the_others() {
+    let t = guarded_tokenizer();
+    let a = t.compile_template("<|im_start|><tool_call>   tool</tool_call>").unwrap();
+    let b = t.compile_template("<|im_start|><tool_response>   tool").unwrap();
+    let cut = |text: &str, at: usize, guarded: &ControlTexts| {
+        let id = t.special_token_id(text).unwrap();
+        let tokens = t.encode_with_plain_breaks(text, parsing(), &[at], guarded);
+        (tokens.contains(&id), tokens)
+    };
+
+    for text in ["<|im_start|>", "<unk>", "<tool_call>"] {
+        for at in 0..=text.len() {
+            let (has, tokens) = cut(text, at, a.guarded());
+            assert_eq!(has, at == 0 || at == text.len(), "{text:?} at {at}");
+            if !has {
+                assert_eq!(t.decode(&tokens, true).unwrap(), text.as_bytes(), "{text:?} at {at}");
+            }
+        }
+    }
+    for text in ["<tool_response>"] {
+        for at in 0..=text.len() {
+            let (has, tokens) = cut(text, at, b.guarded());
+            assert_eq!(has, at == 0 || at == text.len(), "{text:?} at {at}");
+            if !has {
+                assert_eq!(t.decode(&tokens, true).unwrap(), text.as_bytes(), "{text:?} at {at}");
+            }
+        }
+    }
+    for (text, guarded) in [
+        ("<tool_response>", a.guarded()),
+        ("<tool_call>", b.guarded()),
+        ("   ", a.guarded()),
+        ("   ", b.guarded()),
+        ("tool", a.guarded()),
+        ("tool", b.guarded()),
+    ] {
+        for at in 0..=text.len() {
+            let (has, _) = cut(text, at, guarded);
+            assert!(has, "{text:?} at {at}");
+        }
+    }
 }

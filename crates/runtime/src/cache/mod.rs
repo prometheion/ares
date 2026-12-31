@@ -107,7 +107,7 @@ mod weigh;
 use anchors::For;
 pub(crate) use anchors::Incoming;
 pub use ram::RamCounters;
-pub(crate) use weigh::Steps;
+pub(crate) use weigh::{Running, Steps};
 
 /// The batches of transfers between the devices and host memory that the
 /// levels below the devices carried out (to RAM, from it, and through the
@@ -403,6 +403,9 @@ pub(crate) struct Cache {
     /// The places taken for saves inside a step ([`Cache::reserve`]) until the commit names
     /// or frees them: their memory is locked when the step begins, as a save's.
     reserved: Vec<u32>,
+    /// What the saves inside the step that is planned are, while their places are taken
+    /// ([`Cache::reserve`]).
+    due: Vec<anchors::Newcomer>,
     restores: Vec<StateCopy>,
     page_copies: Vec<PageCopy>,
     scratch: Vec<StateCopy>,
@@ -587,6 +590,7 @@ impl Cache {
             save_owners: HashMap::new(),
             written: Vec::new(),
             reserved: Vec::new(),
+            due: Vec::new(),
             restores: Vec::new(),
             page_copies: Vec::new(),
             scratch: Vec::new(),

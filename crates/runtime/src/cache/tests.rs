@@ -608,7 +608,8 @@ impl Following {
     /// The cache weighs its conversations: a row takes a millisecond to read, and the prompts
     /// that are read now still take `prompts` steps.
     fn weigh(&mut self, prompts: f64) -> crate::ram::Kept {
-        self.cache.weigh(&self.pool, &Steps { ran: self.steps, prompts, a_row: 1e-3 });
+        self.cache
+            .weigh(&self.pool, &Steps { ran: self.steps, prompts, a_row: 1e-3, running: vec![] });
         self.ram.kept()
     }
 
@@ -1611,9 +1612,163 @@ fn the_conversation_of_483_gives_way_to_a_cold_prompt_on_a_slow_drive_alone() {
         f.cache.request_started();
         let a_row = 908_544.0 / 1_872.0 / f64::from(60 * PER_PAGE);
         let prompts = 1_046_603.0 / 32_768.0;
-        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts, a_row });
+        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts, a_row, running: vec![] });
         assert_eq!(f.ram.kept().conversations, stays, "{gigabytes_a_second} GB/s");
     }
+}
+
+#[test]
+fn a_trim_gives_up_whole_chunks_and_no_checkpoint_in_vain() {
+    // Ten conversations: the floor's two places in a chunk of their own, then two chunks of four.
+    // Room for six is left. Three of the four worth least lie in the second chunk and one in the
+    // third: with those four gone the memory of none is free. The second chunk goes, and no more.
+    let mut f = Following::with("chunks", false, 16 * STATE);
+    let _places = f.ram.place_chunks(None, STATE, 16, 4 * STATE as usize);
+    let mut devices = Devices::default();
+    let texts: Vec<Vec<ChainHash>> = ([10, 10, 1, 1, 1, 3, 1, 5, 4, 3].into_iter().enumerate())
+        .map(|(i, pages)| f.turn(i as u32, pages))
+        .collect();
+    f.ram.want_experts(f.ram.limit() - 6 * STATE, 0);
+    f.trimmed(&mut devices);
+    let left = (texts.iter())
+        .filter(|text| f.cache.index.checkpoint(*text.last().unwrap()).is_some())
+        .count();
+    assert_eq!(left, 6);
+    assert_eq!(f.cache.places_held(), 6 * STATE);
+}
+
+#[test]
+fn conversations_kept_above_the_tier_keep_the_chunks_their_checkpoints_lie_in() {
+    // Ten texts: the floor's two places in a chunk of their own, then two chunks of four. Three of
+    // the texts come back, one from each chunk. Counted as three places side by side they were kept
+    // in two chunks, and the trim took the end of one of them (#483).
+    let mut f = Following::with("kept-chunks", false, 16 * STATE);
+    let _places = f.ram.place_chunks(None, STATE, 16, 4 * STATE as usize);
+    let mut devices = Devices::default();
+    let ends: Vec<ChainHash> = (0..10).map(|i| *f.turn(i, 4).last().unwrap()).collect();
+    let kept = [ends[0], ends[3], ends[8]];
+    f.cache.ended.retain(|ended| kept.contains(ended.pages.last().unwrap()));
+    f.tier(&[(1 << 30, 1e-12)], 0.0);
+    let now = f.weigh(0.0);
+    assert_eq!((now.conversations, now.own), (3, 8 * STATE));
+    f.trimmed(&mut devices);
+    assert!(kept.iter().all(|end| f.cache.index.checkpoint(*end).is_some()));
+    assert!(!f.cache.weighing_is_due(f.steps));
+}
+
+#[test]
+fn a_long_prompt_gets_places_inside_it_that_spare_more_than_the_experts() {
+    // A prompt read at 2 700 tokens a second in steps of 32 768, with checkpoints of 120 MB: how
+    // many beyond the floor's by its length and the drive. Bytes are scaled to the test's.
+    let places = |rows: u32, gigabytes_a_second: f64| {
+        let mut f = Following::with("inside", false, 32 * STATE);
+        let drive = 120e6 / STATE as f64 / (gigabytes_a_second * 1e9);
+        f.tier(&[(1 << 29, 0.3 * drive), (1 << 29, 0.03 * drive)], drive);
+        let running = |f: &mut Following, cells: u32| {
+            f.cache.turn_starts(Owner(1), cells, &[]);
+            let prompts = f64::from(cells) / 32_768.0;
+            let running =
+                vec![Running { owner: Owner(1), reads: true, away: prompts, step_rows: 32_768.0 }];
+            Steps { ran: f.steps, prompts, a_row: 1.0 / 2_700.0, running }
+        };
+        f.cache.policy.prompt_interval = 8_192;
+        let steps = running(&mut f, rows);
+        f.cache.weigh(&f.pool, &steps);
+        f.ram.kept().own / STATE
+    };
+    assert_eq!(places(12_000, 3.0), 0, "closer than checkpoints are taken");
+    assert_eq!(places(100_000, 3.0), 3);
+    assert_eq!(places(1_046_603, 3.0), 3);
+    assert_eq!(places(1_046_603, 7.0), 6, "a fast drive");
+    assert_eq!(places(1_046_603, 0.1), 0, "a slow drive");
+}
+
+#[test]
+fn the_tier_is_asked_for_the_places_inside_a_prompt_beside_those_of_kept_texts() {
+    // The tier holds all the room, and seven places inside the prompt are worth more than it. Six
+    // texts are kept, four of them beyond the floor's two places: until now those counted as the
+    // granted ones, and the tier was asked for three.
+    for texts in [0, 1, 6] {
+        let mut f = Following::with("inside-asked", false, 32 * STATE);
+        let _places = f.ram.place_chunks(None, STATE, 32, STATE as usize);
+        (0..texts).for_each(|i| drop(f.turn(i, 4)));
+        let used: Vec<u32> = f.cache.places_in_use().collect();
+        f.ram.hold_places(&used).unwrap();
+        f.cache.policy.prompt_interval = 8;
+        f.tier(&[(1 << 30, 1e-12)], 1e-12);
+        f.ram.book_experts(f.ram.unbooked()).unwrap();
+        f.cache.turn_starts(Owner(90), 64, &[]);
+        let running = vec![Running { owner: Owner(90), reads: true, away: 1.0, step_rows: 16.0 }];
+        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts: 4.0, a_row: 1e-3, running });
+        assert_eq!((f.ram.kept().conversations, f.cache.weighed.inside), (texts, 7));
+        let free = 2u64.saturating_sub(u64::from(texts));
+        assert_eq!(f.cache.floor_lacks(), (7 + free) * STATE, "{texts} texts");
+    }
+}
+
+#[test]
+fn places_inside_a_prompt_that_fitted_beside_the_experts_go_when_the_prompt_takes_the_room() {
+    // Experts worth more than any place want all but the room of ten: eight places beyond the
+    // floor's two fit beside them. Then the K and V of the prompt take the room of six.
+    let mut f = Following::with("inside-room", false, 32 * STATE);
+    f.cache.policy.prompt_interval = 8;
+    f.ram.want_experts(f.ram.limit() - 10 * STATE, 0);
+    f.ram.set_experts_worth(Some(crate::ExpertsWorth {
+        slots: [(1 << 30, 1.0)].into(),
+        drive: 1.0,
+    }));
+    f.cache.turn_starts(Owner(1), 1_000, &[]);
+    let weigh = |f: &mut Following| {
+        let running = vec![Running { owner: Owner(1), reads: true, away: 1.0, step_rows: 100.0 }];
+        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts: 1.0, a_row: 1e-3, running });
+        f.ram.kept().own / STATE
+    };
+    assert_eq!(weigh(&mut f), 8);
+    assert!(!f.cache.weighing_is_due(f.steps));
+    f.ram.book_context(6 * STATE).unwrap();
+    assert!(f.cache.weighing_is_due(f.steps));
+    assert_eq!(weigh(&mut f), 2);
+    assert!(!f.cache.weighing_is_due(f.steps));
+}
+
+#[test]
+fn places_inside_a_prompt_that_share_chunks_are_not_weighed_at_every_step() {
+    // Places in chunks of four beside experts worth more than any of them, in the room of three to
+    // eleven. Counted one by one they were granted a part of a chunk, whose rest found no room.
+    for room in 3..12 {
+        let mut f = Following::with("inside-chunks", false, 32 * STATE);
+        let _places = f.ram.place_chunks(None, STATE, 32, 4 * STATE as usize);
+        f.cache.policy.prompt_interval = 8;
+        f.ram.want_experts(f.ram.limit() - room * STATE, 0);
+        f.ram.set_experts_worth(Some(crate::ExpertsWorth {
+            slots: [(1 << 30, 1.0)].into(),
+            drive: 1.0,
+        }));
+        f.cache.turn_starts(Owner(1), 1_000, &[]);
+        let running = vec![Running { owner: Owner(1), reads: true, away: 1.0, step_rows: 100.0 }];
+        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts: 1.0, a_row: 1e-3, running });
+        assert!(!f.cache.weighing_is_due(f.steps), "room for {room} places");
+    }
+}
+
+#[test]
+fn places_inside_a_prompt_leave_the_room_of_the_slots_a_kept_conversation_ranks_below() {
+    // Of the tier all but the room of fourteen places spares more than the text that is kept, and
+    // less than places inside the prompt that is read. Weighed against the slots above themselves
+    // alone, the places took room of those above the text: what is kept stayed short, and the
+    // cache was weighed again at every step.
+    let mut f = Following::with("inside-kept", false, 32 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    f.turn(0, 8);
+    f.cache.policy.prompt_interval = 8;
+    let above = f.ram.limit() - 14 * STATE;
+    f.tier(&[(above, 25e-3 / STATE as f64), (14 * STATE, 1e-15)], 0.0);
+    f.cache.turn_starts(Owner(9), 100_000, &[]);
+    let running = vec![Running { owner: Owner(9), reads: true, away: 1.0, step_rows: 1e6 }];
+    f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts: 0.0, a_row: 1e-3, running });
+    assert_eq!((f.ram.kept().conversations, f.ram.kept().before), (1, above));
+    assert_eq!(f.cache.weighed.inside, 10);
+    assert!(!f.cache.weighing_is_due(f.steps));
 }
 
 #[test]

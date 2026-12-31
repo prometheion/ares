@@ -331,3 +331,76 @@ What was tried on the seeds 0 to 99 (sum of both ways, seconds, without a drive 
 So without a drive the number of places decides; with one the third is what counts (places cost next to
 nothing here). How likely the turn is and how long it is away move the sum by 2 % at most in these
 histories; both matter where a conversation does not come back.
+
+### Checkpoints inside a long prompt, 2026-12-30 (#483)
+
+Qwen4-35B-A3B UD-Q6_K_XL on an RTX 4080 (16 GB), i5-13500, 62 GB RAM, `--parallel 1 --kv q8 --drafters
+none`, no `--cache`; dev/0.2 at a7442fa2 against the branch. One server a run, three prompts in this order: a
+cold one, one that shares the first half of its characters, an unrelated cold one with `cache_prompt: false`.
+English documents and Rust code. Builds in turn, nothing else running, load 2 to 5. Time to the first token:
+
+| Prompt | dev/0.2 | Branch | Rows replayed: dev/0.2 | Branch |
+| --- | ---: | ---: | ---: | ---: |
+| **`--ram 12G --context 131072`** (B A B A) | | | | |
+| 100 708 tokens, cold | 24.1, 24.1 s | 24.2, 25.6 s | 0 | 0 |
+| 98 886, 50 048 of them cached | 25.6, 25.7 s | 18.7, 18.8 s | 50 048 | 17 280 |
+| 100 288, unrelated | 26.3, 26.3 s | 26.0, 27.1 s | 0 | 0 |
+| **`--ram 12G --context 400000`** (B A B) | | | | |
+| 283 878 tokens, cold | 75.4 s | 76.2, 75.8 s | 0 | 0 |
+| 278 499, 141 568 cached | 86.2 s | 54.6, 53.0 s | 141 568 | 10 496 |
+| 281 426, unrelated | 97.1 s | 93.9, 93.4 s | 0 | 0 |
+| **`--ram 19G --context 1048576`** (B A) | | | | |
+| 283 878 tokens, cold | 67.5 s | 67.5 s | 0 | 0 |
+| 278 499, 141 568 cached | 67.8 s | 41.1 s | 141 568 | 15 360 |
+| 281 426, unrelated | 75.7 s | 76.9 s | 0 | 0 |
+
+- **Why the resumed prompt was slower than a cold one,** not only as slow: it replays all it found, beside
+  the kept conversation, which leaves the experts less RAM. At `--ram 12G` it read 94.5 GB of experts from
+  the drive where the cold one read 68.6 GB, and waited 34.5 s for experts and not 25.3 s.
+- **With RAM to spare it never showed:** at `--ram 19G` a prompt of 100 000 tokens kept 14 checkpoints on
+  dev/0.2 and the next one replayed 896 rows. The K and V of a longer prompt take that room.
+- **What the places cost:** about three of 63 MiB. The cold prompts are within the spread of the runs, on
+  average 1 to 3 % behind at 100 000 tokens.
+- **What a conversation that stays costs the next prompt.** The table is of the first version of the
+  branch. After the fixes of its review, `--ram 12G --context 131072`, load 2 to 3, A B A B on two sets of
+  texts, dev/0.2 against the branch. The unrelated prompt is 9 % slower on the second set on average, 11 % at worst. In two more pairs
+  on the second set, on the last code of the branch, it took 31.5 and 31.7 s against 30.1 and 30.3 s, 5 % longer
+  (cold 30.9, 30.4 against 30.6, 30.1 s; half of it cached 18.3, 18.4 against 33.0, 33.1 s):
+
+  | Prompt | First set | | Second set | |
+  | --- | ---: | ---: | ---: | ---: |
+  | cold, 116 780 and 130 087 tokens | 27.9, 29.0 s | 28.2, 29.3 s | 29.8, 30.0 s | 30.1, 31.7 s |
+  | half of it cached, 115 724 and 127 426 | 29.7, 29.6 s | 22.5, 22.2 s | 33.5, 32.9 s | 18.2, 19.1 s |
+  | unrelated, 116 093 and 115 836 | 32.1, 30.9 s | 31.5, 32.5 s | 30.2, 30.2 s | 32.1, 33.6 s |
+
+  At 280 000 tokens (`--context 400000`, one run each) the three took 79.5, 88.2 and 98.7 s on dev/0.2 and
+  82.1, 56.4 and 99.1 s on the branch.
+
+  In a trace of the second set, the prompt takes the last pages of the text before it from a pool of
+  131 072 cells, and with them the one checkpoint dev/0.2 had: nothing is left to resume, and all goes to
+  the experts. On the branch checkpoints inside the two earlier texts are left, and with them 0.93 GiB
+  of K and V, which the weighing of 2026-12-24 keeps. Without the
+  places beyond three in those texts the prompt took as long (32.6 s against 32.7 s).
+- **What was tried.** Weighed only for the steps a prompt still takes, 26 places (1.7 GB) stayed and the
+  unrelated prompt took 80.8 s against 75.6 s. At odds of 1/16 for a turn that parts inside a prompt one or
+  two places stayed by the drive's last reads; one lies near the middle, and a prompt that shares
+  exactly half may just miss it.
+
+Made-up histories by the test's prices, dev/0.2 against the branch. Agents of seeds 0..2000, seconds without a
+drive by their slots, with four checkpoint places to a chunk of locked memory:
+
+| | dev/0.2 | Branch | |
+| --- | ---: | ---: | ---: |
+| 1 slot | 2 847 | 1 842 | -35 % |
+| 2 slots | 3 254 | 2 298 | -29 % |
+| 3 slots | 5 354 | 3 730 | -30 % |
+| 4 slots | 11 308 | 7 724 | -32 % |
+| all | 22 762 | 15 593 | -31 % |
+
+- **The first version of the branch** was 8 % slower in 4 slots and gained nothing over all. The weighing counted the
+  checkpoints of kept conversations as if they lay side by side; they lay in more chunks of locked memory,
+  and the trim, which gives chunks up whole, took the ends of some. A sum over slots of 60 seeds had hidden it.
+- With places in chunks of their own, as on the 35B on one card, the branch takes 21 to 22 % less (seeds
+  600..1000 and 5000..5800). With the old count it is not slower in 4 slots there either.
+- Other histories without a drive, seeds 3000..3400: 404 270 rows replayed on dev/0.2, 293 343 on the branch,
+  with four places to a chunk; with one, 2 % fewer (seeds 5000..7000).

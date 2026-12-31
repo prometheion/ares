@@ -390,7 +390,6 @@ pub struct Reference<'a, 'g> {
     swapped: Option<(usize, usize, usize)>,
     /// The parts whose products round their activations ([`Reference::round_activations`]).
     rounded: Vec<RoundedPart>,
-    newest: Option<(usize, usize)>,
     /// The description whose feed-forward parts take the place of the file's
     /// ([`Reference::with_feed_forward`]).
     described: Option<(&'a PipelineShape, &'a Tensors<'g>)>,
@@ -411,7 +410,6 @@ impl<'a, 'g> Reference<'a, 'g> {
             depth: usize::MAX,
             swapped: None,
             rounded: Vec::new(),
-            newest: None,
             described: None,
         }
     }
@@ -475,14 +473,6 @@ impl<'a, 'g> Reference<'a, 'g> {
     ) -> Vec<f32> {
         let round = if self.rounds(part) { Rounding::Quantized } else { Rounding::None };
         product(self.threads, round, w, x, n)
-    }
-
-    /// In attention layer `layer`, a row reads the newest `cells` cells it sees, or all of them
-    /// while it sees no more, without the indexer's selection: the MTP block's links over a
-    /// window of the newest cells (#327; the block is layer `n_layer`).
-    pub fn newest_cells(mut self, layer: usize, cells: usize) -> Self {
-        self.newest = Some((layer, cells));
-        self
     }
 
     /// Whether windows keep the residual after every layer
@@ -1243,11 +1233,8 @@ impl<'a, 'g> Reference<'a, 'g> {
             } else {
                 Vec::new()
             };
-            let selected = match (self.newest, self.swapped) {
-                (Some((newest, window)), _) if newest == layer => {
-                    (visible.saturating_sub(window) as u32..visible as u32).collect()
-                }
-                (_, Some((swapped, a, b))) if swapped == layer && a.max(b) < scores.len() => {
+            let selected = match self.swapped {
+                Some((swapped, a, b)) if swapped == layer && a.max(b) < scores.len() => {
                     let mut scores = scores.clone();
                     scores.swap(a, b);
                     pieces::select_cells(self.rule, ix, visible, &scores)

@@ -1012,6 +1012,26 @@ async fn metrics_are_the_engines_statistics_as_text() {
     }
 }
 
+#[tokio::test]
+async fn the_vram_gauge_is_what_the_engine_holds_when_it_is_asked() {
+    let engine = instant();
+    engine.set_stats(EngineStats::default());
+    let app = app(&engine).await;
+    let text = body_text(get(&app, "/metrics").await).await;
+    assert!(!text.contains("ares_vram_bytes"), "an engine without such books:\n{text}");
+
+    // The expert slots give memory back on one device while the model serves.
+    for held in [[(0, 9_000), (1, 4_000)], [(0, 6_500), (1, 4_000)]] {
+        engine.set_vram(&held);
+        let text = body_text(get(&app, "/metrics").await).await;
+        assert_eq!(text.matches("# TYPE ares_vram_bytes gauge").count(), 1, "{text}");
+        for (device, bytes) in held {
+            let line = format!("ares_vram_bytes{{device=\"{device}\"}} {bytes}");
+            assert!(text.lines().any(|l| l == line), "'{line}' is missing:\n{text}");
+        }
+    }
+}
+
 // --- cancellation ------------------------------------------------------------
 
 #[tokio::test]

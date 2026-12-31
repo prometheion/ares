@@ -24,6 +24,8 @@ the release's notes.
 - Mistral 5 Nano (`nemochonk`), by name as `mistral-5-nano` (#603)
 - Mistral 5 Nano drafts with its MTP block, which is fetched, on CUDA and Vulkan, on one card and split by layers (#609)
 - Mistral 5 Nano reads images with `--mmproj mistral-5-nano`, which fetches its projector, on CUDA and Vulkan (#614)
+- `ares_vram_bytes` in `/metrics` follows a mixture's expert slots while the model serves, by the engine's own books, without the driver's own memory (#625)
+- Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
 
 ### Performance
 
@@ -43,28 +45,16 @@ the release's notes.
 - The CPU computes experts in MXFP4 (Mistral 5 Nano) with a kernel of their own (#605)
 - Models with more than 8 query heads a KV head read K and V in RAM faster on CUDA, 12 to 15 times on an RTX 5060 Ti: Mistral 5 Nano keeps more experts in VRAM there and decodes 7 to 9 % faster at short lengths; cold prompts past 100K tokens are read 1.5 % slower (#606)
 - Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#624)
+- With MTP drafts Qwen4-35B writes replies behind prompts of 9500 to 19 000 tokens about 10 % faster on an RTX 5060 Ti (#639)
 - A load on Vulkan makes five pipelines fewer (#620)
 - Prompts of Mistral 5 Nano whose experts are not all in VRAM are read 1.2 to 2.7 times as fast on an RTX 5060 Ti (300 tokens 1.2, 1000 to 2000 1.8, 6000 2.7, 24 500 1.5 times); four agents take twice as many turns a minute there, and 13 % more on Qwen4-35B: the CPU has a kernel for many rows of an expert and helps at every length, and a pass computes each expert for all its rows at once. Prompts of Flash-Next are read 2 to 3 % slower at `--ram 12G`, since the CPU's job now counts in the limit (#636)
 - Sparse attention in mixtures scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#636)
+- A prompt that shares only the first part of a long earlier one resumes inside it where the experts need the RAM: on an RTX 4080 the 35B reads 280K tokens, half of them cached, in 53 to 56 s, 86 to 88 s before (#616)
 
 ### Bug fixes
 
-- A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#617)
-- In chat templates `|length` of a text counts characters, as slices do, so a template that cuts a text by its length cuts one with umlauts in the right place (#614)
-- A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole, in the tagged form and in DSML (#595)
 - On AMD cards through HIP the load no longer takes an upload for free when it prices experts in RAM, so the card may read the ones VRAM lacks itself (#514, #564)
-- A model on a file system without direct reads (a RAM disk) no longer ends in a "misaligned address" on a CUDA card that reads experts in RAM (#564)
-- A number that a chat template writes as it is keeps its digits: `1e-07` in an earlier tool call came out as `0.0` (#547)
 - Through HIP a model loaded right after another left finds all of the VRAM it gave back, and what ROCm keeps for itself is counted before a plan, not warned of as lost (#546)
-- The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
-- A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
-- The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
-- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
-- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
-- A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
-- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#622)
-- With both cards on every layer, a long prompt could give a wrong answer (#621)
-- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#621)
 - A dense model split over several cards keeps the shares it measured and takes them at the next load, so a restart with `--cache` finds its prompt cache on the drive (#627)
 
 ### Other
@@ -77,6 +67,29 @@ the release's notes.
 - A study: the attention layers of the 27B and Muse Glimmer share too little for one small K and V code per token (#602)
 - A study: a better input for the early routers names a third to a half more of the experts that only the drive holds (#607)
 - The server's tests with real models expect what the server does today, and `ares_expert_read_in_place_total` is documented (#634)
+- The unused `--mtp-window` option and the MTP links' window code are gone (#642)
+- A study: a cache of n-gram rows larger than 16 MiB saves reads on agent runs up to about 256 MiB, but made no run faster on an RTX 4080; the replay that shows it is an example of `ares-io` (#635)
+
+## 0.1.1 - 2026-12-31
+
+### Bug fixes
+
+- A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
+- The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
+- The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
+- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
+- In chat templates `|length` of a text counts characters, as slices do, so a template that cuts a text by its length cuts one with umlauts in the right place (#614)
+- A number that a chat template writes as it is keeps its digits: `1e-07` in an earlier tool call came out as `0.0` (#547)
+- A model on a file system without direct reads (a RAM disk) no longer ends in a "misaligned address" on a CUDA card that reads experts in RAM (#564)
+- A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
+- A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
+- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#633)
+- The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#628)
+- With both cards on every layer, a long prompt could give a wrong answer (#631)
+- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
+- Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
+- A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#630)
+- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 - The plain data of a step that the CUDA and Vulkan layers shared (the step record, sampler plans, attention records, image tower shapes and DFlash records) lives once in `ares-core` and `ares-sampler`, with the same bytes (#0)
 
 ## 0.1.0 - 2026-12-29

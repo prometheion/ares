@@ -669,6 +669,7 @@ idle-unload = never
             ("[m]\nmodel = /m.gguf\nport = 8000\n", 3, "'port' is an option of the server"),
             ("[*]\nhost = 0.0.0.0\n[m]\nmodel = /m.gguf\n", 2, "'host' is an option of the server"),
             ("[m]\nmodel = /m.gguf\ncontxt = 4096\n", 3, "Ares has no option 'contxt'"),
+            ("[m]\nmodel = /m.gguf\nmtp-window = on\n", 3, "Ares has no option 'mtp-window'"),
             (
                 "[*]\nram = 4G\n[m]\nmodel = /m.gguf\nram = 8G\n",
                 5,

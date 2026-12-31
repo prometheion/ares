@@ -1172,6 +1172,14 @@ impl PinnedRam {
         self.chunk_use(places.iter().copied()).map(|chunks| chunks.held())
     }
 
+    /// Which places' memory goes back together: a number for the chunk of `place` on the device
+    /// part whose places are largest. `None` where each of those has a chunk of its own.
+    pub(crate) fn chunk_of_place(&self) -> Option<impl Fn(u32) -> usize + use<>> {
+        let all = self.shared.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let largest = all.iter().filter_map(Weak::upgrade).max_by_key(|part| part.bytes)?;
+        (largest.per_chunk > 1).then_some(move |place| largest.chunk_of(place))
+    }
+
     /// The chunks `places` lie in on every device part, to count what they
     /// hold and what one more place would add, each in one look per part
     /// ([`ChunkUse`]). `None` for books whose places nobody books in chunks

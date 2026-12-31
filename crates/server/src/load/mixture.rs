@@ -35,11 +35,10 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::mixture::{
-    BlockPlan, DeviceMemory, Mixture, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options,
-    Placement, PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
+    BlockPlan, DeviceMemory, Mixture, MixtureGpu, ModelOptions, OpenError, Options, Placement,
+    PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
     indexer_of, memory_of, near_price, page_parts, page_parts_for, place, place_for, profile_key,
     reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
-    window_price,
 };
 use ares_model::pipeline::Shape;
 use ares_model::vision::Projector;
@@ -927,8 +926,6 @@ struct Context {
     far_copies: u32,
     /// What the pages beyond VRAM cost a step where they are.
     far_price: Option<FarPrice>,
-    /// The window of the newest cells the MTP block's links attend over (#327).
-    mtp_window: MtpWindow,
     /// What the K and V of the pages beyond VRAM take at their most.
     far_most: u64,
     /// What the K and V of one page beyond VRAM take, the MTP block's with the model's.
@@ -947,12 +944,7 @@ struct Context {
 impl Context {
     /// What of the K and V lies in VRAM, for the model's options.
     fn in_vram(&self) -> InVram {
-        InVram {
-            near: self.near,
-            far_copies: self.far_copies,
-            far_price: self.far_price,
-            mtp_window: self.mtp_window,
-        }
+        InVram { near: self.near, far_copies: self.far_copies, far_price: self.far_price }
     }
 }
 
@@ -965,8 +957,6 @@ struct InVram {
     far_copies: u32,
     /// What the other pages cost a step where they are.
     far_price: Option<FarPrice>,
-    /// The window the MTP block's links attend over.
-    mtp_window: MtpWindow,
 }
 
 /// The near pages of K and V and the copies of far blocks a load keeps in VRAM
@@ -977,11 +967,8 @@ struct NearPlan {
     far_copies: u32,
     /// What the other pages cost a step where they are (`ares_runtime::Model::far_price`).
     far_price: Option<FarPrice>,
-    /// The VRAM the copies take per part (empty for none), the MTP block's window's with the
-    /// model's on the device with the head.
+    /// The VRAM the copies take per part (empty for none).
     copies_bytes: Vec<u64>,
-    /// The window of the newest cells the MTP block's links attend over (#327).
-    mtp_window: MtpWindow,
 }
 
 /// The price pages move into VRAM by (`ares_runtime::Model::far_price`), where a measurement showed
@@ -1036,15 +1023,15 @@ struct Planning<'a, B: MixtureGpu> {
 
 impl<B: MixtureGpu> Planning<'_, B> {
     /// The model's options for `context` tokens in `pages` pages (`near` of
-    /// them in VRAM, with `far_copies` copies of far blocks a layer, and the MTP block's links
-    /// over `mtp_window`), spread as `spread`, with steps of up to `max_rows` rows and, where
-    /// the model reads prompts layer by layer, passes of up to `pass_rows` rows (0 for none).
-    /// The frames the planner builds from these options carry `pass_rows` as the model's do.
+    /// them in VRAM, with `far_copies` copies of far blocks a layer), spread as `spread`, with
+    /// steps of up to `max_rows` rows and, where the model reads prompts layer by layer, passes
+    /// of up to `pass_rows` rows (0 for none). The frames the planner builds from these options
+    /// carry `pass_rows` as the model's do.
     fn session(
         &self,
         context: u32,
         pages: u32,
-        InVram { near, far_copies, far_price, mtp_window }: InVram,
+        InVram { near, far_copies, far_price }: InVram,
         spread: Spread,
         max_rows: u32,
         pass_rows: u32,
@@ -1068,7 +1055,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.dflash_bytes,
                 mtp_block: self.block.clone(),
-                mtp_window,
                 trees: plan::SERVED_TREES,
                 lora: self.lora.clone(),
                 ..Options::default()
@@ -1211,7 +1197,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // the keys of the context wanted leave above the slots' floors as they are fitted.
         let heat = value::usage_heat(self.options, &gguf, config);
         let units = value::layer_experts(&gguf)?;
-        let NearPlan { pages: near, far_copies, far_price, copies_bytes, mtp_window } = self.near(
+        let NearPlan { pages: near, far_copies, far_price, copies_bytes } = self.near(
             (config, &units),
             &placement,
             (&slots, &floors),
@@ -1357,10 +1343,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
             near: near_pages,
             far_copies: if near_pages.is_some() { far_copies } else { 0 },
             far_price: near_pages.and(far_price),
-            mtp_window: MtpWindow {
-                copies: if near_pages.is_some() { mtp_window.copies } else { 0 },
-                ..mtp_window
-            },
             far_most,
             far_page,
             why: plan.why(),
@@ -1474,7 +1456,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
                         far_copies: 0,
                         far_price: None,
                         copies_bytes: Vec::new(),
-                        mtp_window: MtpWindow::default(),
                     };
                 }
             };
@@ -1605,30 +1586,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 )
             }
         };
-        // The MTP block's links over a window of the newest cells (#327), on the device with the
-        // head, in the room the near pages and the copies leave there.
-        let head = indices.iter().position(|d| placement.devices[*d].head);
-        let (mtp_window, window_bytes, window_said) = match head {
-            Some(i) if self.asked.mtp.is_some() && self.options.mtp_window => {
-                let d = indices[i];
-                let taken = copies_bytes.get(d).copied().unwrap_or(0)
-                    + devices[i].page_bytes * u64::from(choice.pages.saturating_sub(1));
-                let room = devices[i].room.saturating_sub(taken);
-                self.mtp_window(
-                    (config, d),
-                    (&devices[i].slots, room),
-                    (far_choice.slots > 0, choice.pages < wanted, copies[i].is_some()),
-                    (wanted, longest),
-                )
-            }
-            _ => (MtpWindow::default(), 0, String::new()),
-        };
-        if window_bytes > 0 {
-            copies_bytes.resize(parts.len(), 0);
-            if let Some(i) = head {
-                copies_bytes[indices[i]] += window_bytes;
-            }
-        }
         let verdict = if choice.pages >= most {
             format!(
                 "K and V of the first {} pages stay in VRAM, {}",
@@ -1655,7 +1612,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         });
         tracing::info!(
             "plan: near pages of K and V by value per byte: {}; {drive_said}; the slots' worth \
-             from {}; {copies_said}; {verdict}{window_said}; per device: {}",
+             from {}; {copies_said}; {verdict}; per device: {}",
             join(said.iter(), "; "),
             if heat.is_some() {
                 "the usage profile's heat per layer"
@@ -1669,115 +1626,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             far_copies: far_choice.slots,
             far_price: price_to_move(far_price, far_choice.slots, held),
             copies_bytes,
-            mtp_window,
         }
-    }
-
-    /// The window of the newest cells the MTP block's links attend over instead of the
-    /// indexer's picks (#327), measured on device `d`, which holds the head: the widest window
-    /// whose attention in VRAM costs a link no more than the indexer's picks at depth
-    /// ([`WindowPrice::widest`](ares_model::mixture::WindowPrice::widest): the picks' far cells
-    /// from RAM, `kept` of them from copies where the model's layers keep some, which the block
-    /// keeps too), so that a link spares the scores and the selection over the context and its
-    /// cost no longer grows with it. Where some pages are far (`far`) and the device keeps
-    /// copies of far blocks (`far_blocks`), copies of the window's blocks in VRAM keep it there,
-    /// `--parallel` windows and two blocks a window more: while
-    /// what they spare a decode step's links in reads from RAM beats what their VRAM spares as
-    /// expert slots (`slots` at `room`). Without them the window is the cells a row of the
-    /// indexer reads, read where they lie. Returns the window, the VRAM its copies take on the
-    /// device, and the log's words; no window where the measurement fails.
-    fn mtp_window(
-        &self,
-        (config, d): (&Shape, usize),
-        (slots, room): (&worth::Curve, u64),
-        (kept, far, far_blocks): (bool, bool, bool),
-        (wanted, longest): (u32, u32),
-    ) -> (MtpWindow, u64, String) {
-        let ordinal = self.held[d].device.ordinal();
-        let price = match window_price::<B>(&self.devices[d], config) {
-            Ok(price) => price,
-            Err(e) => {
-                return (
-                    MtpWindow::default(),
-                    0,
-                    format!(
-                        "; the MTP block's links attend over the indexer's picks: the price of \
-                         a window could not be measured on device {ordinal} ({e})"
-                    ),
-                );
-            }
-        };
-        let indexer = indexer_of(config);
-        // The copies have blocks of their own, however few cells the indexer picks at a time.
-        let block = (indexer.block as u32).max(ares_cuda::FAR_BLOCK_CELLS);
-        let least = indexer.dense_limit() as u32;
-        let kept_share = if kept { worth::FAR_KEPT } else { 0.0 };
-        let cells = price.widest(kept_share, block, (least, longest.max(least)));
-        let measured = format!(
-            "a link's attention over the indexer's picks of {} cells costs {:.1} us at depth \
-             ({:.1} in VRAM, {:.1} from RAM{}), over the newest {} cells in VRAM {:.1} us and \
-             {:.2} ns more a cell (measured in {} ms on device {ordinal})",
-            price.picks,
-            price.picks_at(kept_share) * 1e6,
-            price.picks_near * 1e6,
-            price.picks_far * 1e6,
-            if kept {
-                format!(", {:.0} % of the far ones from copies", worth::FAR_KEPT * 100.0)
-            } else {
-                String::new()
-            },
-            price.short,
-            price.window * 1e6,
-            price.per_cell * 1e9,
-            price.took.as_millis(),
-        );
-        let in_place = |why: String| {
-            let window = MtpWindow { cells: least.next_multiple_of(block), copies: 0 };
-            let said = format!(
-                "; the MTP block's links attend over the newest {} cells of a sequence, where \
-                 they lie ({why}): {measured}",
-                window.cells
-            );
-            (window, 0, said)
-        };
-        if !far {
-            let said = format!(
-                "; the MTP block's links attend over the newest {cells} cells of a sequence, in \
-                 VRAM with the pages: {measured}"
-            );
-            return (MtpWindow { cells, copies: 0 }, 0, said);
-        }
-        if !far_blocks {
-            return in_place(format!("{} keeps no copies of far blocks", B::NAME));
-        }
-        // The copies of the window: a block of `block` cells each, its K and V and the state
-        // beside, and the map of every far page.
-        let copies =
-            (self.asked.parallel * (cells.div_ceil(block) + 2)).max(ares_cuda::FAR_MIN_SLOTS);
-        let slot_bytes =
-            price.layer_bytes * u64::from(block) / u64::from(plan::CELLS_PER_PAGE) + FAR_SLOT_STATE;
-        let bytes = u64::from(copies) * slot_bytes + FarBlocksMap::bytes(wanted, 1);
-        let links = self.asked.window.saturating_sub(1).max(1);
-        let gain = f64::from(links) * f64::from(cells) * price.far_cell();
-        let loss = slots.at(room) - slots.at(room.saturating_sub(bytes));
-        if gain <= loss {
-            return in_place(format!(
-                "copies of a window of {cells} would spare a decode step's {links} links {:.1} us \
-                 of reads from RAM, and their {} cost the slots {:.1} us",
-                gain * 1e6,
-                Bytes(bytes),
-                loss * 1e6
-            ));
-        }
-        let said = format!(
-            "; the MTP block's links attend over the newest {cells} cells of a sequence, held in \
-             VRAM by copies of {copies} blocks ({}): they spare a decode step's {links} links \
-             {:.1} us of reads from RAM, their VRAM as slots {:.1} us; {measured}",
-            Bytes(bytes),
-            gain * 1e6,
-            loss * 1e6
-        );
-        (MtpWindow { cells, copies }, bytes, said)
     }
 
     /// The rows of the steps for `longest` tokens in `pages` pages: a prompt
@@ -2592,7 +2441,6 @@ fn log_taken<B: MixtureGpu>(
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
         let taken = h.free.saturating_sub(free);
-        crate::progress::took(h.device.ordinal(), taken);
         log_device_loaded(h.device.ordinal(), &report, parallel, taken, free);
         if !report.layer_slots.is_empty() {
             // The split the store planned (`Tier::plan`: by the usage profile's heat, value per

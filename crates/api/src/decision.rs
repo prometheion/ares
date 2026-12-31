@@ -11,12 +11,12 @@
 //! A model that was not trained to decide is asked the way Flide's
 //! `next_token` format asks a chat model, in its default style (`vllm`, the
 //! rendering of vLLM's `/v1/systemone`): every question is a prompt of its own,
-//! one user turn holding the state, a blank line and the question with its
-//! options labeled, thinking off, and the answer is read at the first token of
-//! the reply, over the tokens of the question's labels
-//! ([`Question::render`], [`Question::answer`]). The questions of a request
-//! share the state as the start of their prompts, so the engine computes it
-//! once and forks it into the questions.
+//! one user turn with the request's pictures first and then the state, a blank
+//! line and the question with its options labeled, thinking off, and the answer
+//! is read at the first token of the reply, over the tokens of the question's
+//! labels ([`Question::render`], [`Question::answer`]). The questions of a
+//! request share the pictures and the state as the start of their prompts, so
+//! the engine computes them once and forks them into the questions.
 //!
 //! Ported from Flide (<https://github.com/OmniJev/Flide>, Apache-2.0), commit
 //! caffe660df88db747d6da9f95f7d6759fea38698: the limits and checks of
@@ -28,7 +28,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::python;
-use crate::{EngineError, Json, Message, Prompt, RequestId, Role};
+use crate::{EngineError, Image, Json, Message, Prompt, RequestId, Role};
 
 /// The most options a [`QuestionKind::Choice`] question and the most levels a
 /// [`QuestionKind::Score`] question can have (Flide's `MAX_CHOICE_OPTIONS` and
@@ -56,6 +56,11 @@ pub struct DecisionRequest {
     /// What the questions are about, as the client sent it: text, any other
     /// JSON value, or [`Json::Null`] when the client sent none.
     pub state: Json,
+    /// The pictures the questions are about, in the form a chat message
+    /// carries them: ahead of the state in every question's prompt, in order
+    /// (their [`Image::at`] is ignored, the pictures stand first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
     /// In the order the client wrote them. Questions are answered
     /// independently: no answer depends on another question.
     pub questions: Vec<Question>,
@@ -346,17 +351,28 @@ pub fn user_turn(state: &Json, question: &str) -> String {
     text
 }
 
-/// The prompt of a question as Flide's `next_token` format gives it to a chat
-/// model (`NextToken._render`, style `vllm`): one user turn ([`user_turn`]),
+/// The prompt of a question with `images` ahead of the state, as Flide's
+/// `next_token` format gives it to a chat model (`NextToken._render`, style
+/// `vllm`): one user turn ([`user_turn`]) with the pictures before its text,
 /// rendered with the model's chat template and its generation prompt,
-/// thinking off.
-pub fn question_prompt(state: &Json, question: &str) -> Prompt {
+/// thinking off. The pictures are the ones of a
+/// [`DecisionRequest`](crate::DecisionRequest); they stand at the start of the
+/// user turn, in order, whatever their [`Image::at`].
+pub fn question_prompt_with_images(state: &Json, question: &str, images: &[Image]) -> Prompt {
+    let mut message = Message::new(Role::User, user_turn(state, question));
+    message.images = images.iter().map(|image| Image { at: 0, ..image.clone() }).collect();
     Prompt::Chat {
-        messages: vec![Message::new(Role::User, user_turn(state, question))],
+        messages: vec![message],
         tools: Vec::new(),
         variables: vec![("enable_thinking".into(), Json::Bool(false))],
         continue_final: false,
     }
+}
+
+/// The prompt of a text-only question: one user turn ([`user_turn`]), rendered
+/// with the model's chat template and its generation prompt, thinking off.
+pub fn question_prompt(state: &Json, question: &str) -> Prompt {
+    question_prompt_with_images(state, question, &[])
 }
 
 #[cfg(test)]
@@ -420,6 +436,7 @@ mod tests {
         DecisionRequest {
             model: "m".into(),
             state: text("state"),
+            images: Vec::new(),
             questions,
             priority: 0,
             id: RequestId(1),
@@ -503,6 +520,34 @@ mod tests {
         );
         assert_eq!(user_turn(&Json::Null, "Q"), "null\n\nQ");
         assert_eq!(user_turn(&text("plain"), "Q"), "plain\n\nQ");
+    }
+
+    #[test]
+    fn a_questions_prompt_has_its_pictures_ahead_of_the_state_in_order() {
+        let picture = |at: usize, width: u32, height: u32, rgb: u8| Image {
+            at,
+            width,
+            height,
+            pixels: std::sync::Arc::new(vec![rgb; (width * height * 3) as usize]),
+        };
+        let images = vec![picture(9, 2, 2, 1), picture(0, 3, 1, 2)];
+        let prompt = question_prompt_with_images(&text("the state"), "Q", &images);
+        let Prompt::Chat { messages, tools, variables, continue_final } = prompt else { panic!() };
+        assert!(tools.is_empty() && !continue_final);
+        assert_eq!(variables, vec![("enable_thinking".into(), Json::Bool(false))]);
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.role, Role::User);
+        assert_eq!(message.content, "the state\n\nQ");
+        assert_eq!(
+            message.images,
+            vec![picture(0, 2, 2, 1), picture(0, 3, 1, 2)],
+            "the pictures stand ahead of the state, in order"
+        );
+        assert_eq!(
+            question_prompt(&text("the state"), "Q"),
+            question_prompt_with_images(&text("the state"), "Q", &[])
+        );
     }
 
     #[test]

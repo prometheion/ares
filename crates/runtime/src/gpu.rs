@@ -268,6 +268,9 @@ pub struct GpuExecutor<B: Backend = Cuda> {
     /// The device part that runs the image tower, for a model with one.
     tower_device: Option<usize>,
     links: Arc<Links<B>>,
+    /// What each device's part reserved in its ledger, with what the links hold there, by the
+    /// device's ordinal.
+    booked: Vec<(u32, u64)>,
     seen: u64,
     in_flight: bool,
     /// The books of the page-locked memory, which the device parts lock their
@@ -487,6 +490,7 @@ impl<B: Backend> GpuExecutor<B> {
             stage_values,
             tower_device,
             links,
+            booked: Vec::new(),
             seen: 0,
             in_flight: false,
             ram,
@@ -496,7 +500,7 @@ impl<B: Backend> GpuExecutor<B> {
         let mut failure = None;
         for _ in 0..executor.handles.len() {
             match ready_rx.recv() {
-                Ok(Ok(())) => {}
+                Ok(Ok(booked)) => executor.booked.push(booked),
                 Ok(Err(error)) => failure = failure.or(Some(error)),
                 // Every thread reports before it ends, a panic included
                 // (`worker_main`), so a closed channel is not expected.
@@ -522,6 +526,10 @@ impl<B: Backend> Executor for GpuExecutor<B> {
 
     fn clock(&self) -> Clock {
         self.shared.clock
+    }
+
+    fn vram_booked(&self) -> Vec<(u32, u64)> {
+        self.booked.clone()
     }
 
     fn record(&mut self) -> &mut [u8] {
@@ -941,7 +949,9 @@ fn not_set_up(index: usize, name: &str, error: RuntimeError) -> RuntimeError {
     }
 }
 
-fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), RuntimeError>>) {
+/// Builds the part of one device and runs its jobs. `ready` gets the device's ordinal and the
+/// bytes its ledger and the links hold there once the part is open, or why it could not be.
+fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(u32, u64), RuntimeError>>) {
     init.mailbox.bell.bind();
     let mailbox = init.mailbox.clone();
     let spin = init.config.spin;
@@ -950,8 +960,9 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
     // names the device: a failure in the usual way, and a panic where panics
     // unwind (the release profile aborts instead, and the process says where).
     let mut worker = match panic::catch_unwind(AssertUnwindSafe(|| Worker::new(init))) {
-        Ok(Ok(worker)) => {
-            let _ = ready.send(Ok(()));
+        Ok(Ok((worker, booked))) => {
+            let booked = booked + worker.links.device_bytes(index);
+            let _ = ready.send(Ok((worker.device.ordinal(), booked)));
             worker
         }
         Ok(Err(error)) => {
@@ -1089,7 +1100,8 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
 }
 
 impl<B: Backend> Worker<B> {
-    fn new(init: Init<B>) -> Result<Self, RuntimeError> {
+    /// The worker, and the bytes its device's ledger holds with everything open.
+    fn new(init: Init<B>) -> Result<(Self, u64), RuntimeError> {
         let Init {
             index,
             model,
@@ -1244,7 +1256,7 @@ impl<B: Backend> Worker<B> {
         // SAFETY: the buffer is `tables_len` bytes on the stream's device.
         unsafe { worker.stream.fill(worker.tables.ptr(), 0, tables_len as usize)? };
         worker.stream.synchronize()?;
-        Ok(worker)
+        Ok((worker, ledger.reserved()))
     }
 
     /// Where the probabilities start in the read-back buffer: after the picks

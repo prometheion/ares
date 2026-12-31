@@ -1,6 +1,6 @@
 //! What a load has done so far, and what it took (#312), for clients and for the log.
 //!
-//! The loaders (`load/`) say where they are with [`phase`], `doing`, [`total`] and [`took`], from
+//! The loaders (`load/`) say where they are with [`phase`], `doing` and [`total`], from
 //! the thread that runs the load; [`Models`](crate::models::Models) opens the account with [`begin`]
 //! and closes it with [`finish`], and anyone may read an open one with [`of`] (`GET /v1/models`,
 //! `GET /models/sse`). The bytes done are the weights the process has uploaded to devices since
@@ -115,8 +115,6 @@ type Fact = (Level, String);
 pub struct Finished {
     /// How long the load took, in seconds.
     pub seconds: f64,
-    /// What the model took of each device when its load ended: ordinal and bytes.
-    pub vram: Vec<(u32, u64)>,
     /// It was a first start that measured.
     first: bool,
     /// The facts nobody was told yet.
@@ -134,7 +132,6 @@ struct Open {
     uploaded_before: u64,
     phase: &'static str,
     total: u64,
-    vram: Vec<(u32, u64)>,
     /// What it does now, and the bytes uploaded when that began, and when.
     doing: (String, u64, Instant),
     first: Option<First>,
@@ -203,7 +200,6 @@ pub fn begin(model: &str) {
                 uploaded_before: uploaded,
                 phase: "planning",
                 total: 0,
-                vram: Vec::new(),
                 doing: (LOOKS.to_owned(), uploaded, now),
                 first: None,
                 parts: Vec::new(),
@@ -249,14 +245,6 @@ pub(crate) fn doing(what: impl Into<String>) {
 /// The files of the model of this thread's load are `bytes` in all.
 pub fn total(bytes: u64) {
     with_here(|load| load.total = bytes);
-}
-
-/// The model of this thread's load took `bytes` of the device `ordinal`.
-pub fn took(ordinal: u32, bytes: u64) {
-    with_here(|load| {
-        load.vram.retain(|(device, _)| *device != ordinal);
-        load.vram.push((ordinal, bytes));
-    });
 }
 
 /// A line of what a load came to: `Context   65536 tokens`. Nothing where no load of the server
@@ -434,11 +422,9 @@ pub fn finish() -> Finished {
     let Some(at) = all.iter().position(|load| load.model == model) else {
         return Finished::default();
     };
-    let mut load = all.swap_remove(at);
-    load.vram.sort_unstable();
+    let load = all.swap_remove(at);
     Finished {
         seconds: load.began.elapsed().as_secs_f64(),
-        vram: load.vram,
         first: load.first.is_some(),
         facts: load.facts,
         chosen: load.chosen,

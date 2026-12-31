@@ -62,6 +62,28 @@ fn write(dir: &Path, name: &str, model: &Synthetic, types: (GgmlType, GgmlType))
     path
 }
 
+/// What `/metrics` says `model` holds of all its devices now, in bytes.
+fn vram_of(server: &Server, model: &str) -> u64 {
+    let reply = server.get(&format!("/metrics?model={model}"));
+    assert_eq!(reply.status, 200, "{model}: {}", reply.body);
+    let gauge = |line: &str| line.strip_prefix("ares_vram_bytes{")?.split(' ').nth(1)?.parse().ok();
+    let devices: Vec<u64> = reply.body.lines().filter_map(gauge).collect();
+    assert!(!devices.is_empty(), "no gauge of VRAM: {}", reply.body);
+    devices.iter().sum()
+}
+
+/// The bytes a line of the log says expert slots gave: `... gave 74 piece(s), 4.62 GiB, back ...`.
+fn gave_bytes(line: &str) -> f64 {
+    let mut words = line.split(" piece(s), ").nth(1).expect("the bytes given").split([' ', ',']);
+    let number: f64 = words.next().and_then(|n| n.parse().ok()).expect("a number of bytes");
+    let unit = match words.next() {
+        Some("GiB") => 1u64 << 30,
+        Some("MiB") => 1 << 20,
+        other => panic!("a unit of bytes, not {other:?}: {line}"),
+    };
+    number * unit as f64
+}
+
 fn ask(server: &Server, model: &str) -> serde_json::Value {
     let body = json!({ "model": model, "prompt": "a b c d e f g h", "max_tokens": 12,
                        "temperature": 0, "cache_prompt": false });
@@ -110,9 +132,17 @@ fn two_mixtures_are_loaded_at_once_share_one_pool_and_answer_without_a_load_betw
     // The watch over the devices' memory looks every 50 ms: let it see the first model's expert
     // slots before the second load plans its room against them.
     std::thread::sleep(Duration::from_millis(100));
+    let alone = vram_of(&server, "first");
     let b = ask(&server, "second");
     assert_eq!(server.state("first"), "loaded", "the second was loaded beside the first");
     assert_eq!(server.state("second"), "loaded");
+    let beside = vram_of(&server, "first");
+    eprintln!(
+        "RES the first holds {} MiB of VRAM alone and {} MiB beside the second, which holds {} MiB",
+        alone >> 20,
+        beside >> 20,
+        vram_of(&server, "second") >> 20
+    );
     // Both answer, in turn, with no load between them, and cold the same as before.
     for _ in 0..3 {
         assert_eq!(ask(&server, "first")["choices"][0]["text"], a["choices"][0]["text"]);
@@ -139,6 +169,21 @@ fn two_mixtures_are_loaded_at_once_share_one_pool_and_answer_without_a_load_betw
             "{line}"
         );
     }
+    // The gauge of the first follows what its expert slots gave to the second (#312): it falls, and
+    // by no more than the log says slots gave, to the rounding of its figures (up to 5 MiB a line).
+    // It is no equality: they give some before the load asks for room, and take some back as soon
+    // as the second is loaded. Made-up models leave room for both, and nothing is given.
+    let slots: Vec<&String> = log.iter().filter(|l| l.contains("the expert slots gave ")).collect();
+    let given: f64 = slots.iter().map(|line| gave_bytes(line)).sum();
+    let fell = alone as f64 - beside as f64;
+    let rounding = (5 << 20) as f64 * slots.len() as f64;
+    let follows =
+        if slots.is_empty() { fell == 0.0 } else { fell > 0.0 && fell <= given + rounding };
+    assert!(
+        follows,
+        "the gauge fell by {fell} bytes ({alone} alone, {beside} beside the second), the log \
+         says the slots gave {given}"
+    );
     // The two share one RAM limit: what the process holds of its own (not the pages of the
     // model files) stays below it, with room for the devices' contexts and the heap.
     let status = std::fs::read_to_string(format!("/proc/{}/status", server.pid())).unwrap();

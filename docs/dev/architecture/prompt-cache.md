@@ -52,7 +52,8 @@ up from its end, so a text goes from its end here too. A checkpoint goes alone o
 
 When the cache gives memory back down to its floor, the checkpoint that spares the next requests the
 fewest rows goes first there too (`give_up_toward_floor`, "Which go first" in
-[sequence-state.md](sequence-state.md#which-go-first)). The ranking keeps roots longest; by it alone a
+[sequence-state.md](sequence-state.md#which-go-first)), except that places go by whole chunks of locked memory
+and that those inside a running prompt stay spread over it. The ranking keeps roots longest; by it alone a
 long prompt's root stayed and its anchor went, so the same prompt sent again replayed every row.
 
 **Memory.** Pages and checkpoints are the prompt cache's share of the engine's page-locked RAM,

@@ -370,6 +370,7 @@ watchdog's test).
 | `tools/deepseek41-reference/` | how to build and run the DeepSeek-V4.1-Flash reference programs (`README.md`, `load-ds41.cpp`, `llama-logits.cpp`, `engram_hash_golden.cpp`, `dspark-run.cpp`, `llama-hc-general.patch`) |
 | `crates/tokenizer/examples/draft_vocab.rs`, `tools/draft-vocab.py` | make and check the draft vocabularies of `--draft-vocab` ([guide](../user/draft-vocab.md)) |
 | `tools/hub-table.py` | writes `crates/hub/src/table/sources.rs` and `crates/hub/data` from Hugging Face's answers; no value of the table is typed by hand |
+| `crates/io/examples/ngram_rows.rs` | plays recorded texts against the cache of the 35B's n-gram table rows at several sizes, without a device ([measured](experiments/qwen4-35b.md#what-a-larger-cache-of-n-gram-rows-would-save-2026-12-31-541)) |
 | `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
 | `python3 tools/check-doc-links.py` | checks links between documents, every mention of one, and every citation of a paragraph in the code (`<file>.md, "<name>"` or `"<name>" in <file>.md`); run it after moving or renaming a paragraph |
 | `tools/release.py` | checks and prepares `CHANGELOG.md` and the version in `Cargo.toml`, and prints a release's notes; its tests are `tools/test_release.py` |

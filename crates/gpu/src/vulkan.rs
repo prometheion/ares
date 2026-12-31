@@ -2007,6 +2007,10 @@ impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
         ))
     }
 
+    fn device_bytes(&self, rank: usize) -> u64 {
+        ares_vulkan::Mesh::device_bytes(self, rank)
+    }
+
     /// No kernel of a Vulkan mesh waits on the device for a peer's flag.
     fn release_waiters(&self) -> Result<()> {
         Ok(())
@@ -2083,6 +2087,10 @@ impl crate::Lane<Vulkan> for ares_vulkan::Lane {
         max_values: u32,
     ) -> Result<Self> {
         Ok(ares_vulkan::Lane::new(mesh, from, to, slots, max_values)?)
+    }
+
+    fn device_bytes(&self) -> u64 {
+        ares_vulkan::Lane::device_bytes(self)
     }
 
     unsafe fn send_f32(

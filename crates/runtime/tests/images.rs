@@ -13,15 +13,19 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use ares_api::{ChatFormat, Engine, EngineError, GenerateRequest, ModelCard, Prompt, Sampling};
+use ares_api::{
+    ChatFormat, ChoiceOption, DecisionOutcome, DecisionRequest, DecisionResult, DecisionSink,
+    Engine, EngineError, GenerateRequest, Image, Json, Labels, ModelCard, Prompt, Question,
+    QuestionKind, Sampling, question_prompt, question_prompt_with_images,
+};
 use ares_runtime::testing::Pauses;
 use ares_runtime::{
     Clock, ContextSpec, DeviceContext, DeviceModel, EncodedPrompt, ExecError, Executor, ImageInput,
-    ImageSpan, LinkSpec, Model, ModelError, Pick, RecordView, Runtime, RuntimeConfig, Split,
-    StepMeta, StepOutput, TowerJob, Vision, WakeCounts, Woke,
+    ImageSpan, LinkSpec, Model, ModelError, Pick, PrefixCache, RecordView, Runtime, RuntimeConfig,
+    Split, StateCopyKind, StepMeta, StepOutput, TowerJob, Vision, WakeCounts, Woke,
 };
 use ares_state::PageLayout;
 use common::*;
@@ -31,10 +35,18 @@ const UNITS: u32 = 5;
 const START: u32 = 900;
 const PAD: u32 = 901;
 const END: u32 = 902;
+/// The bytes of one checkpoint of the model's recurrent state, for the
+/// prefix cache.
+const CHECKPOINT: u64 = 4096;
 
 /// A model of words and images: `w` is a token, `[s nx ny]` an image of seed
-/// `s` with `nx x ny` rows between its two markers.
+/// `s` with `nx x ny` rows between its two markers. A chat message's pictures
+/// stand ahead of its text, as decisions put them: their first pixel's byte is
+/// the seed of their rows.
 struct Pictures {
+    /// Whether the model takes part in the prefix cache, with checkpoints of
+    /// its recurrent state.
+    cache: bool,
     /// The rows a smaller piece of prompt is a whole number of; pieces have 64 rows then, else 8.
     tiles: u32,
 }
@@ -61,8 +73,34 @@ impl Model for Pictures {
         prompt: &Prompt,
         _limit: u32,
     ) -> Result<EncodedPrompt, EngineError> {
-        let Prompt::Text(text) = prompt else { unreachable!("text prompts only") };
         let mut out = EncodedPrompt::default();
+        let Prompt::Text(text) = prompt else {
+            let Prompt::Chat { messages, .. } = prompt else { unreachable!() };
+            for message in messages {
+                for image in &message.images {
+                    let (nx, ny) = (image.width.max(1), image.height.max(1));
+                    let seed = image.pixels.first().copied().unwrap_or(0);
+                    out.tokens.push(START);
+                    out.images.push(ImageSpan {
+                        first: out.tokens.len() as u32,
+                        image: Arc::new(ImageInput {
+                            name: [seed; 32],
+                            width: nx,
+                            height: ny,
+                            pixels: ares_runtime::Pixels::Bytes((*image.pixels).clone()),
+                            nx,
+                            ny,
+                            breaks: false,
+                            positions: ares_runtime::ImagePositions::Grid,
+                        }),
+                    });
+                    out.tokens.extend(std::iter::repeat_n(PAD, (nx * ny) as usize));
+                    out.tokens.push(END);
+                }
+                out.tokens.extend(message.content.bytes().map(u32::from));
+            }
+            return Ok(out);
+        };
         for word in text.split(' ') {
             if let Some(image) = word.strip_prefix('[') {
                 let n: Vec<u32> =
@@ -89,6 +127,14 @@ impl Model for Pictures {
             }
         }
         Ok(out)
+    }
+
+    fn prefix_cache(&self) -> Option<PrefixCache> {
+        self.cache.then(|| PrefixCache {
+            checkpoint_bytes: vec![CHECKPOINT],
+            tails_per_slot: None,
+            chunk_bytes: CHECKPOINT * 4,
+        })
     }
 
     fn chat_format(&self) -> Option<ChatFormat> {
@@ -182,6 +228,9 @@ struct Checker {
     next: HashMap<u32, Next>,
     /// The pass under way: the image's seed and the next unit.
     pass: Option<(u8, u32)>,
+    /// The image seed of each slot's state, and of each checkpoint place.
+    slot_seed: HashMap<u32, u8>,
+    places: HashMap<u32, u8>,
     /// The steps of one prompt that run in pieces, each paused but the last, and the time a
     /// piece takes.
     pauses: Option<Pauses>,
@@ -198,6 +247,8 @@ impl Checker {
             clock: Clock::new(),
             next: HashMap::new(),
             pass: None,
+            slot_seed: HashMap::new(),
+            places: HashMap::new(),
             pauses: None,
             piece: Duration::ZERO,
             seen,
@@ -263,6 +314,26 @@ impl Executor for Checker {
             Some(pauses) => pauses.step(&view).is_some_and(|done| done < pauses.pieces()),
             None => false,
         };
+        // Checkpoint copies run before the rows: the saves read the slots' state,
+        // then the restores write it.
+        for kind in [StateCopyKind::Save, StateCopyKind::Restore] {
+            for i in 0..view.state_copies() {
+                let copy = view.state_copy(i);
+                if copy.kind != kind {
+                    continue;
+                }
+                match kind {
+                    StateCopyKind::Save => {
+                        let seed = self.slot_seed.get(&copy.slot).copied().unwrap_or(0);
+                        self.places.insert(copy.place, seed);
+                    }
+                    StateCopyKind::Restore => {
+                        let seed = self.places.get(&copy.place).copied().unwrap_or(0);
+                        self.slot_seed.insert(copy.slot, seed);
+                    }
+                }
+            }
+        }
         // The rows are checked in every piece; only the last one moves the positions on.
         let kept = self.next.clone();
         let mut seen = self.seen.lock().unwrap();
@@ -289,8 +360,9 @@ impl Executor for Checker {
                     _ => None,
                 };
                 match (row.token, staged.get(&i)) {
-                    (PAD, Some(&[_, j, nx, ny])) => {
+                    (PAD, Some(&[seed, j, nx, ny])) => {
                         let (j, nx, ny) = (j as u32, nx as u32, ny as u32);
+                        self.slot_seed.insert(row.slot, seed as u8);
                         // The image's rotary position, from its first row on.
                         let base = if j == 0 { expect } else { Some(rotary[0]) };
                         if let Some(p) = base
@@ -327,6 +399,7 @@ impl Executor for Checker {
             }
         }
         out.picks.clear();
+        out.scores.clear();
         if out.paused {
             self.next = kept;
             seen.paused += 1;
@@ -336,6 +409,23 @@ impl Executor for Checker {
                 logit: 0.0,
                 aux: 0.0,
             }));
+            // The labels of a decision's question score by the parity of the
+            // seed of the picture their sequence read: an image picks a label.
+            let mut wanted: Vec<u32> = Vec::new();
+            for r in 0..view.runs() {
+                let (first, count) = view.run(r);
+                wanted.extend((first..first + count).map(|row| view.row(row).slot));
+            }
+            for i in 0..view.scores() {
+                let (row, token) = view.score(i);
+                let seed = wanted
+                    .get(row as usize)
+                    .and_then(|slot| self.slot_seed.get(slot))
+                    .copied()
+                    .unwrap_or(0);
+                let score = if token % 2 == u32::from(seed) % 2 { 4.0 } else { 0.0 };
+                out.scores.push(score);
+            }
         }
         out.logprobs.clear();
         out.drafts.clear();
@@ -363,7 +453,7 @@ fn runtime_with(
     config: impl FnOnce(RuntimeConfig) -> RuntimeConfig,
     checker: impl FnOnce(Checker) -> Checker,
 ) -> (Runtime, Arc<Mutex<Seen>>) {
-    runtime_of(Pictures { tiles: 0 }, stage_rows, config, checker)
+    runtime_of(Pictures { cache: false, tiles: 0 }, stage_rows, config, checker)
 }
 
 fn runtime_of(
@@ -500,7 +590,7 @@ fn a_paused_step_stages_its_image_rows_again_after_the_store_let_them_go() {
 #[test]
 fn a_prompt_that_waits_for_an_image_does_not_make_the_shared_step_small() {
     let (runtime, seen) = runtime_of(
-        Pictures { tiles: 8 },
+        Pictures { cache: false, tiles: 8 },
         64,
         |config| config,
         |mut checker| {
@@ -560,5 +650,220 @@ fn an_image_of_more_rows_than_the_tower_takes_ends_only_its_request() {
     assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
     assert_eq!(seen.passes, 2, "the image of 72 rows never reached the tower");
     drop(seen);
+    runtime.shutdown();
+}
+
+// --- decisions with pictures ------------------------------------------------
+
+/// The runtime of a model that decides with pictures: with a prefix cache of
+/// checkpoints, or without a cache when `cache` is false.
+fn decision_runtime(cache: bool) -> (Runtime, Arc<Mutex<Seen>>) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let config = RuntimeConfig {
+        pages: 256,
+        cells_per_page: 16,
+        max_slots: 4,
+        window_rows: 1,
+        warm_up: false,
+        cache_ram: 64 * CHECKPOINT,
+        checkpoint_prompt_interval: 16,
+        checkpoint_generation_interval: 32,
+        ..RuntimeConfig::default()
+    };
+    let executor = Checker::new(64, seen.clone());
+    let model = Arc::new(Pictures { cache, tiles: 0 });
+    (Runtime::start(model, Box::new(executor), config).unwrap(), seen)
+}
+
+/// Labels of tokens the model has: the letters, `y` and `n`, and the digits.
+fn labels() -> Labels {
+    let byte = |c: u8| u32::from(c);
+    let mut singles: Vec<u32> = (b'A'..=b'Z').map(byte).collect();
+    singles.extend([byte(b'y'), byte(b'n')]);
+    singles.extend((b'0'..=b'9').map(byte));
+    Labels { singles, pairs: Vec::new() }
+}
+
+fn string(text: &str) -> Json {
+    Json::String(text.into())
+}
+
+/// A picture of 2 x 2 pixels whose first byte is `seed`: the tower's rows
+/// repeat the seed, and two pictures of this size differ in it.
+fn picture(seed: u8) -> Image {
+    Image {
+        at: 0,
+        width: 2,
+        height: 2,
+        pixels: Arc::new(vec![seed, 1, 2, seed, 1, 2, seed, 1, 2, seed, 1, 2]),
+    }
+}
+
+fn questions(n: usize) -> Vec<Question> {
+    (0..n)
+        .map(|i| Question {
+            id: format!("q{i}"),
+            instructions: string(&format!("What is in the picture {i}?")),
+            kind: QuestionKind::Choice {
+                options: vec![
+                    ChoiceOption { key: "first".into(), description: Json::Null },
+                    ChoiceOption { key: "second".into(), description: Json::Null },
+                ],
+            },
+        })
+        .collect()
+}
+
+/// A decision about `picture(seed)` with `n` questions.
+fn decision(seed: u8, n: usize) -> DecisionRequest {
+    DecisionRequest {
+        model: "pictures".into(),
+        state: string("Look at the picture above."),
+        images: vec![picture(seed)],
+        questions: questions(n),
+        priority: 0,
+        id: fresh_id(),
+    }
+}
+
+/// The choice the checker's scores give `picture(seed)`: the label whose
+/// token has the seed's parity, `A` (odd) for the first option or `B` (even)
+/// for the second.
+fn expected(seed: u8) -> &'static str {
+    if seed % 2 == 1 { "first" } else { "second" }
+}
+
+fn decide(runtime: &Runtime, request: DecisionRequest) -> DecisionResult {
+    let (tx, rx) = mpsc::channel();
+    runtime
+        .decide_with(request, DecisionSink::new(move |o| tx.send(o).unwrap()), &labels())
+        .unwrap();
+    match rx.recv_timeout(Duration::from_secs(60)).expect("the decision ended") {
+        DecisionOutcome::Decided(result) => result,
+        other => panic!("not decided: {other:?}"),
+    }
+}
+
+fn chosen(answer: &ares_api::Answer) -> &str {
+    match &answer.verdict {
+        ares_api::Verdict::Choice { choice, .. } => choice,
+        other => panic!("not a choice: {other:?}"),
+    }
+}
+
+/// Eight questions share one picture: the tower runs once and the picture's
+/// rows are read once, in the parent's step; every fork answers from the
+/// checkpoint.
+#[test]
+fn eight_questions_and_one_picture_run_the_tower_once_and_read_its_rows_once() {
+    let (runtime, seen) = decision_runtime(true);
+    let result = decide(&runtime, decision(11, 8));
+    assert_eq!(result.answers.len(), 8);
+    for answer in &result.answers {
+        assert_eq!(chosen(answer), expected(11), "{}", answer.question);
+    }
+    let seen = seen.lock().unwrap();
+    assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
+    assert_eq!(seen.passes, 1, "the tower ran once for the decision");
+    assert_eq!(seen.image_rows, 4, "the picture's four rows were read once");
+    drop(seen);
+    runtime.shutdown();
+}
+
+/// Two pictures of one size have the same tokens (pad tokens); their cached
+/// cells must still be told apart, so the second decision computes its
+/// picture and answers for it rather than from the first's checkpoint.
+#[test]
+fn two_decisions_with_different_pictures_of_one_size_each_get_its_answer() {
+    let (runtime, seen) = decision_runtime(true);
+    let first = decide(&runtime, decision(10, 2));
+    let second = decide(&runtime, decision(11, 2));
+    for answer in &first.answers {
+        assert_eq!(chosen(answer), expected(10), "{}", answer.question);
+    }
+    for answer in &second.answers {
+        assert_eq!(chosen(answer), expected(11), "{}", answer.question);
+    }
+    assert_ne!(chosen(&first.answers[0]), chosen(&second.answers[0]));
+    assert_eq!(first.usage.cached_prompt_tokens, 0, "a cold engine");
+    assert_eq!(second.usage.cached_prompt_tokens, 0, "the cell names tell the pictures apart");
+    let seen = seen.lock().unwrap();
+    assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
+    assert_eq!(seen.passes, 2, "the second picture's rows were computed too");
+    assert_eq!(seen.image_rows, 8, "each picture's four rows were read once");
+    drop(seen);
+    runtime.shutdown();
+}
+
+/// Without a cache the forks compute the picture's cells again, carrying its
+/// spans themselves: the rows are staged at every fork's cells and the
+/// answers are those of the cached decision.
+#[test]
+fn a_fork_that_finds_nothing_in_the_cache_answers_the_same() {
+    let (cached, _) = decision_runtime(true);
+    let (uncached, seen) = decision_runtime(false);
+    let warm = decide(&cached, decision(11, 3));
+    let cold = decide(&uncached, decision(11, 3));
+    assert_eq!(cold.answers, warm.answers);
+    for answer in &cold.answers {
+        assert_eq!(chosen(answer), expected(11), "{}", answer.question);
+    }
+    let seen = seen.lock().unwrap();
+    assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
+    assert_eq!(seen.passes, 1, "the image store kept the rows after the parent's pass");
+    assert_eq!(seen.image_rows, 4 + 3 * 4, "the parent and each fork read the picture's rows");
+    drop(seen);
+    cached.shutdown();
+    uncached.shutdown();
+}
+
+/// A decision of one question has no parent: its one fork carries the picture
+/// itself.
+#[test]
+fn a_decision_of_one_question_carries_its_picture_itself() {
+    let (runtime, seen) = decision_runtime(true);
+    let result = decide(&runtime, decision(11, 1));
+    assert_eq!(result.answers.len(), 1);
+    assert_eq!(chosen(&result.answers[0]), expected(11));
+    let seen = seen.lock().unwrap();
+    assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
+    assert_eq!(seen.passes, 1);
+    assert_eq!(seen.image_rows, 4);
+    drop(seen);
+    runtime.shutdown();
+}
+
+/// Flide's limits count the picture's rows: a state that fits without them
+/// crosses `MAX_BRANCH_TOKENS` with them.
+#[test]
+fn the_token_limits_count_a_pictures_rows() {
+    let (runtime, _seen) = decision_runtime(false);
+    let labels = labels();
+    let qs = questions(1);
+    let rendered = qs[0].render(&labels).unwrap();
+    let model = Pictures { cache: false, tiles: 0 };
+    let empty = model.encode(&question_prompt(&string(""), &rendered.text)).unwrap().len();
+    // A state of one token a byte, two tokens short of the branch limit.
+    let len = ares_api::MAX_BRANCH_TOKENS - 2 - empty;
+    let state = string(&"s".repeat(len));
+    let text = model.encode(&question_prompt(&state, &rendered.text)).unwrap();
+    assert_eq!(text.len(), ares_api::MAX_BRANCH_TOKENS - 2);
+    let with_picture = question_prompt_with_images(&state, &rendered.text, &[picture(11)]);
+    let longest = model.encode(&with_picture).unwrap().len();
+    assert_eq!(longest, ares_api::MAX_BRANCH_TOKENS + 4, "two markers and four rows");
+    let request = DecisionRequest { state, ..decision(11, 1) };
+    let (tx, _rx) = mpsc::channel();
+    let error = runtime
+        .decide_with(
+            request,
+            DecisionSink::new(move |o| {
+                let _ = tx.send(o);
+            }),
+            &labels,
+        )
+        .unwrap_err();
+    let EngineError::InvalidRequest(message) = &error else { panic!("{error}") };
+    assert!(message.contains("limit is 32768"), "{message}");
+    assert!(message.contains(&longest.to_string()), "{message}");
     runtime.shutdown();
 }

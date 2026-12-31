@@ -715,6 +715,7 @@ impl<B: MixtureGpu> Mixture<B> {
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
         };
         flow.pass_micro = build.pass_micro.max(o.own_rows());
+        flow.books_settled();
         let flow = Arc::new(flow);
         // The tier of experts gives VRAM back when other programs need the
         // devices' memory.

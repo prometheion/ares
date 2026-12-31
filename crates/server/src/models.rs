@@ -1231,7 +1231,7 @@ impl Lease {
         &self.0.drafting
     }
 
-    /// How long the model's load took, and what it took of each device then (#312).
+    /// How long the model's load took (#312).
     pub fn loaded_in(&self) -> &crate::progress::Finished {
         &self.0.loaded_in
     }

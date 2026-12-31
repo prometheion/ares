@@ -24,7 +24,9 @@ use ares_core::units::Bytes;
 use ares_gpu::{DevicePtr, MAX_BATCH};
 use ares_runtime::expert_store::PoolSeat;
 use ares_runtime::vram::{VramHeld, VramUser};
-use ares_runtime::{DropLatch, Kept, ModelError, PinnedRam, RecordView, SequenceFault};
+use ares_runtime::{
+    DropLatch, ExpertsWorth, Kept, ModelError, PinnedRam, RecordView, SequenceFault,
+};
 
 use super::feed::Feed;
 use super::invalid;
@@ -291,6 +293,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) seat: Option<Arc<PoolSeat>>,
     pub(super) vram_allowed: Vec<AtomicU64>,
     pub(super) vram_seen: Mutex<Vec<VramHeld>>,
+    /// What the tier of experts held of each part's device when the parts reserved it in their
+    /// ledgers ([`Flow::books_settled`]).
+    pub(super) vram_booked: Vec<u64>,
     /// Both devices on every layer: per part, the way out of its kernels that
     /// wait for the other part's ([`Flow::release_waiters`]), while the part is
     /// open.
@@ -443,7 +448,7 @@ impl<B: MixtureGpu> Flow<B> {
             followed: (0..parts).map(|_| AtomicUsize::new(0)).collect(),
             begun: AtomicU64::new(0),
             finished: AtomicUsize::new(0),
-            // The first step tells it, too.
+            // The first step that knows something tells it, too.
             worth_steps: AtomicUsize::new(TELL_WORTH_EVERY - 1),
             failed: AtomicBool::new(false),
             uploads_seen: AtomicU64::new(0),
@@ -489,6 +494,7 @@ impl<B: MixtureGpu> Flow<B> {
             seat: None,
             vram_allowed: (0..parts).map(|_| AtomicU64::new(u64::MAX)).collect(),
             vram_seen: Mutex::new(Vec::new()),
+            vram_booked: Vec::new(),
             exits: (0..parts).map(|_| Mutex::new(None)).collect(),
             host: HostClock::default(),
             layers_ahead: AtomicU64::new(0),
@@ -594,6 +600,23 @@ impl<B: MixtureGpu> Flow<B> {
             .collect();
         *self.vram_seen.lock().unwrap_or_else(|e| e.into_inner()) = held.clone();
         held
+    }
+
+    /// The tier of experts holds what the parts' ledgers have booked for it: before anything may
+    /// make it give or take.
+    pub(super) fn books_settled(&mut self) {
+        self.vram_booked = self.vram().iter().map(|v| v.held).collect();
+    }
+
+    /// What the tier of experts has taken of every device since the parts' ledgers booked it,
+    /// by the devices' ordinals; less than 0 for what it has given back.
+    pub(super) fn vram_since_booked(&self) -> Vec<(u32, i64)> {
+        let now = self.vram();
+        debug_assert_eq!(now.len(), self.vram_booked.len(), "the books were settled at the start");
+        now.iter()
+            .zip(&self.vram_booked)
+            .map(|(v, booked)| (v.ordinal, v.held as i64 - *booked as i64))
+            .collect()
     }
 
     /// The tier of experts in VRAM follows what the watch over the devices'
@@ -1121,15 +1144,6 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Whether the tier of experts says at this step what its slots in RAM spare: every [`TELL_WORTH_EVERY`] steps.
-    fn worth_due(&self) -> bool {
-        if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < TELL_WORTH_EVERY {
-            return false;
-        }
-        self.worth_steps.store(0, Ordering::Release);
-        true
-    }
-
     /// A part has ended its step on the device: the last of them ends it for
     /// the store, unless it only drafted (`store` false).
     pub(super) fn finish(&self, store: bool) -> Result<(), ModelError> {
@@ -1149,11 +1163,8 @@ impl<B: MixtureGpu> Flow<B> {
                     feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 }
                 feed.end_step()?;
-                // Every [`TELL_WORTH_EVERY`] steps the tier of experts says what its RAM slots spare: the
-                // prompt cache weighs its conversations against them (`cache/weigh.rs`).
-                if self.worth_due() {
-                    self.ram.set_experts_worth(feed.store.ram_worth());
-                }
+                // The prompt cache weighs its conversations against it (`cache/weigh.rs`).
+                tell_worth(&self.worth_steps, &self.ram, || feed.store.ram_worth());
                 // What the tier gave up at the end of this step is unlocked
                 // here, where every device has ended the step and none has
                 // begun the next.
@@ -1683,6 +1694,20 @@ pub(super) fn wide_wait_us(wide: &WideStats) -> u64 {
     (wide.compute_wait + wide.bring_wait + wide.round_wait).as_micros() as u64
 }
 
+/// The tier of experts says what its slots in RAM spare: every [`TELL_WORTH_EVERY`] steps, and
+/// until it has something to say at each. The first step of a load knows nothing of the experts
+/// yet, and with the next look 64 steps later the first prompts, of a few wide steps each, were
+/// read before anything could be weighed (#483). `steps`: those since it said something last.
+fn tell_worth(steps: &AtomicUsize, ram: &PinnedRam, worth: impl FnOnce() -> Option<ExpertsWorth>) {
+    if steps.fetch_add(1, Ordering::AcqRel) + 1 < TELL_WORTH_EVERY {
+        return;
+    }
+    if let Some(worth) = worth() {
+        steps.store(0, Ordering::Release);
+        ram.set_experts_worth(Some(worth));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1744,6 +1769,20 @@ mod tests {
         let whole = Served { split: false, ..now };
         let line = profile_line(4, 40, host, (0, ms(0)), whole, whole);
         assert!(line.starts_with("the mixture: 2.00 ms a step launching, "), "{line}");
+    }
+
+    /// A tier that knows nothing yet is asked again at the next step, not 64 steps later (#483).
+    #[test]
+    fn the_tier_is_asked_at_each_step_until_it_says_what_its_slots_spare() {
+        let (steps, ram) = (AtomicUsize::new(TELL_WORTH_EVERY - 1), PinnedRam::new(1 << 20));
+        let mut asked = Vec::new();
+        for step in 0..2 * TELL_WORTH_EVERY {
+            tell_worth(&steps, &ram, || {
+                asked.push(step);
+                (step >= 3).then(|| ExpertsWorth { slots: [(1 << 20, 1.0)].into(), drive: 1.0 })
+            });
+        }
+        assert_eq!(asked, [0, 1, 2, 3, 3 + TELL_WORTH_EVERY]);
     }
 
     #[test]

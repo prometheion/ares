@@ -2066,7 +2066,7 @@ three in round 3; the branch's faster 508K run at 0.6 came where main's chains h
 the window is off by default; the indexer's picks stay the
 links' attention at every context length. The option stays for longer contexts and other cards,
 where the indexer's scores over every pooled key cost a link more (about 1.1 ms at 768K on an RTX
-4080).
+4080); the option has since been removed.
 
 ## Prompt speed: the inbox by the cores, equal passes, a loan's experts in RAM (2026-12-15, branch `model/prompts-2`, #304, #248)
 
@@ -3087,3 +3087,215 @@ for tests that no server option reaches (weight products in f16, sums in f32).
   llama.cpp's CPU path at 13. So few places are no ranking.
 - llama.cpp ran on its CPU path in chunks of 64 tokens. On one text, chunks of 512 (its default)
   changed 9 of 158 first choices; the KL of that shape and of its CUDA path was not measured.
+
+## Longer windows (2026-12-31)
+
+RTX 5060 Ti 16 GB, `UD-Q4_K_XL` unless named, `--context 262144 --kv q8 --ram 24G --parallel 1` for
+one request, greedy, max 512 tokens. MTP and none rows are from build 12631e86e (#624), DFlash rows from
+abea15b6d. Texts: code LRU cache,
+code edit, JSON list, English prose, German prose, tool call, and code behind 19 029 tokens.
+`--draft-vocab` is `qwen35-general.txt` without its `# tokenizer:` line; every DFlash plan line
+names `tap attn_input` and its Q8_0 file. Mistral 5 Nano used `--ram 44G` and its own Q8_0 MTP
+block. Long prompts use `--ram 48G --context 65536`, two fresh 32k prompts and max 256 tokens. Under
+the old rule MTP 4 and 8 took 5.2 and 8.0 ms a step and 2.41 and 3.67 tokens a step, and German
+prose wrote 78 to 84 tokens/s with a drafter against 89 without; those rows are gone.
+
+| UD-Q4_K_XL setup | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| none | 78.8 | 80.9 | 79.9 | 79.5 | 88.8 | 59.0 | 59.6 | 75.2 | 506 | 1.00 | - | 0.0 | 12.6 | 5920 | 432 |
+| MTP 4 | 122.4 | 127.5 | 140.8 | 85.8 | 91.3 | 71.6 | 94.2 | 104.8 | 472 | 2.84 | 72 | 5.0 | 19.9 | 5600 | 464 |
+| MTP 8 | 123.1 | 124.7 | 146.6 | 85.5 | 92.1 | 74.2 | 101.6 | 106.8 | 475 | 3.36 | 65 | 6.6 | 22.2 | 5640 | 464 |
+| MTP 4 + list | 137.3 | 134.6 | 149.8 | 90.8 | 92.8 | 79.6 | 96.1 | 111.6 | 467 | 2.64 | 72 | 2.9 | 20.1 | 5640 | 464 |
+| MTP 8 + list | 139.9 | 135.0 | 157.7 | 87.6 | 92.5 | 83.2 | 106.0 | 114.6 | 466 | 3.24 | 63 | 4.0 | 22.8 | 5640 | 464 |
+| DFlash incoai 4 | 118.8 | 117.4 | 127.3 | 80.7 | 78.7 | 69.8 | 75.6 | 95.5 | 431 | 2.52 | 71 | 3.7 | 20.9 | 5280 | 697 |
+| DFlash incoai 8 | 141.4 | 127.3 | 152.6 | 83.2 | 82.4 | 75.4 | 89.8 | 107.5 | 424 | 3.33 | 67 | 3.9 | 22.3 | 5220 | 696 |
+| DFlash incoai 8 + list | 146.2 | 140.9 | 161.2 | 84.7 | 83.0 | 72.6 | 86.3 | 110.7 | 456 | 3.34 | 65 | 2.9 | 23.3 | 5280 | 697 |
+| DFlash RadixArk 8 | 127.9 | 130.1 | 140.1 | 78.3 | 79.6 | 68.9 | 89.6 | 102.1 | 404 | 3.54 | 69 | 4.0 | 23.6 | 5160 | 696 |
+
+| other card setup | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 5060Ti IQ3 MTP 4 | 162.4 | 163.5 | 200.1 | 118.3 | 117.1 | 114.0 | 111.0 | 140.9 | 703 | 2.55 | 74 | 3.8 | 14.4 | 8280 | 464 |
+| 5060Ti IQ3 MTP 8 | 153.5 | 157.9 | 203.3 | 117.4 | 114.8 | 114.9 | 115.9 | 139.7 | 714 | 3.43 | 68 | 5.8 | 17.1 | 8280 | 464 |
+| Mistral 5 Nano MTP 4 | 56.0 | 65.2 | 55.5 | 48.3 | 58.5 | 51.9 | 51.1 | 55.2 | 234 | 1.55 | 61 | 4.7 | 26.4 | 2674 | 484 |
+| Mistral 5 Nano MTP 8 | 57.2 | 65.5 | 56.6 | 48.2 | 56.2 | 51.0 | 51.4 | 55.2 | 231 | 1.69 | 57 | 5.2 | 27.3 | 2660 | 484 |
+
+| long prompts | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| long prompts: none | 57.2 | 2905 | 1.00 | - | 0.0 | 17.5 | 5960 | 339 |
+| long prompts: MTP 8 | 76.0 | 2880 | 2.83 | 56 | 6.2 | 31.5 | 5640 | 372 |
+| long prompts: DFlash incoai 8 | 80.4 | 1852 | 2.75 | 55 | 4.4 | 31.2 | 5280 | 604 |
+
+MTP is a little faster with 8 rows than with 4 (106.8 against 104.8 tokens/s on UD-Q4_K_XL; level on Nano, 0.9% down on
+IQ3). DFlash2 is clearly so (107.5 against 95.5; drafting 3.7 to 3.9 ms). Best for one request is MTP 8 + list, for long
+prompts MTP 8 (76.0 decode at 2880 prompt tokens/s). Four requests at once, and why the default stays at 4, are in the
+next section.
+
+## Drafts with several requests at once (2026-12-31)
+
+RTX 5060 Ti 16 GB, `UD-Q4_K_XL`, `--context 262144 --kv q8 --ram 24G --parallel 4`, greedy, builds 12631e86e (#624) and
+this branch. The runs above had four requests of 512 tokens at 188.2 tokens/s without a drafter and at 172.4 with the MTP
+block. That is not the price of a round that drafts.
+
+**What the four requests measured.** Without drafts replies of one length end together. With drafts the replies that
+draft well end first, and the others go on with one to three rows a step. From the step logs of those runs, tokens/s:
+
+| | while all four run | from the first end on | whole |
+| --- | --- | --- | ---: |
+| none, two runs | 181.8, 195.2 | - | 188.5 |
+| MTP, six runs (window 4 and 8, with the list) | 183.7 (173.6 to 191.0) | 141.8 (134.3 to 160.0) | 170.4 |
+
+The time while four run is 2.5 % slower, less than the two runs without drafts differ by, the whole 9.6 %. An average over all steps hides it: 40 to 224 of about 490 steps had a
+drafting step before them, so its 4.4 ms do not belong to each. Replies of 300 to 760 tokens, one behind the other on
+each of four connections (three loads each, before the change below):
+
+| | none | MTP, window 4 |
+| --- | --- | --- |
+| four at once, while all run | 175.4 (173.9 to 177.6) | 173.5 (171.2 to 176.9) |
+| two at once | 123.7 (122.4 to 124.6) | 141.3 (138.6 to 143.3) |
+| one request, mean of five texts | 74.7 (74.0 to 75.6) | 99.4 (99.2 to 99.6) |
+| four agents (`tools/agent-load.py`), turns a minute | 16.61 (16.32 to 16.86) | 16.33 (16.06 to 16.58) |
+
+**Where the drafter's gain goes.** Its memory. The same work on four connections, two loads each:
+
+| | expert slots | tokens/s |
+| --- | ---: | --- |
+| no drafter | 5680 | 174.4, 175.0 |
+| the block loaded, `"draft": false` in every request | 5320 | 160.3, 165.1 |
+| no drafter, `--vram 14.45G` | 5160 | 153.2, 157.7 |
+
+The 360 slots the block takes cost about 7 %, and its drafts bring about that back (171 to 174 tokens/s in the loads
+below), so with four requests the two set-ups are level. Agents also lose a little in their prompts: 40 000 rows took 7.2 to
+8.5 s in four loads with the block and 6.2 in one without.
+
+**What the policy believed wrongly** was the price of a round behind a prompt. The prompt's step takes the slots of experts
+the round needs. In eight traces the first round was 27 ms dearer than its size behind a prompt of 1000 to 4000 rows and 80 ms
+behind a longer one, the second 0 and 14 ms. It counted as a step of its size: one row took 215 ms behind 19 000 tokens and was
+believed 38 to 44 for the whole reply, not 13, and with what the refill made of a cell's cost a third row was believed too dear
+for a second link. The chains stayed at one draft that was right nine times in ten. That round teaches no price now. The form
+was chosen among six in two sets of three loads a form; the table is a set of its own, four loads each in turn, none left
+out, tokens/s. The six long texts were added when the fault had been seen, so they show it at its largest:
+
+| | before, window 4 | now, window 4 | now, window 8 |
+| --- | --- | --- | --- |
+| one request, mean of five texts (one behind 19 000 tokens) | 100.4 (99.4 to 101.9) | 103.1 (101.2 to 105.6) | 105.9 (103.0 to 108.9) |
+| one behind 9500 to 19 000 tokens, mean of six | 108.1 (105.8 to 109.8) | 119.0 (117.6 to 120.9) | 128.6 (125.1 to 131.8) |
+| two at once | 139.8 (138.5 to 141.2) | 138.2 (136.9 to 139.9) | 135.9 (133.9 to 137.9) |
+| four at once | 171.1 (167.8 to 174.0) | 174.4 (173.4 to 175.8) | 174.0 (172.7 to 175.0) |
+| four agents (three loads), turns a minute | 16.73 (16.65 to 16.85) | 16.58 (16.35 to 16.95) | 16.96 (16.80 to 17.09) |
+| Mistral 5 Nano (`--ram 44G`, two loads): one request, the five texts | 55.5 (55.4 to 55.5) | 55.7 (55.6 to 55.8) | 55.1 (54.9 to 55.4) |
+| Nano: one behind 9500 to 19 000 tokens, mean of three | 59.9 (59.1 to 60.6) | 60.2 (59.0 to 61.4) | 58.6 (58.3 to 59.0) |
+| Nano: four at once | 93.2 (92.5 to 93.8) | 94.2 (94.1 to 94.2) | 93.6 (93.1 to 94.1) |
+
+With window 4 replies behind long prompts gain 10 % on the 35B. No other line is shown to differ, and Nano gains nothing. With window 8 they
+gain 19 %, and two requests at once are 2.8 % slower, more than loads differ by.
+
+**Tried and left out**, on the same machine, three loads each against the old rule: prices over 32 steps instead of eight
+(a plain step was believed 6.6 % too dear in the rounds that drafted and then 0.5 % too cheap, and nothing got faster); no
+term for the cells in a mixture's rounds, which has part in the same fault (alone 101.0 tokens/s behind long prompts against
+110.4, with this change 115.2 against 119.0 without it); and the three together. A simulation had the three
+together as the best.
+
+**The window stays at 4.** With this change 8 rows write replies behind long prompts 8 % faster than 4 on this file and are
+level with four requests (174.0 against 174.4) and for the agents, but two at once are 1.7 % slower. IQ3_XXS, where 8 was
+0.9 % slower before, has not been measured with this change, and Nano has two loads, which show no gain. Whoever serves one
+request at a time takes `--window 8`.
+
+**Where no round teaches.** With agents that send prompts of 20 to 40 tokens and take replies of two to four, every round comes
+behind a prompt, and the table keeps what the load measured (a simulation). There those prices had the right shape and the ones
+learned from the late rounds did not, so nothing was built for it. Replies of 16 tokens and more teach with 88 to 97 % of their rounds.
+
+Not measured: a second machine or card, Vulkan, AMD, prompts past 19 000 tokens, Flash-Next, quants whose experts come from the
+drive, IQ3_XXS, and a third load of Nano. A dense model's prices do not change.
+
+## What a larger cache of n-gram rows would save (2026-12-31, #541)
+
+The table's rows are kept in a cache of 16 MiB. The question was what 64 MiB to 8 GiB would find
+on agent runs. Two runs of `tools/agent-load.py` were recorded on an RTX 4080 (16 GB), i5-13500 and
+Samsung 980, with UD-Q4_K_XL, no drafter and replies of 256 tokens. Their texts were then played
+against the engine's own `RowCache` and `RowTable::plan`, without a device
+(`cargo run --release -p ares-io --example ngram_rows`):
+
+- short: 4 agents, 12 turns each, 118 359 tokens to compute, `--ram 24G`;
+- long: 6 agents, 30 turns each, 441 103 tokens, `--ram 32G`.
+
+"Rows" is today's cache, larger. "Blocks" keeps the whole 4 KiB blocks that were read. "Heat" holds
+the rows that 69 million tokens of other source code (the crates of a Cargo registry) ask for most,
+beside 64 MiB of rows read last. All start empty but heat. The long run:
+
+| Memory | Kept | Prompt rows found | Reads a prompt token | Reply rows found | Reads a reply token | Reply tokens without a read |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB | rows (today) | 39.2 % | 6.77 | 43.9 % | 8.98 | 33.0 % |
+| 64 MiB | rows | 58.3 % | 5.26 | 55.1 % | 7.18 | 43.1 % |
+| 128 MiB | rows | 64.0 % | 4.64 | 58.1 % | 6.70 | 45.8 % |
+| 256 MiB to 8 GiB | rows | 64.7 % | 4.54 | 58.9 % | 6.57 | 46.5 % |
+| 256 MiB | blocks | 21.0 % | 7.73 | 33.4 % | 10.66 | 21.6 % |
+| 1 GiB | blocks | 54.2 % | 5.56 | 53.4 % | 7.46 | 37.2 % |
+| 8 GiB | blocks | 75.1 % | 3.14 | 72.3 % | 4.43 | 46.7 % |
+| 256 MiB | heat | 66.4 % | 4.41 | 60.0 % | 6.39 | 45.6 % |
+| 1 GiB | heat | 73.5 % | 3.53 | 67.0 % | 5.29 | 49.1 % |
+| 4 GiB | heat | 84.6 % | 2.07 | 80.0 % | 3.21 | 54.4 % |
+| 8 GiB | heat | 85.8 % | 1.90 | 81.5 % | 2.96 | 56.3 % |
+
+- **A cache of rows that starts empty is full of all it can use at 128 to 256 MiB.** The rest are
+  rows no text of the run asked for before. The short run reaches that point at 64 MiB: 44.1 % of
+  the prompt rows, 29.6 % at 16 MiB. A longer run needs more, so 256 MiB is no bound for a day.
+- **Blocks need far more room.** The rows of a text are spread over the table by the hash, so a
+  block brings 56 other rows along that are seldom wanted.
+- **Past 256 MiB only rows help that nobody asked for yet:** the neighbours in a block, or better,
+  rows chosen by heat. How far "heat" goes depends on the texts it
+  was made from: these were mostly Rust, as the agents' files are. Prose alone was not tried.
+
+**Against the engine.** A build that takes the size from the environment counted its own lookups and
+reads. The play is within about 3 % of them:
+
+| Run | Cache | Reads of the engine | Reads of the play |
+| --- | ---: | ---: | ---: |
+| short, five runs | 16 MiB | 936 000 to 963 000 | 963 000 |
+| short, five runs | 256 MiB | 800 000 to 815 000 | 825 000 |
+| long, one run | 16 MiB | 3 106 000 | 3 087 000 |
+
+**Speed.** The short run, A B A B B A B A B A, a server of its own each; the 1-minute load was 4 to
+11 before a run, mostly from the runs themselves. Sums over the 48 requests:
+
+| Cache | Turns a minute | Mean | Prompts, s | Replies, s | Experts computed on the CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 16 MiB | 27.85, 27.75, 27.28, 27.77, 27.97 | 27.7 | 57.6 | 283.0 | 221 000 |
+| 256 MiB | 25.82, 26.63, 27.76, 25.96, 26.96 | 26.6 | 53.2 | 301.3 | 267 000 |
+
+The larger cache made 15 % fewer reads and the prompts 8 % shorter, but the run was no faster. The
+ranges overlap, and the 4 % fewer turns a minute are within the spread of the runs. Longer replies
+went with more experts computed on the CPU.
+
+The runs do not all have the same work id: files the agents read changed between them. The first two
+of each row share one id and the last three another. Within each id the order is the same: 27.8
+against 26.2, and 27.7 against 26.9.
+
+**Why the CPU computed more.** Three more runs of each size (A B B A A B) kept the full log:
+
+| Cache | Turns a minute | CPU job, one row, us | CPU job, each of eight rows, us | Misses in VRAM | Experts computed on the CPU |
+| ---: | ---: | --- | --- | ---: | ---: |
+| 16 MiB | 28.23 | 93, 104, 111 | 89, 89, 103 | 458 000 | 203 000 |
+| 256 MiB | 26.79 | 115, 126, 143 | 89, 83, 95 | 566 000 | 276 000 |
+| 256 MiB | 28.30 | 96, 123, 113 | 87, 81, 92 | 469 000 | 195 000 |
+| 16 MiB | 28.61 | 101, 128, 128 | 87, 84, 95 | 458 000 | 200 000 |
+| 16 MiB | 27.73 | 92, 102, 114 | 84, 79, 103 | 490 000 | 224 000 |
+| 256 MiB | 27.97 | 125, 139, 148 | 88, 86, 103 | 474 000 | 208 000 |
+
+(The prices are those of the log, by the types Q4_K/Q5_K, Q4_K/Q6_K and Q5_K/Q6_K. The first run has
+a work id of its own, the other five share one.)
+
+- **Not the price measured at load.** It differs between loads, for one row by about a third, but the
+  CPU's work does not follow it: 208 000 experts at the dearest load, 224 000 at the cheapest.
+- **Not the room of the 256 MiB.** The tier in RAM held 6160 to 6280 experts at 16 MiB and 6200 to
+  6280 at 256 MiB in the first ten runs, and 6040 to 6080 in the last six.
+- **The runs differ in how often VRAM misses.** Over all 16 runs the experts on the CPU go with the
+  misses (correlation 0.99), and the turns a minute fall with them (-0.98). The slots in VRAM differ
+  by up to 80 within the first ten loads, and loads with few of them tend to miss more, but at 4520 slots the
+  misses still ran from 491 000 to 612 000. What else makes them differ is open.
+
+Two of the last three runs at 256 MiB computed as few experts on the CPU as those at 16 MiB, so the
+difference of the first ten is no proven effect of the cache. This is no case yet for a larger cache
+on this machine. All of it is one kind of agent run, that of `tools/agent-load.py`.
+
+Not measured: a drafter, a slower drive, one request alone, "heat" in the engine, and rows computed
+again after a resume (the engine asked for 1 to 3 % more rows than the play).
