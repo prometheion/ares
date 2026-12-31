@@ -134,7 +134,7 @@ pub use plan::{
 };
 
 pub use ares_core::attention::{AttnItem, AttnRow, ENTRY_CELLS};
-use ares_core::attention::{CacheFormat, ITEM_SLIDING, PlanLayout};
+use ares_core::attention::{CacheFormat, CacheGeometry, ITEM_SLIDING, PlanLayout};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -144,69 +144,22 @@ use crate::stream::Stream;
 
 static IMAGE: Image = image!("attention");
 
-/// The formats and head counts one set of pools is laid out for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheGeometry {
-    pub k: CacheFormat,
-    pub v: CacheFormat,
-    /// Values per head: 128 or 256 (a multiple of 32).
-    pub head_dim: u32,
-    /// KV heads held in the pools of this device.
-    pub kv_heads: u32,
-    /// KV heads of the model (the stride of the K and V rows a step writes).
-    pub kv_total: u32,
-    /// The first KV head of the model that this device holds.
-    pub first_kv_head: u32,
-    /// Query heads per KV head.
-    pub q_per_kv: u32,
-}
-
-impl CacheGeometry {
-    /// Bytes of an exact slot: `kv_heads * (K + V rows of 128 cells as f16)`.
-    pub const fn exact_entry_bytes(&self) -> u64 {
-        self.kv_heads as u64 * ENTRY_CELLS as u64 * 4 * self.head_dim as u64
+/// Refuses a geometry the attention kernels cannot take.
+fn check_geometry(geo: &CacheGeometry) -> Result<()> {
+    let bad = |detail: String| Err(Error::Invalid { what: "cache geometry", detail });
+    if geo.head_dim == 0 || !geo.head_dim.is_multiple_of(32) || geo.head_dim > 4095 {
+        return bad(format!("head size {} is not a multiple of 32", geo.head_dim));
     }
-
-    /// Bytes of one head in a converted slot.
-    pub const fn converted_head_bytes(&self) -> u64 {
-        self.k.mean_bytes(self.head_dim) as u64
-            + self.v.mean_bytes(self.head_dim) as u64
-            + ENTRY_CELLS as u64
-                * (self.k.row_bytes(self.head_dim) + self.v.row_bytes(self.head_dim)) as u64
+    if geo.kv_heads == 0
+        || geo.kv_heads > 255
+        || geo.kv_total > 255
+        || geo.first_kv_head + geo.kv_heads > geo.kv_total
+        || geo.q_per_kv == 0
+        || geo.q_per_kv > 255
+    {
+        return bad(format!("head counts {geo:?}"));
     }
-
-    /// Bytes of a converted slot.
-    pub const fn converted_entry_bytes(&self) -> u64 {
-        self.kv_heads as u64 * self.converted_head_bytes()
-    }
-
-    /// The 64-bit configuration word the kernels take.
-    pub fn config(&self) -> u64 {
-        u64::from(self.k.id())
-            | u64::from(self.v.id()) << 4
-            | u64::from(self.kv_heads) << 8
-            | u64::from(self.kv_total) << 16
-            | u64::from(self.first_kv_head) << 24
-            | u64::from(self.q_per_kv) << 32
-            | u64::from(self.head_dim) << 40
-    }
-
-    fn check(&self) -> Result<()> {
-        let bad = |detail: String| Err(Error::Invalid { what: "cache geometry", detail });
-        if self.head_dim == 0 || !self.head_dim.is_multiple_of(32) || self.head_dim > 4095 {
-            return bad(format!("head size {} is not a multiple of 32", self.head_dim));
-        }
-        if self.kv_heads == 0
-            || self.kv_heads > 255
-            || self.kv_total > 255
-            || self.first_kv_head + self.kv_heads > self.kv_total
-            || self.q_per_kv == 0
-            || self.q_per_kv > 255
-        {
-            return bad(format!("head counts {self:?}"));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// The attention module on one device.
@@ -534,7 +487,7 @@ impl AttentionKernels {
         buffers: &AttendBuffers,
         scale: f32,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         let d = geo.head_dim;
         let hq = u64::from(geo.kv_heads * geo.q_per_kv);
         let acc_bytes = plan_state_floats(plan, hq, d) * 4;
@@ -773,7 +726,7 @@ impl AttentionKernels {
         far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if n_rows == 0 {
             return Ok(());
         }
@@ -812,7 +765,7 @@ impl AttentionKernels {
         far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if n_jobs == 0 {
             return Ok(());
         }

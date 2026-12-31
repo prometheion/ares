@@ -196,7 +196,7 @@ impl AttentionKernels {
         window: u32,
         tables: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        super::check_geometry(geo)?;
         if n_rows == 0 {
             return Ok(());
         }

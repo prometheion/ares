@@ -75,8 +75,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-pub use ares_core::attention::{AttnItem, AttnRow, ENTRY_CELLS};
-use ares_core::attention::{CacheFormat, PlanLayout};
+pub use ares_core::attention::{AttnItem, AttnRow};
+use ares_core::attention::{CacheFormat, CacheGeometry, PlanLayout};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -91,71 +91,6 @@ mod plan;
 
 pub use far::FarTable;
 pub use plan::{AttnShape, Plan, PlanConfig, Planner};
-
-/// The formats and head counts one set of pools is laid out for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheGeometry {
-    pub k: CacheFormat,
-    pub v: CacheFormat,
-    /// Values per head: 128 or 256 (a multiple of 32).
-    pub head_dim: u32,
-    /// KV heads held in the pools of this device.
-    pub kv_heads: u32,
-    /// KV heads of the model (the stride of the K and V rows a step writes).
-    pub kv_total: u32,
-    /// The first KV head of the model that this device holds.
-    pub first_kv_head: u32,
-    /// Query heads per KV head.
-    pub q_per_kv: u32,
-}
-
-impl CacheGeometry {
-    /// Bytes of an exact slot: `kv_heads * (K + V rows of 128 cells as f16)`.
-    pub const fn exact_entry_bytes(&self) -> u64 {
-        self.kv_heads as u64 * ENTRY_CELLS as u64 * 4 * self.head_dim as u64
-    }
-
-    /// Bytes of one head in a converted slot.
-    pub const fn converted_head_bytes(&self) -> u64 {
-        self.k.mean_bytes(self.head_dim) as u64
-            + self.v.mean_bytes(self.head_dim) as u64
-            + ENTRY_CELLS as u64
-                * (self.k.row_bytes(self.head_dim) + self.v.row_bytes(self.head_dim)) as u64
-    }
-
-    /// Bytes of a converted slot.
-    pub const fn converted_entry_bytes(&self) -> u64 {
-        self.kv_heads as u64 * self.converted_head_bytes()
-    }
-
-    /// The 64-bit configuration word the kernels take.
-    pub fn config(&self) -> u64 {
-        u64::from(self.k.id())
-            | u64::from(self.v.id()) << 4
-            | u64::from(self.kv_heads) << 8
-            | u64::from(self.kv_total) << 16
-            | u64::from(self.first_kv_head) << 24
-            | u64::from(self.q_per_kv) << 32
-            | u64::from(self.head_dim) << 40
-    }
-
-    fn check(&self) -> Result<()> {
-        let bad = |detail: String| Err(Error::invalid("cache geometry", detail));
-        if self.head_dim != 128 && self.head_dim != 256 {
-            return bad(format!("head size {} is not 128 or 256", self.head_dim));
-        }
-        if self.kv_heads == 0
-            || self.kv_heads > 255
-            || self.kv_total > 255
-            || self.first_kv_head + self.kv_heads > self.kv_total
-            || self.q_per_kv == 0
-            || self.q_per_kv > 255
-        {
-            return bad(format!("head counts {self:?}"));
-        }
-        Ok(())
-    }
-}
 
 /// The attention module on one device.
 #[derive(Clone, Debug)]
@@ -318,6 +253,23 @@ pub struct AttendBuffers {
     pub scratch: DevicePtr,
 }
 
+/// Refuses a geometry the attention kernels cannot take.
+fn check_geometry(geo: &CacheGeometry) -> Result<()> {
+    let bad = |detail: String| Err(Error::invalid("cache geometry", detail));
+    if geo.head_dim != 128 && geo.head_dim != 256 {
+        return bad(format!("head size {} is not 128 or 256", geo.head_dim));
+    }
+    if geo.kv_heads == 0
+        || geo.kv_heads > 255
+        || geo.kv_total > 255
+        || geo.first_kv_head + geo.kv_heads > geo.kv_total
+        || geo.q_per_kv == 0
+        || geo.q_per_kv > 255
+    {
+        return bad(format!("head counts {geo:?}"));
+    }
+    Ok(())
+}
 /// Floats of partial outputs in the scratch (the log sums follow).
 fn plan_state_floats(plan: &PlanBuffers, hq: u64, d: u32) -> u64 {
     plan.state_slots * hq * u64::from(d)
@@ -388,7 +340,7 @@ impl AttentionKernels {
     /// its head size and K and V formats, the writing kernels and the merge. The runtime calls
     /// this when it loads a model, so that no step pays for a compilation.
     pub fn prepare(&self, geo: &CacheGeometry) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         let shapes: Vec<AttnShape> =
             AttnShape::ALL.into_iter().filter(|s| *s <= self.0.max_shape).collect();
         parallel_map(&shapes, |shape| self.item_function(geo, *shape).map(|_| ()))?;
@@ -438,7 +390,7 @@ impl AttentionKernels {
         buffers: &AttendBuffers,
         scale: f32,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if geo.q_per_kv > self.max_vectors() {
             return Err(Error::invalid(
                 "attention",
@@ -525,7 +477,7 @@ impl AttentionKernels {
         far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if n_rows == 0 {
             return Ok(());
         }
@@ -561,7 +513,7 @@ impl AttentionKernels {
         far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if n_jobs == 0 {
             return Ok(());
         }

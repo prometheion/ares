@@ -187,3 +187,51 @@ pub struct PlanLayout {
     /// Length of the block.
     pub bytes: u64,
 }
+
+/// The formats and head counts one set of pools is laid out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheGeometry {
+    pub k: CacheFormat,
+    pub v: CacheFormat,
+    /// Values per head: 128 or 256 (a multiple of 32).
+    pub head_dim: u32,
+    /// KV heads held in the pools of this device.
+    pub kv_heads: u32,
+    /// KV heads of the model (the stride of the K and V rows a step writes).
+    pub kv_total: u32,
+    /// The first KV head of the model that this device holds.
+    pub first_kv_head: u32,
+    /// Query heads per KV head.
+    pub q_per_kv: u32,
+}
+
+impl CacheGeometry {
+    /// Bytes of an exact slot: `kv_heads * (K + V rows of 128 cells as f16)`.
+    pub const fn exact_entry_bytes(&self) -> u64 {
+        self.kv_heads as u64 * ENTRY_CELLS as u64 * 4 * self.head_dim as u64
+    }
+
+    /// Bytes of one head in a converted slot.
+    pub const fn converted_head_bytes(&self) -> u64 {
+        self.k.mean_bytes(self.head_dim) as u64
+            + self.v.mean_bytes(self.head_dim) as u64
+            + ENTRY_CELLS as u64
+                * (self.k.row_bytes(self.head_dim) + self.v.row_bytes(self.head_dim)) as u64
+    }
+
+    /// Bytes of a converted slot.
+    pub const fn converted_entry_bytes(&self) -> u64 {
+        self.kv_heads as u64 * self.converted_head_bytes()
+    }
+
+    /// The 64-bit configuration word the kernels take.
+    pub fn config(&self) -> u64 {
+        u64::from(self.k.id())
+            | u64::from(self.v.id()) << 4
+            | u64::from(self.kv_heads) << 8
+            | u64::from(self.kv_total) << 16
+            | u64::from(self.first_kv_head) << 24
+            | u64::from(self.q_per_kv) << 32
+            | u64::from(self.head_dim) << 40
+    }
+}

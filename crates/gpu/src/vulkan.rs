@@ -1,5 +1,5 @@
-//! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the plain data
-//! converted from `ares-cuda`'s types.
+//! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the remaining plain
+//! data that has twins converted from `ares-cuda`'s types.
 
 mod dflash;
 mod mixture;
@@ -1556,18 +1556,6 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     }
 }
 
-fn geometry(g: &CacheGeometry) -> ares_vulkan::CacheGeometry {
-    ares_vulkan::CacheGeometry {
-        k: g.k,
-        v: g.v,
-        head_dim: g.head_dim,
-        kv_heads: g.kv_heads,
-        kv_total: g.kv_total,
-        first_kv_head: g.first_kv_head,
-        q_per_kv: g.q_per_kv,
-    }
-}
-
 impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
     fn load(device: &ares_vulkan::Device) -> Result<Self> {
         Ok(ares_vulkan::AttentionKernels::load(device)?)
@@ -1603,14 +1591,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         };
         // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
         Ok(unsafe {
-            ares_vulkan::AttentionKernels::attend(
-                self,
-                stream,
-                &geometry(geo),
-                plan,
-                &buffers,
-                scale,
-            )
+            ares_vulkan::AttentionKernels::attend(self, stream, geo, plan, &buffers, scale)
         }?)
     }
 
@@ -1635,7 +1616,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
             ares_vulkan::AttentionKernels::append(
                 self,
                 stream,
-                &geometry(geo),
+                geo,
                 vk(rows),
                 n_rows,
                 vk(k),
@@ -1667,7 +1648,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
             ares_vulkan::AttentionKernels::convert(
                 self,
                 stream,
-                &geometry(geo),
+                geo,
                 vk(jobs),
                 n_jobs,
                 vk(exact_pool),
@@ -1752,7 +1733,7 @@ impl crate::PlanConfig for ares_vulkan::PlanConfig {
 
 impl crate::Planner<Vulkan> for ares_vulkan::Planner {
     fn new(geo: CacheGeometry, cfg: ares_vulkan::PlanConfig, n_rows: u32) -> Self {
-        ares_vulkan::Planner::new(geometry(&geo), cfg, n_rows)
+        ares_vulkan::Planner::new(geo, cfg, n_rows)
     }
 
     fn dense(&mut self, table: u32, entries: &[u32], first_row: u32, n_rows: u32, pos0: u32) {
@@ -1825,7 +1806,7 @@ impl crate::Planner<Vulkan> for ares_vulkan::Planner {
 
 impl crate::Plan<Vulkan> for ares_vulkan::Plan {
     fn state_bytes(&self, geo: &CacheGeometry) -> u64 {
-        ares_vulkan::Plan::state_bytes(self, &geometry(geo))
+        ares_vulkan::Plan::state_bytes(self, geo)
     }
 
     fn state_slots(&self) -> u32 {
@@ -2838,8 +2819,9 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
 
 #[cfg(test)]
 mod tests {
-    //! The conversions of the plain data: every value reaches `ares-vulkan`'s twin as it was,
-    //! field by field and variant by variant, and what Vulkan does not have is refused.
+    //! The conversions of the plain data that still has twins: every value reaches
+    //! `ares-vulkan`'s twin as it was, field by field and variant by variant, and what Vulkan
+    //! does not have is refused.
 
     use super::*;
 
@@ -2896,31 +2878,6 @@ mod tests {
         ] {
             assert_eq!(vk_selection(from), to);
         }
-    }
-
-    #[test]
-    fn the_structures_keep_every_field() {
-        let geo = CacheGeometry {
-            k: CacheFormat::Q8,
-            v: CacheFormat::Q5,
-            head_dim: 256,
-            kv_heads: 4,
-            kv_total: 8,
-            first_kv_head: 2,
-            q_per_kv: 6,
-        };
-        assert_eq!(
-            geometry(&geo),
-            ares_vulkan::CacheGeometry {
-                k: ares_vulkan::CacheFormat::Q8,
-                v: ares_vulkan::CacheFormat::Q5,
-                head_dim: 256,
-                kv_heads: 4,
-                kv_total: 8,
-                first_kv_head: 2,
-                q_per_kv: 6,
-            }
-        );
     }
 
     /// The shapes of the indexer and the n-gram block keep every field: each is set to a value
