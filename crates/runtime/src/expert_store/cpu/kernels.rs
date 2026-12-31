@@ -125,6 +125,14 @@ impl Activations {
         act
     }
 
+    /// The bytes the three buffers hold.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.q.capacity() * size_of::<i8>()
+            + self.sum.capacity() * size_of::<i32>()
+            + self.scale.capacity() * size_of::<f32>()
+    }
+
     /// Row `b`'s activations as the kernel reads them; null pointers where
     /// there are none (a job of another kind).
     pub(super) fn row(&self, b: usize) -> Hidden {

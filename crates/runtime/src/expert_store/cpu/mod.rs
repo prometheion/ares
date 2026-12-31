@@ -499,6 +499,71 @@ impl LayerJob {
         unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, activations, list) }
     }
 
+    /// The most bytes a [`LayerJob::with_rows`] job of `n_rows` rows of `shape` takes: a copy of
+    /// the rows' activations and the layout their kernels read, the hidden values of every pair,
+    /// the sums, and the job's lists and tasks. `features` is what the CPU has, as
+    /// [`RowsJob::takes`] asks it.
+    pub fn most_bytes(features: Features, shape: &ExpertShape, n_rows: usize) -> usize {
+        if n_rows == 0 {
+            return 0;
+        }
+        let n_in = shape.n_embd as usize;
+        let n_ff = shape.n_ff as usize;
+        let kind = if features.vector {
+            GateKind::of(shape.gate_ty).unwrap_or(GateKind::Other(shape.gate_ty))
+        } else {
+            GateKind::Other(shape.gate_ty)
+        };
+        let codes = n_rows * n_in;
+        let mut bytes = codes * size_of::<i8>() + codes / 32 * 8;
+        if kind == GateKind::Iq1M {
+            bytes += codes / 32 * size_of::<Lanes16>();
+        }
+        if matches!(kind, GateKind::Q2_0 | GateKind::Block32(_)) {
+            let stride = n_in.next_multiple_of(128);
+            bytes += n_rows * stride * size_of::<i8>()
+                + (n_rows * stride / 16) * (size_of::<i32>() + size_of::<f32>());
+        }
+        let pairs = n_rows * shape.top_k as usize;
+        let used = (shape.n_experts as usize).min(pairs);
+        let pieces = pairs.min((pairs + (MAX_ROWS - 1) * used) / MAX_ROWS);
+        let hidden_stride = n_ff.next_multiple_of(128);
+        let hidden = pairs * hidden_stride;
+        bytes += hidden * size_of::<i8>() + (hidden / 16) * (size_of::<i32>() + size_of::<f32>());
+        bytes += pairs * size_of::<Hidden>();
+        bytes += pieces * size_of::<JobExpert>()
+            + pairs * (size_of::<u32>() + size_of::<u8>() + size_of::<f32>());
+        let (tiles, chunks) = (shape.pair_rows() as usize / TILE, n_in.div_ceil(DOWN_ROWS));
+        bytes += pieces * (tiles + chunks) * size_of::<Task>();
+        bytes += pieces * size_of::<AtomicUsize>() + chunks * size_of::<AtomicUsize>();
+        bytes += n_rows * n_in * size_of::<f32>();
+        bytes
+    }
+
+    /// The bytes a job's buffers hold.
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        let rows = self.experts.iter().map(|expert| {
+            expert.row.capacity() * size_of::<u32>()
+                + expert.place.capacity() * size_of::<u8>()
+                + expert.weight.capacity() * size_of::<f32>()
+        });
+        self.experts.capacity() * size_of::<JobExpert>()
+            + rows.sum::<usize>()
+            + self.q.capacity()
+            + self.ds.capacity()
+            + self.sum8.capacity() * size_of::<Lanes16>()
+            + self.act.allocated_bytes()
+            + self._hidden_memory.0.len * size_of::<i8>()
+            + self._hidden_memory.1.len * size_of::<i32>()
+            + self._hidden_memory.2.len * size_of::<f32>()
+            + self.out.len * size_of::<f32>()
+            + self.hiddens.capacity() * size_of::<Hidden>()
+            + self.schedule.capacity() * size_of::<Task>()
+            + self.tiles_left.capacity() * size_of::<AtomicUsize>()
+            + self.chunk_parts.capacity() * size_of::<AtomicUsize>()
+    }
+
     /// The factors of gate and up, and down's. The kernels written for a type know none of gate and
     /// up: the types whose matrices have them (NVFP4) are decoded.
     fn factors(kind: GateKind, [gate, up, down]: [f32; 3]) -> Result<([f32; 2], f32), CpuError> {
@@ -1209,6 +1274,71 @@ mod tests {
             for (j, (g, w)) in got.iter().zip(want).enumerate() {
                 assert!((g - w).abs() <= 1e-5 * w.abs().max(1.0), "row {row} value {j}: {g} {w}");
             }
+        }
+    }
+
+    /// [`LayerJob::most_bytes`] covers what a real job of many rows allocates, and is close
+    /// where every row picks as many experts as a layer allows.
+    #[test]
+    fn most_bytes_covers_what_a_job_allocates() {
+        let features = Features::detect();
+        let shapes = [
+            (256, 256, 40, 2, 80, GgmlType::IQ2_S, GgmlType::Q2_0, features, true),
+            (256, 320, 512, 8, 256, GgmlType::MXFP4, GgmlType::MXFP4, features, false),
+            (512, 512, 16, 16, 256, GgmlType::IQ1_M, GgmlType::Q2_0, features, true),
+            (256, 256, 20, 2, 40, GgmlType::IQ2_S, GgmlType::Q2_0, features.portable(), true),
+            (256, 256, 512, 8, 256, GgmlType::IQ2_S, GgmlType::IQ2_S, features, false),
+        ];
+        for (n_in, n_ff, n_rows, top_k, n_experts, gate_ty, down_ty, feats, maximal) in shapes {
+            let shape = ExpertShape {
+                n_embd: n_in as u32,
+                n_ff: n_ff as u32,
+                n_experts: n_experts as u32,
+                top_k: top_k as u32,
+                gate_ty,
+                down_ty,
+                form: ExpertForm::PLAIN,
+            };
+            shape.check().expect("a shape");
+            let pair = vec![0u8; shape.pair_bytes().expect("pair bytes") as usize];
+            let down = vec![0u8; shape.down_bytes().expect("down bytes") as usize];
+            let mut rows_of: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_experts];
+            for row in 0..n_rows as u32 {
+                for pick in 0..top_k {
+                    let expert = (row as usize * top_k + pick) % n_experts;
+                    rows_of[expert].push((row, 0.5));
+                }
+            }
+            let mut pieces = Vec::new();
+            for rows in rows_of.iter().filter(|rows| !rows.is_empty()) {
+                for piece in rows.chunks(MAX_ROWS) {
+                    pieces.push(RowsExpert {
+                        gate: pair.as_ptr(),
+                        up: pair.as_ptr(),
+                        down: down.as_ptr(),
+                        rows: piece.to_vec(),
+                        factors: [1.0; 3],
+                    });
+                }
+            }
+            let act = vec![0u8; act_bytes(n_in, n_rows)];
+            // SAFETY: the matrices have the shape's bytes and outlive the job.
+            let job = unsafe { LayerJob::with_rows(feats, &shape, n_rows, &act, &pieces) }
+                .expect("a job");
+            let allocated = job.allocated_bytes();
+            let bound = LayerJob::most_bytes(feats, &shape, n_rows);
+            eprintln!(
+                "RES {gate_ty} {down_ty} {n_in}x{n_ff} {n_rows} rows {top_k} picks of \
+                 {n_experts}: {allocated} allocated, {bound} booked"
+            );
+            assert!(allocated <= bound, "{allocated} > {bound}: a job takes more than booked");
+            if maximal {
+                assert!(
+                    bound <= allocated + allocated / 10 + 4096,
+                    "booked {bound} against {allocated} allocated"
+                );
+            }
+            assert_eq!(LayerJob::most_bytes(feats, &shape, 0), 0);
         }
     }
 }
