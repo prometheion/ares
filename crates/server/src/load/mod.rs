@@ -165,6 +165,49 @@ pub enum LoadError {
     NoRoom(String),
 }
 
+/// A DFlash drafter file with the keys its configuration needs, for tests that only read its
+/// configuration (no tensors). `tap` is written to `dflash.target_feature_tap` when some.
+#[cfg(test)]
+pub(crate) fn test_dflash_file(
+    path: &std::path::Path,
+    tap: Option<&str>,
+) -> ares_model::dflash::File {
+    let key = |what: &str| format!("dflash.{what}");
+    let values = vec![0.0f32; 64 * 8];
+    let mut builder = ares_gguf::GgufBuilder::new()
+        .str("general.architecture", ares_model::dflash::ARCHITECTURE)
+        .u32(&key("block_count"), 1)
+        .u32(&key("context_length"), 4096)
+        .u32(&key("embedding_length"), 64)
+        .u32(&key("feed_forward_length"), 64)
+        .u32(&key("attention.head_count"), 2)
+        .u32(&key("attention.head_count_kv"), 1)
+        .bool(&key("attention.causal"), false)
+        .f32(&key("rope.freq_base"), 10000.0)
+        .f32(&key("attention.layer_norm_rms_epsilon"), 1e-6)
+        .u32(&key("attention.key_length"), 32)
+        .u32(&key("attention.value_length"), 32)
+        .u32(&key("block_size"), 4)
+        .u32(&key("conv_kernel_size"), 2)
+        .u32(&key("conv_group_size"), 16)
+        .u32(&key("selector_rank"), 8)
+        .u32(&key("selector_top_k"), 4)
+        .u32_array(&key("target_layers"), &[1])
+        .u32(&key("attention.sliding_window"), 64)
+        .bool_array(&key("attention.sliding_window_pattern"), &[true])
+        .str_array("tokenizer.ggml.tokens", &["a", "b"])
+        .u32("tokenizer.ggml.mask_token_id", 0)
+        .tensor_f32("selector_hidden.weight", &[64, 8], &values)
+        .tensor_f32("blk.0.attn_conv_proj.weight", &[64, 8], &values);
+    if let Some(tap) = tap {
+        builder = builder.str(&key("target_feature_tap"), tap);
+    }
+    std::fs::write(path, builder.build()).unwrap();
+    let gguf = Gguf::open(path).unwrap();
+    let config = ares_model::dflash::Config::from_gguf(&gguf).unwrap();
+    ares_model::dflash::File { gguf, config }
+}
+
 /// `error`, a lack of memory, as a load next to other models sees it: room
 /// that unloading one of them can make.
 pub(crate) fn short(site: &Site, error: LoadError) -> LoadError {

@@ -20,9 +20,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
-use ares_core::BiasOn;
+use ares_core::{BiasOn, GgmlType};
 use ares_cuda::CacheFormat;
 use ares_gguf::{Gguf, TensorInfo};
 use ares_gpu::Gpu;
@@ -487,6 +487,159 @@ fn a_model_whose_layers_no_devices_share_says_why() {
         assert!(by_layers.tensor.is_none() && by_layers.devices.len() == 2);
     }
     assert!(refused > 0);
+}
+
+/// A DFlash drafter whose file names `attn_input` reads the mixed input of each target layer's
+/// first mixer, not the mean of the residual's streams: its fused rows match the CPU reference's
+/// with the mixed input and differ from those with the mean, for a decode step, a draft window,
+/// and a prompt in several steps (including wide ones), on one device and on two devices that
+/// share every layer.
+#[test]
+fn a_dflash_drafter_reads_the_mixed_attention_input_of_every_target_layer() {
+    if enabled() {
+        mixed_attention_input_taps::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        mixed_attention_input_taps::<ares_vulkan::Device>();
+    }
+}
+
+fn mixed_attention_input_taps<D: TestDevice<Gpu: MixtureGpu>>() {
+    use ares_gpu::DeviceBuffer as _;
+    use ares_model::dflash;
+    use ares_model::qwen4exp::{LogitRows, Recorder, Reference, SequenceState, Weights};
+    use ares_model::synthetic::qwen4exp::Synthetic;
+
+    let dir = common::TempDir::new("mixture-dflash-attn-tap");
+    let model_path = dir.file(
+        "model.gguf",
+        &Synthetic::small_kernels(11).bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
+    );
+    let drafter_path = dir.file(
+        "dflash.gguf",
+        &common::dflash::on_device(false).str("dflash.target_feature_tap", "attn_input").build(),
+    );
+    let gguf = Gguf::open(&model_path).unwrap();
+    let (shape, tensors) = common::described(&gguf);
+    let drafter = Arc::new(dflash::File::open(&drafter_path).unwrap());
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let prompt: Vec<u32> = (0..48).map(|i| ((i * 17 + 5) % config.n_vocab) as u32).collect();
+    let mut recorder = Recorder::default();
+    let window = reference
+        .window_observed(&SequenceState::new(&config), &prompt, LogitRows::None, &mut recorder)
+        .unwrap();
+    let (d, streams) = (config.n_embd, config.n_stream);
+    let targets = &drafter.config.target_layers;
+    let draft_weights = drafter.weights().unwrap();
+    let mixed_row = |layer: u32, row: usize| -> &[f32] {
+        let all = recorder
+            .tensor_of(Some(layer as usize), "attn_in")
+            .expect("the reference records attn_in");
+        &all[row * d..(row + 1) * d]
+    };
+    let mean_row = |layer: u32, row: usize| -> Vec<f32> {
+        let r =
+            window.residual_row(layer as usize - 1, row).expect("the reference keeps residuals");
+        (0..d).map(|i| (0..streams).map(|s| r[s * d + i]).sum::<f32>() / streams as f32).collect()
+    };
+    let fused_want = |row: usize, mixed: bool| -> Vec<f32> {
+        let mut taps = Vec::with_capacity(targets.len() * d);
+        for &layer in targets {
+            if mixed {
+                taps.extend_from_slice(mixed_row(layer, row));
+            } else {
+                taps.extend_from_slice(&mean_row(layer, row));
+            }
+        }
+        dflash::reference::product(&draft_weights.fc, &taps)
+    };
+    let rel = |a: &[f32], b: &[f32]| -> f64 {
+        let off: f64 = a.iter().zip(b).map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum();
+        let norm: f64 = b.iter().map(|b| f64::from(*b).powi(2)).sum();
+        (off / norm.max(1e-30)).sqrt()
+    };
+    let placements: Vec<Placement> = if D::TENSOR_SPLIT
+        && D::count() >= 2
+        && std::env::var_os("ARES_TEST_SPLIT_EXPERTS").is_none()
+    {
+        vec![Placement::One, Placement::Shared]
+    } else {
+        vec![Placement::One]
+    };
+    for placement in placements {
+        let devices: Vec<D> = match placement {
+            Placement::One => vec![D::open(0)],
+            Placement::Shared => vec![D::open(0), D::open(1)],
+            _ => unreachable!(),
+        };
+        let options = SessionOptions {
+            model: ModelOptions {
+                part: Options {
+                    kv: (CacheFormat::Q8, CacheFormat::Q8),
+                    max_rows: 32,
+                    logit_rows: 8,
+                    window_rows: 8,
+                    max_slots: 2,
+                    cells: 512,
+                    ..Options::default()
+                },
+                headroom: 512 << 20,
+                spread: match placement {
+                    Placement::Shared => Spread::Tensor {
+                        mixer: Some(0),
+                        core_share: Some(0.5),
+                        shared_on_mixer: Some(false),
+                        worker_shares: None,
+                    },
+                    _ => Spread::Layers,
+                },
+                reserve: Some(0),
+                cpu_workers: Some(2),
+                ..ModelOptions::default()
+            },
+            ram_tier: Some(64 << 20),
+            dflash: Some(drafter.clone()),
+            ..SessionOptions::default()
+        };
+        let mut session = Session::open(&gguf, &shape, &tensors, devices, options).unwrap();
+        let count = shape.experts().count as u32;
+        session.fill(&mut |_| (0..count).collect()).unwrap();
+        let mut first = 0usize;
+        for &(rows, direct) in &[(1usize, true), (4, false), (17, true), (26, true)] {
+            let tokens = &prompt[first..first + rows];
+            session.step(&[Rows { slot: 0, tokens, direct, wanted: Wanted::None }]).unwrap();
+            if !direct {
+                session.accept(&[rows as u32]).unwrap();
+            }
+            let part = session.parts().iter().find(|part| part.dflash().is_some()).unwrap();
+            let drafter = part.dflash().unwrap();
+            let (scratch, offset) = drafter.fused_rows();
+            let mut bytes = vec![0u8; rows * d * 4];
+            scratch.read(offset, &mut bytes).unwrap();
+            let got: Vec<f32> =
+                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            for local in 0..rows {
+                let row = first + local;
+                let got_row = &got[local * d..(local + 1) * d];
+                let want_mixed = fused_want(row, true);
+                let want_mean = fused_want(row, false);
+                let off_mixed = rel(got_row, &want_mixed);
+                let off_mean = rel(got_row, &want_mean);
+                assert!(
+                    off_mixed < 0.03,
+                    "{placement:?}, row {row}: fused rows are {off_mixed:.3} from the mixed input"
+                );
+                assert!(
+                    off_mean > 0.05 && off_mean > 5.0 * off_mixed,
+                    "{placement:?}, row {row}: fused rows are {off_mean:.3} from the mean, \
+                     {off_mixed:.3} from the mixed input"
+                );
+            }
+            first += rows;
+        }
+    }
 }
 
 /// The logits of every row of a text are the reference's, and the most likely token its best or

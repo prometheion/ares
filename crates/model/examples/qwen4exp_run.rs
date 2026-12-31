@@ -916,6 +916,7 @@ fn run() -> Result<(), AnyError> {
         ram_tier: args.ram_gib.map(|g| (g * (1u64 << 30) as f64) as u64),
         routing: (!args.profile.is_empty() && args.owners == "routing").then(|| counts.clone()),
         worker_picks: args.worker_picks,
+        ..SessionOptions::default()
     };
     let devices: Vec<Device> =
         args.devices.iter().map(|d| Device::open(*d, Wait::Spin)).collect::<Result<_, _>>()?;

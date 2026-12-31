@@ -546,6 +546,8 @@ struct Asked {
     /// (`--drafters mtp`) or a file of its own.
     mtp: Option<(PathBuf, Gguf)>,
     dflash: Option<Arc<ares_model::dflash::File>>,
+    /// The tap the DFlash drafter reads, and what chose it.
+    dflash_tap: Option<ares_model::dflash::TapChoice>,
     /// What the DFlash drafter takes on the device with the head ([`drafter_bytes`]).
     dflash_bytes: u64,
     vocabulary: Option<Arc<[u32]>>,
@@ -598,6 +600,11 @@ impl Asked {
         let architecture = architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
         let files = drafter_files(options, architecture)?;
         let dflash = files.dflash;
+        let dflash_tap = dflash
+            .as_ref()
+            .map(|file| file.config.tap_for(config))
+            .transpose()
+            .map_err(|e| refuse(format!("--drafters: {e}")))?;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
         let mtp = match files.mtp {
             Some(found) => Some(found),
@@ -674,7 +681,18 @@ impl Asked {
         }
         let prune = expert_prune(options, gguf, config)?;
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self { kv, parallel, window, mtp, dflash, dflash_bytes, vocabulary, prune, projector })
+        Ok(Self {
+            kv,
+            parallel,
+            window,
+            mtp,
+            dflash,
+            dflash_tap,
+            dflash_bytes,
+            vocabulary,
+            prune,
+            projector,
+        })
     }
 
     /// Whether a model drafter takes part.
@@ -1916,7 +1934,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                             2 * MAX_ROWS
                         )
                     } else if self.asked.dflash.is_some() {
-                        "not layer by layer: the DFlash drafter reads the residual of a step's \
+                        "not layer by layer: the DFlash drafter reads taps of a step's \
                          rows"
                             .to_owned()
                     } else {
@@ -2447,7 +2465,13 @@ fn log_drafting(asked: &Asked, architecture: Option<&Architecture>, draft: Optio
                 if block.is_some() && dflash.is_some() { " and " } else { "" },
                 dflash
                     .as_ref()
-                    .map(|f| format!("the DFlash drafter ({})", f.gguf.path(0).display()))
+                    .map(|f| {
+                        let path = f.gguf.path(0).display();
+                        match &asked.dflash_tap {
+                            Some(tap) => format!("the DFlash drafter ({path}, tap {tap})"),
+                            None => format!("the DFlash drafter ({path})"),
+                        }
+                    })
                     .unwrap_or_default(),
                 if block.is_some() && dflash.is_some() { "" } else { "s" },
             ),
@@ -3038,6 +3062,37 @@ mod tests {
         assert!(said[1].starts_with("device 1: DFlash drafter: 40 matrices"), "{said:?}");
     }
 
+    /// The plan's line on a mixture's DFlash drafter names its tap and whether the file or the
+    /// model chose it.
+    #[test]
+    fn a_mixtures_drafter_line_names_its_tap() {
+        let dir = TempDir::new("mixture-drafter-tap");
+        let path = dir.path().join("dflash.gguf");
+        let file = crate::load::test_dflash_file(&path, None);
+        let asked = Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            parallel: 1,
+            window: 4,
+            mtp: None,
+            dflash: Some(Arc::new(file)),
+            dflash_tap: Some(ares_model::dflash::TapChoice {
+                tap: ares_model::dflash::Tap::AttentionInput,
+                source: ares_model::dflash::TapSource::Model,
+            }),
+            dflash_bytes: 0,
+            vocabulary: None,
+            prune: None,
+            projector: None,
+        };
+        let lines = crate::load::json_lines(|| {
+            log_drafting(&asked, architectures::named("qwen4exp"), None)
+        });
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let message = line["fields"]["message"].as_str().unwrap();
+        assert!(message.contains("dflash.gguf"), "{message}");
+        assert!(message.contains("tap attn_input (from the model)"), "{message}");
+    }
+
     /// A mixture's estimate and formats have each figure under its own name (#310): no two here are
     /// the same, so one in another's place shows.
     #[test]
@@ -3079,6 +3134,7 @@ mod tests {
             window: 8,
             mtp: None,
             dflash: None,
+            dflash_tap: None,
             dflash_bytes: 0,
             vocabulary: None,
             prune: None,
@@ -3447,6 +3503,7 @@ mod tests {
             window: 1,
             mtp: None,
             dflash: None,
+            dflash_tap: None,
             dflash_bytes: 0,
             vocabulary: None,
             prune: None,

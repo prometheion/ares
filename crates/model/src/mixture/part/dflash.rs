@@ -1,10 +1,13 @@
-//! The DFlash drafter in a part of a mixture: what Flash-Next gives the
+//! The DFlash drafter in a part of a mixture: what a mixture gives the
 //! shared drafter (`crate::dflash`).
 //!
-//! - **Its taps** are the mean of the four hyper-connection streams before
-//!   each target layer, which is what its drafter was trained on: the residual
-//!   after the read of the layer's first stream mixer (the read applies the
-//!   write of the layer before), rows of `hc` streams of `n` values.
+//! - **Its taps** follow the drafter's tap (`dflash.target_feature_tap`, or
+//!   the target's default): the mean of the four hyper-connection streams
+//!   before each target layer (the residual after the read of the layer's
+//!   first stream mixer, `hc` streams of `n` values), or what the layer's
+//!   first half reads, the mixed streams the read leaves as activations at
+//!   `m` (one row of `n` values, before the half runs). Qwen4-35B-A3B's
+//!   drafter reads the latter.
 //! - **Its embedding of a token** is the row decoded on the host from the
 //!   mapped file, as the model's own rows are.
 //! - **Its draft head** is the output head after the final norm, in the file's
@@ -16,15 +19,15 @@
 //! second; it is not built.
 //!
 //! **On a device of its own** (`--draft-device`, `pipeline::away`) the part
-//! still gives the taps and drives the drafter: the mean of the streams is
-//! taken here, the rows go to the drafter's device, and its drafts come back.
+//! still gives the taps and drives the drafter: the tap's rows are taken
+//! here, the rows go to the drafter's device, and its drafts come back.
 
 use ares_core::Ledger;
 use ares_gpu::DevicePtr;
 use ares_runtime::ModelError;
 
 use super::{Part, Role, StepEnv, invalid};
-use crate::dflash::{Drafter, DrafterSetup, File, PassSeq};
+use crate::dflash::{Drafter, DrafterSetup, File, PassSeq, Tap};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::away::{Away, DraftHead};
 use crate::pipeline::dflash::{Hooks, TapAt};
@@ -45,6 +48,7 @@ impl<B: MixtureGpu> Part<B> {
         n_vocab: usize,
         head_rows: u32,
         mask_row: Vec<f32>,
+        tap: Tap,
         away: Option<(Away<B>, DraftHead<B>)>,
     ) -> Result<(), ModelError> {
         if self.role == Role::Worker || self.w.head.is_none() {
@@ -52,6 +56,7 @@ impl<B: MixtureGpu> Part<B> {
                 "the DFlash drafter needs the device that holds the streams and the head",
             ));
         }
+        self.dflash_tap = tap;
         let held: Vec<usize> = self.w.layers.iter().map(|l| l.layer).collect();
         if let Some(layer) =
             file.config.target_layers.iter().find(|l| !held.contains(&(**l as usize)))
@@ -130,8 +135,6 @@ impl<B: MixtureGpu> Part<B> {
         self.dflash.begin(env.stream, env.segments, env.trees)
     }
 
-    /// After the read of the first mixer of model layer `layer`: its tap, when
-    /// the drafter reads it.
     /// Puts the accepted paths of a draft tree from the last step into the
     /// drafter's ring at their canonical cells.
     pub fn dflash_tree_commit(
@@ -143,20 +146,19 @@ impl<B: MixtureGpu> Part<B> {
         self.dflash.inject_tree(kernels, stream, commits)
     }
 
+    /// After the read of the first mixer of model layer `layer`: its tap, when
+    /// the drafter reads it.
     pub(super) fn dflash_tap(
         &mut self,
         env: &StepEnv<'_, B>,
         layer: usize,
     ) -> Result<(), ModelError> {
         let rows = env.record.dims().n_rows;
-        let at = TapAt {
-            src: self.r(),
-            streams: self.hc,
-            stream_pitch: u64::from(self.n),
-            row_pitch: self.wide,
-            first: 0,
-            rows,
+        let (src, streams, stream_pitch, row_pitch) = match self.dflash_tap {
+            Tap::LayerInput => (self.r(), self.hc, u64::from(self.n), self.wide),
+            Tap::AttentionInput => (self.act_values(self.f.s.m, self.n, rows), 1, 0, self.n),
         };
+        let at = TapAt { src, streams, stream_pitch, row_pitch, first: 0, rows };
         self.dflash.tap(&self.kernels, env.stream, layer, || at)
     }
 

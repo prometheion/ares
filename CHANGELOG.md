@@ -59,6 +59,7 @@ the release's notes.
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 - A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
 - A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
+- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#0)
 - With both cards on every layer, a long prompt could give a wrong answer (#621)
 - With both cards on every layer, a request that came while a long prompt was read could stop the engine (#621)
 

@@ -24,8 +24,9 @@ with `-DFlash2`, or `--name`.
 The tool needs Python 3 with numpy, and gguf-py: installed (`pip install gguf`) or a llama.cpp
 checkout's `gguf-py` directory named by `--gguf-py`. It reads only local files and never the
 network. What it refuses, by name: a drafter of another architecture, a variant the DFlash
-drafter of Ares does not run (an embedding or head of its own, Gemma norms, a scale or soft cap
-of the logits, a scale of the embedding, attention sinks, a scale of the values, MLA attention, interleaved rotary, a
+drafter of Ares does not run (an embedding or head of its own, a mask embedding, Gemma norms, a
+scale or soft cap of the logits, a selector soft cap after correction, a scale of the embedding,
+attention sinks, attention biases, a scale of the values, MLA attention, interleaved rotary, a
 projector), a tensor it does not know, and a drafter whose width or vocabulary is not the
 target's.
 
@@ -33,9 +34,13 @@ What a tensor is and how SGLang computes with it: SGLang's `python/sglang/srt/mo
 (`DFlash2DraftModel`). The names Ares reads are those llama.cpp's converter writes for
 architecture `dflash` (`conversion/qwen.py`, `DFlashModel`); like it, the target layers are
 written one higher than the config names them, since the config names the layer whose output is
-read and Ares names the layer whose input it is.
-Inside the block the attention is causal when the config's `is_causal` says so or, as SGLang
-reads a drafter whose layers all use the sliding window, when the config does not say.
+read and Ares names the layer whose input it is. The file's `dflash.target_feature_tap` is
+written from `dflash_config.feature_tap_mode` (`hc_mean` -> `layer_input`, `attn_mix` ->
+`attn_input`); without it a Qwen4-35B-A3B target takes `attn_input`, as llama.cpp's converter
+does, and every other target writes no key.
+Inside the block the attention is causal when the config's `is_causal` says so, else
+`dflash_config.causal`, or, as SGLang reads a drafter whose layers all use the sliding window,
+when neither says.
 """
 
 import argparse
@@ -74,10 +79,37 @@ LAYER_TENSORS = {
 }
 
 TYPES = ("bf16", "q8_0", "q4_k_m")
+TAP_MODES = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
 
 
 class Refused(Exception):
     pass
+
+
+def feature_tap(dflash, target_is_35b=False):
+    """The `dflash.target_feature_tap` value for `dflash_config`, or None for no key."""
+    mode = dflash.get("feature_tap_mode")
+    if mode is None:
+        return "attn_input" if target_is_35b else None
+    if mode not in TAP_MODES:
+        raise Refused(f"DFlash: unknown feature_tap_mode {mode!r}")
+    return TAP_MODES[mode]
+
+
+def check_source(source):
+    """Refuses a source file that llama.cpp's converter reads but this tool would ignore."""
+    if (source / "mask_embedding.pt").is_file():
+        raise Refused("a drafter with its own mask embedding (mask_embedding.pt)")
+
+
+def target_is_35b(arch, context_length, expert_count):
+    """Whether the target GGUF is Qwen4-35B-A3B: the mixture qwen4exp with a 1M context."""
+    return (
+        arch == "qwen4exp"
+        and context_length == 1_048_576
+        and expert_count is not None
+        and expert_count > 0
+    )
 
 
 def load_gguf_py(directory):
@@ -124,11 +156,19 @@ def drafter_shape(config):
     logit_scale = own("output_multiplier")
     softcap = own("final_logit_softcapping")
     embedding_scale = own("input_embedding_scale")
+    tap = feature_tap(dflash)
+    softcap_mode = dflash.get("selector_softcap_mode", "before_correction")
+    if softcap_mode not in ("before_correction", "after_correction"):
+        raise Refused(f"DFlash: unknown selector_softcap_mode {softcap_mode!r}")
     refused = [
-        (config.get("has_embed_tokens", False), "an embedding table of its own"),
+        (config.get("has_embed_tokens", False) or dflash.get("has_embed_tokens", False),
+         "an embedding table of its own"),
         (config.get("use_gemma_norm", False), "Gemma norms (1 + weight)"),
         (config.get("hidden_act", "silu") != "silu", f"activation {config.get('hidden_act')}"),
-        (config.get("attention_bias", False), "biases in attention"),
+        (config.get("attention_bias", False) or dflash.get("attention_bias", False),
+         "biases in attention"),
+        (softcap_mode == "after_correction",
+         "a selector soft cap after correction (selector_softcap_mode after_correction)"),
         (config.get("attention_sink_bias", False) or dflash.get("attention_sink_bias", False),
          "attention sinks"),
         (dflash.get("attention_value_scale") is not None, "a scale of attention's values"),
@@ -151,11 +191,16 @@ def drafter_shape(config):
         if bad:
             raise Refused(f"the DFlash drafter of Ares does not run {what}")
     n_layer = int(config["num_hidden_layers"])
-    layer_types = config.get("layer_types") or ["full_attention"] * n_layer
-    if len(layer_types) != n_layer:
-        raise Refused(f"layer_types has {len(layer_types)} entries for {n_layer} layers")
-    if any(t != "sliding_attention" for t in layer_types) or not config.get("sliding_window"):
-        raise Refused(f"layers without the sliding window ({layer_types})")
+    use_swa = bool(dflash.get("use_swa", False))
+    if not use_swa:
+        layer_types = config.get("layer_types") or ["full_attention"] * n_layer
+        if len(layer_types) != n_layer:
+            raise Refused(f"layer_types has {len(layer_types)} entries for {n_layer} layers")
+        if any(t != "sliding_attention" for t in layer_types):
+            raise Refused(f"layers without the sliding window ({layer_types})")
+    window = dflash.get("swa_window_size") or config.get("sliding_window")
+    if not window:
+        raise Refused("layers without the sliding window (no sliding_window)")
     block = int(dflash.get("block_size", config.get("block_size", 0)))
     if config.get("block_size") is not None and int(config["block_size"]) != block:
         raise Refused(f"block_size {config['block_size']} beside dflash_config's {block}")
@@ -164,6 +209,9 @@ def drafter_shape(config):
         if dflash.get(key) is None:
             raise Refused(f"dflash_config has no {key} (not a DFlash2 drafter with a selector)")
     head_dim = int(config.get("head_dim") or config["hidden_size"] // config["num_attention_heads"])
+    causal = config.get("is_causal")
+    if causal is None:
+        causal = dflash.get("causal")
     return {
         "n_layer": n_layer,
         "n_embd": int(config["hidden_size"]),
@@ -174,10 +222,10 @@ def drafter_shape(config):
         "eps": float(config.get("rms_norm_eps", 1e-6)),
         "rope_base": float(rope.get("rope_theta", config.get("rope_theta", 10000.0))),
         "context": int(config.get("max_position_embeddings", 32768)),
-        # SGLang (`_get_dflash_attention_type`): `is_causal` when the config says it, else a
-        # sliding layer is a decoder layer, causal. Every layer here is a sliding one.
-        "causal": True if config.get("is_causal") is None else bool(config["is_causal"]),
-        "window": int(config["sliding_window"]),
+        # SGLang (`_get_dflash_attention_type`): `is_causal` when the config says it, else
+        # `dflash_config.causal`, else a sliding layer is a decoder layer, causal.
+        "causal": True if causal is None else bool(causal),
+        "window": int(window),
         "block": block,
         "conv_kernel": int(dflash["conv_kernel_size"]),
         "conv_group": int(dflash["conv_group_size"]),
@@ -186,6 +234,7 @@ def drafter_shape(config):
         "mask": int(dflash["mask_token_id"]),
         "taps": [int(i) + 1 for i in dflash["target_layer_ids"]],
         "vocab": int(config["vocab_size"]),
+        "tap": tap,
     }
 
 
@@ -246,6 +295,13 @@ class Target:
         self.n_tokens = len(self.fields["tokenizer.ggml.tokens"].data)
         sections = self.fields.get(f"{arch}.rope.dimension_sections")
         self.mrope = sections is not None and any(int(v) for v in sections.contents()[1:])
+        context = self.fields.get(f"{arch}.context_length")
+        experts = self.fields.get(f"{arch}.expert_count")
+        self.is_qwen4_35b = target_is_35b(
+            arch,
+            int(context.contents()) if context is not None else None,
+            int(experts.contents()) if experts is not None else None,
+        )
 
     def string(self, key):
         return self.fields[key].contents()
@@ -296,6 +352,8 @@ def write_metadata(gguf, writer, s, name, target):
     writer.add_uint32(key + "selector_top_k", s["top_k"])
     u32 = gguf.GGUFValueType.UINT32
     writer.add_key_value(key + "target_layers", s["taps"], gguf.GGUFValueType.ARRAY, sub_type=u32)
+    if s["tap"] is not None:
+        writer.add_string(key + "target_feature_tap", s["tap"])
     writer.add_uint32(key + "attention.sliding_window", s["window"])
     writer.add_key_value(key + "attention.sliding_window_pattern", [True] * s["n_layer"],
                          gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.BOOL)
@@ -313,9 +371,12 @@ def convert(args):
 
     gguf = load_gguf_py(args.gguf_py)
     source = Path(args.source)
+    check_source(source)
     config = json.loads((source / "config.json").read_text())
     s = drafter_shape(config)
     target = Target(gguf, args.target)
+    if s["tap"] is None and target.is_qwen4_35b:
+        s["tap"] = "attn_input"
     if target.width != s["n_embd"]:
         raise Refused(f"the drafter's width is {s['n_embd']}, the target's {target.width}")
     if target.n_tokens != s["vocab"]:

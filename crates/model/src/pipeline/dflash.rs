@@ -14,8 +14,9 @@
 //! mixture's hyper-connection streams), how a token's embedding row is decoded on the host and
 //! its draft head's product.
 //!
-//! **A drafter on a device of its own** (`pipeline::away`): the hooks of a tap take the mean
-//! of the streams on the head's device. A step of a few rows, which may run as recorded graphs,
+//! **A drafter on a device of its own** (`pipeline::away`): the hooks of a tap take its rows
+//! on the head's device, the mean of the streams or the mixed stream the tap names. A step of a
+//! few rows, which may run as recorded graphs,
 //! keeps them in rows of every tap at fixed addresses, and they go to the drafter's device in
 //! one parcel after the model's layers; a wider step's tap goes in pieces as soon as it is
 //! taken. The drafter fuses and injects them there. Its pass runs there with a copy of the
@@ -31,8 +32,9 @@ use ares_runtime::ModelError;
 use crate::dflash::{Drafter, PassSeq, TreeInject};
 use crate::pipeline::away::{Away, DraftHead};
 
-/// Where a part keeps the residual of a step's rows: `streams` streams of `row_pitch` values a
-/// row, `stream_pitch` values apart, rows `first..first + rows` of them.
+/// Where a part keeps the tap of a step's rows: `streams` streams of `row_pitch` values a row,
+/// `stream_pitch` values apart, rows `first..first + rows` of them. One stream is a copy (the
+/// residual or the mixed rows); several are averaged.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TapAt {
     pub src: DevicePtr,
@@ -68,7 +70,7 @@ pub(crate) fn away_head_bytes(c: &crate::dflash::Config, held_rows: u32) -> u64 
 struct Gear<B: Gpu> {
     away: Away<B>,
     head: DraftHead<B>,
-    /// The tap kernels on the head's device, for the mean of the streams.
+    /// The tap kernels on the head's device, for the mean of the streams and the copy of one.
     kernels: B::DflashKernels,
     /// On the head's device: the rows of every tap of a step of up to `held_rows` rows, row
     /// after row, each of `taps * d`. A step that runs as recorded graphs writes the same
@@ -343,9 +345,9 @@ impl<B: Gpu> Hooks<B> {
 }
 
 impl<B: Gpu> Gear<B> {
-    /// The tap `tap` of the rows `at` says, on the part's `stream`: the mean of their streams
-    /// into the step's rows of the taps; in a step wider than `held_rows`, piece by piece to
-    /// the drafter's device, which takes its share of the fusion at once.
+    /// The tap `tap` of the rows `at` says, on the part's `stream`: their mean, or their copy
+    /// for one stream, into the step's rows of the taps; in a step wider than `held_rows`,
+    /// piece by piece to the drafter's device, which takes its share of the fusion at once.
     fn tap(
         &mut self,
         drafter: &mut Drafter<B>,
@@ -385,10 +387,10 @@ impl<B: Gpu> Gear<B> {
         Ok(())
     }
 
-    /// A wider step's tap `tap` of the rows `at` says, piece by piece: the mean of a piece's
-    /// streams, sent from the part's `stream` before it takes the next piece, and on the
-    /// drafter's device its share of the fusion. The part's stream waits on its device only
-    /// for the drafter's device to have read the piece before the last.
+    /// A wider step's tap `tap` of the rows `at` says, piece by piece: the rows' mean or copy,
+    /// sent from the part's `stream` before it takes the next piece, and on the drafter's
+    /// device its share of the fusion. The part's stream waits on its device only for the
+    /// drafter's device to have read the piece before the last.
     fn send_tap(
         &mut self,
         drafter: &mut Drafter<B>,

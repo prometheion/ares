@@ -531,7 +531,22 @@ impl Files {
             Origin::File(path) => {
                 let file = Gguf::open(path)
                     .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
-                fingerprint(&file)[..12].to_owned()
+                let mut source = fingerprint(&file)[..12].to_owned();
+                // A drafter that reads the attention input reads what its 35B files were
+                // trained on; the forms and verdicts kept for it before that change were
+                // measured with the mean of the streams. A source of another name measures
+                // them again, and leaves the other drafters' names as they are.
+                if wanted.kind == Kind::Dflash
+                    && let Ok(config) = ares_model::dflash::Config::from_gguf(&file)
+                    && let Some(shape) = ares_model::architectures::of(gguf)
+                        .and_then(|architecture| (architecture.shape)(gguf).ok())
+                    && config
+                        .tap_for(&shape)
+                        .is_ok_and(|choice| choice.tap == ares_model::dflash::Tap::AttentionInput)
+                {
+                    source.push_str("-attn-input");
+                }
+                source
             }
         };
         Ok(Self {

@@ -86,6 +86,9 @@ pub struct SessionOptions {
     /// experts are divided by a routing; `None` takes the worker's share of
     /// both devices' speed, from the read times measured at load.
     pub worker_picks: Option<f64>,
+    /// A DFlash drafter to read the steps' taps. The session injects them and
+    /// makes no drafts.
+    pub dflash: Option<Arc<crate::dflash::File>>,
 }
 
 /// The rows of one sequence in a step: they follow the sequence's cells.
@@ -462,6 +465,33 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             placement.assign(routing, &slots, &picks, tail);
         }
         open::connect_all(&mut parts, &placement, c)?;
+        if let Some(file) = &opts.dflash {
+            let head = parts
+                .iter()
+                .position(Part::has_head)
+                .ok_or_else(|| Error::invalid("a DFlash drafter needs the part with the head"))?;
+            let mut mask = vec![0f32; c.n_embd];
+            if file.config.mask_token as usize >= w.embedding.rows() {
+                return Err(Error::invalid(format!(
+                    "the mask token {} is past the embedding table",
+                    file.config.mask_token
+                )));
+            }
+            w.embedding.decode_row(file.config.mask_token as usize, &mut mask);
+            let tap = file.config.tap_for(c).map_err(|e| Error::invalid(e.to_string()))?.tap;
+            parts[head].open_dflash(
+                file,
+                &devices[head],
+                &mut ledgers[head],
+                model.part.max_slots,
+                c.n_layer(),
+                c.n_vocab,
+                c.n_vocab as u32,
+                mask,
+                tap,
+                None,
+            )?;
+        }
         let mut pinned = Ledger::new("pinned RAM", ram_bytes + (1 << 30));
         let mut slots = Vec::with_capacity(devices.len());
         for (index, device) in devices.iter().enumerate() {
@@ -952,6 +982,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             }
             let began = Instant::now();
             self.parts[device].begin(&step_env!(self, step, device, fetched, inbound))?;
+            self.parts[device].dflash_begin(&step_env!(self, step, device, fetched, inbound))?;
             self.begin_time += began.elapsed();
             if let Some(parcel) = parcel.take() {
                 self.lanes[device - 1].release(&self.streams[device], parcel)?;
@@ -1022,6 +1053,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
                 }
             }
             n_out = self.parts[device].end(&step_env!(self, step, device, fetched, inbound))?;
+            self.parts[device].dflash_inject(&self.streams[device])?;
             if device + 1 < self.parts.len() {
                 let values = dims.n_rows * self.c.wide() as u32;
                 // SAFETY: the residual of the part holds the step's rows and
@@ -1082,6 +1114,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         for &device in &order {
             let began = Instant::now();
             self.parts[device].begin(&step_env!(self, step, device, fetched, None))?;
+            self.parts[device].dflash_begin(&step_env!(self, step, device, fetched, None))?;
             self.begin_time += began.elapsed();
         }
         for i in 0..self.c.n_layer() {
@@ -1164,8 +1197,10 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         }
         for &device in &workers {
             self.parts[device].end(&step_env!(self, step, device, fetched, None))?;
+            self.parts[device].dflash_inject(&self.streams[device])?;
         }
         let n_out = self.parts[mixer].end(&step_env!(self, step, mixer, fetched, None))?;
+        self.parts[mixer].dflash_inject(&self.streams[mixer])?;
         for &device in &order {
             self.done[device].record(&self.streams[device])?;
         }

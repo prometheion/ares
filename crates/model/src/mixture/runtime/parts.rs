@@ -457,6 +457,7 @@ impl<B: MixtureGpu> Mixture<B> {
             c.n_vocab,
             self.view.rows,
             mask,
+            self.dflash_tap,
             away,
         )?;
         if let Some(away) = part.dflash_away() {

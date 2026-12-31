@@ -796,6 +796,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     predict: Option<predict::State<B>>,
     /// A DFlash drafter, on the part that holds the streams and the head.
     dflash: crate::pipeline::dflash::Hooks<B>,
+    /// The tap the DFlash drafter reads of this model.
+    dflash_tap: crate::dflash::Tap,
     /// The token embedding table on the host, for the part that embeds.
     token_rows: Option<Arc<HostTable>>,
     /// Rows of the next step that another source computed (`blocks/rows.rs`).
@@ -1315,6 +1317,7 @@ impl<B: MixtureGpu> Part<B> {
             prune: None,
             predict,
             dflash: Default::default(),
+            dflash_tap: crate::dflash::Tap::LayerInput,
             token_rows: None,
             spliced: Vec::new(),
             head_tokens: None,

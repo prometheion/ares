@@ -4,11 +4,12 @@
 //! with a DFlash file gets it, and gives it only what is its own.
 //!
 //! - **Taps.** The model calls [`Drafter::tap`] for each target layer with the
-//!   residual stream of the step's rows before that layer, in the model's
-//!   form: the 27B's rows `x` (one stream), Flash-Next's four
-//!   hyper-connection streams, of which the drafter takes the mean (what it
-//!   was trained on). The drafter keeps no taps: each one goes at once
-//!   through its share of the fusion `fc`, and the sum waits for the rest.
+//!   tap of the step's rows before that layer, in the model's form: the 27B's
+//!   rows `x` (one stream), Flash-Next's four hyper-connection streams (the
+//!   drafter takes their mean), or what the layer's first half reads (the
+//!   mixed streams, which Qwen4-35B-A3B's drafter was trained on). The
+//!   drafter keeps no taps: each one goes at once through its share of the
+//!   fusion `fc`, and the sum waits for the rest.
 //! - **Inject**, after the model's last layer ([`Drafter::inject`]): the
 //!   fused rows are normed and every layer's key and value of them go into
 //!   the ring of the row's sequence at the row's position. Every row of a step
@@ -1664,6 +1665,12 @@ impl<B: Gpu> Drafter<B> {
         let bytes = u64::from(ring.cells) * u64::from(ring.kv) * 2;
         let at = ((u64::from(slot) * u64::from(ring.layers) + u64::from(layer)) * 2) * bytes;
         (&self.ring, at, bytes)
+    }
+
+    /// For tests: where the fused rows of the last step lie in the scratch,
+    /// `n_embd` f32 values a row.
+    pub fn fused_rows(&self) -> (&B::DeviceBuffer, u64) {
+        (&self.scratch, self.s.fused)
     }
 
     /// For tests: where a buffer of the pass is in the scratch (`x`, `q`, `k`,

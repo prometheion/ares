@@ -45,6 +45,7 @@ pub(super) fn open<B: Gpu>(
     let Some(plan) = placement.draft.as_ref().filter(|d| d.device == index) else {
         return Ok(None);
     };
+    file.config.tap_for(c).map_err(|e| invalid(e.to_string()))?;
     let mask_row = embedding_row(weights, file.config.mask_token)?;
     let setup = DrafterSetup {
         max_slots,

@@ -511,13 +511,16 @@ impl Asked {
             file.config
                 .fits(config.n_embd, config.n_layer(), config.n_vocab)
                 .map_err(|e| refuse(format!("--drafters: {e}")))?;
+            let tap =
+                file.config.tap_for(config).map_err(|e| refuse(format!("--drafters: {e}")))?;
             tracing::info!(
-                "drafter: DFlash from {}, {} layers, blocks of {} tokens, taps of layers {:?}, {} \
-                 of weights",
+                "drafter: DFlash from {}, {} layers, blocks of {} tokens, taps of layers {:?}, \
+                 tap {}, {} of weights",
                 file.gguf.path(0).display(),
                 file.config.n_layer,
                 file.config.block,
                 file.config.target_layers,
+                tap,
                 Bytes(file.bytes()),
             );
         }
