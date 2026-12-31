@@ -25,6 +25,8 @@ the release's notes.
 - A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
 - The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#633)
 - The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#628)
+- With both cards on every layer, a long prompt could give a wrong answer (#631)
+- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
 
 ### Other
 
