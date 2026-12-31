@@ -203,3 +203,40 @@ pub(crate) fn remove(part: &Path) -> io::Result<()> {
     let _ = fs::remove_file(dir::synced(part));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{File, Source};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SOURCE: Source = Source { repository: "repo", revision: "rev" };
+    const FILE: File = File {
+        path: "model.gguf",
+        bytes: 4,
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        older: &[],
+    };
+
+    /// A child has every open file until its exec, as a copy of the handle does: the part is
+    /// free all the same once it is closed.
+    #[test]
+    fn a_closed_part_is_free_while_a_copy_of_its_lock_is_open() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ares-hub-part-lock-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dir = Dir::new(&root);
+        fs::create_dir_all(dir.repository(&SOURCE)).unwrap();
+        let part = Part::open(&dir, &SOURCE, &FILE).unwrap().expect("a part opens");
+        let copy = part.disk.try_clone().unwrap();
+        drop(part);
+        let free = Part::open(&dir, &SOURCE, &FILE).is_ok();
+        drop(copy);
+        let _ = fs::remove_dir_all(&root);
+        assert!(free, "the closed part is free");
+    }
+}
