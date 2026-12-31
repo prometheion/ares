@@ -236,11 +236,19 @@ drive's rate for up to a minute.
 | A request's end state | not when the index gives it up: the next turn that keeps the reply resumes there while it is in its place |
 | At an engine's end (clean stop, unload in router mode) | everything worth writing the drive lacks (of checkpoints those at page boundaries and tail ends deep enough, that no later request left behind: `Cache::stop_out`), what a next start needs first: below. |
 
-- **The stop writes conversations whole** (`Cache::drain`, `cache/ssd/stop.rs`). The drive has two
-  minutes for everything (`SsdConfig::stop_limit`); what the writer has not begun then is dropped,
-  and the log says how many checkpoints that conversations go on from are there. The record the
-  writer is at and the last sync come on top (2 s and 51 s in two runs on a busy QLC drive). The order is the same whether or not the drive
-  kept up before:
+- **The stop collects, then writes conversations whole** (`Cache::collect`,
+  `cache/ssd/{stop,late}.rs`). While the devices are alive the conductor plans the stop as below
+  and copies every record that lies only on a device into a host buffer: free buffers first, then
+  those of pages the drive already has (`Class::Free`), then new ones within the engine's limit
+  (`COLLECT_LIMIT`, 5 s in all; plain state buffers are made up to the planned checkpoints, within
+  the machine's free memory). What does not fit is dropped from the end of the plan and counted in
+  the log line. The engine then releases the devices, the tier of experts and the pool, and hands
+  its queue, buffers and store to a `LateWriter`, which goes on after the engine is gone. The drive
+  has two minutes for everything (`SsdConfig::stop_limit`), counted from the unload; what the writer
+  has not begun then is dropped, and the log says how many checkpoints that conversations go on from
+  are there. The late writer syncs, runs `PageStore::used_in_order`, saves the day's bytes and lets
+  the store go. The record the writer is at and the last sync come on top (2 s and 51 s in two runs
+  on a busy QLC drive). The order is the same whether or not the drive kept up before:
   1. for each request, the newest first, its last anchor and then its end, unless a later turn
      replaced them, each after the pages before it;
   2. the other checkpoints that no later turn replaced (roots, those inside a prompt);
@@ -256,6 +264,18 @@ drive's rate for up to a minute.
   So a drive that is too slow for all of it costs a restart the replaced checkpoints first and the
   oldest conversations next. Until #482 every checkpoint went before the first page: at 70 MB/s
   about fifty of them took the two minutes, and the next start found nothing.
+
+  `LateWriters` is the one registry of the process, keyed by each store's directory. Opening a store
+  whose late writer still runs waits up to 10 s for it, then cuts it (the record under way ends, the
+  rest is dropped) and opens the store; the level is never turned off because of the process's own
+  writer. Another model's load counts the late buffers' RAM as free in its plan, and before it
+  allocates its tier or its pool waits up to 10 s for the late writers, cutting what is left. The
+  late buffers' bookings keep the old engine's books alive by themselves until the writer drops
+  them; the old books are retired from the machine's plan at the unload. At the process's end
+  `Models::shutdown` returns with the devices free, and `main` waits for `LateWriters::finish` (the
+  rest of the two minutes) with one log line at the start and one at the end; a second signal cuts
+  the writers, syncs and exits. A restart in place waits for them within its minute, since the exec
+  would end their thread.
 - **Writes give way to prompts.** The writer holds checkpoints back while a prompt waits or is
   computed (`Cache::hold_writes`, set by the conductor before every pump) and writes pages only;
   a checkpoint that must leave its place and finds every buffer with the writer releases them, and
@@ -278,7 +298,7 @@ drive's rate for up to a minute.
   the process that wrote it runs (the pages may be on its devices), and as reached by nothing
   once the store is opened again (`PageStore::victim`).
 - **The last request's end.** Its state is saved with the record after its last step, which at
-  the end never comes. So the engine runs one more record of the copies alone before the drain
+  the end never comes. So the engine runs one more record of the copies alone before the collect
   (`Conductor::copies_alone`; a device part computes nothing for a record without rows), and the
   next turn after a restart resumes after the reply. Without `--cache` that record does not run
   and a stop pays no round trip.

@@ -192,7 +192,7 @@ impl Cache {
     /// Waits for the writer to finish a record, which gives its buffer back:
     /// within what the budget of the step loop has left ([`pace`]) while the
     /// engine runs, and until the stop's time is over when it ends
-    /// ([`Cache::drain`]). Not when the writer
+    /// ([`Cache::collect`]). Not when the writer
     /// has none of the `kind` that is wanted. This is the one place where the
     /// step loop waits for the drive.
     pub(in crate::cache) fn wait_for_writer(&mut self, kind: Option<Kind>) -> Wait {

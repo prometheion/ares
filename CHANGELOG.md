@@ -16,6 +16,8 @@ the release's notes.
 
 ### Bug fixes
 
+- An unload or a stop releases the devices, the expert tier and the pool without waiting for the drive, which writes what only RAM held in the background (#0)
+
 ### Other
 
 ## 0.1.1 - 2026-12-31

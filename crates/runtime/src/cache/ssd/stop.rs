@@ -211,7 +211,7 @@ impl Cache {
     }
 
     /// The records the drive is to hold after the stop, what matters most first
-    /// ([`Cache::drain`]): of `states`, the first `replaced` of which no later turn
+    /// ([`Cache::collect`]): of `states`, the first `replaced` of which no later turn
     /// replaced, with the pages before them, and of the other pages. A tail comes
     /// after its state. Those the drive has already are among them.
     ///
@@ -333,7 +333,7 @@ impl Cache {
     }
 
     /// The checkpoints a next start may resume from, in the order in which they
-    /// and their pages go to the drive ([`Cache::drain`]): those due at the stop,
+    /// and their pages go to the drive ([`Cache::collect`]): those due at the stop,
     /// and those the drive has or is getting, whose pages may only be here.
     fn states_at_stop(&mut self, left_behind: &HashSet<ChainHash>) -> Vec<(Rank, ChainHash)> {
         let in_ram = self.in_ram.iter().flat_map(RamLevel::checkpoints_in_order);

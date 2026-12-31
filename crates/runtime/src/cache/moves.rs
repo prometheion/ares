@@ -282,7 +282,7 @@ impl Cache {
                 continue;
             }
             if self.draining.is_some() || !self.ssd.as_mut()?.behind() {
-                // The stop has an order of its own ([`Cache::drain`]).
+                // The stop has an order of its own ([`Cache::collect`]).
                 if self.draining.is_none() {
                     self.clean_ahead();
                 }

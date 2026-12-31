@@ -322,7 +322,7 @@ impl Cache {
                 return true;
             }
         }
-        // The stop writes the index's in an order of its own ([`Cache::drain`]).
+        // The stop writes the index's in an order of its own ([`Cache::collect`]).
         if self.draining.is_none() && self.give_up_left_behind() {
             *dropped += 1;
             return true;
@@ -449,7 +449,7 @@ impl Cache {
     /// The checkpoints of the index at page boundaries that later requests
     /// have left behind at deeper page boundaries. Only a level on SSD asks:
     /// such a checkpoint is not written when the engine stops
-    /// ([`Cache::drain`]).
+    /// ([`Cache::collect`]).
     pub(super) fn left_behind(&self) -> HashSet<ChainHash> {
         if self.ssd.is_none() || self.index.checkpoints() == 0 {
             return HashSet::new();
@@ -492,7 +492,7 @@ impl Cache {
     }
 
     /// The checkpoint in `place`, at the end of page or tail `hash`, is
-    /// written when the engine stops ([`Cache::drain`]): it lies deep enough
+    /// written when the engine stops ([`Cache::collect`]): it lies deep enough
     /// and the drive does not have it. The stop writes what it wrote before
     /// #90 and no more: the checkpoints the drive keeps for a turn asked
     /// again (one of a short text, one that later requests left behind) go

@@ -14,7 +14,7 @@
 //! # What is written, and when
 //!
 //! Only what leaves RAM (`cache/ram.rs`), and everything worth writing when
-//! the engine ends ([`Cache::drain`]). Nothing is written as it is computed:
+//! the engine ends ([`Cache::collect`]). Nothing is written as it is computed:
 //!
 //! - **A page** when it leaves RAM, straight from its buffer there, if its
 //!   text was long enough ([`SsdConfig::min_cells`]); RAM writes the coldest
