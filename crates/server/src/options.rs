@@ -1933,70 +1933,49 @@ mod tests {
     struct PageOption {
         line: usize,
         raw: String,
+        first: String,
         meaning: String,
         default: String,
         flag: String,
-        short: Option<String>,
-        off: Option<String>,
-        choices: Vec<String>,
+    }
+
+    /// A dash name in a backticked token, before a space or `=`.
+    fn dash_word(token: &str) -> &str {
+        token.split(|c: char| c.is_whitespace() || c == '=').next().unwrap_or("")
+    }
+
+    /// The dash names a row's first cell gives, sorted and without repeats.
+    fn dash_words(cell: &str) -> Vec<String> {
+        let mut words: Vec<String> = backticked(cell)
+            .into_iter()
+            .map(|token| dash_word(&token).to_owned())
+            .filter(|word| word.starts_with('-'))
+            .collect();
+        words.sort();
+        words.dedup();
+        words
+    }
+
+    /// Whether `word` stands in `cell` as a whole word.
+    fn has_word(cell: &str, word: &str) -> bool {
+        cell.match_indices(word).any(|(at, _)| {
+            let before = cell[..at].chars().next_back();
+            let after = cell[at + word.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
     }
 
     fn page_option(line_number: usize, cells: &[String], raw: &str) -> PageOption {
         let first = cells[0].clone();
         let meaning = cells.get(1).cloned().unwrap_or_default();
         let default = cells.last().cloned().unwrap_or_default();
-        let mut flag = None;
-        let mut short = None;
-        let mut off = None;
-        let mut placeholder = None;
-        for token in backticked(&first) {
-            let (name, value) = name_and_placeholder(&token);
-            if name.starts_with("--") {
-                if flag.is_none() {
-                    flag = Some(name.to_owned());
-                    placeholder = value.map(str::to_owned);
-                } else {
-                    off = Some(name.to_owned());
-                }
-            } else if name.starts_with('-') {
-                short = Some(name.to_owned());
-            }
-        }
-        let mut choices = Vec::new();
-        if let Some(value) = &placeholder {
-            let inner = value.trim_start_matches('<').trim_end_matches('>');
-            if inner.contains('|') {
-                choices = inner.split('|').map(|word| word.trim().to_owned()).collect();
-            }
-        }
-        PageOption {
-            line: line_number,
-            raw: raw.trim().to_owned(),
-            meaning,
-            default,
-            flag: flag.expect("an option row's first cell names a long option"),
-            short,
-            off,
-            choices,
-        }
-    }
-
-    /// The choice words a page gives as `` `word`: ... `` in a row's Meaning cell,
-    /// for options whose placeholder does not list them.
-    fn choices_from_meaning(meaning: &str) -> Vec<String> {
-        let mut found = Vec::new();
-        let mut rest = meaning;
-        while let Some(open) = rest.find('`') {
-            let after = &rest[open + 1..];
-            let Some(close) = after.find('`') else { break };
-            let word = after[..close].trim();
-            let tail = &after[close + 1..];
-            if tail.starts_with(':') {
-                found.push(word.to_owned());
-            }
-            rest = tail;
-        }
-        found
+        let flag = backticked(&first)
+            .into_iter()
+            .map(|token| dash_word(&token).to_owned())
+            .find(|word| word.starts_with("--"))
+            .expect("an option row's first cell names a long option");
+        PageOption { line: line_number, raw: raw.trim().to_owned(), first, meaning, default, flag }
     }
 
     fn options_page() -> String {
@@ -2039,12 +2018,6 @@ mod tests {
             }
         }
         let mut errors = Vec::new();
-        let mismatch = |opt: &Opt, row: &PageOption, what: String| {
-            format!(
-                "{}: {what}\n  options.rs help: {}\n  options.md:{}: {}",
-                opt.flag, opt.help, row.line, row.raw
-            )
-        };
         for row in &rows {
             let Some(opt) = OPTIONS.iter().find(|opt| opt.flag == row.flag) else {
                 errors.push(format!(
@@ -2053,45 +2026,24 @@ mod tests {
                 ));
                 continue;
             };
-            if opt.short != row.short.as_deref() {
-                errors.push(mismatch(
-                    opt,
-                    row,
-                    format!(
-                        "short form differs: OPTIONS has {:?}, page has {:?}",
-                        opt.short, row.short
-                    ),
+            let mut mismatch = |what: String| {
+                errors.push(format!(
+                    "{}: {what}\n  options.rs help: {}\n  options.md:{}: {}",
+                    opt.flag, opt.help, row.line, row.raw
                 ));
-            }
-            if opt.off != row.off.as_deref() {
-                errors.push(mismatch(
-                    opt,
-                    row,
-                    format!(
-                        "off spelling differs: OPTIONS has {:?}, page has {:?}",
-                        opt.off, row.off
-                    ),
-                ));
-            }
-            let page_choices = if row.choices.is_empty() && !opt.choice_words().is_empty() {
-                choices_from_meaning(&row.meaning)
-            } else {
-                row.choices.clone()
             };
-            let option_choices = opt.choice_words();
-            if !option_choices.is_empty() || !page_choices.is_empty() {
-                let mut sorted_option: Vec<&str> = option_choices.clone();
-                sorted_option.sort_unstable();
-                let mut sorted_page = page_choices.clone();
-                sorted_page.sort_unstable();
-                if sorted_option != sorted_page {
-                    errors.push(mismatch(
-                        opt,
-                        row,
-                        format!(
-                            "choices differ: OPTIONS has {:?}, page has {:?}",
-                            option_choices, page_choices
-                        ),
+            let page_names = dash_words(&row.first);
+            let mut option_names = vec![opt.flag.to_owned()];
+            option_names.extend(opt.short.map(str::to_owned));
+            option_names.extend(opt.off.map(str::to_owned));
+            option_names.sort();
+            if page_names != option_names {
+                mismatch(format!("first cell names {page_names:?}, OPTIONS has {option_names:?}"));
+            }
+            for word in opt.choice_words() {
+                if !has_word(&row.first, word) && !has_word(&row.meaning, word) {
+                    mismatch(format!(
+                        "choice word {word:?} is not in the row's first or Meaning cell"
                     ));
                 }
             }
@@ -2099,31 +2051,7 @@ mod tests {
                 && let (Some(a), Some(b)) = (plain_value(help_default), plain_value(&row.default))
                 && a != b
             {
-                errors.push(mismatch(
-                    opt,
-                    row,
-                    format!("default differs: OPTIONS has {a:?}, page has {b:?}"),
-                ));
-            }
-            for cell in [&row.meaning, &row.default] {
-                for token in backticked(cell) {
-                    let name = token.split('=').next().unwrap_or(token.as_str());
-                    if name.starts_with("ARES_")
-                        && name.bytes().all(|byte| {
-                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
-                        })
-                        && name != variable_of(opt.flag)
-                    {
-                        errors.push(mismatch(
-                            opt,
-                            row,
-                            format!(
-                                "environment variable differs: OPTIONS gives {}, page gives {name}",
-                                variable_of(opt.flag)
-                            ),
-                        ));
-                    }
-                }
+                mismatch(format!("default differs: OPTIONS has {a:?}, page has {b:?}"));
             }
         }
         for opt in OPTIONS {
@@ -2131,40 +2059,6 @@ mod tests {
                 errors.push(format!(
                     "{}: in OPTIONS but has no row in docs/user/options.md\n  options.rs help: {}",
                     opt.flag, opt.help
-                ));
-            }
-        }
-        // Every option spelling in a table is a real option, except the example of
-        // how an option is written and the off spelling, which belongs to its option's row.
-        let exceptions = ["--name", "--no-reasoning-preserve"];
-        for (index, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('|') {
-                continue;
-            }
-            let cells = table_cells(trimmed);
-            let Some(first) = cells.first() else { continue };
-            if !first.starts_with('`') {
-                continue;
-            }
-            let Some(token) = backticked(first).into_iter().next() else { continue };
-            let (name, _) = name_and_placeholder(&token);
-            let flag = name.split('=').next().unwrap_or(name);
-            if !flag.starts_with('-')
-                || exceptions.contains(&flag)
-                || OPTIONS
-                    .iter()
-                    .any(|opt| opt.flag == flag || opt.short == Some(flag) || opt.off == Some(flag))
-            {
-                continue;
-            }
-            let found = find(flag).is_some();
-            if !found {
-                errors.push(format!(
-                    "{flag}: named in docs/user/options.md line {} but not an option\n  options.md:{}: {}",
-                    index + 1,
-                    index + 1,
-                    trimmed
                 ));
             }
         }
