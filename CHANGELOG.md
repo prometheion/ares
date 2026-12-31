@@ -63,7 +63,7 @@ the release's notes.
 - The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#622)
 - With both cards on every layer, a long prompt could give a wrong answer (#621)
 - With both cards on every layer, a request that came while a long prompt was read could stop the engine (#621)
-- A dense model split over several cards keeps the shares it measured and takes them at the next load, so a restart with `--cache` finds its prompt cache on the drive (#0)
+- A dense model split over several cards keeps the shares it measured and takes them at the next load, so a restart with `--cache` finds its prompt cache on the drive (#627)
 
 ### Other
 
