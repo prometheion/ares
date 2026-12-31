@@ -3088,48 +3088,48 @@ for tests that no server option reaches (weight products in f16, sums in f32).
 - llama.cpp ran on its CPU path in chunks of 64 tokens. On one text, chunks of 512 (its default)
   changed 9 of 158 first choices; the KL of that shape and of its CUDA path was not measured.
 
-## Longer windows (2026-12-31, branch `study/longer-windows`)
-RTX 5060 Ti 16 GB, `UD-Q4_K_XL`, `--context 262144 --kv q8 --ram 24G --parallel 1`, greedy, max 512.
-Build abea15b6d: DFlash2, none, MTP 8+list, lists, 4/247; 24dd04c9: MTP 4/8, IQ3. 2 rounds opposite
-(one: DFlash 4, RadixArk 8). List `qwen35-general` no tokenizer; DFlash plan: tap attn_input, Q8_0.
+## Longer windows (2026-12-31)
 
-**RTX 5060 Ti, UD-Q4_K_XL**, tokens/s (mean of rounds):
-| tokens/s | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| none | 79.4 | 80.9 | 80.5 | 78.5 | 89.0 | 58.3 | 59.8 |
-| MTP 4 | 122.9 | 125.2 | 139.9 | 78.5 | 84.1 | 76.1 | 86.2 |
-| MTP 8 | 121.6 | 127.1 | 140.0 | 76.0 | 84.5 | 76.2 | 98.9 |
-| MTP 8 + list | 139.4 | 134.4 | 160.2 | 82.0 | 82.1 | 85.0 | 105.2 |
-| DFlash incoai 4 | 118.8 | 117.4 | 127.3 | 80.7 | 78.7 | 69.8 | 75.6 |
-| DFlash incoai 8 | 141.4 | 127.3 | 152.6 | 83.2 | 82.4 | 75.4 | 89.8 |
-| DFlash incoai 8 + list | 146.2 | 140.9 | 161.2 | 84.7 | 83.0 | 72.6 | 86.3 |
-| MTP + DFlash 8 + list | 147.2 | 137.4 | 153.1 | 79.0 | 79.2 | 71.3 | 85.2 |
-| DFlash RadixArk 8 | 127.9 | 130.1 | 140.1 | 78.3 | 79.6 | 68.9 | 89.6 |
+RTX 5060 Ti 16 GB, `UD-Q4_K_XL` unless named, `--context 262144 --kv q8 --ram 24G --parallel 1` for
+one request (four requests at once use `--parallel 4`), greedy, max 512 tokens. New MTP and none
+rows are from build 12631e86e (#624); DFlash rows are from build abea15b6d. Texts: code LRU cache,
+code edit, JSON list, English prose, German prose, tool call, and code behind 19 029 tokens.
+`--draft-vocab` is `qwen35-general.txt` without its `# tokenizer:` line; every DFlash plan line
+names `tap attn_input` and its Q8_0 file. Mistral 5 Nano used `--ram 44G` and its own Q8_0 MTP
+block. Long prompts use `--ram 48G --context 65536`, two fresh 32k prompts and max 256 tokens. Under
+the old rule MTP 4 and 8 took 5.2 and 8.0 ms a step and 2.41 and 3.67 tokens a step, and German
+prose wrote 78 to 84 tokens/s with a drafter against 89 without; those rows are gone.
 
-|**Other cards** IQ3 MTP 4/8|code LRU|code edit|JSON list|EN prose|DE prose|tool call|19k code|
-|---|---|---|---|---|---|---|---|
-|5060Ti IQ3|158.3/149.2|158.2/147.4|198.4/192.5|106.8/98.7|105.5/101.3|113.2/115.7|101.6/111.8|
-|4070 IQ3|159.5/146.7|168.3/155.0|175.7/196.7|115.0/106.1|114.2/116.7|125.4/141.9|135.2/140.1|
+| UD-Q4_K_XL setup | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| none | 78.8 | 80.9 | 79.9 | 79.5 | 88.8 | 59.0 | 59.6 | 75.2 | 506 | 1.00 | - | 0.0 | 12.6 | 5920 | 432 |
+| MTP 4 | 122.4 | 127.5 | 140.8 | 85.8 | 91.3 | 71.6 | 94.2 | 104.8 | 472 | 2.84 | 72 | 5.0 | 19.9 | 5600 | 464 |
+| MTP 8 | 123.1 | 124.7 | 146.6 | 85.5 | 92.1 | 74.2 | 101.6 | 106.8 | 475 | 3.36 | 65 | 6.6 | 22.2 | 5640 | 464 |
+| MTP 4 + list | 137.3 | 134.6 | 149.8 | 90.8 | 92.8 | 79.6 | 96.1 | 111.6 | 467 | 2.64 | 72 | 2.9 | 20.1 | 5640 | 464 |
+| MTP 8 + list | 139.9 | 135.0 | 157.7 | 87.6 | 92.5 | 83.2 | 106.0 | 114.6 | 466 | 3.24 | 63 | 4.0 | 22.8 | 5640 | 464 |
+| DFlash incoai 4 | 118.8 | 117.4 | 127.3 | 80.7 | 78.7 | 69.8 | 75.6 | 95.5 | 431 | 2.52 | 71 | 3.7 | 20.9 | 5280 | 697 |
+| DFlash incoai 8 | 141.4 | 127.3 | 152.6 | 83.2 | 82.4 | 75.4 | 89.8 | 107.5 | 424 | 3.33 | 67 | 3.9 | 22.3 | 5220 | 696 |
+| DFlash incoai 8 + list | 146.2 | 140.9 | 161.2 | 84.7 | 83.0 | 72.6 | 86.3 | 110.7 | 456 | 3.34 | 65 | 2.9 | 23.3 | 5280 | 697 |
+| DFlash RadixArk 8 | 127.9 | 130.1 | 140.1 | 78.3 | 79.6 | 68.9 | 89.6 | 102.1 | 404 | 3.54 | 69 | 4.0 | 23.6 | 5160 | 696 |
 
-**Step costs** (median; 4 req mean; 247: `--ram 48G --context 65536`, two fresh 32k prompts):
-| setup | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| other card setup | code LRU | code edit | JSON list | EN prose | DE prose | tool call | 19k code | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 5060Ti IQ3 MTP 4 | 162.4 | 163.5 | 200.1 | 118.3 | 117.1 | 114.0 | 111.0 | 140.9 | 703 | 2.55 | 74 | 3.8 | 14.4 | 8280 | 464 |
+| 5060Ti IQ3 MTP 8 | 153.5 | 157.9 | 203.3 | 117.4 | 114.8 | 114.9 | 115.9 | 139.7 | 714 | 3.43 | 68 | 5.8 | 17.1 | 8280 | 464 |
+| Mistral 5 Nano MTP 4 | 56.0 | 65.2 | 55.5 | 48.3 | 58.5 | 51.9 | 51.1 | 55.2 | 234 | 1.55 | 61 | 4.7 | 26.4 | 2674 | 484 |
+| Mistral 5 Nano MTP 8 | 57.2 | 65.5 | 56.6 | 48.2 | 56.2 | 51.0 | 51.4 | 55.2 | 231 | 1.69 | 57 | 5.2 | 27.3 | 2660 | 484 |
+
+| four requests or long prompts | tok/s | prompt tok/s | tok/step | acc% | draft ms | verify ms | slots | buf MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| none | 75.2 | 503 | 1.00 | - | 0.0 | 12.5 | 5920 | 432 |
-| MTP 4 | 101.8 | 454 | 2.41 | 68 | 5.2 | 20.1 | 5600 | 464 |
-| MTP 8 | 103.5 | 474 | 3.67 | 61 | 8.0 | 24.6 | 5640 | 464 |
-| MTP 8 + list | 112.6 | 460 | 3.41 | 61 | 4.5 | 23.1 | 5640 | 464 |
-| DFlash incoai 4 | 95.5 | 431 | 2.52 | 71 | 3.7 | 20.9 | 5280 | 697 |
-| DFlash incoai 8 | 107.5 | 424 | 3.33 | 67 | 3.9 | 22.3 | 5220 | 696 |
-| DFlash incoai 8 + list | 110.7 | 456 | 3.34 | 65 | 2.9 | 23.3 | 5280 | 697 |
-| MTP + DFlash 8 + list | 107.5 | 433 | 3.42 | 67 | 3.4 | 22.8 | 4980 | 696 |
-| DFlash RadixArk 8 | 102.1 | 404 | 3.54 | 69 | 4.0 | 23.6 | 5160 | 696 |
-| 4 req: MTP 8 | 158.9 | 178 | 4.25 | 74 | 5.6 | 24.6 | 5400 | 594 |
-| 4 req: DFlash incoai 8 | 161.6 | 166 | 4.37 | 83 | 4.0 | 24.7 | 4980 | 826 |
-| 4 req: both 8 | 151.6 | 165 | 4.65 | 82 | 4.1 | 27.2 | 4680 | 826 |
-| 247: none | 55.4 | 2884 | 1.00 | - | 0.0 | 17.8 | 5960 | 339 |
-| 247: MTP 8 | 77.8 | 2884 | 3.15 | 57 | 7.8 | 34.2 | 5640 | 372 |
-| 247: DFlash incoai 8 | 80.4 | 1852 | 2.75 | 55 | 4.4 | 31.2 | 5280 | 604 |
-| 247: both 8 | 71.2 | 1870 | 3.00 | 53 | 9.1 | 33.6 | 5000 | 604 |
+| four requests: none | 188.2 | 192 | 4.00 | - | 0.0 | 21.3 | 5660 | 567 |
+| four requests: MTP 4 | 172.4 | 227 | 4.28 | 77 | 4.4 | 23.6 | 5320 | 594 |
+| four requests: MTP 8 | 168.8 | 211 | 4.07 | 78 | 5.2 | 23.1 | 5320 | 594 |
+| four requests: MTP 8 + list | 168.9 | 178 | 4.15 | 81 | 2.6 | 23.6 | 5320 | 594 |
+| four requests: DFlash incoai 8 | 161.6 | 166 | 4.37 | 83 | 4.0 | 24.7 | 4980 | 826 |
+| long prompts: none | 57.2 | 2905 | 1.00 | - | 0.0 | 17.5 | 5960 | 339 |
+| long prompts: MTP 8 | 76.0 | 2880 | 2.83 | 56 | 6.2 | 31.5 | 5640 | 372 |
+| long prompts: DFlash incoai 8 | 80.4 | 1852 | 2.75 | 55 | 4.4 | 31.2 | 5280 | 604 |
 
-Use window 4 for MTP (drafting 5.2 to 8.0 ms) and 8 for DFlash2 (3.7 to 3.9 ms). Best: one request
-MTP 8+list, four DFlash incoai 8, long MTP 8. DFlash's 32k decode now beats MTP, prompt 36% slower.
+MTP takes cap 8 (106.8 against 104.8 tokens/s on UD-Q4_K_XL; level on Nano, 0.9% down on IQ3).
+DFlash2 takes cap 8 (107.5 against 95.5; drafting 3.7 to 3.9 ms). Best one request MTP 8 + list,
+four requests none (188.2 against 172.4), long prompts MTP 8 (76.0 decode at 2880 prompt tokens/s).
