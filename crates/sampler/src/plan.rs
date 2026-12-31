@@ -188,10 +188,10 @@ pub struct SampleBatch {
     /// per token. Null when no row has one.
     pub masks: DevicePtr,
     pub mask_words: u32,
-    /// [`SamplePick::BYTES`] bytes per row,
+    /// [`crate::SamplePick::BYTES`] bytes per row,
     /// written by the kernels.
     pub out: DevicePtr,
-    /// [`LogprobOut::BYTES`] bytes per row,
+    /// [`crate::LogprobOut::BYTES`] bytes per row,
     /// written for the rows that report probabilities. Null when none does.
     pub logprobs: DevicePtr,
     /// `SamplerKernels::scratch_bytes(capacity)` bytes that the caller
