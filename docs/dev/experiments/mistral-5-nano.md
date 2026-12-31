@@ -338,41 +338,71 @@ rows an expert and takes part at every length; the host plans the experts' round
 1290; the routers of all micro-batches run before the mixers, so link and CPU work beside those; the block
 scores of the sparse attention run on the tensor cores.
 
-**Before and after**, A B A B, each load in an exclusive hold of its own, load average 0 to 11 (its own),
-seconds to the first token, two prompts in each load, no drafts:
+**Before and after**, 2026-12-31, A B A B, each load in an exclusive hold of its own, load average 2 to 11 (its own),
+seconds to the first token, two prompts in each load, no drafts. The rows behind 60 000 tokens and with the MTP block
+are from the day before, from a build that ended a layer too early at times (below):
 
 | New tokens | before | after | times as fast |
 | --- | ---: | ---: | ---: |
-| 300 | 1.06, 0.94; 1.05, 0.94 | 0.85, 0.83; 0.85, 0.83 | 1.2 |
-| 1000 | 1.58, 1.50; 1.60, 1.51 | 0.87, 0.83; 0.87, 0.84 | 1.8 |
-| 2000 | 2.16, 2.08; 2.19, 2.09 | 1.22, 1.16; 1.21, 1.16 | 1.8 |
-| 6000 | 7.04, 7.08; 7.04, 7.11 | 2.49, 2.82; 2.50, 2.80 | 2.7 |
-| 24 500 | 15.41, 15.54; 15.41, 15.55 | 10.16, 10.71; 10.17, 10.72 | 1.5 |
-| 1000 behind 8000 | 1.50, 1.33; 1.48, 1.33 | 0.83, 0.76; 0.82, 0.75 | 1.8 |
-| 2000 behind 8000 | 2.19, 1.98; 2.18, 1.98 | 1.18, 1.11; 1.19, 1.12 | 1.8 |
-| 6000 behind 8000 | 6.26, 6.38; 6.22, 6.37 | 2.57, 2.92; 2.59, 2.89 | 2.3 |
-| 24 500 behind 8000 | 15.75, 15.93; 15.75, 15.94 | 10.46, 10.99; 10.49, 11.01 | 1.5 |
+| 300 | 1.10, 0.95; 1.04, 0.94 | 0.87, 0.85; 0.85, 0.87 | 1.2 |
+| 1000 | 1.60, 1.52; 1.60, 1.51 | 0.88, 0.85; 0.87, 0.85 | 1.8 |
+| 2000 | 2.17, 2.09; 2.17, 2.09 | 1.22, 1.18; 1.21, 1.19 | 1.8 |
+| 6000 | 7.09, 7.19; 7.09, 7.19 | 2.49, 2.81; 2.51, 2.77 | 2.7 |
+| 24 500 | 15.37, 15.54; 15.37, 15.52 | 10.16, 10.71; 10.17, 10.71 | 1.5 |
+| 1000 behind 8000 | 1.50, 1.34; 1.50, 1.34 | 0.83, 0.75; 0.83, 0.75 | 1.8 |
+| 2000 behind 8000 | 2.20, 2.01; 2.19, 2.01 | 1.18, 1.27; 1.19, 1.26 | 1.7 |
+| 6000 behind 8000 | 6.21, 6.42; 6.16, 6.37 | 2.58, 2.92; 2.58, 2.91 | 2.3 |
+| 24 500 behind 8000 | 15.76, 15.95; 15.79, 15.92 | 10.49, 11.02; 10.49, 11.01 | 1.5 |
 | 1000 behind 60 000 | 1.66, 1.55; 1.66, 1.54 | 0.82, 0.79; 0.82, 0.81 | 2.0 |
 | 6000 behind 60 000 | 7.01, 7.03; 6.96, 6.98 | 2.81, 2.82; 2.81, 2.83 | 2.5 |
 | 6000 with the MTP block | 7.16, 7.12; 7.14, 7.12 | 2.56, 2.53; 2.55, 2.54 | 2.8 |
 
-Decode is the same (means of all replies, tokens/s): 47.3 before and 47.6 after short, 49.0 and 48.7 behind
-6000; with the block, four loads of each, 51.7 and 52.3, 55.9 and 56.9.
+One request's decode is the same (means of all replies, tokens/s): 45.9 before (47.3 without one reply at 38.8) and 47.3 after at short prompts, 48.7 and 49.8 behind 6000.
 
-**The 35B** (UD-Q4_K_XL, `--ram 40G`, no drafts, one usage profile, the same machine, in turn) is level or a little
-faster but in one case. Cold prompts, seconds, two in each of two loads: 1000 tokens 0.76 and 0.59 before, 0.74 and
-0.56 after; 2000 1.00 and 0.86, 0.97 and 0.84; 6000 2.36 and 2.28, 2.35 and 2.25; 16 000 5.77 and 5.67, 5.71 and
-5.62. Decode is the same. **The first long prompt after a stretch of decode is 3 % slower**: 5900 tokens at 2555 to
-2575 tokens/s before and 2469 to 2502 after (five loads of each), the second at 2625 to 2636 and 2601 to 2616, the
-third the same. Its cause is not found. The CPU's price is wrong there for the first two layers (2.2 ms told, 12.6
-taken), since it is fitted to the short steps before; a price with a point for every number of rows an expert mended that,
-gained nothing here and made Nano's 1000 tokens slower (0.89 s to between 0.94 and 1.41), so it is left out.
+**Four agents** (`tools/agent-load.py`, four turns each, replies of 300 tokens, the MTP block, one usage profile, the same
+work, two loads of each in turn):
+
+| | Nano, before | Nano, after | 35B, before | 35B, after |
+| --- | ---: | ---: | ---: | ---: |
+| Turns a minute | 6.31, 6.42 | 12.92, 12.76 | 16.89, 17.18 | 19.10, 19.41 |
+| First token, median (s) | 14.3, 14.4 | 2.9, 2.8 | 2.4, 2.3 | 1.6, 1.8 |
+| First token, worst (s) | 28.5, 28.7 | 4.5, 5.0 | 5.5, 5.2 | 4.5, 4.5 |
+| A prompt waits beside a reply (s of the run) | 135, 132 | 37, 37 | 31, 30 | 23, 23 |
+| A reply while another prompt waits (tokens/s) | 13.9, 14.1 | 14.6, 13.6 | 12.8, 12.7 | 12.2, 12.3 |
+| A reply while none waits (tokens/s) | 34.3, 30.2 | 29.9, 28.8 | 52.3, 53.0 | 53.6, 56.0 |
+
+Nano finishes twice as many turns, the 35B 13 % more. A reply of Nano while no prompt waits is about 9 % slower; before,
+that was 23 s of replies in a run, after it 113 to 119, so more replies are written side by side then.
+
+**The 35B** (UD-Q4_K_XL, `--ram 40G`, no drafts, one usage profile, the same machine, in turn) is level or up to 4 %
+faster but in one case. Cold prompts, seconds, two in each of two loads: 1000 tokens 0.71, 0.57; 0.70, 0.56 before and
+0.70, 0.55; 0.67, 0.54 after; 6000 2.42, 2.30; 2.40, 2.30 and 2.43, 2.26; 2.42, 2.27; 16 000 5.81, 5.66; 5.80,
+5.66 and 5.75, 5.62; 5.74, 5.61. One request's decode is the same. **The first long prompt after a stretch of
+decode is 3 to 4 % slower**: 6347 tokens at 2553 to 2575 tokens/s before and 2411 to 2502 after (seven loads of
+each), the second, of 6322, about 1 %. Its cause is not found. The CPU's price is wrong there for the first two
+layers (2.2 ms told, 12.6 taken), since it is fitted to the short steps before; a price with a point for every number of rows
+an expert mended that, gained nothing here and made Nano's 1000 tokens slower (0.89 s to between 0.94 and 1.41),
+so it is left out.
+
+**Machine B** (`--ram 12G`, six of ten experts on the drive, split by layers at 26), new texts, two in each of two
+loads: 3000 tokens 13.9, 12.3; 13.7, 12.3 s before and 13.5, 11.5; 13.6, 11.6 after; 6000 14.4, 14.0; 14.3, 14.0 and
+13.7, 12.8; 13.4, 12.9; 9000 15.8, 15.6; 15.7, 15.7 and 14.5, 14.3; 14.5, 14.4. A chunk of 8192 rows makes
+such a prompt one group, so the cards no longer overlap; it costs nothing here, where the drive is what a prompt
+waits for. With every expert in RAM it was not measured.
+
+**Not measured**: Vulkan, AMD's cards, a single card of machine B, and two cards with every expert in RAM.
 
 **The answers**: the first token's logprobs behind 40 prompts of 300 to 24 500 tokens, cold and behind 8000. The best token is
-the same in all 40. Those within 7 nats differ by 0.030 at the median and 0.14 at 95 % from the build
-before, whose own two loads differ by 0.018 and 0.24, since the clock decides which products the CPU
+the same in all 40. Those within 7 nats differ by 0.022 at the median and 0.18 at 95 % from the build
+before, whose own two loads differ by 0.019 and 0.16, since the clock decides which products the CPU
 computes. A fact hidden in the text is found at all eight lengths. Of the 57 rows at the top of this page 56 have
 llama.cpp's best token.
+
+**A fault that these answers did not show.** The first version ended a layer as soon as its experts were computed.
+Were they done before the last micro-batch was enqueued, that one wrote its rows of the output after the experts' sums had
+gone in, and those rows had no routed experts. It takes a layer whose experts are nearly all in VRAM, which the real file does not
+have on this card; made-up models with every expert in VRAM gave first tokens 0.4 to 1.5 of the RMS off. A review
+found it (`a_pass_with_every_expert_in_vram_answers_as_steps_do`).
 
 **What went wrong on the way.** The CPU was not to compute an expert that a guess had already brought to the card.
 Every guess then looked right, the store guessed more, and short prompts waited for the uploads: 38 tokens
