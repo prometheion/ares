@@ -178,10 +178,15 @@ smallest of up to three):
   choose windows whose usual step was cheap and whose mean was not.)
 - A size that changed is followed as its measurements are replaced, wholly after eight. The fit of
   the context term takes no step that took more than twice its price.
-- A model whose steps wait for what they fetch (`Model::steps_wait_for_fetches`: Flash-Next, whose
-  experts in no VRAM tier are brought while the step waits) is priced by the plain mean of the
+- A model whose steps wait for what they fetch (`Model::steps_wait_for_fetches`: every mixture,
+  whose experts in no VRAM tier are brought while the step waits) is priced by the plain mean of the
   eight (`ares_sched::Estimate::Mean`): its dearest step is not late, it is the one that fetched,
   and what a size fetches is what it costs.
+- The first round of such a model behind a step that read a prompt teaches no price. The prompt's step took the slots
+  of experts the round needs, so it waits for them however few rows it has: on the 35B 27 ms more behind a prompt of
+  1000 to 4000 rows and 80 ms more behind a longer one, where the second round behind it has hardly any or
+  14 ms. One such step of 215 ms had a row believed 38 to 44 ms, not 13, for a whole reply
+  ([qwen4-35b.md](../experiments/qwen4-35b.md#drafts-with-several-requests-at-once)).
 
 **A size that has not run for 256 measurements of the table is old:**
 

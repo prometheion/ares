@@ -197,10 +197,14 @@ impl Conductor {
         // The sequences a check found wrong in the step: their requests end after the step's
         // bookkeeping, the others go on.
         let faulted = self.faulted();
+        // The first round behind a prompt fetches the experts the prompt's step took the
+        // slots of, however few rows it has: what it takes is no price of its size.
+        let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+        let behind_prompt = std::mem::replace(&mut self.prompt_ran, prompt) && !prompt;
+        let refills = behind_prompt && self.model.steps_wait_for_fetches();
         // A step the model paused, or one that went on where it was paused, did
         // part of its rows' work.
-        if observe && !self.output.paused {
-            let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+        if observe && !self.output.paused && !refills {
             let prices = if prompt { &mut self.prompt_prices } else { &mut self.prices };
             prices.observe(load, step_ms);
         }

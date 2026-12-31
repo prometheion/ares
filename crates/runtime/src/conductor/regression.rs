@@ -463,3 +463,47 @@ fn a_window_has_the_bars_of_its_own_sequence() {
     }
     assert!(scaled > 30, "{scaled} windows had bars other than everybody's");
 }
+
+/// A mixture reads two prompts of 300 tokens and writes behind each, on a device whose rounds take
+/// 10 ms and 5 ms a row, but the first one behind a prompt 200 ms more, as its experts come back.
+fn rounds_behind_prompts(mixture: bool) -> Conductor {
+    let mut spec = SyntheticConfig::small(Split::Single, 1);
+    spec.context_length = 1024;
+    let model = SyntheticModel::new(spec).unwrap();
+    let model = Arc::new(if mixture { model.counting_experts() } else { model });
+    let config = RuntimeConfig {
+        pages: 256,
+        cells_per_page: 4,
+        max_slots: 4,
+        window_rows: 1,
+        warm_up: true,
+        ..RuntimeConfig::default()
+    };
+    let behind = std::cell::Cell::new(false);
+    let host = HostExecutor::new(model.clone(), model.config().max_rows, config.max_slots)
+        .with_pool(config.pages, config.cells_per_page)
+        .with_step_cost(move |rows| {
+            let refill = if behind.replace(rows > 1) && rows == 1 { 200 } else { 0 };
+            Duration::from_millis(10 + 5 * u64::from(rows) + refill)
+        })
+        .without_sleeping();
+    let (_tx, rx) = mpsc::channel();
+    let mut c = Conductor::new(model, config, Box::new(host), rx, None);
+    c.warm_up().unwrap();
+    for id in 1..=2 {
+        let text = "0123456789".repeat(30);
+        let _events = submit(&mut c, RequestId(id), &text, Some(6), false);
+        drive(&mut c);
+    }
+    c
+}
+
+#[test]
+fn the_first_round_behind_a_prompt_is_no_price_of_a_mixtures_round() {
+    let row = |c: &Conductor| c.prices.ms(Load { rows: 1, cells: 0 }).unwrap();
+    let price = row(&rounds_behind_prompts(true));
+    assert!((14.0..16.0).contains(&price), "a round of one row takes 15 ms, not {price}");
+    // Any other model's late step is left out as the largest of eight.
+    let price = row(&rounds_behind_prompts(false));
+    assert!(price < 50.0, "{price}");
+}

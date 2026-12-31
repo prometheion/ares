@@ -671,6 +671,10 @@ impl SyntheticModel {
 }
 
 impl Model for SyntheticModel {
+    fn steps_wait_for_fetches(&self) -> bool {
+        self.experts.is_some()
+    }
+
     fn lora(&self) -> Option<crate::LoraModel> {
         self.lora.clone()
     }
