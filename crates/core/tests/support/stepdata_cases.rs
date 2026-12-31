@@ -33,9 +33,22 @@ fn put_bool(out: &mut Vec<u8>, value: bool) {
     out.push(u8::from(value));
 }
 
+macro_rules! put_all {
+    ($out:expr; $($f:ident($v:expr)),* $(,)?) => { $( $f($out, $v); )* };
+}
+
+macro_rules! params {
+    ($($field:ident: $value:expr),* $(,)?) => {
+        SampleParams { $($field: $value,)* ..SampleParams::GREEDY }
+    };
+}
+
 fn put_err<T, E: std::fmt::Display>(out: &mut Vec<u8>, result: std::result::Result<T, E>) {
-    let message = result.err().expect("an error").to_string();
-    put_str(out, &message);
+    put_str(out, &result.err().expect("an error").to_string());
+}
+
+fn at(n: u64) -> DevicePtr {
+    DevicePtr::NULL.offset(n)
 }
 
 fn seg(row0: u32, n_rows: u32, slot: u32, pos0: i32, direct: bool) -> Segment {
@@ -43,10 +56,7 @@ fn seg(row0: u32, n_rows: u32, slot: u32, pos0: i32, direct: bool) -> Segment {
 }
 
 fn push_dims(out: &mut Vec<u8>, dims: StepDims) {
-    put_u32(out, dims.n_rows);
-    put_u32(out, dims.n_segs);
-    put_u32(out, dims.max_seg_rows);
-    put_u32(out, dims.n_out);
+    put_all!(out; put_u32(dims.n_rows), put_u32(dims.n_segs), put_u32(dims.max_seg_rows), put_u32(dims.n_out));
 }
 
 fn push_record(out: &mut Vec<u8>, record: &StepRecord) {
@@ -58,12 +68,7 @@ fn push_record(out: &mut Vec<u8>, record: &StepRecord) {
 fn push_segment_fields(out: &mut Vec<u8>, record: &StepRecord, segment: usize) {
     match record.segment(segment) {
         Ok(s) => {
-            put_bool(out, true);
-            put_u32(out, s.row0);
-            put_u32(out, s.n_rows);
-            put_u32(out, s.slot);
-            put_u32(out, s.pos0 as u32);
-            put_bool(out, s.direct);
+            put_all!( out; put_bool(true), put_u32(s.row0), put_u32(s.n_rows), put_u32(s.slot), put_u32(s.pos0 as u32), put_bool(s.direct), );
         }
         Err(error) => {
             put_bool(out, false);
@@ -83,30 +88,28 @@ fn push_step_record_section(out: &mut Vec<u8>) {
     basic.set_position(0, -4).unwrap();
     basic.mark_commit(0).unwrap();
     push_record(out, &basic);
-    put_bool(out, basic.tree(0));
-    put_bool(out, basic.tree(1));
+    put_all!(out; put_bool(basic.tree(0)), put_bool(basic.tree(1)));
     push_segment_fields(out, &basic, 0);
     push_segment_fields(out, &basic, 1);
-    put_u64(out, StepRecord::accepted_offset(0));
-    put_u64(out, StepRecord::accepted_offset(1));
+    put_all!(out; put_u64(StepRecord::accepted_offset(0)), put_u64(StepRecord::accepted_offset(1)));
 
     // Explicit four-word positions and one output row.
     let positions = [[1, 2, 3, 4], [5, 6, 7, -8], [0, 0, 0, 0]];
-    let with_positions =
+    let positioned =
         StepRecord::new(&[seg(0, 3, 2, -3, false)], &[1, 2, 3], Some(&positions), &[0]).unwrap();
-    push_record(out, &with_positions);
+    push_record(out, &positioned);
 
     // A draft-tree record: the tree table, a commit path, a commit segment and a replay.
-    let trees = [false, true];
     let tree_segments = [seg(0, 2, 0, 10, true), seg(2, 3, 1, 20, false)];
     let tree_tokens = [100u32, 101, 102, 103, 104];
-    let tree_positions = [[10, 10, 10, 0], [11, 11, 11, 1], [20, 20, 20, 2], [21, 21, 21, 3], [22, 22, 22, 4]];
+    let tree_positions =
+        [[10, 10, 10, 0], [11, 11, 11, 1], [20, 20, 20, 2], [21, 21, 21, 3], [22, 22, 22, 4]];
     let mut tree = StepRecord::new_with_trees(
         &tree_segments,
         &tree_tokens,
         Some(&tree_positions),
         &[0, 4],
-        &trees,
+        &[false, true],
     )
     .unwrap();
     tree.mark_tree(1).unwrap();
@@ -118,11 +121,9 @@ fn push_step_record_section(out: &mut Vec<u8>) {
     tree.mark_replay(0).unwrap();
     push_record(out, &tree);
     for i in 0..5 {
-        put_u32(out, tree.tree_parent(i) as u32);
-        put_u32(out, tree.tree_step(i));
+        put_all!(out; put_u32(tree.tree_parent(i) as u32), put_u32(tree.tree_step(i)));
     }
-    put_bool(out, tree.tree(0));
-    put_bool(out, tree.tree(1));
+    put_all!(out; put_bool(tree.tree(0)), put_bool(tree.tree(1)));
     push_segment_fields(out, &tree, 0);
     push_segment_fields(out, &tree, 1);
 
@@ -130,10 +131,7 @@ fn push_step_record_section(out: &mut Vec<u8>) {
     push_record(out, &StepRecord::new(&[], &[], None, &[]).unwrap());
 
     // Refusals, with their words.
-    put_err(
-        out,
-        StepRecord::new(&[seg(0, 2, 0, 0, true)], &[1, 2], Some(&[[0; 4]; 3]), &[]),
-    );
+    put_err(out, StepRecord::new(&[seg(0, 2, 0, 0, true)], &[1, 2], Some(&[[0; 4]; 3]), &[]));
     put_err(
         out,
         StepRecord::new(&[seg(0, 2, 0, 0, true), seg(1, 1, 1, 0, true)], &[1, 2], None, &[]),
@@ -144,32 +142,17 @@ fn push_step_record_section(out: &mut Vec<u8>) {
         StepRecord::new_with_trees(&[seg(0, 1, 0, 0, true)], &[1], None, &[], &[true, false]),
     );
     put_err(out, StepRecord::new(&[seg(0, 1, 0, 0, false)], &[1], None, &[]).unwrap().mark_replay(0));
-    put_err(
-        out,
-        StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().mark_replay(9),
-    );
-    put_err(
-        out,
-        StepRecord::new(&[seg(0, 2, 0, 0, true)], &[1, 2], None, &[]).unwrap().set_accepted(0, 5),
-    );
-    put_err(
-        out,
-        StepRecord::new(&[seg(0, 2, 0, 0, true)], &[1, 2], None, &[]).unwrap().set_accepted(3, 1),
-    );
-    put_err(
-        out,
-        StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().mark_tree(0),
-    );
+    put_err(out, StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().mark_replay(9));
+    put_err(out, StepRecord::new(&[seg(0, 2, 0, 0, true)], &[1, 2], None, &[]).unwrap().set_accepted(0, 5));
+    put_err(out, StepRecord::new(&[seg(0, 2, 0, 0, true)], &[1, 2], None, &[]).unwrap().set_accepted(3, 1));
+    put_err(out, StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().mark_tree(0));
     put_err(
         out,
         StepRecord::new_with_trees(&[seg(0, 1, 0, 0, true)], &[1], None, &[], &[true])
             .unwrap()
             .set_commit_path(3, &[0]),
     );
-    put_err(
-        out,
-        StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().set_position(2, 0),
-    );
+    put_err(out, StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().set_position(2, 0));
     put_err(
         out,
         StepRecord::new(&[seg(0, 1, 0, 0, true)], &[1], None, &[]).unwrap().segment(4).map(|_| ()),
@@ -185,12 +168,8 @@ fn step_code(step: SampleStep) -> Vec<u32> {
         SampleStep::Correct => vec![4],
         SampleStep::Top => vec![5],
         SampleStep::Join => vec![6],
-        SampleStep::Level(descent, position, level) => {
-            vec![7, descent as u32, position, level]
-        }
-        SampleStep::Decide(descent, position, level) => {
-            vec![8, descent as u32, position, level]
-        }
+        SampleStep::Level(descent, position, level) => vec![7, descent as u32, position, level],
+        SampleStep::Decide(descent, position, level) => vec![8, descent as u32, position, level],
         SampleStep::Gather(position) => vec![9, position],
         SampleStep::Mirostat1(position) => vec![10, position],
         SampleStep::Pick => vec![11],
@@ -215,66 +194,24 @@ fn push_plan(out: &mut Vec<u8>, plan: SamplePlan, devices: u32) {
 }
 
 fn sample_rows() -> Vec<SampleRow> {
-    let mut rows = Vec::new();
-    rows.push(SampleRow::NONE);
-
-    let mut all = SampleParams::GREEDY;
-    all.temperature = 0.73;
-    all.top_k = 40;
-    all.top_p = 0.92;
-    all.min_p = 0.04;
-    all.typical_p = 0.88;
-    all.top_n_sigma = 1.3;
-    all.xtc_probability = 0.5;
-    all.xtc_threshold = 0.15;
-    all.seed = 0x1234_5678_9abc_def0;
-    all.logprobs = Logprobs { top: 5, chosen: true, after_chain: false };
-    rows.push(all.row(3).with_entries(2, 4).with_mask(7));
-
-    let mut dynamic = SampleParams::GREEDY;
-    dynamic.temperature = 0.5;
-    dynamic.dynatemp_range = 0.3;
-    dynamic.dynatemp_exponent = 1.2;
-    dynamic.top_k = 10;
-    dynamic.logprobs = Logprobs { top: 0, chosen: true, after_chain: true };
+    let mut rows = vec![SampleRow::NONE];
+    let full = params!(temperature: 0.73, top_k: 40, top_p: 0.92, min_p: 0.04, typical_p: 0.88, top_n_sigma: 1.3, xtc_probability: 0.5, xtc_threshold: 0.15, seed: 0x1234_5678_9abc_def0, logprobs: Logprobs { top: 5, chosen: true, after_chain: false });
+    rows.push(full.row(3).with_entries(2, 4).with_mask(7));
+    let dynamic = params!(temperature: 0.5, dynatemp_range: 0.3, dynatemp_exponent: 1.2, top_k: 10, logprobs: Logprobs { top: 0, chosen: true, after_chain: true });
     rows.push(dynamic.row(9));
-
-    let mut mirostat1 = SampleParams::GREEDY;
-    mirostat1.temperature = 0.9;
-    mirostat1.mirostat = Some(Mirostat::V1);
-    mirostat1.mirostat_mu = 4.5;
-    mirostat1.vocab = 500;
+    let mirostat1 = params!(temperature: 0.9, mirostat: Some(Mirostat::V1), mirostat_mu: 4.5, vocab: 500);
     rows.push(mirostat1.row(12).with_entries(0, 1));
-
-    let mut mirostat2 = SampleParams::GREEDY;
-    mirostat2.mirostat = Some(Mirostat::V2);
-    mirostat2.mirostat_mu = 2.0;
-    mirostat2.vocab = 100_000;
+    let mirostat2 = params!(mirostat: Some(Mirostat::V2), mirostat_mu: 2.0, vocab: 100_000);
     rows.push(mirostat2.row(15));
-
-    let mut tail = SampleParams::GREEDY;
-    tail.top_p = 0.8;
-    tail.min_p = 0.02;
-    tail.logprobs = Logprobs { top: 3, chosen: false, after_chain: false };
+    let tail = params!(top_p: 0.8, min_p: 0.02, logprobs: Logprobs { top: 3, chosen: false, after_chain: false });
     rows.push(tail.row(20));
-
-    let mut typical = SampleParams::GREEDY;
-    typical.typical_p = 0.9;
-    rows.push(typical.row(25));
-
-    let mut raw = SampleParams::GREEDY;
-    raw.logprobs = Logprobs { top: 20, chosen: true, after_chain: false };
+    rows.push(params!(typical_p: 0.9).row(25));
+    let raw = params!(logprobs: Logprobs { top: 20, chosen: true, after_chain: false });
     rows.push(raw.row(30));
-
-    let mut post = SampleParams::GREEDY;
-    post.logprobs = Logprobs { top: 1, chosen: false, after_chain: true };
+    let post = params!(logprobs: Logprobs { top: 1, chosen: false, after_chain: true });
     rows.push(post.row(35));
-
-    let mut custom = SampleParams::GREEDY;
-    custom.temperature = 1.0;
-    custom.order = Order::new(&[Stage::TopP, Stage::TopK, Stage::MinP]).unwrap();
+    let custom = params!(temperature: 1.0, order: Order::new(&[Stage::TopP, Stage::TopK, Stage::MinP]).unwrap());
     rows.push(custom.row(40).for_draft().with_mask(11));
-
     rows
 }
 
@@ -285,139 +222,85 @@ fn push_sample_section(out: &mut Vec<u8>) {
     }
     push_plan(out, SamplePlan::of(&rows[..0]), 1);
     push_plan(out, SamplePlan::of(&rows[..0]), 2);
-
     let batch = SampleBatch {
-        logits: DevicePtr::NULL.offset(0x1000),
+        logits: at(0x1000),
         stride: 128,
         n_rows: 3,
         capacity: 8,
         n_local: 1000,
-        tokens: DevicePtr::NULL.offset(0x2000),
+        tokens: at(0x2000),
         first: 5,
-        inverse: DevicePtr::NULL.offset(0x3000),
+        inverse: at(0x3000),
         vocab: 4096,
-        params: DevicePtr::NULL.offset(0x4000),
-        entries: DevicePtr::NULL.offset(0x5000),
-        masks: DevicePtr::NULL.offset(0x6000),
+        params: at(0x4000),
+        entries: at(0x5000),
+        masks: at(0x6000),
         mask_words: 128,
-        out: DevicePtr::NULL.offset(0x7000),
-        logprobs: DevicePtr::NULL.offset(0x8000),
-        scratch: DevicePtr::NULL.offset(0x9000),
-        exchange: DevicePtr::NULL.offset(0xa000),
+        out: at(0x7000),
+        logprobs: at(0x8000),
+        scratch: at(0x9000),
+        exchange: at(0xa000),
         devices: 2,
         rank: 1,
     };
-    put_ptr(out, batch.logits);
-    put_u32(out, batch.stride);
-    put_u32(out, batch.n_rows);
-    put_u32(out, batch.capacity);
-    put_u32(out, batch.n_local);
-    put_ptr(out, batch.tokens);
-    put_u32(out, batch.first);
-    put_ptr(out, batch.inverse);
-    put_u32(out, batch.vocab);
-    put_ptr(out, batch.params);
-    put_ptr(out, batch.entries);
-    put_ptr(out, batch.masks);
-    put_u32(out, batch.mask_words);
-    put_ptr(out, batch.out);
-    put_ptr(out, batch.logprobs);
-    put_ptr(out, batch.scratch);
-    put_ptr(out, batch.exchange);
-    put_u32(out, batch.devices);
-    put_u32(out, batch.rank);
+    put_all!( out; put_ptr(batch.logits), put_u32(batch.stride), put_u32(batch.n_rows), put_u32(batch.capacity), put_u32(batch.n_local), put_ptr(batch.tokens), put_u32(batch.first), put_ptr(batch.inverse), put_u32(batch.vocab), put_ptr(batch.params), put_ptr(batch.entries), put_ptr(batch.masks), put_u32(batch.mask_words), put_ptr(batch.out), put_ptr(batch.logprobs), put_ptr(batch.scratch), put_ptr(batch.exchange), put_u32(batch.devices), put_u32(batch.rank), );
     put_str(out, &format!("{batch:?}"));
 }
 
 fn push_dflash_section(out: &mut Vec<u8>) {
-    put_u32(out, DFLASH_HEAD_DIM);
-    put_u32(out, DFLASH_MAX_BLOCK);
-    put_u32(out, DFLASH_MAX_TOP_K);
-    put_u32(out, DFLASH_MAX_RANK);
-    put_u64(out, DflashSeq::BYTES as u64);
-    put_u64(out, DflashSelect::BYTES as u64);
-    put_u64(out, DflashTreeNode::BYTES as u64);
-
+    put_all!( out; put_u32(DFLASH_HEAD_DIM), put_u32(DFLASH_MAX_BLOCK), put_u32(DFLASH_MAX_TOP_K), put_u32(DFLASH_MAX_RANK), put_u64(DflashSeq::BYTES as u64), put_u64(DflashSelect::BYTES as u64), put_u64(DflashTreeNode::BYTES as u64), );
     for (slot, position, from) in
         [(0u32, 0u32, 0u32), (1, 4096, 2048), (7, u32::MAX - 1, 123456), (0x8000_0000, 65535, 1)]
     {
-        let seq = DflashSeq { slot, position, from };
-        put_bytes(out, &seq.to_bytes());
+        put_bytes(out, &DflashSeq { slot, position, from }.to_bytes());
     }
-
     for (newest, record_row, wanted, place) in
         [(0u32, u32::MAX, 0u32, 0u32), (151665, 42, 7, 3), (u32::MAX, 0, 16, 1000), (1, 2, 3, 4)]
     {
-        let select = DflashSelect { newest, record_row, wanted, place };
-        put_bytes(out, &select.to_bytes());
+        put_bytes(out, &DflashSelect { newest, record_row, wanted, place }.to_bytes());
     }
-
     for (token, parent, depth, chance) in [
         (0u32, -2i32, 0u32, 0.0f32),
         (151665, -1, 1, 0.25),
         (17, 3, 4, 0.999999),
         (u32::MAX, i32::MIN, u32::MAX, -1.5),
     ] {
-        let mut bytes = [0u8; 16];
-        bytes[0..4].copy_from_slice(&token.to_le_bytes());
-        bytes[4..8].copy_from_slice(&parent.to_le_bytes());
-        bytes[8..12].copy_from_slice(&depth.to_le_bytes());
-        bytes[12..16].copy_from_slice(&chance.to_bits().to_le_bytes());
+        let bytes: [u8; 16] = [
+            token.to_le_bytes(),
+            parent.to_le_bytes(),
+            depth.to_le_bytes(),
+            chance.to_bits().to_le_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
         put_bytes(out, &bytes);
         let node = DflashTreeNode::from_bytes(&bytes);
-        put_u32(out, node.token);
-        put_u32(out, node.parent as u32);
-        put_u32(out, node.depth);
-        put_f32(out, node.chance);
+        put_all!( out; put_u32(node.token), put_u32(node.parent as u32), put_u32(node.depth), put_f32(node.chance), );
     }
-
     for (layers, cells, kv) in
         [(1u32, 1u32, 128u32), (2, 8, 128), (5, 4096, 1024), (2, 2048, 1024), (16, 17, 130)]
     {
         put_u64(out, Ring::slot_bytes(layers, cells, kv));
     }
-
-    let ring = Ring { ptr: DevicePtr::NULL.offset(0x1100), layers: 4, cells: 512, kv: 256 };
-    put_ptr(out, ring.ptr);
-    put_u32(out, ring.layers);
-    put_u32(out, ring.cells);
-    put_u32(out, ring.kv);
-
+    let ring = Ring { ptr: at(0x1100), layers: 4, cells: 512, kv: 256 };
+    put_all!(out; put_ptr(ring.ptr), put_u32(ring.layers), put_u32(ring.cells), put_u32(ring.kv));
     let selector = Selector {
-        successor: DevicePtr::NULL.offset(0x1200),
-        predecessor: DevicePtr::NULL.offset(0x1300),
+        successor: at(0x1200),
+        predecessor: at(0x1300),
         ty: 12,
         row_bytes: 256,
         rank: 128,
         top_k: 8,
     };
-    put_ptr(out, selector.successor);
-    put_ptr(out, selector.predecessor);
-    put_u32(out, selector.ty);
-    put_u32(out, selector.row_bytes);
-    put_u32(out, selector.rank);
-    put_u32(out, selector.top_k);
+    put_all!( out; put_ptr(selector.successor), put_ptr(selector.predecessor), put_u32(selector.ty), put_u32(selector.row_bytes), put_u32(selector.rank), put_u32(selector.top_k), );
 }
 
 fn push_attention_section(out: &mut Vec<u8>) {
-    put_u32(out, ENTRY_CELLS);
-    put_u32(out, FAR_ENTRY);
-    put_u32(out, ATTN_STATUS_DIRECT_MEAN);
-    put_u32(out, ATTN_STATUS_NONFINITE);
-    put_u32(out, ATTN_STATUS_OVERFLOW);
-
+    put_all!( out; put_u32(ENTRY_CELLS), put_u32(FAR_ENTRY), put_u32(ATTN_STATUS_DIRECT_MEAN), put_u32(ATTN_STATUS_NONFINITE), put_u32(ATTN_STATUS_OVERFLOW), );
     for format in CacheFormat::ALL {
-        put_u32(out, format.id());
-        put_u32(out, format.bits());
-        put_u32(out, format.group_bytes());
-        put_bool(out, format.has_mean());
-        put_bool(out, format.is_rotated());
-        put_u32(out, format.row_bytes(128));
-        put_u32(out, format.row_bytes(256));
-        put_u32(out, format.mean_bytes(128));
-        put_u32(out, format.mean_bytes(256));
+        put_all!( out; put_u32(format.id()), put_u32(format.bits()), put_u32(format.group_bytes()), put_bool(format.has_mean()), put_bool(format.is_rotated()), put_u32(format.row_bytes(128)), put_u32(format.row_bytes(256)), put_u32(format.mean_bytes(128)), put_u32(format.mean_bytes(256)), );
     }
-
     let rows = [
         AttnRow { table: 0, pos: 1, slot_base: 0, n_slots: 1 },
         AttnRow { table: 4, pos: 4096, slot_base: 9, n_slots: 3 },
@@ -425,12 +308,8 @@ fn push_attention_section(out: &mut Vec<u8>) {
     ];
     put_bytes(out, &AttnRow::to_bytes(&rows));
     for row in rows {
-        put_u32(out, row.table);
-        put_u32(out, row.pos);
-        put_u32(out, row.slot_base);
-        put_u32(out, row.n_slots);
+        put_all!(out; put_u32(row.table), put_u32(row.pos), put_u32(row.slot_base), put_u32(row.n_slots));
     }
-
     let items = [
         AttnItem {
             table: 0,
@@ -464,20 +343,8 @@ fn push_attention_section(out: &mut Vec<u8>) {
     ];
     put_bytes(out, &AttnItem::to_bytes(&items));
     for item in items {
-        put_u32(out, item.table);
-        put_u32(out, item.row0);
-        put_u32(out, item.n_rows);
-        put_u32(out, item.kv_head);
-        put_u32(out, item.ranges_off);
-        put_u32(out, item.n_ranges);
-        put_u32(out, item.total);
-        put_u32(out, item.flags);
-        put_u32(out, item.slot);
-        put_u32(out, item.swap_tile);
-        put_u32(out, item.swap_entry);
-        put_u32(out, item.window);
+        put_all!( out; put_u32(item.table), put_u32(item.row0), put_u32(item.n_rows), put_u32(item.kv_head), put_u32(item.ranges_off), put_u32(item.n_ranges), put_u32(item.total), put_u32(item.flags), put_u32(item.slot), put_u32(item.swap_tile), put_u32(item.swap_entry), put_u32(item.window), );
     }
-
     let layout = PlanLayout {
         items: 0,
         ranges: 48,
@@ -486,23 +353,16 @@ fn push_attention_section(out: &mut Vec<u8>) {
         written: 160,
         bytes: 256,
     };
-    put_u64(out, layout.items);
-    put_u64(out, layout.ranges);
-    put_u64(out, layout.rows);
-    put_u64(out, layout.row_ids);
-    put_u64(out, layout.written);
-    put_u64(out, layout.bytes);
+    put_all!( out; put_u64(layout.items), put_u64(layout.ranges), put_u64(layout.rows), put_u64(layout.row_ids), put_u64(layout.written), put_u64(layout.bytes), );
 }
 
 fn push_misc_section(out: &mut Vec<u8>) {
     for format in [StateFormat::F32, StateFormat::F16] {
-        put_u64(out, format.bytes());
-        put_u32(out, if format == StateFormat::F32 { 0 } else { 1 });
+        put_all!(out; put_u64(format.bytes()), put_u32(if format == StateFormat::F32 { 0 } else { 1 }));
     }
     for kind in [NormKind::Rms, NormKind::L2] {
         put_u32(out, if kind == NormKind::Rms { 0 } else { 1 });
     }
-
     let yarn = RopeYarn { factor: 4.0, low: 12, high: 40, keep: 0.25, magnitude: 1.5 };
     let rope = RopeParams {
         dim: 64,
@@ -511,26 +371,10 @@ fn push_misc_section(out: &mut Vec<u8>) {
         normal: false,
         yarn: Some(yarn),
     };
-    put_u32(out, rope.dim);
-    put_f32(out, rope.freq_base);
-    for section in rope.sections {
-        put_u32(out, section);
-    }
-    put_bool(out, rope.normal);
-    put_f32(out, yarn.factor);
-    put_u32(out, yarn.low);
-    put_u32(out, yarn.high);
-    put_f32(out, yarn.keep);
-    put_f32(out, yarn.magnitude);
-    let plain = RopeParams { dim: 128, freq_base: 10_000.0, sections: [0; 4], normal: true, yarn: None };
-    put_u32(out, plain.dim);
-    put_f32(out, plain.freq_base);
-    for section in plain.sections {
-        put_u32(out, section);
-    }
-    put_bool(out, plain.normal);
-    put_bool(out, plain.yarn.is_some());
-
+    put_all!( out; put_u32(rope.dim), put_f32(rope.freq_base), put_u32(rope.sections[0]), put_u32(rope.sections[1]), put_u32(rope.sections[2]), put_u32(rope.sections[3]), put_bool(rope.normal), put_f32(yarn.factor), put_u32(yarn.low), put_u32(yarn.high), put_f32(yarn.keep), put_f32(yarn.magnitude), );
+    let plain =
+        RopeParams { dim: 128, freq_base: 10_000.0, sections: [0; 4], normal: true, yarn: None };
+    put_all!( out; put_u32(plain.dim), put_f32(plain.freq_base), put_u32(plain.sections[0]), put_u32(plain.sections[1]), put_u32(plain.sections[2]), put_u32(plain.sections[3]), put_bool(plain.normal), put_bool(plain.yarn.is_some()), );
     let shape = AttentionShape {
         n_head: 32,
         n_kv_head: 8,
@@ -538,46 +382,13 @@ fn push_misc_section(out: &mut Vec<u8>) {
         separate_gate: true,
         normal_rope: false,
     };
-    put_u32(out, shape.n_head);
-    put_u32(out, shape.n_kv_head);
-    put_u32(out, shape.head_dim);
-    put_bool(out, shape.separate_gate);
-    put_bool(out, shape.normal_rope);
-
-    let kept = KeptRows {
-        rows: DevicePtr::NULL.offset(0x10),
-        tokens: DevicePtr::NULL.offset(0x20),
-        count: 7,
-    };
-    let embedding = EmbedRows {
-        ty: GgmlType::Q8_0,
-        n_vocab: 128,
-        n_embd: 64,
-        kept,
-        staged: DevicePtr::NULL.offset(0x30),
-    };
-    put_u32(out, embedding.ty.id());
-    put_u32(out, embedding.n_vocab);
-    put_u32(out, embedding.n_embd);
-    put_ptr(out, embedding.kept.rows);
-    put_ptr(out, embedding.kept.tokens);
-    put_u32(out, embedding.kept.count);
-    put_ptr(out, embedding.staged);
-    put_u64(out, embedding.row_bytes());
-    let none = KeptRows::NONE;
-    put_ptr(out, none.rows);
-    put_ptr(out, none.tokens);
-    put_u32(out, none.count);
-
-    let read = StreamRead {
-        read: DevicePtr::NULL.offset(0x40),
-        norm: DevicePtr::NULL.offset(0x50),
-        act: DevicePtr::NULL.offset(0x60),
-    };
-    put_ptr(out, read.read);
-    put_ptr(out, read.norm);
-    put_ptr(out, read.act);
-
+    put_all!( out; put_u32(shape.n_head), put_u32(shape.n_kv_head), put_u32(shape.head_dim), put_bool(shape.separate_gate), put_bool(shape.normal_rope), );
+    let kept = KeptRows { rows: at(0x10), tokens: at(0x20), count: 7 };
+    let embedding =
+        EmbedRows { ty: GgmlType::Q8_0, n_vocab: 128, n_embd: 64, kept, staged: at(0x30) };
+    put_all!( out; put_u32(embedding.ty.id()), put_u32(embedding.n_vocab), put_u32(embedding.n_embd), put_ptr(embedding.kept.rows), put_ptr(embedding.kept.tokens), put_u32(embedding.kept.count), put_ptr(embedding.staged), put_u64(embedding.row_bytes()), put_ptr(KeptRows::NONE.rows), put_ptr(KeptRows::NONE.tokens), put_u32(KeptRows::NONE.count), );
+    let read = StreamRead { read: at(0x40), norm: at(0x50), act: at(0x60) };
+    put_all!(out; put_ptr(read.read), put_ptr(read.norm), put_ptr(read.act));
     for set in [CommitSet::Deferred, CommitSet::Direct, CommitSet::All] {
         put_u32(out, set as u32);
     }
@@ -587,27 +398,15 @@ fn push_misc_section(out: &mut Vec<u8>) {
             put_u64(out, partial_wire_bytes(wire, rows, d));
         }
     }
-
     for shape in [
         HeadShape { n_head: 8, head_dim: 72, n_patches: 12 },
         HeadShape { n_head: 16, head_dim: 96, n_patches: 2001 },
         HeadShape { n_head: 4, head_dim: 128, n_patches: 7 },
     ] {
-        put_u32(out, shape.n_head);
-        put_u32(out, shape.head_dim);
-        put_u32(out, shape.n_patches);
-        put_u32(out, shape.pitch());
-        put_u64(out, shape.bytes());
-        put_u32(out, shape.width());
+        put_all!( out; put_u32(shape.n_head), put_u32(shape.head_dim), put_u32(shape.n_patches), put_u32(shape.pitch()), put_u64(shape.bytes()), put_u32(shape.width()), );
     }
-
     let grid = PositionGrid { n: 1536, side: 24, pw: 47, ph: 31, sfx: 2.0, sfy: 1.25 };
-    put_u32(out, grid.n);
-    put_u32(out, grid.side);
-    put_u32(out, grid.pw);
-    put_u32(out, grid.ph);
-    put_f32(out, grid.sfx);
-    put_f32(out, grid.sfy);
+    put_all!( out; put_u32(grid.n), put_u32(grid.side), put_u32(grid.pw), put_u32(grid.ph), put_f32(grid.sfx), put_f32(grid.sfy), );
 }
 
 fn golden_bytes() -> Vec<u8> {
@@ -622,18 +421,14 @@ fn golden_bytes() -> Vec<u8> {
 
 #[test]
 fn the_golden_bytes_of_the_plain_data_do_not_change() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../core/tests/golden/stepdata.bin");
-    let golden = std::fs::read(&path)
-        .unwrap_or_else(|error| panic!("reads {}: {error}", path.display()));
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/golden/stepdata.bin");
+    let golden =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("reads {}: {error}", path.display()));
     let bytes = golden_bytes();
     assert_eq!(bytes.len(), golden.len(), "length");
     if bytes != golden {
-        let at = bytes
-            .iter()
-            .zip(&golden)
-            .position(|(a, b)| a != b)
-            .unwrap_or(bytes.len().min(golden.len()));
+        let at = bytes.iter().zip(&golden).position(|(a, b)| a != b).unwrap_or(bytes.len());
         panic!("the golden bytes changed at byte {at}");
     }
 }
