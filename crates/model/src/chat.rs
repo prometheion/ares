@@ -1725,7 +1725,11 @@ mod tests {
 
     /// The tokens the template of `chat` guards in a conversation with tools.
     fn guarded_of(tokenizer: &Tokenizer, chat: &ChatOptions) -> Arc<ControlTexts> {
-        tokenizer.chat_template(&[Tool::new("probe")], chat).unwrap().guarded_arc()
+        let guarded = tokenizer.chat_template(&[Tool::new("probe")], chat).unwrap().guarded_arc();
+        for text in tokenizer.control_token_texts() {
+            assert!(guarded.texts().contains(&text), "{text} is a control token");
+        }
+        guarded
     }
 
     fn guarded_places(

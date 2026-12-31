@@ -791,3 +791,18 @@ fn runs_the_wider_dialect_as_llama_cpp_and_python_do() {
         assert_eq!(r(template), text, "{template}");
     }
 }
+
+#[test]
+fn writes_a_float_with_all_its_digits_as_python_does() {
+    let r = |t: &str| render(t, &[user("x")], &no_prompt()).unwrap();
+    assert_eq!(
+        r("{{ 1e-5 }}|{{ 0.0000001 }}|{{ 1e16 }}|{{ 0.1 + 0.2 }}"),
+        "1e-05|1e-07|1e+16|0.30000000000000004"
+    );
+    // A number in an earlier tool call's arguments, as a template writes it.
+    let call = ToolCall { id: None, name: "f".into(), arguments: json(r#"{"e": 1e-07}"#) };
+    let message =
+        Message { role: "assistant".into(), tool_calls: vec![call], ..Message::default() };
+    let template = "{{ messages[0].tool_calls[0].function.arguments.e }}";
+    assert_eq!(render(template, &[message], &no_prompt()).unwrap(), "1e-07");
+}
