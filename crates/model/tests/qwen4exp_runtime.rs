@@ -7244,6 +7244,15 @@ fn a_mixture_dflash_reads_taps_of_layers_split_over_two_cuda_devices() {
     layer_split_dflash_on::<Device>("CUDA");
 }
 
+/// [`a_mixture_dflash_reads_taps_of_layers_split_over_two_cuda_devices`] on Vulkan.
+#[test]
+fn a_mixture_dflash_reads_taps_of_layers_split_over_two_vulkan_devices() {
+    if !common::gpu::vulkan_enabled() {
+        return;
+    }
+    layer_split_dflash_on::<ares_vulkan::Device>("Vulkan");
+}
+
 fn layer_split_dflash_on<D: common::gpu::TestDevice>(backend: &str)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
