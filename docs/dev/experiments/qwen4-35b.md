@@ -3144,7 +3144,7 @@ draft well end first, and the others go on with one to three rows a step. From t
 | none, two runs | 181.8, 195.2 | - | 188.5 |
 | MTP, six runs (window 4 and 8, with the list) | 183.7 (173.6 to 191.0) | 141.8 (134.3 to 160.0) | 170.4 |
 
-The time while four run is 2.5 % slower, the whole 9.6 %. An average over all steps hides it: 40 to 224 of about 490 steps had a
+The time while four run is 2.5 % slower, less than the two runs without drafts differ by, the whole 9.6 %. An average over all steps hides it: 40 to 224 of about 490 steps had a
 drafting step before them, so its 4.4 ms do not belong to each. Replies of 300 to 760 tokens, one behind the other on
 each of four connections (three loads each, before the change below):
 
@@ -3200,4 +3200,9 @@ level with four requests (174.0 against 174.4) and for the agents, but two at on
 0.9 % slower before, has not been measured with this change, and Nano has two loads, which show no gain. Whoever serves one
 request at a time takes `--window 8`.
 
-Not measured: a second machine or card, Vulkan, AMD, IQ3_XXS, and a third load of Nano (the machine was switched off). A dense model's prices do not change.
+**Where no round teaches.** With agents that send prompts of 20 to 40 tokens and take replies of two to four, every round comes
+behind a prompt, and the table keeps what the load measured (a simulation). There those prices had the right shape and the ones
+learned from the late rounds did not, so nothing was built for it. Replies of 16 tokens and more teach with 88 to 97 % of their rounds.
+
+Not measured: a second machine or card, Vulkan, AMD, prompts past 19 000 tokens, Flash-Next, quants whose experts come from the
+drive, IQ3_XXS, and a third load of Nano. A dense model's prices do not change.

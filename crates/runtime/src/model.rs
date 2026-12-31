@@ -836,7 +836,8 @@ pub trait Model: Send + Sync + 'static {
     /// runs (experts that no tier in VRAM holds). The dearest of its steps is
     /// then the step's own cost and not other work on the machine, and the
     /// conductor prices its steps by the plain mean of what they took
-    /// ([`ares_sched::Estimate::Mean`]).
+    /// ([`ares_sched::Estimate::Mean`]). The first round behind a prompt, which waits for
+    /// what the prompt's step took the room of, teaches no price.
     fn steps_wait_for_fetches(&self) -> bool {
         false
     }

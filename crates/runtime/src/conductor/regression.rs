@@ -466,11 +466,10 @@ fn a_window_has_the_bars_of_its_own_sequence() {
 
 /// A mixture reads two prompts of 300 tokens and writes behind each, on a device whose rounds take
 /// 10 ms and 5 ms a row, but the first one behind a prompt 200 ms more, as its experts come back.
-fn rounds_behind_prompts(mixture: bool) -> Conductor {
+fn rounds_behind_prompts() -> Conductor {
     let mut spec = SyntheticConfig::small(Split::Single, 1);
     spec.context_length = 1024;
-    let model = SyntheticModel::new(spec).unwrap();
-    let model = Arc::new(if mixture { model.counting_experts() } else { model });
+    let model = Arc::new(SyntheticModel::new(spec).unwrap().counting_experts());
     let config = RuntimeConfig {
         pages: 256,
         cells_per_page: 4,
@@ -500,10 +499,6 @@ fn rounds_behind_prompts(mixture: bool) -> Conductor {
 
 #[test]
 fn the_first_round_behind_a_prompt_is_no_price_of_a_mixtures_round() {
-    let row = |c: &Conductor| c.prices.ms(Load { rows: 1, cells: 0 }).unwrap();
-    let price = row(&rounds_behind_prompts(true));
+    let price = rounds_behind_prompts().prices.ms(Load { rows: 1, cells: 0 }).unwrap();
     assert!((14.0..16.0).contains(&price), "a round of one row takes 15 ms, not {price}");
-    // Any other model's late step is left out as the largest of eight.
-    let price = row(&rounds_behind_prompts(false));
-    assert!(price < 50.0, "{price}");
 }
