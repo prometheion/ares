@@ -15,6 +15,7 @@ pub mod ledger;
 pub mod memory;
 pub mod recurrent;
 pub mod timing;
+pub mod tower;
 pub mod units;
 
 pub use error::Invalid;
@@ -27,3 +28,4 @@ pub use layers::{
 pub use ledger::{Ledger, LedgerError};
 pub use memory::DevicePtr;
 pub use recurrent::{GatedNorm, LayerForms, OutputGate, RecurrentForm, RecurrentShape};
+pub use tower::{HeadShape, PositionGrid};

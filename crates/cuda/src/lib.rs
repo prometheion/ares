@@ -58,6 +58,7 @@ pub use ares_core::layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
     StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
 };
+pub use ares_core::tower::{HeadShape, PositionGrid};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
@@ -118,4 +119,4 @@ pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
 pub use stream::{Event, Stream};
-pub use tower::{HeadShape, PositionGrid, TowerKernels};
+pub use tower::TowerKernels;

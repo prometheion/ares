@@ -136,6 +136,7 @@ pub use ares_core::layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
     StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
 };
+pub use ares_core::tower::{HeadShape, PositionGrid};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
@@ -203,4 +204,4 @@ pub use stream::{
 };
 pub use testing::test_devices;
 pub use timeline::{Handoff, HostGate, SharedTimeline};
-pub use tower::{AttentionCheck, AttentionKind, HeadShape, PositionGrid, TowerKernels};
+pub use tower::{AttentionCheck, AttentionKind, TowerKernels};

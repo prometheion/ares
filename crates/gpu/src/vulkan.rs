@@ -2523,7 +2523,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(qkv),
                 vk(bias),
                 vk(heads),
-                vk_head_shape(shape),
+                shape,
                 p0,
                 n_rows,
                 nx,
@@ -2543,14 +2543,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::attention`, which
         // the Vulkan twin shares.
         Ok(unsafe {
-            ares_vulkan::TowerKernels::attention(
-                self,
-                stream,
-                vk(heads),
-                vk(out),
-                vk_head_shape(shape),
-                scale,
-            )
+            ares_vulkan::TowerKernels::attention(self, stream, vk(heads), vk(out), shape, scale)
         }?)
     }
 
@@ -2572,7 +2565,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 stream,
                 vk(heads),
                 vk(out),
-                vk_head_shape(shape),
+                shape,
                 first,
                 count,
                 scale,
@@ -2656,7 +2649,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(bias),
                 vk(heads),
                 vk(pos),
-                vk_head_shape(shape),
+                shape,
                 p0,
                 n_rows,
                 step,
@@ -2763,7 +2756,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(planes),
                 vk(heads),
                 vk(pos),
-                vk_head_shape(shape),
+                shape,
                 p0,
                 n_rows,
                 step,
@@ -2771,10 +2764,6 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
             )
         }?)
     }
-}
-
-fn vk_head_shape(s: crate::HeadShape) -> ares_vulkan::HeadShape {
-    ares_vulkan::HeadShape { n_head: s.n_head, head_dim: s.head_dim, n_patches: s.n_patches }
 }
 
 #[allow(clippy::too_many_arguments)]
