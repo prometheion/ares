@@ -6,13 +6,14 @@
 //! read the engine's report of each request (`Snapshot::requests`) as well as
 //! `/metrics`. Requests go through the router without a socket.
 //!
-//! The model's own chat template writes the thinking of a turn into the prompt
+//! The chat template of the synthetic model writes the thinking of a turn into the prompt
 //! only after the last user message, so a conversation with it cannot continue
-//! from its own replies. The model here is served with a template that has the
-//! structure of the Qwen3.8 templates instead: the text of the template of
+//! from its own replies; that of the real Qwen3.8 keeps it (the server starts with
+//! `preserve_reasoning` on). The tests with a template of their own serve the model with one
+//! that has the structure of the Qwen3.8 templates: the text of the template of
 //! Qwen3.8-27B if `ARES_TEST_QWEN38_27B` names that model file (the template is
 //! read from the file, not copied), a short one written for this test if not.
-//! A test with the model's own template shows what that costs.
+//! A test with the model's own template shows what that costs, or that it costs nothing.
 //!
 //! Needs `ARES_TEST_CUDA=1`; the model is the synthetic `qwen35` file with a
 //! byte-level vocabulary. `ARES_TEST_DEVICE` names the device (default 0).
@@ -42,6 +43,19 @@ use axum::Router;
 use serde_json::{Value, json};
 
 const PAGE: u32 = 128;
+
+/// What the cache holds of a prompt that repeats the first `parts` tokens of a stored sequence
+/// of `sequence` tokens (the last of them generated and never computed), and the rows replayed:
+/// the whole pages before the parting; and, where the parting lies in the sequence's last page
+/// (a short reply), the cells of that tail page the prompt repeats too, whose state is replayed
+/// from the checkpoint at the page's start. A reply of several pages leaves the parting in a
+/// whole page, which is no match.
+fn held(parts: u64, sequence: u64) -> (u64, u64) {
+    let page = u64::from(PAGE);
+    let tail = (sequence - 1) / page * page;
+    let cached = if parts >= tail { parts.min(sequence - 1) } else { parts / page * page };
+    (cached, cached - cached / page * page)
+}
 
 /// The structure of the templates of the Qwen3.8 models, shortened: the thinking
 /// of an assistant turn between think tags, trimmed, kept for earlier turns
@@ -801,23 +815,23 @@ async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
         // (with the real tokenizer its last token, the newline, is one token with the
         // next, so it repeats all but one of the prompt's tokens). The cache matches the
         // whole pages before that and the cells of the last tail page that the prompt
-        // repeats too, so it holds every repeated token. The tail's state was saved at
-        // the end of the generated reply, beyond where this prompt parts, so the rows
-        // after the last page checkpoint are replayed from it. (The reply the model
+        // repeats too where the parting lies in the sequence's last page (`held`), so it
+        // holds every repeated token. The tail's state was saved at the end of the
+        // generated reply, beyond where this prompt parts, so the rows after the last
+        // page checkpoint are replayed from it. (The reply the model
         // generated is not in the new prompt, so it is not computed again; it is gone.)
-        let parts = kept as u64;
-        let checkpoint = parts / u64::from(PAGE) * u64::from(PAGE);
+        let sequence = before.prompt() + before.completion();
+        let (cached, replayed) = held(kept as u64, sequence);
         assert_eq!(
             now.cached(),
-            parts,
-            "turn {at}: the prompt repeats {parts} tokens, and the cache holds the shared \
-             cells of the last tail page too, not only whole pages"
+            cached,
+            "turn {at}: the prompt repeats {kept} of the {sequence} tokens of the turn before"
         );
         assert_eq!(
             u64::from(now.report.replayed_rows),
-            parts - checkpoint,
-            "turn {at}: the replay is the rows from the page checkpoint at {checkpoint} to the \
-             {parts} cached cells"
+            replayed,
+            "turn {at}: the replay is the rows from the last page checkpoint to the {cached} \
+             cached cells"
         );
         assert_eq!(
             u64::from(now.report.computed_rows),
@@ -828,7 +842,8 @@ async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
 }
 
 #[tokio::test]
-async fn with_its_own_template_the_model_cannot_continue_from_its_replies_whatever_is_sent_back() {
+async fn with_its_own_template_the_model_continues_from_its_replies_only_where_the_template_keeps_them()
+ {
     let Some(model) = crate::common::content_model_file() else { return };
     let real = model.is_real();
     let mut server = Server::start(&model, None).await;
@@ -860,22 +875,20 @@ async fn with_its_own_template_the_model_cannot_continue_from_its_replies_whatev
             // The synthetic qwen35 model's template drops the thinking of earlier turns:
             // the prompt of the turn before ended with "assistant\n<think>\n" and this one
             // has the reply without its thinking after "assistant\n", so it repeats the
-            // prompt but its last two tokens. The cache matches the cells shared in the
-            // last tail page too, and the rows after the last page checkpoint are
-            // replayed from its state.
+            // prompt but its last two tokens (`held` says what the cache gives of that).
             let parts = before.prompt() - 2;
-            let checkpoint = parts / u64::from(PAGE) * u64::from(PAGE);
+            let sequence = before.prompt() + before.completion();
+            let (cached, replayed) = held(parts, sequence);
             assert_eq!(
                 now.cached(),
-                parts,
-                "turn {at}: the prompt repeats {parts} tokens, and the cache holds the shared \
-                 cells of the last tail page too, not only whole pages"
+                cached,
+                "turn {at}: the prompt repeats {parts} of the {sequence} tokens of the turn before"
             );
             assert_eq!(
                 u64::from(now.report.replayed_rows),
-                parts - checkpoint,
-                "turn {at}: the replay is the rows from the page checkpoint at {checkpoint} to \
-                 the {parts} cached cells"
+                replayed,
+                "turn {at}: the replay is the rows from the last page checkpoint to the {cached} \
+                 cached cells"
             );
         }
         assert_eq!(
