@@ -141,6 +141,56 @@ impl Cache {
         if !run.is_empty() {
             let _ = self.stop_pages(pool, exec, &run);
         }
+        // The collect's time is over: go on through the plan for what lies in host RAM already
+        // and needs no new buffer and no transfer of a device, keeping every conversation whole
+        // from its start. Only a page that lies on a device alone and finds no buffer is
+        // dropped.
+        if self.stop_is_over() {
+            if let Some(ssd) = &mut self.ssd {
+                ssd.state_bytes_left = Some(0);
+            }
+            for &(kind, hash) in &plan {
+                if self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(kind, hash)) {
+                    continue;
+                }
+                match kind {
+                    Kind::Page => {
+                        let ready = self.in_ram.as_ref().is_some_and(|ram| ram.ready(hash));
+                        let stated = self
+                            .ssd
+                            .as_ref()
+                            .is_some_and(|ssd| ssd.has_or_queued(Kind::State, hash));
+                        if self.is_tail(hash) && !stated {
+                            continue;
+                        }
+                        if !ready {
+                            let in_ram =
+                                self.in_ram.as_ref().is_some_and(|ram| ram.get(hash).is_some());
+                            let on_device = self.index.page(hash).is_some()
+                                || self.index.tail_page(hash).is_some();
+                            if !in_ram
+                                && on_device
+                                && let Some(ram) = &mut self.in_ram
+                            {
+                                ram.counters.pages_dropped += 1;
+                            }
+                            continue;
+                        }
+                        if !self.earlier_pages_on_drive(hash) {
+                            continue;
+                        }
+                        self.clean(Item::Page, hash);
+                    }
+                    Kind::State => {
+                        if !self.due_at_stop(hash, &left_behind) || !self.state_pages_on_drive(hash)
+                        {
+                            continue;
+                        }
+                        let _ = self.stop_state(pool, exec, hash, &left_behind);
+                    }
+                }
+            }
+        }
         let dropped = plan
             .iter()
             .filter(|(kind, hash)| {
@@ -506,6 +556,33 @@ impl Cache {
         self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::State, hash))
     }
 
+    /// Whether every page before `hash` is stored or queued: the earlier pages of a text stay
+    /// whole from its start.
+    fn earlier_pages_on_drive(&self, hash: ChainHash) -> bool {
+        let Some((mut before, mut depth)) = self.follows_at_stop(hash) else { return false };
+        while depth > 1 {
+            let stored = self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::Page, before));
+            if !stored {
+                return false;
+            }
+            let Some((parent, parent_depth)) = self.follows_at_stop(before) else { return false };
+            before = parent;
+            depth = parent_depth;
+        }
+        true
+    }
+
+    /// Whether the pages before the checkpoint `hash` are stored or queued: for a tail the pages
+    /// before it, for a page it and the pages before it.
+    fn state_pages_on_drive(&self, hash: ChainHash) -> bool {
+        if self.is_tail(hash) {
+            self.earlier_pages_on_drive(hash)
+        } else {
+            let page = self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::Page, hash));
+            page && self.earlier_pages_on_drive(hash)
+        }
+    }
+
     /// The pages and tails `names` go to the drive in this order, unless it has
     /// them: from their buffers in RAM, or from the devices through buffers of
     /// RAM, a batch at a time.
@@ -548,7 +625,9 @@ impl Cache {
                 continue;
             };
             let Some(parts) = self.page_room(pool, exec, &mut batch, &mut notes, Some(0)) else {
-                if let Some(ram) = &mut self.in_ram {
+                if !self.stop_is_over()
+                    && let Some(ram) = &mut self.in_ram
+                {
                     ram.counters.pages_dropped += 1;
                 }
                 ok = false;

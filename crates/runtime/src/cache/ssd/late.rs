@@ -144,7 +144,7 @@ impl LateWriter {
     }
 
     /// Waits until the late writer has ended and let its store go.
-    pub(super) fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !state.done {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());

@@ -3065,6 +3065,75 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
     }
 }
 
+/// Eight older conversations of three pages fill the page buffers of RAM with unwritten pages; a
+/// ninth, newest conversation lies on the device. The collect's time runs out on a held drive;
+/// after it every record that lay in host RAM still goes to the late writer, whole from the start
+/// of its text, as an unheld `drain` with time enough writes it. Only the newest conversation's
+/// pages, which lie on the device alone and find no buffer, are dropped.
+#[test]
+fn after_the_collect_limit_the_ram_records_later_in_the_plan_are_queued() {
+    fn nine(tag: &str, log: Option<SsdLog>) -> (Following, Vec<Vec<ChainHash>>, Vec<ChainHash>) {
+        let mut f = Following::shaped(tag, true, 2 * STATE + RESERVE * PAGE, |ssd| SsdConfig {
+            min_cells: PER_PAGE,
+            patience: Duration::from_secs(20),
+            stop_limit: Duration::from_secs(60),
+            log,
+            ..ssd
+        });
+        let mut devices = Devices::default();
+        // Let go of the text `Following::shaped` published.
+        f.cache.evict(&mut f.pool, 3);
+        f.cache.settle_leaving(&mut f.pool, &mut devices);
+        for hash in f.hashes.clone() {
+            f.cache.ram_give_up(Item::Page, hash);
+        }
+        let mut older = Vec::new();
+        for i in 0..8 {
+            let pages = f.ended(i, 3);
+            while f.cache.evict(&mut f.pool, 1).pages > 0 {
+                f.cache.settle_leaving(&mut f.pool, &mut devices);
+            }
+            older.push(pages);
+        }
+        assert!(f.cache.held() + PAGE > f.cache.allowance(), "RAM has room for another page");
+        let newest = f.ended(8, 3);
+        (f, older, newest)
+    }
+
+    let (mut reference, older, newest) = nine("collect-rest-reference", None);
+    let mut reference_devices = Devices::default();
+    reference.cache.drain(&mut reference.pool, &mut reference_devices);
+    let reference_ssd = reference.cache.ssd.as_ref().unwrap();
+    for pages in older.iter().chain([&newest]) {
+        for &hash in pages {
+            assert!(reference_ssd.stored(Kind::Page, hash), "the reference drain stores it");
+        }
+    }
+
+    let told: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sink = told.clone();
+    let log = SsdLog(Arc::new(move |_, line| sink.lock().unwrap().push(line)));
+    let (mut tested, _, _) = nine("collect-rest-tested", Some(log));
+    let mut devices = Devices::default();
+    tested.gate.shut(true);
+    let late = tested.cache.collect(&mut tested.pool, &mut devices).expect("the drive");
+    tested.gate.shut(false);
+    late.wait();
+    let ssd = tested.cache.ssd.as_ref().unwrap();
+    for pages in &older {
+        for &hash in pages {
+            assert!(ssd.stored(Kind::Page, hash), "a page of RAM left behind after the limit");
+        }
+    }
+    assert!(newest.iter().all(|&hash| !ssd.stored(Kind::Page, hash)));
+    let told = told.lock().unwrap();
+    assert!(
+        told.iter().any(|line| line
+            .contains("left 3 records at the end of its plan out of the 5 s a collect gives it")),
+        "{told:?}"
+    );
+}
+
 #[test]
 fn a_stop_with_time_enough_writes_the_replaced_checkpoints_last() {
     let mut f = Following::with("stop-order", true, 16 * STATE + 64 * PAGE);
