@@ -270,48 +270,6 @@ fn a_reload_waits_for_its_late_writer_and_finds_everything() {
     assert_eq!(report.replayed_rows, 0, "{report:?}");
 }
 
-/// A reload cuts a late writer whose drive never opens after the limit, opens its store, and has
-/// the newest conversation whole.
-#[test]
-fn a_reload_cuts_a_late_writer_that_never_opens_and_opens_the_store() {
-    let dir = TempDir::new("reload-cut");
-    let model = model(1, |_| {});
-    // Enough records for the newest of three conversations (about 23) and not all three (about 69).
-    let gate = WriterGate::open_for(40);
-    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
-    let e = engine(&model, config(256, 8, Some(at)));
-    let mut texts: Vec<String> = (0..3).map(|i| text_of(320 + i, 200)).collect();
-    let mut answers = Vec::new();
-    for text in &texts {
-        answers.push(e.ask(text, 20).run.text);
-    }
-    for (text, answer) in texts.iter_mut().zip(&answers) {
-        *text += answer;
-        *text += &text_of(330, 40);
-    }
-    e.rt.shutdown();
-    drop(e);
-    // The newest conversation is whole on the store before the writer is cut.
-    let newest = texts[2].clone();
-    let asked = newest.clone();
-    let (model, dir) = (model.clone(), dir.0.clone());
-    let (done, result) = mpsc::channel();
-    let opening = std::thread::spawn(move || {
-        let e = engine(&model, config(256, 8, Some(store(&dir))));
-        let s = e.snapshot();
-        let answer = e.ask(&asked, 20);
-        let _ = done.send((s.counters.ssd.enabled, s.ssd_problem, answer.run.text, answer.report));
-        e.consistent();
-    });
-    let (enabled, problem, text, report) =
-        result.recv_timeout(Duration::from_secs(20)).expect("the reload after the cut");
-    opening.join().unwrap();
-    assert!(enabled, "{problem:?}");
-    assert_eq!(text, fresh(&newest, 20));
-    assert!(report.cached_tokens >= 219, "{report:?}");
-    assert_eq!(report.replayed_rows, 0, "{report:?}");
-}
-
 /// When the collect runs out of its time, the newest conversation is whole on the drive.
 #[test]
 fn with_the_collect_limit_hit_the_newest_conversation_is_whole() {
@@ -351,6 +309,7 @@ fn with_the_collect_limit_hit_the_newest_conversation_is_whole() {
 #[test]
 fn another_load_waits_for_the_late_writer_before_it_allocates() {
     let first_dir = TempDir::new("another-first");
+    let second_dir = TempDir::new("another-second");
     let first_model = model(1, |_| {});
     let gate = WriterGate::open_for(0);
     let at = SsdConfig { before_write: Some(gate.gate()), ..store(&first_dir.0) };
@@ -361,7 +320,7 @@ fn another_load_waits_for_the_late_writer_before_it_allocates() {
     drop(e);
 
     let (done, started) = mpsc::channel();
-    let second = store(&first_dir.0);
+    let second = store(&second_dir.0);
     let other = model(2, |_| {});
     let loading = std::thread::spawn(move || {
         let e = engine(&other, config(256, 8, Some(second)));

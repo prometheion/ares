@@ -192,15 +192,12 @@ impl LateWriters {
         let _ = active();
     }
 
-    /// Waits for the late writers of the cache directory `cache` (all of the process when
-    /// `None`) before another load allocates its tier or its pool, up to [`LOAD_PATIENCE`], then
-    /// cuts what is left.
-    pub(crate) fn before_allocating(cache: Option<&Path>) {
+    /// Waits for the late writers before another load allocates its tier or its pool, up to
+    /// [`LOAD_PATIENCE`], then cuts what is left.
+    pub(crate) fn before_allocating() {
         let deadline = Instant::now() + LOAD_PATIENCE;
         loop {
-            let entries: Vec<Arc<LateWriter>> = (active().into_iter())
-                .filter(|entry| cache.is_none_or(|dir| entry.root == dir))
-                .collect();
+            let entries = active();
             if entries.is_empty() {
                 return;
             }

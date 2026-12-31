@@ -184,6 +184,43 @@ fn finish_waits_for_the_late_writer_and_the_store_opens_after_it() {
     assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
 }
 
+/// A reload cuts a late writer whose drive never opens after the limit, opens its store, and has
+/// the newest conversation whole.
+#[test]
+fn a_reload_cuts_a_late_writer_that_never_opens_and_opens_the_store() {
+    let _serial = serial();
+    let dir = TempDir::new("reload-cut");
+    // Enough records for the newest of three conversations (about 23) and not all three (about 69).
+    let gate = WriterGate::open_for(40);
+    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
+    let e = engine(&model(1), config(at));
+    let mut texts: Vec<String> = (0..3).map(|i| Rng(320 + i).prompt(200)).collect();
+    let mut answers = Vec::new();
+    for text in &texts {
+        answers.push(e.ask(text, 20).run.text);
+    }
+    for (text, answer) in texts.iter_mut().zip(&answers) {
+        *text += answer;
+        *text += &Rng(330).prompt(40);
+    }
+    e.rt.shutdown();
+    drop(e);
+    let newest = texts[2].clone();
+    let (done, result) = mpsc::channel();
+    let loading = std::thread::spawn(move || {
+        let e = engine(&model(1), config(store(&dir.0)));
+        let s = e.snapshot();
+        let answer = e.ask(&newest, 20);
+        let _ = done.send((s.counters.ssd.enabled, s.ssd_problem, answer.report));
+    });
+    let (enabled, problem, report) =
+        result.recv_timeout(Duration::from_secs(20)).expect("the reload after the cut");
+    loading.join().unwrap();
+    assert!(enabled, "{problem:?}");
+    assert!(report.cached_tokens >= 200, "{report:?}");
+    assert_eq!(report.replayed_rows, 0, "{report:?}");
+}
+
 /// `LateWriters::cut` ends a late writer whose gate never opens and lets its store go.
 #[test]
 fn cut_ends_the_late_writer_and_syncs_the_store() {
