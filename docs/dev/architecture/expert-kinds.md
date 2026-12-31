@@ -356,7 +356,7 @@ Mistakes, and what finds each:
 
 **What a tester with an AMD card must check.** `experts.cu`, `expertrows*.cu`, `layers.cu` and
 `lora.cu` compile for gfx1030, gfx1100 and gfx1201; no card has run them. `expert_rows` and `experts`
-of `ares-cuda` whole, then `mixture_pipeline` and `described_runtime` with
+of `ares-cuda` whole, then `mixture_pipeline` and `tests/described_runtime.rs` with
 `ARES_TEST_SPLIT_EXPERTS=1`, on RDNA 2 and 3 as well as 4, since the products differ there. Then the
 35B's decode and a prompt against the build before: AMD's compiler lays the epilogues out by itself,
 and nothing here measures that.

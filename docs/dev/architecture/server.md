@@ -35,7 +35,7 @@ Everything is under `crates/server/src`.
 | The process | `main.rs`, `cli.rs`, `listen.rs`, `access.rs`, `restart.rs`, `routes.rs`, `metrics.rs` with `metrics/latency.rs` |
 | Options | `options.rs` (the table), `defaults.rs`, `ini.rs`, `preset.rs` |
 | Models | `models.rs` (router mode), `names.rs`, `recommend.rs`, `setup/` (`ares setup`; see [Models by name](models-by-name.md)) |
-| Loading | `plan.rs` and `load/`: `phases.rs` (the phases of every load, in their order), `dense.rs` (every dense model, also a `qwen4exp` file without experts), `qwen4exp.rs` (the mixtures), `drafters.rs` with `acceptance.rs`, `files.rs`, `fetch.rs`, `devices.rs`, `vram.rs`, `ram.rs`, `start.rs`, `host.rs` (the synthetic model for tests without a GPU), `placement.rs` and `products.rs` (log lines) |
+| Loading | `plan.rs` and `load/`: `phases.rs` (the phases of every load, in their order), `dense.rs` (every dense model, also a `qwen4exp` file without experts), `mixture.rs` (the mixtures), `drafters.rs` with `acceptance.rs`, `files.rs`, `fetch.rs`, `devices.rs`, `vram.rs`, `ram.rs`, `start.rs`, `host.rs` (the synthetic model for tests without a GPU), `placement.rs` and `products.rs` (log lines) |
 | Self-check | `selfcheck/` |
 
 Both loads run the same phases (`load/phases.rs`), each with a line in the log as it begins and
@@ -58,11 +58,11 @@ The model decides what a device takes, not the server:
 Without options the server plans for itself and the start-up report says what it chose and
 why: the context wanted and how much of it is in VRAM, and where the VRAM went.
 
-| | Dense (the 27B) | Mixture (`qwen4exp`: Flash-Next, Qwen4-35B-A3B) |
+| | Dense (the 27B, Muse Glimmer) | Mixture (`qwen4exp` and `nemochonk`: Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano) |
 | --- | --- | --- |
 | Split | one device if it holds the weights and the context (8192 tokens without `--context`), else a tensor split over all devices, on Vulkan a split by layers | tensor on two devices that can write each other's memory (one of them the mixer), else a layer split; on several devices the first load compares that, a range of layers on each and the main device alone, and keeps the fastest (`cards.rs`) |
 | Shares | from the copy rate each device measures at load, as far as memory allows; `--shares` to set them | by layers: the fastest of a few splits timed at load on two or more devices (`roles.rs`), remembered per model, cards and binary; `--split layer --shares` to set them; `--shares` without `--split layer` is an error |
-| Context | the model's own, as far as the VRAM left holds it; a tensor split moves attention heads with their K and V to the devices with room ([Devices](devices.md)) | the model's own, as far as the indexer's keys fit in VRAM and the K and V in page-locked RAM beside the tier of experts; a named `--context` is refused when its keys do not fit ([Flash-Next](flash-next.md)) |
+| Context | the model's default context (262 144 for Muse Glimmer, of its 1 048 576; the model's own for the others), as far as the VRAM left holds it; a tensor split moves attention heads with their K and V to the devices with room ([Devices](devices.md)) | the model's default context (262 144 for Qwen4 35B-A3B, of its 1 048 576; the model's own for the others), as far as the indexer's keys fit in VRAM and the K and V in page-locked RAM beside the tier of experts; a named `--context` is refused when its keys do not fit ([Flash-Next](flash-next.md)) |
 | RAM | step buffers, then checkpoints | step buffers, then the tier of experts, then the prompt cache ([Host memory](host-memory.md)) |
 | Drafters | the MTP block if the file has one; window 8 | `--drafters` by name or file; window 4, at most 8 ([Speculation](speculation.md)) |
 

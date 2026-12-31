@@ -213,7 +213,7 @@ and a decode step takes 26.8 ms.
 costs decode 6 %. Without `--shares` the dense pipeline shares by the copy rate each device
 measured at load (`load/devices.rs` `copy_rate`, the rate the roles are ordered by), or by the
 reported bandwidth where a device has none; `ares setup` measures the same rates
-(`load::cuda_rates`). That rate is of copies inside a card's memory, which bounds decode; the
+(`load::native_rates`). That rate is of copies inside a card's memory, which bounds decode; the
 tensor cores that bound prompts are not measured.
 
 <details>

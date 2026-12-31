@@ -340,7 +340,7 @@ At the floor, a request waiting beside a generation and a 32k prompt got its fir
 
 Measured 2026-11-12 at loads of 2 to 5, `--parallel 3`, first token seen by the client
 (medians of 8 and of 3 requests). "Before" capped a prompt beside a drafting sequence at the
-draft window's rows (`prefill_rows_at`):
+draft window's rows:
 
 | First token of | alone | beside 1 generating | beside 2 generating |
 | --- | --- | --- | --- |

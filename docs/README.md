@@ -14,6 +14,7 @@ They describe the engine as it is on `main` and change with it.
 | [`user/api.md`](user/api.md) | The routes and request fields of each API: priorities, thinking, tools, images |
 | [`user/features.md`](user/features.md) | Everything Ares does, one line each |
 | [`user/results.md`](user/results.md) | Ares beside other engines on the same machines, for the release |
+| [`user/compared.md`](user/compared.md) | Ares beside the other engines: the detail and the sources behind the README's table |
 | [`user/self-check.md`](user/self-check.md) | `ares --self-check`: check a machine and write a hardware report |
 | [`user/draft-vocab.md`](user/draft-vocab.md) | Draft vocabularies: the ready lists and how to make your own |
 | [`thanks.md`](thanks.md) | What Ares took from the engines before it |
@@ -27,5 +28,8 @@ They describe the engine as it is on `main` and change with it.
 | [`dev/experiments/`](dev/experiments/) | Dated measurement logs and A/B results, by topic |
 | [`dev/studies/`](dev/studies/) | Dated studies of other engines and of the model architectures |
 | [`dev/history.md`](dev/history.md) | What was done, by date |
+| [`dev/releases.md`](dev/releases.md) | How a release is made: the workflow, the binary, what to do when it fails |
+| [`dev/hip-testing.md`](dev/hip-testing.md) | For someone with an AMD card: the build with ROCm, the steps in order, what a failure tells, what to send back |
+| [`dev/turing-profiling.md`](dev/turing-profiling.md) | For someone with a Turing card: the build, the tests to run first, profiling, what to send back |
 | [GitHub issues](https://github.com/prometheion/ares/issues) | What is open |
 | [Roadmap](https://github.com/prometheion/ares/blob/docs/roadmap/ROADMAP.md) | The order of work |

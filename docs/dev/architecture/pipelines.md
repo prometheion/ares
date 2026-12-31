@@ -195,7 +195,7 @@ A split of the devices over every layer needs the fused read of the low-rank str
 (`placement::reads_fused`). A mixture with another mixer splits by layers until its exchange is
 written.
 
-### Where things went
+### Where things went (historical names)
 
 The mixture read `qwen4exp`'s own `Config` and `Weights` until 2026-12-25. For a branch made before
 that:

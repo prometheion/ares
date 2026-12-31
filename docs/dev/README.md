@@ -71,8 +71,10 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`vulkan-pauses.md`](experiments/vulkan-pauses.md) | why long prompts pause on NVIDIA's Vulkan driver, and why two loads chose other weight layouts and step prices (#533) |
 | [`vulkan-host-heap.md`](experiments/vulkan-host-heap.md) | the heap of host memory filled to its size on NVIDIA's Vulkan driver, and the 35B on a 4 GB card and 16 GiB of RAM with a larger tier (#568) |
 | [`vulkan-host-after-long.md`](experiments/vulkan-host-after-long.md) | the host's time of a Vulkan step after a long sequence, with and without the fix (#182) |
+| [`vulkan-amd-host-memory.md`](experiments/vulkan-amd-host-memory.md) | the RAM tier and the far pool as the driver's memory on Vulkan, forced on the RTX 4070 (#438, #345) |
 | [`vulkan-mixture-kernels.md`](experiments/vulkan-mixture-kernels.md) | the first Vulkan kernels of the mixture models against CUDA's on the RTX 4070 and RTX 3060 (#42) |
 | [`qwen4-35b-vulkan.md`](experiments/qwen4-35b-vulkan.md) | Qwen4-35B-A3B through Vulkan on one card and two split by layers, against CUDA on the same cards |
+| [`vulkan-image-tower.md`](experiments/vulkan-image-tower.md) | the image tower on Vulkan (#450): its rows against the exact reference and CUDA's, the answers through the server, VRAM and time to encode an image |
 | [`merge-bits.md`](experiments/merge-bits.md) | the tensor split's merges in f32, f16, bf16, fp8 and int8: quality and speed |
 | [`several-agents.md`](experiments/several-agents.md) | several agents on one mixture: which conversations stay in RAM beside the experts, how many checkpoint places are kept, idle conversations in VRAM |
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, expert slots giving VRAM back, plans and speed without a cap |
@@ -81,6 +83,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`lora.md`](experiments/lora.md) | LoRA adapters on the 27B: load, unload, VRAM and the cost of unused and active rank-16 and rank-64 adapters |
 | [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference, its MTP block, speed and memory by placement, images |
 | [`indexer-kinds.md`](experiments/indexer-kinds.md) | weighted scores, signed order and rounds of chunks in the indexer's kernels: the prototype, and the finished kernels against the ones before |
+| [`grammar-counted-strings.md`](experiments/grammar-counted-strings.md) | counted strings in the grammar of calls (#141): the mask of a step along random walks, the slicer, and the trie nodes walked |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`nvfp4.md`](experiments/nvfp4.md) | NVFP4 files with scales against llama.cpp beside ordinary quants, speed on files without scales, what the made-up models' limits rest on, FP4 products on Blackwell |
@@ -361,11 +364,17 @@ watchdog's test).
 | the generators of `crates/quant/src/tables.rs`, `crates/tokenizer/src/unicode_table.rs`, `crates/quant/tests/golden/` | the reference tables those files hold |
 | `tools/agent-load.py` | the throughput of several agents at once against Ares, llama-server or Strata; its tests are `tools/test_agent_load.py` |
 | `tools/agent-replay.py` | one agent's session against Ares, with what the prompt cache wrote in each turn |
+| `tools/compare-records.py` | compares the step records two builds of the runtime wrote over the same tests |
 | `tools/dflash-gguf.py` | turns a DFlash2 drafter published for SGLang into a `dflash` file; its tests are `tools/test_dflash_gguf.py` |
 | `tools/dflash-sglang-ref.py` | writes SGLang's computation of that drafter in numpy, for `crates/model/tests/dflash.rs` |
+| `tools/deepseek41-reference/` | how to build and run the DeepSeek-V4.1-Flash reference programs (`README.md`, `load-ds41.cpp`, `llama-logits.cpp`, `engram_hash_golden.cpp`, `dspark-run.cpp`, `llama-hc-general.patch`) |
 | `crates/tokenizer/examples/draft_vocab.rs`, `tools/draft-vocab.py` | make and check the draft vocabularies of `--draft-vocab` ([guide](../user/draft-vocab.md)) |
+| `tools/hub-table.py` | writes `crates/hub/src/table/sources.rs` and `crates/hub/data` from Hugging Face's answers; no value of the table is typed by hand |
 | `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
 | `python3 tools/check-doc-links.py` | checks links between documents, every mention of one, and every citation of a paragraph in the code (`<file>.md, "<name>"` or `"<name>" in <file>.md`); run it after moving or renaming a paragraph |
+| `tools/release.py` | checks and prepares `CHANGELOG.md` and the version in `Cargo.toml`, and prints a release's notes; its tests are `tools/test_release.py` |
+| `tools/rocm-compiler.sh` | puts ROCm's compiler (AMD's clang, the device libraries and HIP's headers) into a directory without installing ROCm; the release workflow and the AMD kernels' check use it |
+| `tools/turing-kit/` | `run.py`, `table.py` and `peak.cu`: the Turing card's profiling stages, table and peak benchmark; its tests are `tools/test_turing_kit.py` |
 
 The capture and reference programs keep a README with the commands used. They need model files
 and a llama.cpp tree (a fresh clone built on the CPU, see `crates/model/tools/capture/README.md`),
