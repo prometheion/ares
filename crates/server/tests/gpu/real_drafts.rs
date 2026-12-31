@@ -24,12 +24,13 @@ use std::time::Duration;
 
 use crate::common::process::{Client, ENGLISH, GERMAN, serve, serve_model};
 use crate::common::socket::streamed_text;
-use crate::common::{ModelPath, content_model_file, model_file};
+use crate::common::{ModelPath, model_file, small_model_file};
 use serde_json::{Value, json};
 
-/// The synthetic small qwen35 model without an MTP block.
+/// The synthetic small qwen35 model without an MTP block. Its file is not one the hub's
+/// table knows, so `serve` names no drafters and the server itself finds no model drafter.
 fn model() -> Option<ModelPath> {
-    content_model_file()
+    small_model_file().map(ModelPath::Synthetic)
 }
 
 /// The port of every server: one runs at a time.
@@ -287,7 +288,11 @@ fn a_server_with_no_drafters_never_drafts_and_one_with_the_mtp_block_does() {
 #[test]
 fn a_model_with_no_mtp_block_is_served_with_no_speculation_at_all() {
     let Some(model) = model() else { return };
-    let real = model.is_real();
+    let gguf = ares_gguf::Gguf::open(&*model).expect("the test model file");
+    assert!(
+        ares_model::drafters::Full::mtp(&gguf).is_none(),
+        "the test model carries no MTP block"
+    );
     let repeat = "Write the sentence 'The quick brown fox jumps over the lazy dog.' ten times.";
     let mut server = serve(&model, port(), &["--parallel", "1"]);
     assert!(
@@ -299,11 +304,7 @@ fn a_model_with_no_mtp_block_is_served_with_no_speculation_at_all() {
         server.logged()
     );
     let (_, text, drafted) = reply_tokens(&server, repeat, true);
-    if real {
-        assert!(text.contains("quick brown fox"), "{text}");
-    } else {
-        assert!(!text.is_empty(), "{text}");
-    }
+    assert!(!text.is_empty(), "{text}");
     assert_eq!(drafted, Some(0));
     assert_eq!(server.metric("drafts_proposed_total"), 0);
     server.stop();
