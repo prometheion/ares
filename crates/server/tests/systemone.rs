@@ -1002,6 +1002,59 @@ async fn files_are_refused_with_words_that_name_them() {
     assert_eq!(received(&decision_body(json!({"files": null}))).await.questions.len(), 1);
 }
 
+#[tokio::test]
+async fn images_in_a_batch_of_several_models_start_nothing_when_one_cannot_read_them() {
+    // `mock` has a tower, `mock-2` has none.
+    let two = vec![
+        ModelCard { id: "mock".into(), context_length: 4096, created: 1 },
+        ModelCard { id: "mock-2".into(), context_length: 8192, created: 2 },
+    ];
+    let engine = MockEngine::with_models(
+        two,
+        Plan::Reject(EngineError::Unsupported("no generation".into())),
+        DecisionPlan::Script(vec![deliver_with(favour_the_first)]),
+    );
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let red = data_url(&png(1, 1, [220, 20, 20]));
+    let item = |model: &str, images: Vec<Value>| json!({"model": model, "state": "s", "questions": {"q": {"type": "noul"}}, "images": images});
+    let bad = || json!(data_url(b"AAAA"));
+    let cases: Vec<(Vec<Value>, u64, &str)> = vec![
+        // the one without a tower is second, then first: the refusal is at its place
+        (
+            vec![item("mock", vec![json!(red)]), item("mock-2", vec![json!(red)])],
+            1,
+            "images: this model reads text only",
+        ),
+        (
+            vec![item("mock-2", vec![json!(red)]), item("mock", vec![json!(red)])],
+            0,
+            "images: this model reads text only",
+        ),
+        // a broken picture for the model with a tower, the other has none: the first in the body
+        (vec![item("mock", vec![bad()]), item("mock-2", vec![json!(red)])], 0, "images[0]: "),
+        (
+            vec![item("mock-2", vec![json!(red)]), item("mock", vec![bad()])],
+            0,
+            "images: this model reads text only",
+        ),
+    ];
+    for (requests, at, msg) in cases {
+        let body = json!({"requests": requests}).to_string();
+        let (status, value) = json(post(&app, SYSTEMONE, &body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        let (loc, got, _) = problem(&value);
+        assert_eq!(loc, json!(["body", "requests", at]), "{value}");
+        assert!(got.starts_with(msg), "{got}");
+        assert!(engine.decided().is_empty(), "nothing of a refused body runs: {value}");
+    }
+    // Pictures for the model that reads them and none for the other: both run.
+    let body = json!({"requests": [item("mock-2", vec![]), item("mock", vec![json!(red)])]});
+    let (status, value) = json(post(&app, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(engine.decided().len(), 2);
+}
+
 // --- routes ------------------------------------------------------------------
 
 #[tokio::test]
