@@ -14,5 +14,15 @@ io-uring = "0.7"
 libc.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# The example that plays recorded texts against the cache of rows.
+ares-tokenizer.workspace = true
+serde_json = "1"
+
+[[example]]
+name = "ngram_rows"
+# Its tests run with the crate's.
+test = true
+
 [lints]
 workspace = true

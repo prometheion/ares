@@ -80,6 +80,7 @@ the release's notes.
 - A study: the attention layers of the 27B and Muse Glimmer share too little for one small K and V code per token (#602)
 - A study: a better input for the early routers names a third to a half more of the experts that only the drive holds (#607)
 - The server's tests with real models expect what the server does today, and `ares_expert_read_in_place_total` is documented (#634)
+- A study: a cache of n-gram rows larger than 16 MiB saves reads on agent runs up to about 256 MiB, but made no run faster on an RTX 4080; the replay that shows it is an example of `ares-io` (#635)
 
 ## 0.1.0 - 2026-12-29
 

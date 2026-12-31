@@ -149,8 +149,10 @@ version = "0.1.0"
 dependencies = [
  "ares-core",
  "ares-gguf",
+ "ares-tokenizer",
  "io-uring",
  "libc",
+ "serde_json",
  "thiserror",
 ]
 

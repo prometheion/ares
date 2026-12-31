@@ -3206,3 +3206,96 @@ learned from the late rounds did not, so nothing was built for it. Replies of 16
 
 Not measured: a second machine or card, Vulkan, AMD, prompts past 19 000 tokens, Flash-Next, quants whose experts come from the
 drive, IQ3_XXS, and a third load of Nano. A dense model's prices do not change.
+
+## What a larger cache of n-gram rows would save (2026-12-31, #541)
+
+The table's rows are kept in a cache of 16 MiB. The question was what 64 MiB to 8 GiB would find
+on agent runs. Two runs of `tools/agent-load.py` were recorded on an RTX 4080 (16 GB), i5-13500 and
+Samsung 980, with UD-Q4_K_XL, no drafter and replies of 256 tokens. Their texts were then played
+against the engine's own `RowCache` and `RowTable::plan`, without a device
+(`cargo run --release -p ares-io --example ngram_rows`):
+
+- short: 4 agents, 12 turns each, 118 359 tokens to compute, `--ram 24G`;
+- long: 6 agents, 30 turns each, 441 103 tokens, `--ram 32G`.
+
+"Rows" is today's cache, larger. "Blocks" keeps the whole 4 KiB blocks that were read. "Heat" holds
+the rows that 69 million tokens of other source code (the crates of a Cargo registry) ask for most,
+beside 64 MiB of rows read last. All start empty but heat. The long run:
+
+| Memory | Kept | Prompt rows found | Reads a prompt token | Reply rows found | Reads a reply token | Reply tokens without a read |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB | rows (today) | 39.2 % | 6.77 | 43.9 % | 8.98 | 33.0 % |
+| 64 MiB | rows | 58.3 % | 5.26 | 55.1 % | 7.18 | 43.1 % |
+| 128 MiB | rows | 64.0 % | 4.64 | 58.1 % | 6.70 | 45.8 % |
+| 256 MiB to 8 GiB | rows | 64.7 % | 4.54 | 58.9 % | 6.57 | 46.5 % |
+| 256 MiB | blocks | 21.0 % | 7.73 | 33.4 % | 10.66 | 21.6 % |
+| 1 GiB | blocks | 54.2 % | 5.56 | 53.4 % | 7.46 | 37.2 % |
+| 8 GiB | blocks | 75.1 % | 3.14 | 72.3 % | 4.43 | 46.7 % |
+| 256 MiB | heat | 66.4 % | 4.41 | 60.0 % | 6.39 | 45.6 % |
+| 1 GiB | heat | 73.5 % | 3.53 | 67.0 % | 5.29 | 49.1 % |
+| 4 GiB | heat | 84.6 % | 2.07 | 80.0 % | 3.21 | 54.4 % |
+| 8 GiB | heat | 85.8 % | 1.90 | 81.5 % | 2.96 | 56.3 % |
+
+- **A cache of rows that starts empty is full of all it can use at 128 to 256 MiB.** The rest are
+  rows no text of the run asked for before. The short run reaches that point at 64 MiB: 44.1 % of
+  the prompt rows, 29.6 % at 16 MiB. A longer run needs more, so 256 MiB is no bound for a day.
+- **Blocks need far more room.** The rows of a text are spread over the table by the hash, so a
+  block brings 56 other rows along that are seldom wanted.
+- **Past 256 MiB only rows help that nobody asked for yet:** the neighbours in a block, or better,
+  rows chosen by heat. How far "heat" goes depends on the texts it
+  was made from: these were mostly Rust, as the agents' files are. Prose alone was not tried.
+
+**Against the engine.** A build that takes the size from the environment counted its own lookups and
+reads. The play is within about 3 % of them:
+
+| Run | Cache | Reads of the engine | Reads of the play |
+| --- | ---: | ---: | ---: |
+| short, five runs | 16 MiB | 936 000 to 963 000 | 963 000 |
+| short, five runs | 256 MiB | 800 000 to 815 000 | 825 000 |
+| long, one run | 16 MiB | 3 106 000 | 3 087 000 |
+
+**Speed.** The short run, A B A B B A B A B A, a server of its own each; the 1-minute load was 4 to
+11 before a run, mostly from the runs themselves. Sums over the 48 requests:
+
+| Cache | Turns a minute | Mean | Prompts, s | Replies, s | Experts computed on the CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 16 MiB | 27.85, 27.75, 27.28, 27.77, 27.97 | 27.7 | 57.6 | 283.0 | 221 000 |
+| 256 MiB | 25.82, 26.63, 27.76, 25.96, 26.96 | 26.6 | 53.2 | 301.3 | 267 000 |
+
+The larger cache made 15 % fewer reads and the prompts 8 % shorter, but the run was no faster. The
+ranges overlap, and the 4 % fewer turns a minute are within the spread of the runs. Longer replies
+went with more experts computed on the CPU.
+
+The runs do not all have the same work id: files the agents read changed between them. The first two
+of each row share one id and the last three another. Within each id the order is the same: 27.8
+against 26.2, and 27.7 against 26.9.
+
+**Why the CPU computed more.** Three more runs of each size (A B B A A B) kept the full log:
+
+| Cache | Turns a minute | CPU job, one row, us | CPU job, each of eight rows, us | Misses in VRAM | Experts computed on the CPU |
+| ---: | ---: | --- | --- | ---: | ---: |
+| 16 MiB | 28.23 | 93, 104, 111 | 89, 89, 103 | 458 000 | 203 000 |
+| 256 MiB | 26.79 | 115, 126, 143 | 89, 83, 95 | 566 000 | 276 000 |
+| 256 MiB | 28.30 | 96, 123, 113 | 87, 81, 92 | 469 000 | 195 000 |
+| 16 MiB | 28.61 | 101, 128, 128 | 87, 84, 95 | 458 000 | 200 000 |
+| 16 MiB | 27.73 | 92, 102, 114 | 84, 79, 103 | 490 000 | 224 000 |
+| 256 MiB | 27.97 | 125, 139, 148 | 88, 86, 103 | 474 000 | 208 000 |
+
+(The prices are those of the log, by the types Q4_K/Q5_K, Q4_K/Q6_K and Q5_K/Q6_K. The first run has
+a work id of its own, the other five share one.)
+
+- **Not the price measured at load.** It differs between loads, for one row by about a third, but the
+  CPU's work does not follow it: 208 000 experts at the dearest load, 224 000 at the cheapest.
+- **Not the room of the 256 MiB.** The tier in RAM held 6160 to 6280 experts at 16 MiB and 6200 to
+  6280 at 256 MiB in the first ten runs, and 6040 to 6080 in the last six.
+- **The runs differ in how often VRAM misses.** Over all 16 runs the experts on the CPU go with the
+  misses (correlation 0.99), and the turns a minute fall with them (-0.98). The slots in VRAM differ
+  by up to 80 within the first ten loads, and loads with few of them tend to miss more, but at 4520 slots the
+  misses still ran from 491 000 to 612 000. What else makes them differ is open.
+
+Two of the last three runs at 256 MiB computed as few experts on the CPU as those at 16 MiB, so the
+difference of the first ten is no proven effect of the cache. This is no case yet for a larger cache
+on this machine. All of it is one kind of agent run, that of `tools/agent-load.py`.
+
+Not measured: a drafter, a slower drive, one request alone, "heat" in the engine, and rows computed
+again after a resume (the engine asked for 1 to 3 % more rows than the play).
