@@ -20,11 +20,10 @@ How an option is written:
 | switch | `--log-text`, `--no-reasoning-preserve` | takes no value |
 | size | `16G`, `512M`, `1.5G` | binary units `K`, `M`, `G`, `T`, upper or lower case, `B` or `iB` after them allowed; a number alone is bytes |
 
-An option given twice is an error, except `--chat-var`. An unknown name is
-refused; for the names of llama-server that Ares has under another name, or has
-no need of, the error names the option of Ares that does the job (`-c` is
-`--context`, `-ts` is `--shares`) or says why there is none (`-ngl`: all of a
-model is on the devices).
+An option given twice is an error, except `--chat-var`, `--lora` and `--lora-scaled`. An
+unknown name is refused; for the names of llama-server that Ares has under another name, or
+has no need of, the error names the option of Ares that does the job (`-c` is `--context`,
+`-ts` is `--shares`) or says why there is none (`-ngl`: all of a model is on the devices).
 
 Every option is also an environment variable and a key of the config file (see
 [below](#the-environment)). *Server* options hold for the whole server and never
@@ -42,7 +41,7 @@ stand in a section of a preset file; all other options are options of a model.
 | `--list-devices` | Print the devices of the machine and exit, one line each: the name `--devices` takes (`CUDA0`, `ROCm0` for an AMD card through HIP, `Vulkan1`, as llama.cpp names devices), the backend, the GPU, its memory (and what is free, on NVIDIA and AMD cards), whether the memory is its own or the system's (unified, an integrated GPU) and the displays it drives. A Vulkan device llama.cpp leaves out (no discrete or integrated GPU, no 16-bit storage, or a GPU another driver lists too) has no name: the line says why and the loader's number `--devices` takes for it. A backend whose driver fails or reports no device says so. | |
 | `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen4-35b-a3b`, `qwen3.8-27b`, `qwen3.8-flash-next`, `muse-glimmer` or `mistral-5-nano`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
 | `--quant <NAME>` | The quant of a model by name, any that unsloth has of it, in any case of letters (`UD-Q4_K_XL`). With a file it is an error: the file is the quant. | the one Ares recommends for the machine, chosen once and kept |
-| `--models-dir <DIR>` | Where models by name and drafters are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; with neither variable the option is needed |
+| `--models-dir <DIR>` | Where models by name and drafters are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; when both are unset the option is needed |
 | `--models-preset <FILE>` | Server option. Serve several models from a preset file (see [The preset file](#the-preset-file)). | none |
 | `--host <ADDR>` | Server option. Address to listen on. | `127.0.0.1` |
 | `--port <PORT>` | Server option. Port to listen on; `0` picks a free one. | `8000` |
@@ -53,8 +52,10 @@ stand in a section of a preset file; all other options are options of a model.
 `--model qwen3.8-27b` (or `model = qwen3.8-27b` in a section of a preset file) serves unsloth's
 GGUF files of the model. Files that are not in the models directory are fetched first:
 
-- **From where.** `unsloth/Qwen3.8-27B-GGUF` and `unsloth/Qwen3.8-Flash-Next-GGUF` on Hugging Face, at
-  the revision this version of Ares names, over TLS with the certificate verified. Each file must
+- **From where.** The unsloth repositories of the five models by name on Hugging Face
+  (`unsloth/Qwen3.8-27B-GGUF`, `unsloth/Qwen3.8-Flash-Next-GGUF`, `unsloth/Qwen4-35B-A3B-GGUF`,
+  `unsloth/Muse-Glimmer-1.5-30B-GGUF` and `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`), at the
+  revision this version of Ares names, over TLS with the certificate verified. Each file must
   have the size and the sha256 of Ares's table before it gets its name; a download with another one
   is deleted after a second try. The requests carry a generic user agent and nothing else: no token,
   no name, no version. These files and the model's official drafters
@@ -329,7 +330,7 @@ turned into an underscore, in capitals.
 | `--no-reasoning-preserve` | `ARES_REASONING_PRESERVE=false` |
 
 - `ARES_CONFIG=<FILE>` names the config file when the command line names none.
-- An option that may repeat (`--chat-var`) takes one value from the environment.
+- An option that may repeat (`--chat-var`, `--lora`, `--lora-scaled`) takes one value from the environment.
 - Variables without the `ARES_` prefix are never read: a shell's `CTX` or
   `CONTEXT` changes nothing.
 - A value is checked as on the command line, and an error names the variable.
@@ -346,7 +347,7 @@ reader as the preset file, without sections.
 | a line that begins with `#` or `;` | a comment; only whole lines are comments |
 | an empty line | nothing |
 
-- A key stands once, except `chat-var`.
+- A key stands once, except `chat-var`, `lora` and `lora-scaled`.
 - Server options and `models-preset` may stand here; `config`, `help`, `version` and the
   options of the self-check may not.
 - `[section]` lines are an error: several models go in a preset file.
@@ -423,7 +424,7 @@ drafters = mtp
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| a model option without the dashes (`model`, `context`, `kv`, `drafters`, `temperature`, ...) | as on the command line; `chat-var` may stand several times | as on the command line |
+| a model option without the dashes (`model`, `context`, `kv`, `drafters`, `temperature`, ...) | as on the command line; `chat-var`, `lora` and `lora-scaled` may stand several times | as on the command line |
 | `ram` | in `[*]`: the most RAM of the server, for all models together; in a model's section: that model's part of it, booked whole. Models without a part of their own share what the parts leave: each takes of it for sure what it locks to run, and their tiers of experts and prompt caches divide the rest as they go (see [Several models at once](#several-models-at-once)) | all the machine has |
 | `aliases` | more ids the model answers to, separated by commas; only in a model's section | none |
 | `load-on-startup` | `true`: loaded when the server starts, not at its first request | `false` |

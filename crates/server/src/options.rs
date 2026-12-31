@@ -502,9 +502,9 @@ pub const OPTIONS: &[Opt] = &[
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
          hip: AMD's cards run through ROCm (in a build with kernels for them; \
          RDNA 3 and RDNA 2 are for testers)\n\
-         vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver, \
-         but Intel and integrated GPUs are not supported yet; one device or --split layer; a \
-         mixture of experts runs on one AMD card)\n\
+         vulkan: the devices run through the Vulkan backend: every GPU with a Vulkan driver, \
+         Intel and integrated ones tried on one device; one device, or a split by layers over \
+         several (a mixture not on AMD's drivers)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs; \
          else hip where every card is an RDNA 4 card the build has kernels for; else vulkan]",
     )
@@ -513,21 +513,28 @@ pub const OPTIONS: &[Opt] = &[
         "--split",
         "<KIND>",
         "single: one device holds the model\n\
-         tensor: every device holds a slice of every block (Qwen3.8-Flash-Next: two devices)\n\
-         layer: every device holds a range of blocks\n\
-         [default: single on one device. For the 27B single if one device holds the model \
-         with the context named (8192 tokens without --context), else tensor; for \
-         Qwen3.8-Flash-Next tensor on two devices that can write each other's memory, else \
-         layer, whose bounds a mixture times at load unless --shares names them]",
+         tensor: every device holds a slice of every block; a mixture's first device holds the \
+         streams and the attention, the others shares of the recurrent heads and of the \
+         experts; refused on Vulkan and for a mixture whose experts are narrower than the \
+         model\n\
+         layer: every device holds a range of blocks; a mixture times a few ranges at load \
+         and keeps the fastest, unless --shares names them\n\
+         [default: single on one device. A dense model: single if one device holds it with \
+         the context named (8192 tokens without --context), else tensor, or layer on Vulkan. \
+         A mixture: tensor on two devices that can write each other's memory (peer access; \
+         without it through page-locked host memory), else layer; on three or more devices \
+         layer; on Vulkan layer over several NVIDIA devices and one card on AMD's drivers. On \
+         two or more devices the first start compares these ways with the main card alone and \
+         keeps the fastest]",
     )
     .choices(&["single", "tensor", "layer"]),
     Opt::model(
         "--shares",
         "<LIST>",
         "Each device's share of the weights under a split: 0.625,0.375. For a mixture of \
-         experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B) only with --split layer, where it names \
-         each device's share of the layers [default: by the copy rate measured at load, as far \
-         as their memory allows; for a mixture's layers the fastest of a few splits timed at \
+         experts only with --split layer, where it names each device's share of the layers \
+         [default: by the copy rate measured at load, as far as their memory allows; for a \
+         mixture's layers the fastest of a few splits timed at \
          load (10 to 15 s at the first load, then remembered for the same model, cards and \
          binary), or where none fits the split that follows the devices' memory]",
     ),
@@ -668,10 +675,10 @@ pub const OPTIONS: &[Opt] = &[
         "--batch-size",
         "<ROWS>",
         "Most rows of prompt in one step while a prompt is read alone. Above --ubatch-size \
-         only for a mixture of experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B): its expert slots in \
-         VRAM lend the room for the step's rows for its time, and every expert is read once a \
-         step, not once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter \
-         such a step is read layer by layer, and a request that arrives waits for a piece of \
+         only for a mixture of experts: its expert slots in VRAM lend the room for the step's \
+         rows for its time, and every expert is read once a step, not once per --ubatch-size \
+         rows. With K and V in f16 or q8 and no DFlash drafter such a step is read layer by \
+         layer, and a request that arrives waits for a piece of \
          it; otherwise it waits for the step in flight [default: for a mixture of experts 32768 \
          layer by layer, else 8192, as far as the slots can lend the room; for a dense \
          model --ubatch-size]",
@@ -686,7 +693,9 @@ pub const OPTIONS: &[Opt] = &[
          prompt read alone runs in (no wider than --batch-size), whose scratch is VRAM the \
          expert slots lend for the prompt and give back after it, and the model keeps the \
          devices' rows [default: what a thirty-second of the smaller device's \
-         memory holds for a mixture of experts, 512 for a dense model]",
+         memory holds for a mixture of experts; for a dense model 512, or 1024 where that \
+         reads prompts faster and the context leaves the VRAM for it and --ram the memory it \
+         locks]",
     )
     .short("-ub"),
     Opt::model(
@@ -1176,8 +1185,8 @@ pub const OPTIONS: &[Opt] = &[
          and the small model against the CPU on every device, and fixed benchmarks of the \
          models found. Writes a JSON report and a summary for a hardware report; nothing is sent \
          anywhere. quick takes a few minutes, full adds contexts of 32k tokens and repeats. \
-         Besides the two options below it takes only --ram, --vram, --devices, --log-format \
-         and --log-file (the log goes beside the report without one)",
+         Besides the two options below it takes only --models-dir, --ram, --vram, --devices, \
+         --log-format and --log-file (the log goes beside the report without one)",
     )
     .heading("The self-check, on the command line only."),
     Opt::command(
