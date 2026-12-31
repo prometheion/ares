@@ -64,11 +64,11 @@
 //! - In templates, a few things follow MiniJinja where llama.cpp does something
 //!   else: `~` and `+` write floats, lists and mappings their own way; an index
 //!   into a string (`s[0]`, `s[-1]`) is by character where llama.cpp indexes
-//!   bytes; operators on values of unlike types (`1 < 'a'`, `true + 1`) may
-//!   succeed where llama.cpp raises an error; whole numbers above 2^53 are exact
-//!   in arithmetic where llama.cpp computes with doubles. (`|length` of a string
-//!   counts bytes, as llama.cpp does.) None of this occurs in the templates of
-//!   the supported models.
+//!   bytes, and so is a slice and `|length` of a string; operators on values of
+//!   unlike types (`1 < 'a'`, `true + 1`) may succeed where llama.cpp raises an
+//!   error; whole numbers above 2^53 are exact in arithmetic where llama.cpp
+//!   computes with doubles. None of this occurs in the templates of the
+//!   supported models.
 //!
 //! # Speed
 //!
@@ -104,5 +104,5 @@ pub fn is_template_space(c: char) -> bool {
     jinja::is_space(c)
 }
 pub use fingerprint::fingerprint;
-pub use tokenizer::{EncodeOptions, TokenKind, Tokenizer};
+pub use tokenizer::{ControlTexts, EncodeOptions, TokenKind, Tokenizer};
 pub use vocab::SpecialTokens;

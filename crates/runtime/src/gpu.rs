@@ -432,7 +432,8 @@ impl<B: Backend> GpuExecutor<B> {
             let kernels = match B::Kernels::load(&device) {
                 Ok(kernels) => kernels,
                 Err(error) => {
-                    start_failure = Some((index, error.into()));
+                    let name = device_text::<B>(&device);
+                    start_failure = Some((index, not_set_up(index, &name, error.into())));
                     break;
                 }
             };
@@ -931,6 +932,15 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "without a message".to_owned())
 }
 
+/// The failure `error` of a start on device `index`, whose name is `name`.
+fn not_set_up(index: usize, name: &str, error: RuntimeError) -> RuntimeError {
+    let message = format!("{name}: could not be set up: {error}");
+    match error.is_no_room() {
+        true => RuntimeError::NoRoom { device: index, message },
+        false => RuntimeError::Device { device: index, message },
+    }
+}
+
 fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), RuntimeError>>) {
     init.mailbox.bell.bind();
     let mailbox = init.mailbox.clone();
@@ -939,10 +949,6 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
     // Whatever goes wrong in this thread reaches the caller as an error that
     // names the device: a failure in the usual way, and a panic where panics
     // unwind (the release profile aborts instead, and the process says where).
-    let start_failed = |cause: String| RuntimeError::Device {
-        device: index,
-        message: format!("{name}: could not be set up: {cause}"),
-    };
     let mut worker = match panic::catch_unwind(AssertUnwindSafe(|| Worker::new(init))) {
         Ok(Ok(worker)) => {
             let _ = ready.send(Ok(()));
@@ -950,19 +956,13 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
         }
         Ok(Err(error)) => {
             model.abandon(index);
-            let failed = match error.is_no_room() {
-                true => RuntimeError::NoRoom {
-                    device: index,
-                    message: format!("{name}: could not be set up: {error}"),
-                },
-                false => start_failed(error.to_string()),
-            };
-            let _ = ready.send(Err(failed));
+            let _ = ready.send(Err(not_set_up(index, &name, error)));
             return;
         }
         Err(payload) => {
             model.abandon(index);
-            let _ = ready.send(Err(start_failed(format!("panicked: {}", panic_text(&*payload)))));
+            let panicked = RuntimeError::Thread(format!("panicked: {}", panic_text(&*payload)));
+            let _ = ready.send(Err(not_set_up(index, &name, panicked)));
             return;
         }
     };
@@ -1581,6 +1581,23 @@ mod tests {
         let none = RuntimeConfig { cache_ram: 0, ..config };
         let gpu = GpuConfig::new(&none, &cached);
         assert_eq!((gpu.checkpoints, gpu.ram_limit), (0, needed));
+    }
+
+    #[test]
+    fn a_start_failure_names_the_device_and_keeps_a_lack_of_room() {
+        let room =
+            not_set_up(1, "dev", RuntimeError::Model(ModelError::NoRoom("the full card".into())));
+        assert!(matches!(room, RuntimeError::NoRoom { device: 1, .. }), "{room:?}");
+        assert!(
+            room.to_string().contains("device 1: dev: could not be set up: model: the full card"),
+            "{room}"
+        );
+        let failed = not_set_up(0, "dev", RuntimeError::Thread("stopped".into()));
+        assert!(matches!(failed, RuntimeError::Device { device: 0, .. }), "{failed:?}");
+        assert!(
+            failed.to_string().contains("device 0: dev: could not be set up: stopped"),
+            "{failed}"
+        );
     }
 
     #[test]

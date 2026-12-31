@@ -517,9 +517,10 @@ in segment order, whichever drafter made them. Statistics count drafts by source
 `src/models/dflash.cpp` and `common/speculative.cpp`): five layers of the model's width, with no
 embedding table and no head (those are the model's).
 
-- For every computed token the model hands over its residual stream before the target layers (the
-  *taps*). The drafter fuses them (`fc`, a norm) and stores every layer's key and value of the
-  result at the token's position.
+- For every computed token the model hands over its tap before the target layers (the *taps*):
+  the residual stream (`layer_input`), or what the layer's first half reads, the mixed streams
+  (`attn_input`). The drafter fuses them (`fc`, a norm) and stores every layer's key and value of
+  the result at the token's position.
 - A pass takes the block `[newest token, mask x 7]` at the next positions and runs it through its
   layers: RMS norm, a dynamic convolution of two taps over the block before and after attention and
   the feed-forward part, attention over the stored cells of the last 2048 positions and the block
@@ -532,6 +533,16 @@ embedding table and no head (those are the model's).
 - The chain is the greedy walk through that lattice: at each position the best score after the pick
   before. Its probability is the pick's share of the softmax of that row, which the conductor reads
   like the MTP block's.
+
+**The tap** comes from `dflash.target_feature_tap`: `layer_input` is the residual (the mean of the
+hyper-connection streams of a mixture), `attn_input` what the layer's first half reads (the mixed
+streams the read of the layer's first mixer leaves at `m`). Without the key the target decides:
+Qwen4-35B-A3B (the mixture whose file gives a context of 1 048 576 tokens) reads the attention
+input, every other model the residual. The load line says which tap and whether the file or the model
+chose it. A dense model has one stream, where the residual is not normed or mixed, and refuses
+`attn_input` from a file by name. `tools/dflash-gguf.py` writes the key from
+`dflash_config.feature_tap_mode` (`hc_mean` -> `layer_input`, `attn_mix` -> `attn_input`), and for
+a 35B target defaults to `attn_input`, as llama.cpp's converter does.
 
 **Attention inside the block** follows the file (`dflash.attention.causal`, SGLang's `is_causal`):
 Inco AI's drafters let every row see every row of the block; RadixArk's drafter of Qwen4-35B-A3B is
@@ -573,7 +584,7 @@ drafter's: the fusion, the ring, the pass, the selector, the walk, the list. A m
 
 | | The 27B (`dense/part/dflash.rs`) | The mixtures (`mixture/part/dflash.rs`) |
 | --- | --- | --- |
-| Tap | the residual `x` before each target block; under a tensor split every device holds it after the merge, the drafter's device reads its own | the mean of the four hyper-connection streams before each target layer: the residual after the read of the layer's first mixer (the read applies the write before it), `hc` streams of `n` values per row |
+| Tap | the residual `x` before each target block; under a tensor split every device holds it after the merge, the drafter's device reads its own | the tap `dflash.target_feature_tap` names: without it `layer_input` for Flash-Next (the mean of the four hyper-connection streams after the read of the layer's first mixer, `hc` streams of `n` values per row) and `attn_input` for Qwen4-35B-A3B (the mixed streams the read leaves at `m`, one row of `n` values) |
 | Embedding of a token | its row of the table in page-locked host memory, decoded on the host | its row decoded on the host from the mapped file |
 | Draft head | the draft plan's (the first rows of the output head on the drafter's device, the draft vocabulary when there is one), in its own layout and products | the output head in the file's layout, the drafter's products |
 | Device | the draft plan's: one device, the one that embeds under a tensor split, the last one under a layer split | the part that holds the streams and the head: one device, or the mixer of two devices on every layer; or a device of its own that part drives (below) |
@@ -590,7 +601,7 @@ config that names one, in `dflash_config` or at the top level.
 scores of the first and the drafts to the CPU reference on a made-up model with both. The logits and the
 scores tell the two apart; the drafts of that model are the same either way.
 
-A mixture with a DFlash drafter does not read prompts layer by layer: the drafter reads the residual
+A mixture with a DFlash drafter does not read prompts layer by layer: the drafter reads the tap
 of a step's rows.
 
 **Inject.** A tap goes through its share of `fc` as soon as the model's layer gives it (the fusion
@@ -798,7 +809,8 @@ head drives it, with a stream, kernels and books of memory of its own. Two lanes
 (`ares_gpu::Lane`) connect the two devices: peer copies where each reaches the other's memory,
 page-locked host memory between them otherwise.
 
-- **Taps.** The tap hook takes the mean of the streams on the head's device. A step of up to 8
+- **Taps.** The tap hook takes the tap's rows on the head's device: the mean of the streams, or
+  the copy of one stream. A step of up to 8
   rows, which may run as recorded CUDA graphs, keeps them in rows of every tap at fixed addresses
   (a row of `taps x n_embd`), and they go in one parcel after the model's last layer: nothing in
   a graph waits for the other device. A wider step's tap goes in pieces of up to 1 024 rows as

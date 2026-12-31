@@ -332,6 +332,9 @@ are read as the model writes them, and a namespace it makes up is taken off: `ba
 (a tool `bash.run`), an unknown name such as `bash.exec` stays as the model wrote it; only
 `bash.bash` is still `bash`.
 
+Send tools in `tools` and their results in `tool` messages. The markers of a chat template are
+read as text when a message spells them.
+
 | `tool_choice` | The reply |
 | --- | --- |
 | `auto` (default) | free until the model opens a call; then calls only |

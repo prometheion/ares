@@ -2920,7 +2920,7 @@ fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
     }
 }
 
-/// A DFlash drafter reads the residual of a step's rows, so a model placed for prompts read
+/// A DFlash drafter reads taps of a step's rows, so a model placed for prompts read
 /// layer by layer (its slot plan sized for passes) refuses it by name, instead of opening
 /// frames larger than the placement counted (#409 review).
 #[test]
@@ -6664,6 +6664,8 @@ struct TreeForce {
     next_positions: Vec<u32>,
     /// Per window of the last draft-only step: how many draft places it asked.
     links: Vec<u32>,
+    /// The probabilities of every draft so far.
+    probs: Vec<f32>,
 }
 
 /// A device part of the model's that overrides the draft trees of its model
@@ -6735,7 +6737,9 @@ impl DeviceModel for BranchedPart {
         self.part.model_draft_ms()
     }
     fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
-        self.part.model_draft_probs(out)
+        let before = out.len();
+        self.part.model_draft_probs(out);
+        self.force.lock().unwrap().probs.extend_from_slice(&out[before..]);
     }
     fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
         self.part.model_draft_tree(out);
@@ -6924,6 +6928,66 @@ fn a_dflash_tree_in_a_mixture_commits_a_branched_multi_row_path() {
         accepted[0] > 0 && accepted[1] > 0,
         "the branched path accepted fewer than two drafts: {tested:?} {accepted:?}"
     );
+}
+
+/// The tap a drafter's file names reaches the device of a model the runtime runs
+/// ([`Qwen4Exp::with_dflash`]): with `attn_input` the same drafter has other chances for its
+/// drafts than with `layer_input`, which is what this model gives a file without the key.
+#[test]
+fn a_mixture_gives_its_dflash_drafter_the_tap_its_file_names() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(43);
+    let drafter = |tap: Option<&str>| {
+        let name = format!("q4rt-dflash-tap-{}.gguf", tap.unwrap_or("none"));
+        let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let mut made = common::dflash::on_device(false);
+        if let Some(tap) = tap {
+            made = made.str("dflash.target_feature_tap", tap);
+        }
+        std::fs::write(&file, made.build()).unwrap();
+        Arc::new(ares_model::dflash::File::open(&file).unwrap())
+    };
+    let chances = |tap: Option<&str>| -> Vec<f32> {
+        let devices = open_devices(Placement::One);
+        let gguf = Gguf::open(&path).unwrap();
+        let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+        let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+        let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+            .unwrap()
+            .with_dflash(drafter(tap))
+            .expect("the drafter fits the model");
+        let inner = Arc::new(inner);
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: SLOTS,
+            window_rows: 4,
+            warm_up: false,
+            ..RuntimeConfig::default()
+        };
+        let force = Arc::new(Mutex::new(TreeForce::default()));
+        let (shared, part, vocab) = (force.clone(), inner.clone(), inner.vocab());
+        let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+            Ok(Box::new(BranchedPart { part: part.open(cx)?, force: shared.clone(), vocab }))
+        }));
+        let mut gpu = GpuConfig::new(&config, &*model);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom += 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+        ask(&runtime, 1, &prompt(40, 5), 8);
+        runtime.shutdown();
+        let mut force = force.lock().unwrap();
+        std::mem::take(&mut force.probs)
+    };
+    let [plain, residual, mixed] = [None, Some("layer_input"), Some("attn_input")].map(chances);
+    eprintln!("RES first drafts: {:?} {:?} {:?}", &plain[..3], &residual[..3], &mixed[..3]);
+    // The first pass stands on the prompt alone, whose text is the same.
+    let far = |a: &[f32], b: &[f32]| a.iter().zip(b).take(3).any(|(a, b)| (a - b).abs() > 1e-2);
+    assert!(!far(&plain, &residual), "a file without the key reads the residual here");
+    assert!(far(&mixed, &residual), "the drafter reads the residual whatever its file names");
 }
 
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its
