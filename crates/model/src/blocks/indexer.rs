@@ -19,7 +19,7 @@
 //! - [`Indexer::commit`]: the raw keys of the rows that count go into the carry (a direct row
 //!   at once, a draft window's accepted rows at the next step's commit);
 //! - [`Indexer::select`]: the rows past the dense limit score the blocks they see
-//!   ([`score_rows`] rows at a time, into one buffer of scores), select their cells as lists
+//!   ([`score_rows`] rows at a time or more, into one buffer of scores), select their cells as lists
 //!   by the kind of entry the tables name, and hand the lists over to the attention's plan.
 //!
 //! Which products make the queries and raw keys, where the scratch lies and how the lists are
@@ -36,8 +36,9 @@ use ares_runtime::ModelError;
 use super::{PAGE_ENTRY, invalid, kv};
 use crate::pipeline::Shape;
 
-/// Rows past the dense limit score and select this many at a time, into one buffer of scores, so
-/// that the buffer does not grow with the rows of a step. A row's scores take 4 bytes per block
+/// The rows the buffer of the block scores has room for where a sequence has all its cells. The rows past the
+/// dense limit score and select so many at a time, or more while the sequences are shorter
+/// ([`Indexer::rows_at_once`]): the buffer does not grow with the rows of a step. A row's scores take 4 bytes per block
 /// of the longest sequence, so the rows go by the cells of a block, and the buffer takes 256
 /// bytes a cell whatever a block is: 256 rows of blocks of four, 64 of single cells.
 pub(crate) const fn score_rows(block: u32) -> u32 {
@@ -305,12 +306,14 @@ impl Indexer {
     }
 
     /// The selection of the cells each row past the dense limit reads: the rows' block scores
-    /// and lists, [`score_rows`] rows at a time, and the hand-over of the lists to the
-    /// attention's plan.
+    /// and lists, as many rows at a time as the buffer of the scores holds of the longest sequence
+    /// ([`Indexer::rows_at_once`]), and the hand-over of the lists to the attention's plan. The scores of a
+    /// step of more than [`MAX_BATCH`] rows come from the kernels for many, on the tensor cores where the
+    /// backend has such.
     ///
     /// # Safety
     ///
-    /// The contracts of `ares_cuda::Q4Kernels::{block_scores, select, hand_over}`.
+    /// The contracts of `ares_cuda::Q4Kernels::{block_scores, block_scores_of_many, select, hand_over}`.
     pub unsafe fn select<B: Gpu>(
         &self,
         kernels: &B::IndexerKernels,
