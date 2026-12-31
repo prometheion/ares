@@ -27,6 +27,7 @@ the release's notes.
 - The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#628)
 - With both cards on every layer, a long prompt could give a wrong answer (#631)
 - With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
+- Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
 
 ### Other
 
