@@ -132,6 +132,10 @@ mod tower;
 mod transfer;
 mod weights;
 
+pub use ares_core::layers::{
+    AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
+    StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
+};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
@@ -167,11 +171,7 @@ pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
     PrefillChoice,
 };
-pub use layers::{
-    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
-    NormKind, RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord, StreamRead, Wire,
-    partial_wire_bytes,
-};
+pub use layers::{LayerKernels, MAX_MERGE_WIDTH, MergeNorm};
 pub use memory::{
     DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
     WeightPtr, host_bytes_outside_rss,

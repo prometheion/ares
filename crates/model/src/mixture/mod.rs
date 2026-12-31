@@ -174,6 +174,12 @@ impl From<ares_vulkan::Error> for Error {
     }
 }
 
+impl From<ares_core::Invalid> for Error {
+    fn from(error: ares_core::Invalid) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
 /// What the runtime hears of an error of the model on its devices: the part's
 /// own error as it is, anything else as its message.
 impl From<Error> for ares_runtime::ModelError {

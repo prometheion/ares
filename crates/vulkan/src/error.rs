@@ -101,6 +101,12 @@ pub(crate) fn submission_error(
     }
 }
 
+impl From<ares_core::Invalid> for Error {
+    fn from(error: ares_core::Invalid) -> Self {
+        Error::Invalid { what: error.what, detail: error.detail }
+    }
+}
+
 impl Error {
     /// The Vulkan result code, when a Vulkan call reported one.
     pub fn code(&self) -> Option<i32> {

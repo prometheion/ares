@@ -905,15 +905,6 @@ fn choice_back(c: ares_vulkan::PrefillChoice) -> PrefillChoice {
     PrefillChoice { ty, measured, path: path_back(path), probe_ms, fp4: None }
 }
 
-fn vk_dims(d: StepDims) -> ares_vulkan::StepDims {
-    ares_vulkan::StepDims {
-        n_rows: d.n_rows,
-        n_segs: d.n_segs,
-        max_seg_rows: d.max_seg_rows,
-        n_out: d.n_out,
-    }
-}
-
 fn vk_indexer(s: crate::IndexerShape) -> ares_vulkan::IndexerShape {
     ares_vulkan::IndexerShape {
         n_head: s.n_head,
@@ -955,75 +946,6 @@ fn vk_ngram(s: crate::NgramShape) -> ares_vulkan::NgramShape {
         factor: s.factor,
         conv_kernel: s.conv_kernel,
         dilation: s.dilation,
-    }
-}
-
-fn vk_embed_rows(r: &EmbedRows) -> ares_vulkan::EmbedRows {
-    ares_vulkan::EmbedRows {
-        ty: r.ty,
-        n_vocab: r.n_vocab,
-        n_embd: r.n_embd,
-        kept: ares_vulkan::KeptRows {
-            rows: vk(r.kept.rows),
-            tokens: vk(r.kept.tokens),
-            count: r.kept.count,
-        },
-        staged: vk(r.staged),
-    }
-}
-
-fn vk_norm_kind(k: NormKind) -> ares_vulkan::NormKind {
-    match k {
-        NormKind::Rms => ares_vulkan::NormKind::Rms,
-        NormKind::L2 => ares_vulkan::NormKind::L2,
-    }
-}
-
-fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
-    ares_vulkan::RopeParams {
-        dim: r.dim,
-        freq_base: r.freq_base,
-        sections: r.sections,
-        normal: r.normal,
-        yarn: r.yarn.map(|y| ares_vulkan::RopeYarn {
-            factor: y.factor,
-            low: y.low,
-            high: y.high,
-            keep: y.keep,
-            magnitude: y.magnitude,
-        }),
-    }
-}
-
-fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
-    ares_vulkan::AttentionShape {
-        n_head: s.n_head,
-        n_kv_head: s.n_kv_head,
-        head_dim: s.head_dim,
-        separate_gate: s.separate_gate,
-        normal_rope: s.normal_rope,
-    }
-}
-
-fn vk_state_format(f: StateFormat) -> ares_vulkan::StateFormat {
-    match f {
-        StateFormat::F32 => ares_vulkan::StateFormat::F32,
-        StateFormat::F16 => ares_vulkan::StateFormat::F16,
-    }
-}
-
-fn vk_commit_set(c: CommitSet) -> ares_vulkan::CommitSet {
-    match c {
-        CommitSet::Deferred => ares_vulkan::CommitSet::Deferred,
-        CommitSet::Direct => ares_vulkan::CommitSet::Direct,
-        CommitSet::All => ares_vulkan::CommitSet::All,
-    }
-}
-
-fn vk_wire(w: Wire) -> ares_vulkan::Wire {
-    match w {
-        Wire::F16 => ares_vulkan::Wire::F16,
-        Wire::F32 => ares_vulkan::Wire::F32,
     }
 }
 
@@ -1098,14 +1020,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::LayerKernels::embed_gather(
-                self,
-                stream,
-                vk(step),
-                vk_dims(dims),
-                &vk_embed_rows(source),
-                vk(out),
-            )
+            ares_vulkan::LayerKernels::embed_gather(self, stream, vk(step), dims, source, vk(out))
         }?)
     }
 
@@ -1125,7 +1040,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::head_norm(
                 self,
                 stream,
-                vk_norm_kind(kind),
+                kind,
                 vk(x),
                 weight.map(vk),
                 vk(y),
@@ -1153,7 +1068,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk(x),
                 weight.map(vk),
                 vk(y),
@@ -1173,14 +1088,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::LayerKernels::rope_table(
-                self,
-                stream,
-                vk(step),
-                vk_dims(dims),
-                vk(table),
-                vk_rope(rope),
-            )
+            ares_vulkan::LayerKernels::rope_table(self, stream, vk(step), dims, vk(table), rope)
         }?)
     }
 
@@ -1207,8 +1115,8 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
-                vk_attention_shape(shape),
+                dims,
+                shape,
                 rope_dim,
                 eps,
                 vk(qg),
@@ -1243,7 +1151,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
                 l2_eps,
                 (vk(qkv), apart),
@@ -1281,9 +1189,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_state_format(format),
+                format,
                 vk(q),
                 vk(kv),
                 vk(alpha),
@@ -1320,9 +1228,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_state_format(format),
+                format,
                 vk(kv),
                 vk(alpha),
                 vk(beta_in),
@@ -1351,9 +1259,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_commit_set(which),
+                which,
                 (vk(qkv), apart),
                 vk(conv_state),
                 conv_slot_stride,
@@ -1385,9 +1293,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_state_format(format),
+                format,
                 (vk(qkv), apart),
                 vk(kv),
                 vk(alpha),
@@ -1583,7 +1491,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::partial_to_wire(
                 self,
                 stream,
-                vk_wire(form),
+                form,
                 vk(p),
                 vk(wire),
                 n_rows,
@@ -1612,7 +1520,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::merge_wire(
                 self,
                 stream,
-                vk_wire(form),
+                form,
                 vk(x),
                 vk(own),
                 vk(peers),
@@ -2305,7 +2213,7 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_indexer(shape),
                 vk_key_format(format),
                 vk_index_norm(norm),
@@ -2343,9 +2251,9 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_indexer(shape),
-                vk_commit_set(which),
+                which,
                 vk(attn_rows),
                 vk(raw),
                 vk(rope),
@@ -2954,7 +2862,7 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_ngram(shape),
                 vk(r),
                 vk(gated),
@@ -2984,9 +2892,9 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_ngram(shape),
-                vk_commit_set(which),
+                which,
                 vk(nrm),
                 vk(history),
                 slot_stride,
@@ -3043,24 +2951,6 @@ mod tests {
             assert_eq!(form(from), to);
             assert_eq!(form_back(to), from);
         }
-        for (from, to) in
-            [(NormKind::Rms, ares_vulkan::NormKind::Rms), (NormKind::L2, ares_vulkan::NormKind::L2)]
-        {
-            assert_eq!(vk_norm_kind(from), to);
-        }
-        for (from, to) in [
-            (StateFormat::F32, ares_vulkan::StateFormat::F32),
-            (StateFormat::F16, ares_vulkan::StateFormat::F16),
-        ] {
-            assert_eq!(vk_state_format(from), to);
-        }
-        for (from, to) in [
-            (CommitSet::Deferred, ares_vulkan::CommitSet::Deferred),
-            (CommitSet::Direct, ares_vulkan::CommitSet::Direct),
-            (CommitSet::All, ares_vulkan::CommitSet::All),
-        ] {
-            assert_eq!(vk_commit_set(from), to);
-        }
         for (from, to) in [
             (crate::KeyFormat::F32, ares_vulkan::KeyFormat::F32),
             (crate::KeyFormat::F16, ares_vulkan::KeyFormat::F16),
@@ -3072,10 +2962,6 @@ mod tests {
             (crate::SelectionRule::WholeBlocks, ares_vulkan::SelectionRule::WholeBlocks),
         ] {
             assert_eq!(vk_selection(from), to);
-        }
-        for (from, to) in [(Wire::F16, ares_vulkan::Wire::F16), (Wire::F32, ares_vulkan::Wire::F32)]
-        {
-            assert_eq!(vk_wire(from), to);
         }
         for (from, to) in [
             (CacheFormat::F16, ares_vulkan::CacheFormat::F16),
@@ -3091,63 +2977,6 @@ mod tests {
 
     #[test]
     fn the_structures_keep_every_field() {
-        assert_eq!(
-            vk_dims(StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }),
-            ares_vulkan::StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }
-        );
-        let rows = EmbedRows {
-            ty: GgmlType::Q3_K,
-            n_vocab: 248_320,
-            n_embd: 5120,
-            kept: crate::KeptRows { rows: at(0x1000), tokens: at(0x2000), count: 7 },
-            staged: at(0x3000),
-        };
-        assert_eq!(
-            vk_embed_rows(&rows),
-            ares_vulkan::EmbedRows {
-                ty: GgmlType::Q3_K,
-                n_vocab: 248_320,
-                n_embd: 5120,
-                kept: ares_vulkan::KeptRows {
-                    rows: ares_vulkan::DevicePtr::from_raw(0x1000),
-                    tokens: ares_vulkan::DevicePtr::from_raw(0x2000),
-                    count: 7,
-                },
-                staged: ares_vulkan::DevicePtr::from_raw(0x3000),
-            }
-        );
-        assert_eq!(
-            vk_rope(RopeParams {
-                dim: 64,
-                freq_base: 1e7,
-                sections: [11, 11, 10, 0],
-                normal: false,
-                yarn: None,
-            }),
-            ares_vulkan::RopeParams {
-                dim: 64,
-                freq_base: 1e7,
-                sections: [11, 11, 10, 0],
-                normal: false,
-                yarn: None,
-            }
-        );
-        assert_eq!(
-            vk_attention_shape(AttentionShape {
-                n_head: 24,
-                n_kv_head: 4,
-                head_dim: 256,
-                separate_gate: false,
-                normal_rope: false
-            }),
-            ares_vulkan::AttentionShape {
-                n_head: 24,
-                n_kv_head: 4,
-                head_dim: 256,
-                separate_gate: false,
-                normal_rope: false
-            }
-        );
         let geo = CacheGeometry {
             k: CacheFormat::Q8,
             v: CacheFormat::Q5,

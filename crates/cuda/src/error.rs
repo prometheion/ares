@@ -69,6 +69,12 @@ pub enum Error {
     DevicesLost(String),
 }
 
+impl From<ares_core::Invalid> for Error {
+    fn from(error: ares_core::Invalid) -> Self {
+        Error::Invalid { what: error.what, detail: error.detail }
+    }
+}
+
 impl Error {
     /// The driver's error code, when the driver reported one.
     pub fn code(&self) -> Option<i32> {

@@ -54,6 +54,10 @@ mod tower;
 pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
+pub use ares_core::layers::{
+    AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
+    StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
+};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
@@ -95,14 +99,10 @@ pub use kernels::{
     WeightRange,
 };
 pub use layers::{
-    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, RopeParams, RopeYarn,
-    Segment, StateFormat, StepDims, StepRecord, StreamRead,
+    DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, LayerKernels,
+    chunk_stripe, chunks_by_default,
 };
-pub use layers::{
-    DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, chunk_stripe,
-    chunks_by_default,
-};
-pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
+pub use layers::{MERGE_MAX_WIDTH, MergeNorm};
 pub use memory::{DeviceBuffer, ExpertTable, HostRegistration, PinnedBuffer, WeightPtr};
 pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};

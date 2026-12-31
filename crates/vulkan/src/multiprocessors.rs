@@ -105,12 +105,13 @@ fn most_at_once(limit: u32, time: &mut dyn FnMut(u32) -> Result<f32>) -> Result<
     // The launches of one workgroup of the last rounds, two a round: what comes before the first
     // launch of a number is what came after the last of the number before.
     let mut ones = VecDeque::with_capacity(4 * NEAR + 2);
-    let single = |ones: &mut VecDeque<f32>, time: &mut dyn FnMut(u32) -> Result<f32>| {
-        for _ in 0..2 {
-            ones.push_back(time(1)?);
-        }
-        Ok(())
-    };
+    let single =
+        |ones: &mut VecDeque<f32>, time: &mut dyn FnMut(u32) -> Result<f32>| -> Result<()> {
+            for _ in 0..2 {
+                ones.push_back(time(1)?);
+            }
+            Ok(())
+        };
     for _ in 0..NEAR {
         single(&mut ones, time)?;
     }

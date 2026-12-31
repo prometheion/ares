@@ -7,16 +7,23 @@
 //! makes "does it fit" a question answered before anything is allocated
 //! ([`ledger`]) and the one timing loop of the measurements at load ([`timing`]).
 
+pub mod error;
 pub mod experts;
 pub mod ggml_type;
+pub mod layers;
 pub mod ledger;
 pub mod memory;
 pub mod recurrent;
 pub mod timing;
 pub mod units;
 
+pub use error::Invalid;
 pub use experts::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 pub use ggml_type::GgmlType;
+pub use layers::{
+    AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
+    StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
+};
 pub use ledger::{Ledger, LedgerError};
 pub use memory::DevicePtr;
 pub use recurrent::{GatedNorm, LayerForms, OutputGate, RecurrentForm, RecurrentShape};
