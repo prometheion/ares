@@ -11,7 +11,8 @@
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Error, IndexerShape, Q4Kernels, SelectionRule, Stream, Wait,
+    Device, DeviceBuffer, DevicePtr, Error, IndexerShape, Module, Q4Kernels, SelectionRule, Stream,
+    Wait,
 };
 
 #[test]
@@ -22,6 +23,11 @@ fn an_illegal_address_takes_the_devices_from_the_process_and_an_open_says_so() {
     }
     let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };
     let device = Device::open(0, Wait::Block).unwrap();
+    // A module loaded before the fault: asking it for a kernel after the fault reaches the
+    // driver with the spoiled context, whose error is the driver's and not a missing function.
+    let ptx = b".version 8.0\n.target sm_75\n.address_size 64\n.visible .entry k() { ret; }\n\0";
+    let module = Module::load(&device, ptx).unwrap();
+    module.function("k").unwrap();
     {
         let stream = Stream::new(&device, 0).unwrap();
         let q4 = Q4Kernels::load(&device).unwrap();
@@ -61,4 +67,6 @@ fn an_illegal_address_takes_the_devices_from_the_process_and_an_open_says_so() {
             other => panic!("device {ordinal} opened after the fault: {other:?}"),
         }
     }
+    let error = module.function("k").unwrap_err();
+    assert!(!matches!(error, Error::NoSuchKernel(_)), "{error}");
 }

@@ -53,7 +53,9 @@ impl Module {
         Ok(Self(Arc::new(ModuleInner { device: device.clone(), raw })))
     }
 
-    /// The kernel named `name`. The returned handle keeps the module loaded.
+    /// The kernel named `name`, [`Error::NoSuchKernel`] where the module has none. The returned
+    /// handle keeps the module loaded. The driver may load the kernel's code only now, so on a full
+    /// device this can fail for want of memory.
     pub fn function(&self, name: &str) -> Result<Function> {
         let driver = self.0.device.bind()?;
         let c_name = CString::new(name).map_err(|_| Error::NoSuchKernel(name.to_owned()))?;
@@ -61,9 +63,10 @@ impl Module {
         // SAFETY: the name is NUL-terminated and the module is alive.
         let code =
             unsafe { (driver.api.module_get_function)(&mut raw, self.0.raw, c_name.as_ptr()) };
-        if code != CUDA_SUCCESS {
+        if code == CUDA_ERROR_NOT_FOUND {
             return Err(Error::NoSuchKernel(name.to_owned()));
         }
+        driver.check("cuModuleGetFunction", code)?;
         Ok(Function { _module: self.clone(), raw })
     }
 }

@@ -14,6 +14,7 @@ the release's notes.
 
 ### Bug fixes
 
+- A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
 - The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
 - A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
