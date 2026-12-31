@@ -373,7 +373,7 @@ It covers everything besides the tokens that changes the stored bytes:
   of the load before, a dense model split over several cards keeps the shares it measured in a
   `<model>-<hash>.split` file in the cache directory, named for the key (the model, the cards,
   the backend and the options the shares depend on), and takes them again while they fit the
-  memory (#626);
+  memory and hold the context wanted about as well as shares chosen now (#626);
 - the LoRA configuration a request applies, when the model was loaded with adapters: each
   adapter's file fingerprint and the scale of every adapter (`ares_runtime::lora::lora_key`,
   where `0.0` and `-0.0` are the same scale), which extends the chain's root, so different

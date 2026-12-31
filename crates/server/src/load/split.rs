@@ -89,8 +89,16 @@ impl Kept {
 /// Writes `text` as the split file `file`. A file that cannot be written costs the next load
 /// the measurement, which the log says.
 pub(super) fn write(file: &Path, text: &str) {
-    let parent = file.parent().map_or(Ok(()), std::fs::create_dir_all);
-    if let Err(error) = parent.and_then(|()| std::fs::write(file, text)) {
+    // Whole or not at all: another load may read the file meanwhile, and a cut list of shares
+    // would still parse.
+    let part = file.with_extension(format!("split-{}", std::process::id()));
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&part, text))
+        .and_then(|()| std::fs::rename(&part, file));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&part);
         tracing::warn!(
             "the split of the devices could not be kept in {} ({error}): the next load measures \
              its own, and the prompt cache's state on SSD of this one is not read there unless \

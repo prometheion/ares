@@ -988,18 +988,32 @@ impl Planning<'_> {
         let keep = options.cache.as_deref().filter(|_| {
             options.shares.is_none() && !matches!(options.attention, AttentionShares::Given(_))
         });
+        let mut chosen = None;
         if let Some(dir) = keep
             && let Some(kept) = KeptSplit::read(dir, &options.model, key, split, devices.len())
         {
             match self.fits_kept(devices, &kept.spread) {
-                Ok(()) => {
-                    tracing::info!(
-                        "plan: the shares of the split are the ones kept before for the prompt \
-                         cache's state on SSD ({})",
-                        kept.file.display()
-                    );
-                    return Ok((kept.spread, "kept from an earlier load", None));
-                }
+                Ok(fit) => match self.holds_clearly_more(options, site, devices, split, fit) {
+                    None => {
+                        tracing::info!(
+                            "plan: the shares of the split are the ones kept before for the \
+                             prompt cache's state on SSD ({})",
+                            kept.file.display()
+                        );
+                        return Ok((kept.spread, "kept from an earlier load", None));
+                    }
+                    Some((spread, why, fresh)) => {
+                        tracing::info!(
+                            "plan: the shares kept in {} hold {} tokens of context where shares \
+                             chosen now hold {}: the store of the load before cannot be used, \
+                             and the shares are chosen anew",
+                            kept.file.display(),
+                            plan::pool_tokens(fit, self.parallel),
+                            plan::pool_tokens(fresh, self.parallel)
+                        );
+                        chosen = Some((spread, why));
+                    }
+                },
                 Err(why) => tracing::info!(
                     "plan: the shares kept in {} do not fit the memory of this load as it is \
                      ({why}): the store of the load before cannot be used, and the shares are \
@@ -1008,7 +1022,10 @@ impl Planning<'_> {
                 ),
             }
         }
-        let (spread, why) = self.spread(options, site, devices, split)?;
+        let (spread, why) = match chosen {
+            Some(chosen) => chosen,
+            None => self.spread(options, site, devices, split)?,
+        };
         let to_keep = match (keep, KeptSplit::text(key, &spread)) {
             (Some(dir), Some(text)) => {
                 Some((split::keyed_file(dir, &options.model, &key.text()), text))
@@ -1018,15 +1035,16 @@ impl Planning<'_> {
         Ok((spread, why, to_keep))
     }
 
-    /// Whether `devices` hold the model spread as `spread` with the least context a device is
-    /// chosen for; `Err` says what is short where they do not.
-    fn fits_kept(&self, devices: &[DeviceFacts], spread: &Spread) -> Result<(), String> {
+    /// The pages of sequence state `devices` hold with the model spread as `spread`, where that
+    /// is the least context a device is chosen for or more; `Err` says what is short where it
+    /// is not.
+    fn fits_kept(&self, devices: &[DeviceFacts], spread: &Spread) -> Result<u32, String> {
         let placement = self.estimate.place(spread, self.part).map_err(|e| e.to_string())?;
         let footprint = self.footprint_of(&placement, devices);
         let fit = self.pages_that_fit(devices, &footprint);
         let need = plan::pool_pages(self.smallest, self.parallel);
         if fit >= need {
-            return Ok(());
+            return Ok(fit);
         }
         let short = join(
             devices.iter().zip(&footprint).filter_map(|(device, f)| {
@@ -1048,6 +1066,28 @@ impl Planning<'_> {
         } else {
             format!("they hold {fit} pages of sequence state where the plan needs {need}: {short}")
         })
+    }
+
+    /// The shares chosen now with the pages they hold, where the shares kept hold `kept` pages
+    /// and that is clearly less (by more than a sixteenth) than these, and short of the context
+    /// wanted: with no `--context` the plan wants the model's default as far as the devices hold
+    /// it, and shares kept while another program held memory, or beside another model, would
+    /// hold it to less for ever. `None` where the kept shares do as well.
+    fn holds_clearly_more(
+        &self,
+        options: &LoadOptions,
+        site: &Site,
+        devices: &[DeviceFacts],
+        split: SplitKind,
+        kept: u32,
+    ) -> Option<(Spread, &'static str, u32)> {
+        if options.context.is_some() || kept >= plan::pool_pages(self.wish.tokens, self.parallel) {
+            return None;
+        }
+        let (spread, why) = self.spread(options, site, devices, split).ok()?;
+        let placement = self.estimate.place(&spread, self.part).ok()?;
+        let fit = self.pages_that_fit(devices, &self.footprint_of(&placement, devices));
+        (u64::from(kept) * 16 < u64::from(fit) * 15).then_some((spread, why, fit))
     }
 
     /// The context, as asked when `fit` pages hold it, else what fits of the
@@ -3487,12 +3527,28 @@ mod tests {
         SplitKey,
         Vec<DeviceFacts>,
     ) {
+        kept_case_asking(tag, Some(1024))
+    }
+
+    /// [`kept_case`] with `context` as the `--context` of the load.
+    fn kept_case_asking(
+        tag: &str,
+        context: Option<u32>,
+    ) -> (
+        ares_testing::temp::TempDir,
+        PathBuf,
+        Gguf,
+        LoadOptions,
+        Options,
+        SplitKey,
+        Vec<DeviceFacts>,
+    ) {
         use ares_model::qwen35::synthetic::{Shape as Made, Synthetic};
         let dir = ares_testing::temp::TempDir::new(tag);
         let model = dir.file("model.gguf", &Synthetic::new(Made::served()).bytes());
         let gguf = Gguf::open(&model).unwrap();
         let options = LoadOptions {
-            context: Some(1024),
+            context,
             parallel: Some(2),
             cache: Some(dir.path().to_path_buf()),
             ..LoadOptions::new(&model)
@@ -3755,5 +3811,69 @@ mod tests {
             assert_eq!(spread, expected);
             assert!(pending.is_some(), "the new shares are kept over the damaged file");
         }
+    }
+
+    /// #626: with no `--context`, kept shares that fit the least context but hold clearly less
+    /// of the context wanted than shares chosen now are not taken (they were chosen while
+    /// another program held memory, or beside another model); kept shares that hold the context
+    /// wanted, or about as much as shares chosen now (those chosen before), are.
+    #[test]
+    fn kept_shares_that_hold_clearly_less_context_are_measured_anew() {
+        let (dir, model, gguf, options, part, key, wide) =
+            kept_case_asking("dense-kept-less", None);
+        let plan = dense_planning(&gguf, &part, &options);
+        let site = site();
+        let wished = plan::pool_pages(plan.wish.tokens, plan.parallel);
+        let need = plan::pool_pages(plan.smallest, plan.parallel);
+        // Shares kept where the second device had little room: most of the attention heads
+        // (and so of K and V) on the first.
+        let saved = Spread::TensorWithAttention(vec![0.5, 0.5], vec![0.9, 0.1]);
+        let placement = plan.estimate.place(&saved, &part).unwrap();
+        let footprint = plan.footprint_of(&placement, &wide);
+        let rooms = |pages: u32| {
+            let room = |i: usize| {
+                VRAM_HEADROOM
+                    + footprint[i].fixed(plan.parallel)
+                    + footprint[i].per_page * u64::from(pages)
+            };
+            vec![
+                DeviceFacts { room: room(0), ..wide[0].clone() },
+                DeviceFacts { room: 64 << 30, ..wide[1].clone() },
+            ]
+        };
+        let file = split::keyed_file(dir.path(), &model, &key.text());
+        let tight = rooms(wished / 2);
+        let held = |devices: &[DeviceFacts], spread: &Spread| {
+            let placement = plan.estimate.place(spread, &part).unwrap();
+            plan.pages_that_fit(devices, &plan.footprint_of(&placement, devices))
+        };
+        let kept_fit = held(&tight, &saved);
+        let (fresh, _) = plan.spread(&options, &site, &tight, SplitKind::Tensor).unwrap();
+        let fresh_fit = held(&tight, &fresh);
+        assert!(need < kept_fit && kept_fit < wished, "{need} {kept_fit} {wished}");
+        assert!(
+            kept_fit * 16 < fresh_fit * 15,
+            "kept {kept_fit}, fresh {fresh_fit}, wished {wished}"
+        );
+        split::write(&file, &KeptSplit::text(&key, &saved).unwrap());
+        let (spread, why, pending) =
+            plan.spread_of(&options, &site, &tight, SplitKind::Tensor, &key).unwrap();
+        assert_ne!(why, "kept from an earlier load", "{spread:?}");
+        assert_eq!(spread, fresh);
+        let (kept_file, text) = pending.expect("the new shares are kept over the old");
+        assert_eq!(kept_file, file);
+        split::write(&kept_file, &text);
+        // The new shares are taken the next time.
+        let (again, why, pending) =
+            plan.spread_of(&options, &site, &tight, SplitKind::Tensor, &key).unwrap();
+        assert_eq!((again, why), (fresh, "kept from an earlier load"));
+        assert!(pending.is_none());
+        // Kept shares are taken where they hold the context wanted.
+        split::write(&file, &KeptSplit::text(&key, &saved).unwrap());
+        let roomy = rooms(wished * 2);
+        let (spread, why, pending) =
+            plan.spread_of(&options, &site, &roomy, SplitKind::Tensor, &key).unwrap();
+        assert_eq!((spread, why), (saved.clone(), "kept from an earlier load"));
+        assert!(pending.is_none());
     }
 }
