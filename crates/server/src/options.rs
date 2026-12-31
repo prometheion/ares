@@ -504,7 +504,7 @@ pub const OPTIONS: &[Opt] = &[
          RDNA 3 and RDNA 2 are for testers)\n\
          vulkan: the devices run through the Vulkan backend: every GPU with a Vulkan driver, \
          Intel and integrated ones tried on one device; one device, or a split by layers over \
-         several (a mixture not on AMD's drivers)\n\
+         several (a mixture on AMD's drivers stays on one card)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs; \
          else hip where every card is an RDNA 4 card the build has kernels for; else vulkan]",
     )
@@ -513,19 +513,19 @@ pub const OPTIONS: &[Opt] = &[
         "--split",
         "<KIND>",
         "single: one device holds the model\n\
-         tensor: every device holds a slice of every block; a mixture's first device holds the \
-         streams and the attention, the others shares of the recurrent heads and of the \
-         experts; refused on Vulkan and for a mixture whose experts are narrower than the \
-         model\n\
-         layer: every device holds a range of blocks; a mixture times a few ranges at load \
-         and keeps the fastest, unless --shares names them\n\
-         [default: single on one device. A dense model: single if one device holds it with \
-         the context named (8192 tokens without --context), else tensor, or layer on Vulkan. \
-         A mixture: tensor on two devices that can write each other's memory (peer access; \
-         without it through page-locked host memory), else layer; on three or more devices \
-         layer; on Vulkan layer over several NVIDIA devices and one card on AMD's drivers. On \
-         two or more devices the first start compares these ways with the main card alone and \
-         keeps the fastest]",
+         tensor: every device holds a slice of every block; of a mixture the first device holds \
+         the streams and the attention, the others shares of the recurrent heads and of the \
+         experts; refused on Vulkan, and for a mixture on HIP and where its experts are \
+         narrower than the model\n\
+         layer: every device holds a range of blocks; a mixture times a few ranges at load and \
+         keeps the fastest, unless --shares names them\n\
+         [default: single on one device. A dense model: single if one device holds it with the \
+         context named (8192 tokens without --context), else tensor, or layer on Vulkan. A \
+         mixture: tensor on two CUDA devices that can write each other's memory (peer access), \
+         else layer; with --split tensor and no peer access the devices exchange through \
+         page-locked host memory. On three or more devices, on HIP and on Vulkan a mixture goes \
+         layer; Vulkan on AMD's drivers keeps it on one card. On two or more devices the first \
+         start compares the ways with the main card alone and keeps the fastest]",
     )
     .choices(&["single", "tensor", "layer"]),
     Opt::model(
