@@ -1606,6 +1606,23 @@ mod tests {
     }
 
     #[test]
+    fn a_start_failure_names_the_device_and_keeps_a_lack_of_room() {
+        let room =
+            not_set_up(1, "dev", RuntimeError::Model(ModelError::NoRoom("the full card".into())));
+        assert!(matches!(room, RuntimeError::NoRoom { device: 1, .. }), "{room:?}");
+        assert!(
+            room.to_string().contains("device 1: dev: could not be set up: model: the full card"),
+            "{room}"
+        );
+        let failed = not_set_up(0, "dev", RuntimeError::Thread("stopped".into()));
+        assert!(matches!(failed, RuntimeError::Device { device: 0, .. }), "{failed:?}");
+        assert!(
+            failed.to_string().contains("device 0: dev: could not be set up: stopped"),
+            "{failed}"
+        );
+    }
+
+    #[test]
     fn stopping_handles_joins_already_started_device_threads() {
         let mailbox = Arc::new(Mailbox {
             bell: Bell::new(),
