@@ -74,6 +74,7 @@ the release's notes.
 - A mixture stepped by hand, as in tests and tools, no longer frees its memory while a kernel still waits for the other card (#600)
 - A study: the attention layers of the 27B and Muse Glimmer share too little for one small K and V code per token (#602)
 - A study: a better input for the early routers names a third to a half more of the experts that only the drive holds (#607)
+- Metrics count the experts a device reads where they lie in the RAM tier as `ares_expert_read_in_place_total`, documented in `docs/user/api.md` (#0)
 
 ## 0.1.0 - 2026-12-29
 

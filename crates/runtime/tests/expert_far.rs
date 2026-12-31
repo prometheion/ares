@@ -104,6 +104,30 @@ fn a_miss_is_read_where_it_lies_in_ram_and_is_not_uploaded() {
     assert_eq!((stats.miss_from_disk, stats.miss_from_ram), (2 * layers, 2 * layers), "{stats:?}");
 }
 
+/// A pick that finds its expert published in RAM counts as a miss by where its bytes lie
+/// (from RAM) and as a read in place (`far_reads`, the metric
+/// `ares_expert_read_in_place_total`), with no upload and no wait.
+#[test]
+fn a_pick_of_a_published_expert_counts_as_a_miss_from_ram_and_a_read_in_place() {
+    let mut rig = rig_in_ram(3, 4, None, |_| {});
+    rig.store.begin_step().unwrap();
+    route(&mut rig, 1, &[3, 5]);
+    rig.settle();
+    rig.store.end_step().unwrap();
+    rig.settle();
+    rig.store.take_stats();
+    rig.store.begin_step().unwrap();
+    assert_eq!(route(&mut rig, 2, &[3, 5]), 0, "published records need no wait");
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let stats = rig.store.take_stats();
+    let layers = LAYERS as u64;
+    assert_eq!((stats.picks, stats.hits), (2 * layers, 0), "{stats:?}");
+    assert_eq!((stats.miss_from_ram, stats.far_reads), (2 * layers, 2 * layers), "{stats:?}");
+    assert_eq!(stats.miss_from_disk + stats.miss_on_its_way, 0, "{stats:?}");
+    assert_eq!(stats.uploads, 0, "{stats:?}");
+}
+
 #[test]
 fn a_file_read_through_the_page_cache_leaves_its_experts_aligned_for_the_kernels() {
     // Such a file is read from any byte to any byte (a block of 1): the kernels' loads of 16
