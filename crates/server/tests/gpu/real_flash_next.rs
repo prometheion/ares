@@ -462,8 +462,16 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
     };
 
     // No profile: the warm-up fills the tiers, and the profile is written.
-    let (server, line) = start();
-    assert!(line.contains("none for this model file") && line.contains("written now"), "{line}");
+    let (mut server, line) = start();
+    assert!(line.contains("none for this model file"), "{line}");
+    assert!(
+        server
+            .logged()
+            .iter()
+            .any(|line| line.contains("expert profile") && line.contains("written now")),
+        "{:#?}",
+        server.logged()
+    );
     let written = profile();
     assert_eq!(written.len(), 1, "one profile, in the directory of --cache");
     let first = std::fs::read(&written[0]).unwrap();
@@ -496,7 +504,9 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
         "none",
     ]);
     let mut server = Server::spawn(command, SLOW);
-    server.wait_for_log("the price of a step was measured");
+    // The price of a step is measured after the fill (768021fe0), so wait for the
+    // warm-up phase to begin: the fill is running then.
+    server.wait_for_log("load phase warm-up");
     server.signal("TERM");
     let signalled = Instant::now();
     let status = server.wait_exit();
@@ -530,8 +540,16 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
     let middle = damaged.len() / 2;
     damaged[middle] ^= 0x5a;
     std::fs::write(&written[0], &damaged).unwrap();
-    let (server, line) = start();
-    assert!(line.contains("ignored: it is damaged") && line.contains("written now"), "{line}");
+    let (mut server, line) = start();
+    assert!(line.contains("ignored: it is damaged"), "{line}");
+    assert!(
+        server
+            .logged()
+            .iter()
+            .any(|line| line.contains("expert profile") && line.contains("written now")),
+        "{:#?}",
+        server.logged()
+    );
     hash_table(&server);
     server.stop();
     assert_ne!(std::fs::read(&written[0]).unwrap(), damaged);
@@ -589,7 +607,11 @@ fn flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access() {
     assert!(log.contains("no peer access"), "the links are described: {log}");
     assert!(log.contains("plan: layers 0.."), "the plan splits by layers: {log}");
     assert!(log.contains("layer by layer"), "prompts are read layer by layer: {log}");
-    assert!(log.contains("the warm-up read a text"), "the start read the warm-up text: {log}");
+    assert!(
+        log.contains("reads a text of German, English and code")
+            && log.contains("the warm-up took"),
+        "the start read the warm-up text: {log}"
+    );
     let client: &Client = &server;
     let ask = |question: &str| {
         let body = client.chat(question, json!({"max_tokens": 80, "temperature": 0}));
