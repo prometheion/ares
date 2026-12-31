@@ -52,6 +52,7 @@ mod placement;
 mod pool;
 mod products;
 mod ram;
+mod split;
 mod start;
 mod vram;
 
