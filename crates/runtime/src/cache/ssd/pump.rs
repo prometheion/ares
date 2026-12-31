@@ -16,7 +16,7 @@ impl Cache {
 
     /// What the level on SSD has done, when there is one.
     pub(crate) fn ssd_counters(&mut self) -> SsdCounters {
-        self.collect();
+        self.take_results();
         self.ssd.as_mut().map_or_else(SsdCounters::default, Ssd::counters)
     }
 
@@ -291,7 +291,7 @@ impl Cache {
     /// again.
     pub(in crate::cache) fn await_transit(&mut self, names: &[ChainHash]) {
         loop {
-            self.collect();
+            self.take_results();
             let (Some(ram), Some(ssd)) = (&mut self.in_ram, &mut self.ssd) else { return };
             let away = names
                 .iter()
@@ -321,7 +321,7 @@ impl Cache {
     /// 6406 rows, 26 to 30 s to the first token on the RTX 3060).
     pub(in crate::cache) fn await_states(&mut self, hashes: &[ChainHash]) {
         loop {
-            self.collect();
+            self.take_results();
             let Some(ssd) = &mut self.ssd else { return };
             let first = hashes.iter().copied().find(|hash| {
                 ssd.at_hand(*hash)
@@ -404,7 +404,7 @@ impl Cache {
     }
 
     /// Takes what the writer and the readers have finished.
-    pub(in crate::cache) fn collect(&mut self) {
+    pub(in crate::cache) fn take_results(&mut self) {
         loop {
             let Some(ssd) = &mut self.ssd else { return };
             let Ok(done) = ssd.from_writer.try_recv() else { break };
@@ -574,7 +574,7 @@ impl Cache {
     /// from the drive, which enter the index here. Then RAM writes what only
     /// it holds when it is too full. Called between steps.
     pub(crate) fn pump(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
-        self.collect();
+        self.take_results();
         if let Some(ssd) = &mut self.ssd {
             let now = super::day::now();
             // The file is the writer's work: a busy drive can take seconds for

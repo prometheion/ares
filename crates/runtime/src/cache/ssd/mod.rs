@@ -103,10 +103,13 @@ use crate::exec::{Executor, HostBytes, Transfer, TransferKind, TransitPart};
 use crate::model::Durable;
 
 mod day;
+mod late;
 mod pace;
 mod pump;
 mod queue;
 mod stop;
+
+pub use late::LateWriters;
 
 /// The longest tail under `prior` with the state at its end that `rest`
 /// starts with, of `store`, of those `wanted` takes: its name and its cells.
@@ -153,6 +156,8 @@ const READ_AHEAD: usize = RESERVE as usize / 2;
 const LOCKED_PATIENCE: Duration = Duration::from_secs(1);
 /// [`SsdConfig::stop_limit`] unless the config says another.
 const STOP_LIMIT: Duration = Duration::from_secs(120);
+/// How long the collect may wait for buffers before it drops the end of the plan.
+pub(super) const COLLECT_LIMIT: Duration = Duration::from_secs(5);
 
 /// Where the level on SSD lies and how large it may get.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -675,12 +680,21 @@ pub(crate) struct Ssd {
     from_writer: Receiver<WriteDone>,
     /// The writer's way back, for a record the budget keeps from it: it comes back as one the
     /// writer could not write.
-    back: Sender<WriteDone>,
+    back: Option<Sender<WriteDone>>,
     writer: Option<JoinHandle<()>>,
     from_day: Receiver<DayDone>,
     pub(super) writing: usize,
     /// How many of those are checkpoints.
     writing_states: usize,
+    /// The most state buffers in transit the level may make: [`STATE_BUFFERS`], raised during
+    /// the collect to what the plan's checkpoints need.
+    state_buffers: usize,
+    /// What the machine has left for new state buffers during the collect; `None` otherwise.
+    state_bytes_left: Option<u64>,
+    /// The queue, the writer and the day belong to a [`late::LateWriter`] now.
+    handed_off: bool,
+    /// What the late writer changed while the engine was gone, for a level still read in a test.
+    late: Option<Arc<Mutex<late::LateStats>>>,
     /// What was written in the last day, and the most a day may take.
     pub(super) day: WrittenDay,
     budget: Option<u64>,
@@ -813,6 +827,8 @@ impl Ssd {
             ares_store::Config { max_bytes: config.max_bytes, segment_bytes: config.segment_bytes };
         std::fs::create_dir_all(&config.dir)
             .map_err(|e| format!("{}: {e}", config.dir.display()))?;
+        let store_dir = config.dir.join(fingerprint.hex());
+        LateWriters::wait_for_store(&store_dir, late::RELOAD_PATIENCE);
         let begun = Instant::now();
         let store = loop {
             match PageStore::open(&config.dir, fingerprint, limits) {
@@ -861,11 +877,15 @@ impl Ssd {
             parked: None,
             queued: HashSet::new(),
             from_writer,
-            back,
+            back: Some(back),
             writer: Some(writer),
             from_day,
             writing: 0,
             writing_states: 0,
+            state_buffers: STATE_BUFFERS,
+            state_bytes_left: None,
+            handed_off: false,
+            late: None,
             day: WrittenDay::new(Some(config.dir.join(day::FILE)), day::now()),
             budget: config.write_budget,
             log: config.log.clone(),
@@ -944,6 +964,24 @@ impl Ssd {
 
     /// What the level has done and holds.
     pub(crate) fn counters(&mut self) -> SsdCounters {
+        if let Some(late) = &self.late {
+            let mut late = late.lock().unwrap_or_else(|e| e.into_inner());
+            let (day, hour) = late.day.sums(day::now());
+            let store = self.shared.store();
+            return SsdCounters {
+                bytes_written_day: day,
+                bytes_written_hour: hour,
+                write_budget: self.budget.unwrap_or(0),
+                store_pages: store.len() as u64,
+                store_states: store.states() as u64,
+                store_bytes: store.bytes(),
+                write_ns: late.counters.write_ns + self.shared.sync_ns.load(Ordering::Relaxed),
+                states_held: self.shared.queue.held(),
+                transit_bytes: self.made_states as u64 * self.durable.state_room(),
+                pending: late.writing as u64,
+                ..late.counters
+            };
+        }
         let (day, hour) = self.day.sums(day::now());
         let store = self.shared.store();
         SsdCounters {
@@ -1046,7 +1084,7 @@ impl Ssd {
         // so that its buffer goes where a failed write's goes and it is not tried again.
         if self.spent() {
             let done = WriteDone { kind, hash, parts, bytes: None, ns: 0, over_budget: true };
-            if self.back.send(done).is_ok() {
+            if self.back.as_ref().is_some_and(|back| back.send(done).is_ok()) {
                 self.writing += 1;
                 self.writing_states += state;
             }
@@ -1093,7 +1131,7 @@ impl Ssd {
     /// made, without waiting for the writer.
     pub(super) fn spare_state_buffers(&self) -> usize {
         self.free_states.len()
-            + STATE_BUFFERS.saturating_sub(self.made_states)
+            + self.state_buffers.saturating_sub(self.made_states)
             + usize::from(self.kept.is_some())
             + usize::from(self.parked.as_ref().is_some_and(|parked| !parked.due))
     }
@@ -1122,7 +1160,7 @@ impl Ssd {
     /// new one, or the one of the checkpoint that waits now. Never the
     /// buffer of one that is with the writer or was written last.
     pub(super) fn park_buffer(&mut self) -> Option<Vec<TransitPart>> {
-        if self.free_states.is_empty() && self.made_states >= STATE_BUFFERS {
+        if self.free_states.is_empty() && self.made_states >= self.state_buffers {
             return self.take_parked();
         }
         self.state_buffer()
@@ -1161,8 +1199,14 @@ impl Ssd {
     /// A buffer for a checkpoint in transit, without waiting: the one the
     /// checkpoint written last stays in goes last.
     fn state_buffer(&mut self) -> Option<Vec<TransitPart>> {
+        let need: u64 = self.durable.state_bytes.iter().sum();
         let made = self.free_states.pop().or_else(|| {
-            (self.made_states < STATE_BUFFERS).then(|| {
+            let room = self.made_states < self.state_buffers
+                && self.state_bytes_left.is_none_or(|left| left >= need);
+            room.then(|| {
+                if let Some(left) = &mut self.state_bytes_left {
+                    *left = left.saturating_sub(need);
+                }
                 self.made_states += 1;
                 self.durable
                     .state_bytes
@@ -1383,15 +1427,24 @@ impl Ssd {
         self.cut.insert(last);
     }
 
-    /// Stops the threads, after the writer has written what it was given.
-    pub(crate) fn close(&mut self) {
-        self.shared.queue.close();
+    /// Stops the readers, before the queue and the writer go to a late writer or the level closes.
+    pub(super) fn stop_readers(&mut self) {
         self.to_readers = None;
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
         for reader in self.readers.drain(..) {
             let _ = reader.join();
+        }
+    }
+
+    /// Stops the threads, after the writer has written what it was given.
+    pub(crate) fn close(&mut self) {
+        if self.handed_off {
+            self.stop_readers();
+            return;
+        }
+        self.shared.queue.close();
+        self.stop_readers();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
         }
         while let Ok(done) = self.from_day.try_recv() {
             self.day.looked(done);

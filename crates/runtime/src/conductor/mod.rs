@@ -1205,15 +1205,16 @@ impl Conductor {
             self.handle(command);
         }
         self.finish_everything(FinishReason::Cancelled);
-        // What is worth keeping on SSD is written before the devices go: what
+        // What is worth keeping on SSD is collected before the devices go: what
         // only RAM holds, and the pages and checkpoints of the devices. The
         // saves that wait for a record (the last request's end state) run in
-        // one of copies alone first.
+        // one of copies alone first. A late writer takes the queue after the
+        // devices are released.
         if self.failed.is_none() {
             self.copies_alone();
         }
         if let (Some(cache), None) = (&mut self.cache, &self.failed) {
-            cache.drain(&mut self.pool, &mut *self.exec);
+            let _ = cache.collect(&mut self.pool, &mut *self.exec);
         }
         self.exec.shutdown();
     }

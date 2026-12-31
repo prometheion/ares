@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use ares_runtime::{RuntimeConfig, SsdConfig, SsdGate, SsdLog, SyntheticConfig, SyntheticModel};
 
@@ -128,6 +128,70 @@ fn a_slow_drive_gets_the_stop_plan_whole_and_the_next_start_finds_it() {
     assert_eq!(c.run.text, fresh(&older_turn, 20));
     assert!(c.report.cached_tokens >= 219, "{:?}", c.report);
     assert_eq!(c.report.replayed_rows, 0, "{:?}", c.report);
+    e.consistent();
+}
+
+/// `Runtime::shutdown` returns while the drive is held, and once the gate opens the late writer
+/// has the whole stop plan on the store.
+#[test]
+fn shutdown_returns_while_the_gate_holds_the_writer_and_the_store_gets_the_plan() {
+    let dir = TempDir::new("shutdown-gate");
+    let model = model(1, |_| {});
+    let shut = Arc::new((Mutex::new(true), Condvar::new()));
+    struct Open(Arc<(Mutex<bool>, Condvar)>);
+    impl Open {
+        fn open(&self) {
+            *self.0.0.lock().unwrap() = false;
+            self.0.1.notify_all();
+        }
+    }
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+    let gate = shut.clone();
+    let before_write = SsdGate(Arc::new(move || {
+        let (shut, changed) = &*gate;
+        drop(changed.wait_while(shut.lock().unwrap(), |shut| *shut).unwrap());
+    }));
+    let at = SsdConfig {
+        before_write: Some(before_write),
+        stop_limit: Duration::from_secs(30),
+        ..store(&dir.0)
+    };
+    let e = engine(&model, config(256, 8, Some(at)));
+    let first = text_of(201, 200);
+    let a = e.ask(&first, 20);
+    let open = Open(shut);
+    let (done, returned) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            e.rt.shutdown();
+            let _ = done.send(());
+        });
+        match returned.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) => {}
+            Err(_) => {
+                open.open();
+                handle.join().unwrap();
+                panic!("shutdown waited for the held drive");
+            }
+        }
+        // The gate still holds the writer: shutdown must not have waited for it.
+        open.open();
+        handle.join().unwrap();
+    });
+    // The late writer went on after shutdown and wrote the plan: every record is there.
+    let s = stored(&model, &dir.0);
+    assert_eq!(s.store_pages, 15, "{s:?}");
+    assert!(s.store_states >= 4, "{s:?}");
+    let e = engine(&model, config(256, 8, Some(store(&dir.0))));
+    let second = format!("{first}{}{}", a.run.text, text_of(202, 40));
+    let b = e.ask(&second, 20);
+    assert_eq!(b.run.text, fresh(&second, 20));
+    assert_eq!(b.report.cached_tokens, 219, "{:?}", b.report);
+    assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
     e.consistent();
 }
 
