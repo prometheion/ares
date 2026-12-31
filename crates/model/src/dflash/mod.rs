@@ -11,7 +11,7 @@ pub mod config;
 pub mod device;
 pub mod reference;
 
-pub use config::{ARCHITECTURE, Config, Error, Weights};
+pub use config::{ARCHITECTURE, Config, Error, Tap, TapChoice, TapSource, Weights};
 pub use device::{Drafter, DrafterBytes, DrafterSetup, LayoutLoad, PassSeq, TreeInject, bytes_of};
 pub use reference::{
     Cells, DraftTree, Lattice, MtpLink, Reference, TreeNode, TreePolicy, grow_tree, mtp_tree,

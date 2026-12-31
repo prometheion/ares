@@ -154,6 +154,9 @@ thread_local! {
     /// How the passes of the models this test thread opens are handed over from device to device
     /// ([`handing_as`]).
     static HANDING: std::cell::Cell<HandOver> = const { std::cell::Cell::new(HandOver::Groups) };
+    /// Whether the worker of the models this test thread opens on two devices that share every layer
+    /// holds experts only ([`with_worker_of_experts`]).
+    static EXPERTS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sets how the passes of the models this thread opens are handed over until the guard drops: the
@@ -166,6 +169,19 @@ fn handing_as(handing: HandOver) -> impl Drop {
         }
     }
     Restore(HANDING.replace(handing))
+}
+
+/// Sets until the guard drops whether the worker of the models this thread opens holds experts only
+/// (`core_share` 1, the shared expert on the mixer), as the trial at load keeps it on the two
+/// development cards, or half of the recurrent heads and the shared expert too.
+fn with_worker_of_experts(only: bool) -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPERTS_ONLY.set(self.0);
+        }
+    }
+    Restore(EXPERTS_ONLY.replace(only))
 }
 
 fn options(
@@ -191,8 +207,8 @@ fn options(
         spread: match placement {
             Placement::Shared => Spread::Tensor {
                 mixer: Some(0),
-                core_share: Some(0.5),
-                shared_on_mixer: Some(false),
+                core_share: Some(if EXPERTS_ONLY.get() { 1.0 } else { 0.5 }),
+                shared_on_mixer: Some(EXPERTS_ONLY.get()),
                 worker_shares: None,
             },
             _ => Spread::Layers,
@@ -2904,7 +2920,7 @@ fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
     }
 }
 
-/// A DFlash drafter reads the residual of a step's rows, so a model placed for prompts read
+/// A DFlash drafter reads taps of a step's rows, so a model placed for prompts read
 /// layer by layer (its slot plan sized for passes) refuses it by name, instead of opening
 /// frames larger than the placement counted (#409 review).
 #[test]
@@ -3307,7 +3323,7 @@ fn start_shared(
     stall: Duration,
     lag: Option<WorkerLag>,
     wrapped: impl FnOnce(Wrapped) -> Arc<dyn Model>,
-) -> Runtime {
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::Shared);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -3328,7 +3344,7 @@ fn start_shared(
     let mut gpu = GpuConfig::new(&config, &*model);
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
-    Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts")
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
 /// What an engine that has gone left behind: the threads of its devices, and the bytes this
@@ -3366,7 +3382,7 @@ fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
     for rows in [20, 40, 64] {
         let prompt = prompt(rows, 5);
         let lag = Some(WorkerLag::Overtaken);
-        let runtime =
+        let (runtime, _) =
             start_shared(&path, 16, Duration::from_secs(10), lag, |model| Arc::new(model));
         let answer = submit(&runtime, 1, &prompt, 8).recv_timeout(Duration::from_secs(60));
         let failure = runtime.failure();
@@ -3377,6 +3393,87 @@ fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
         assert_eq!(answer.len(), 8);
         assert_near_the_reference(&format!("{rows} rows"), &path, &prompt, &answer[..2]);
     }
+}
+
+/// With both devices on every layer, a worker whose thread stands still after it has seen that the
+/// mixer has not let a piece of a pass run, until the mixer has let it run and paused the pass before
+/// the next, runs the piece as well. It took the pause for that piece and left it out, and both
+/// devices waited for each other until the engine gave the step up: with a request that cut into a
+/// long prompt on a busy machine.
+#[test]
+fn a_pause_that_overtakes_the_workers_look_leaves_no_piece_of_a_pass_out() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (long, short) = (prompt(480, 7), prompt(12, 8));
+    let lag = Some(WorkerLag::BetweenLooks);
+    let (runtime, model) =
+        start_shared(&path, 16, Duration::from_secs(5), lag, |model| Arc::new(model));
+    let long_rx = submit(&runtime, 1, &long, 8);
+    let begun = std::time::Instant::now();
+    while model.between_looks() != Some(true) {
+        assert!(begun.elapsed() < Duration::from_secs(60), "the worker never reached its hold");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let short_rx = submit(&runtime, 2, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(60));
+    let long_got = long_rx.recv_timeout(Duration::from_secs(60));
+    let paused = runtime.snapshot().map_or(0, |s| s.counters.steps_paused);
+    let failure = runtime.failure();
+    drop(model);
+    runtime.shutdown();
+    let answer = |got: Result<Result<Vec<u32>, String>, _>| {
+        got.expect("the request ends within a minute")
+            .unwrap_or_else(|e| panic!("{e} (the engine: {failure:?})"))
+    };
+    let (short_got, long_got) = (answer(short_got), answer(long_got));
+    assert!(paused >= 1, "the long prompt's pass never paused");
+    assert_near_the_reference("short", &path, &short, &short_got);
+    assert_near_the_reference("long", &path, &long, &long_got[..1]);
+}
+
+/// With both devices on every layer, a pass whose worker's thread stands still in the first layer
+/// between its wait for a micro-batch's input and the kernel that reads it gives the bits of one that
+/// is not held back. The worker has one buffer for the rows the mixer sends; in the first layer
+/// nothing kept the mixer from writing the next micro-batch's there before the worker had read, and
+/// the answer came from a mix of two micro-batches' rows. In both roles of the worker: with shared
+/// recurrent heads the mixer gets one micro-batch ahead there at most, with experts only nothing holds
+/// it at all. Every miss is uploaded, as the CPU's share, which goes by its times, moves the bits.
+#[test]
+fn a_worker_late_to_read_its_input_in_the_first_layer_of_a_pass_changes_no_bit() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let prompt = prompt(400, 5);
+    let mut wrong = Vec::new();
+    for role in ["shared heads", "experts only"] {
+        let _role = with_worker_of_experts(role == "experts only");
+        let [free, late] = [None, Some(WorkerLag::Input(Duration::from_millis(2)))].map(|lag| {
+            let (runtime, _) = start_serving_with_lag(
+                &path,
+                Placement::Shared,
+                16,
+                512,
+                32,
+                Serve::Stream,
+                None,
+                RuntimeConfig::default(),
+                lag,
+            );
+            let (tokens, probs) = ask_sampled(&runtime, 1, &prompt, 1, probed(), true);
+            runtime.shutdown();
+            let best: Vec<(u32, u32)> =
+                probs[0].alternatives.iter().map(|a| (a.token, a.logprob.to_bits())).collect();
+            (tokens, best)
+        });
+        assert_near_the_reference_after_drift(role, &path, &prompt, &free.0);
+        if free != late {
+            wrong.push(role);
+        }
+    }
+    assert!(wrong.is_empty(), "the late worker read another micro-batch's rows: {wrong:?}");
 }
 
 /// How an engine on two devices comes to its end in
@@ -3409,7 +3506,7 @@ fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
     let stall = Duration::from_secs(3);
     // What an engine that answers holds of each device.
     let healthy = |what: &str| {
-        let runtime = start_shared(&path, 16, stall, None, |model| Arc::new(model));
+        let (runtime, _) = start_shared(&path, 16, stall, None, |model| Arc::new(model));
         let answer = ask(&runtime, 1, &short, 8);
         let (_, up) = left_behind();
         runtime.shutdown();
@@ -3434,7 +3531,7 @@ fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
             End::Fails(device, step) => (None, Some(Fault { device, step, how: Failure::Error })),
             End::Panics(device, step) => (None, Some(Fault { device, step, how: Failure::Panic })),
         };
-        let runtime = start_shared(&path, 16, stall, lag, |model| match fault {
+        let (runtime, _) = start_shared(&path, 16, stall, lag, |model| match fault {
             Some(fault) => Arc::new(Faulty::new(model, fault)),
             None => Arc::new(model),
         });
@@ -6567,6 +6664,8 @@ struct TreeForce {
     next_positions: Vec<u32>,
     /// Per window of the last draft-only step: how many draft places it asked.
     links: Vec<u32>,
+    /// The probabilities of every draft so far.
+    probs: Vec<f32>,
 }
 
 /// A device part of the model's that overrides the draft trees of its model
@@ -6638,7 +6737,9 @@ impl DeviceModel for BranchedPart {
         self.part.model_draft_ms()
     }
     fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
-        self.part.model_draft_probs(out)
+        let before = out.len();
+        self.part.model_draft_probs(out);
+        self.force.lock().unwrap().probs.extend_from_slice(&out[before..]);
     }
     fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
         self.part.model_draft_tree(out);
@@ -6827,6 +6928,66 @@ fn a_dflash_tree_in_a_mixture_commits_a_branched_multi_row_path() {
         accepted[0] > 0 && accepted[1] > 0,
         "the branched path accepted fewer than two drafts: {tested:?} {accepted:?}"
     );
+}
+
+/// The tap a drafter's file names reaches the device of a model the runtime runs
+/// ([`Qwen4Exp::with_dflash`]): with `attn_input` the same drafter has other chances for its
+/// drafts than with `layer_input`, which is what this model gives a file without the key.
+#[test]
+fn a_mixture_gives_its_dflash_drafter_the_tap_its_file_names() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(43);
+    let drafter = |tap: Option<&str>| {
+        let name = format!("q4rt-dflash-tap-{}.gguf", tap.unwrap_or("none"));
+        let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let mut made = common::dflash::on_device(false);
+        if let Some(tap) = tap {
+            made = made.str("dflash.target_feature_tap", tap);
+        }
+        std::fs::write(&file, made.build()).unwrap();
+        Arc::new(ares_model::dflash::File::open(&file).unwrap())
+    };
+    let chances = |tap: Option<&str>| -> Vec<f32> {
+        let devices = open_devices(Placement::One);
+        let gguf = Gguf::open(&path).unwrap();
+        let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+        let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+        let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+            .unwrap()
+            .with_dflash(drafter(tap))
+            .expect("the drafter fits the model");
+        let inner = Arc::new(inner);
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: SLOTS,
+            window_rows: 4,
+            warm_up: false,
+            ..RuntimeConfig::default()
+        };
+        let force = Arc::new(Mutex::new(TreeForce::default()));
+        let (shared, part, vocab) = (force.clone(), inner.clone(), inner.vocab());
+        let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+            Ok(Box::new(BranchedPart { part: part.open(cx)?, force: shared.clone(), vocab }))
+        }));
+        let mut gpu = GpuConfig::new(&config, &*model);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom += 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+        ask(&runtime, 1, &prompt(40, 5), 8);
+        runtime.shutdown();
+        let mut force = force.lock().unwrap();
+        std::mem::take(&mut force.probs)
+    };
+    let [plain, residual, mixed] = [None, Some("layer_input"), Some("attn_input")].map(chances);
+    eprintln!("RES first drafts: {:?} {:?} {:?}", &plain[..3], &residual[..3], &mixed[..3]);
+    // The first pass stands on the prompt alone, whose text is the same.
+    let far = |a: &[f32], b: &[f32]| a.iter().zip(b).take(3).any(|(a, b)| (a - b).abs() > 1e-2);
+    assert!(!far(&plain, &residual), "a file without the key reads the residual here");
+    assert!(far(&mixed, &residual), "the drafter reads the residual whatever its file names");
 }
 
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its

@@ -14,6 +14,19 @@ the release's notes.
 
 ### Bug fixes
 
+- A card whose memory is full while its kernels are loaded is named, with that reason; the message spoke of a missing function (#596)
+- The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
+- The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
+- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
+- In chat templates `|length` of a text counts characters, as slices do, so a template that cuts a text by its length cuts one with umlauts in the right place (#614)
+- A number that a chat template writes as it is keeps its digits: `1e-07` in an earlier tool call came out as `0.0` (#547)
+- A model on a file system without direct reads (a RAM disk) no longer ends in a "misaligned address" on a CUDA card that reads experts in RAM (#564)
+- A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
+- A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
+- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#633)
+- The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#628)
+- With both cards on every layer, a long prompt could give a wrong answer (#631)
+- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
 - Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
 
 ### Other

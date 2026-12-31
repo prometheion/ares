@@ -792,9 +792,17 @@ fn ram_source(ram: &SlotSet, stats: &mut StoreStats, expert: u32) -> Source {
 /// in blocks of `block` bytes: a read covers whole blocks, at most one more than the length
 /// rounded up (the matrix need not start on a block). What the store lays its RAM slots out
 /// with, for plans of memory made before it exists.
+///
+/// At least `RAM_MATRIX_ALIGN` bytes count as a block: a file system without direct reads is read
+/// byte by byte (block 1), and kernels that read an expert where it lies in RAM (`far.rs`) need
+/// its matrices as aligned as a slot of the device has them.
 pub fn ram_matrix_bytes(len: usize, block: usize) -> usize {
-    len.next_multiple_of(block.max(1)) + block.max(1)
+    let block = block.max(RAM_MATRIX_ALIGN);
+    len.next_multiple_of(block) + block
 }
+
+/// What the places of the matrices in the RAM tier are multiples of at least.
+const RAM_MATRIX_ALIGN: usize = 64;
 
 /// The fewest slots each layer has in each tier.
 ///

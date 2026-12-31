@@ -223,6 +223,7 @@ impl<A: DenseArchitecture> Dense<A> {
             file.config
                 .fits(shape.n_embd, shape.n_layer(), shape.n_vocab)
                 .map_err(|e| PlacementError(e.to_string()))?;
+            file.config.tap_for(shape.n_ctx, false).map_err(|e| PlacementError(e.to_string()))?;
         }
         let trained = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
             OpenError::Placement(PlacementError(format!(

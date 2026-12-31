@@ -419,6 +419,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         fill.ready = waiting;
 
         // Reads, as far as the pace and the room allow.
+        let mut settled = false;
         while fill.reading.len() < pace.reads {
             let Some(item) = fill.todo.front().copied() else { break };
             let (layer, expert) = (item.layer, item.expert);
@@ -449,26 +450,25 @@ impl<D: SlotDevice> ExpertStore<D> {
             if self.pieces.shrinking || (over && !self.ram_at_floor()) {
                 break;
             }
-            self.refresh_worth(layer);
-            let worth = self.ram_worth.layer(layer);
-            let ram = &self.ram.sets[layer];
-            // An expert that waits in RAM for its upload is worth nothing there by its heat,
-            // but its slot is not room: taken, the expert would be dropped from VRAM too.
-            let waits = |victim: u32| {
-                fill.ready.iter().any(|item| item.layer == layer && item.expert == victim)
-            };
-            let room = ram.n_free() > 0
-                || matches!(ram.victim(self.step, worth),
-                    Some((victim, w, false)) if w <= EMPTY_WORTH && !waits(victim));
-            if !room {
-                if fill.reading.is_empty() && fill.ready.is_empty() && self.is_quiet() {
+            if !self.fill_has_room(fill, layer) {
+                if !(fill.reading.is_empty() && fill.ready.is_empty() && self.is_quiet()) {
+                    break;
+                }
+                // Records hold the slots of experts that steps read where they lie (`far.rs`),
+                // also of those that are in VRAM by now. The next step would let go of them as
+                // it begins, and may do so now: no kernel runs. Once a call, for every layer:
+                // nothing arrives before the next one.
+                if !std::mem::replace(&mut settled, true) {
+                    self.far_settle()?;
+                }
+                if !self.fill_has_room(fill, layer) {
                     // Nothing of the fill will make room in this layer.
                     fill.todo.pop_front();
                     fill.stats.dropped += 1;
                     continue;
                 }
-                break;
             }
+            let worth = self.ram_worth.layer(layer);
             let started = self.ram.sets[layer].start_read(expert, Want::Demand, self.step, worth);
             let Start::Slot(swap) = started else {
                 fill.todo.pop_front();
@@ -486,5 +486,21 @@ impl<D: SlotDevice> ExpertStore<D> {
             fill.reading.push(item);
         }
         Ok(())
+    }
+
+    /// Whether a read of `fill` finds a slot in the RAM tier of `layer`: a free one, or one whose
+    /// member is worth nothing there.
+    fn fill_has_room(&mut self, fill: &TierFill, layer: usize) -> bool {
+        self.refresh_worth(layer);
+        let worth = self.ram_worth.layer(layer);
+        let ram = &self.ram.sets[layer];
+        // An expert that waits in RAM for its upload is worth nothing there by its heat,
+        // but its slot is not room: taken, the expert would be dropped from VRAM too.
+        let waits = |victim: u32| {
+            fill.ready.iter().any(|item| item.layer == layer && item.expert == victim)
+        };
+        ram.n_free() > 0
+            || matches!(ram.victim(self.step, worth),
+                Some((victim, w, false)) if w <= EMPTY_WORTH && !waits(victim))
     }
 }

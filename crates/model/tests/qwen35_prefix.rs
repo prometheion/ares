@@ -38,6 +38,7 @@ use ares_api::{
 };
 use ares_cuda::{CacheFormat, Device, Precision, Wait, device_count};
 use ares_model::qwen35::device::{Options, Qwen35, Rows, Session, Spread, Wanted};
+use ares_model::qwen35::synthetic::Shape as SyntheticShape;
 use ares_runtime::{
     Clock, ExecError, Executor, GpuConfig, GpuExecutor, Model, Pick, Runtime, RuntimeConfig,
     Snapshot, StepMeta, StepOutput, WakeCounts, Woke,
@@ -78,6 +79,16 @@ fn model_path() -> Option<common::ModelFile> {
 /// The served model for a test on CUDA alone.
 fn cuda_path() -> Option<common::ModelFile> {
     common::gpu::enabled().then(common::synthetic_qwen35_path)
+}
+
+/// A served model whose blocks are all recurrent: no attention layer, so every
+/// device of a split holds recurrent layers alone.
+fn recurrent_path() -> Option<common::ModelFile> {
+    let (cuda, vulkan) = (common::gpu::enabled(), common::gpu::vulkan_enabled());
+    (cuda || vulkan).then(|| {
+        let shape = SyntheticShape { n_layer: 4, interval: 5, ..SyntheticShape::served() };
+        ares_testing::synthetic::qwen35_file(shape)
+    })
 }
 
 /// Where the model goes.
@@ -529,6 +540,39 @@ fn a_prompt_that_parts_from_a_cached_one_inside_a_page_is_answered_as_without_a_
         let got = cached.ask(&b, 40);
         report("parting prompt", layout, &got);
         assert_same("the prompt that parts from the cached one", &cold, &got);
+        let c = cached.snapshot().counters;
+        assert!(
+            got.usage.cached_prompt_tokens > PAGE
+                && !got.usage.cached_prompt_tokens.is_multiple_of(PAGE),
+            "{layout:?}: the shared text ends inside a page: {:?}",
+            got.usage
+        );
+        assert!(
+            c.page_copies >= 1,
+            "{layout:?}: the partly used page is copied before it is written"
+        );
+    }
+}
+
+#[test]
+fn a_prompt_that_parts_from_a_cached_one_inside_a_page_with_recurrent_layers_alone() {
+    let Some(path) = recurrent_path() else { return };
+    // A model without an attention layer: every device of a split by layers
+    // holds recurrent layers alone, and a page holds nothing there.
+    let common = passage(3, 18);
+    let a = vec![user(format!("{common}\n\nCopy the first sentence of the text above."))];
+    let b = vec![user(format!("{common}\n\nCopy the last sentence of the text above."))];
+    for layout in layouts() {
+        let cold = rig(&path, layout, false, &|_, _| {}).ask(&b, 40);
+        let cached = rig(&path, layout, true, &|_, _| {});
+        let _ = cached.ask(&a, 8);
+        let got = cached.ask(&b, 40);
+        report("parting prompt with recurrent layers alone", layout, &got);
+        assert_same(
+            "the prompt that parts from the cached one with recurrent layers alone",
+            &cold,
+            &got,
+        );
         let c = cached.snapshot().counters;
         assert!(
             got.usage.cached_prompt_tokens > PAGE
