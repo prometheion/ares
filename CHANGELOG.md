@@ -14,6 +14,7 @@ the release's notes.
 
 ### Bug fixes
 
+- The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
 - A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
 - In chat templates `|length` of a text counts characters, as slices do, so a template that cuts a text by its length cuts one with umlauts in the right place (#614)
