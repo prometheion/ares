@@ -1791,6 +1791,77 @@ fn a_drafter_device_is_refused_for_the_mtp_block_and_without_a_drafter() {
     }
 }
 
+/// A DFlash drafter whose file names no tap, or names the attention input, is named with
+/// `-attn-input` only where the model gives it the attention input: Qwen4-35B-A3B. Flash-Next
+/// and the 27B keep their names, and their forms and verdicts are not measured again.
+#[test]
+fn the_attention_input_tap_names_the_files_and_verdicts_of_the_35b_drafter_alone() {
+    let key = |what: &str| format!("dflash.{what}");
+    let drafter = |tap: Option<&str>| -> Vec<u8> {
+        let values = vec![0.0f32; 64 * 8];
+        let mut builder = ares_gguf::GgufBuilder::new()
+            .str("general.architecture", ares_model::dflash::ARCHITECTURE)
+            .u32(&key("block_count"), 1)
+            .u32(&key("context_length"), 4096)
+            .u32(&key("embedding_length"), 64)
+            .u32(&key("feed_forward_length"), 64)
+            .u32(&key("attention.head_count"), 2)
+            .u32(&key("attention.head_count_kv"), 1)
+            .bool(&key("attention.causal"), false)
+            .f32(&key("rope.freq_base"), 10000.0)
+            .f32(&key("attention.layer_norm_rms_epsilon"), 1e-6)
+            .u32(&key("attention.key_length"), 32)
+            .u32(&key("attention.value_length"), 32)
+            .u32(&key("block_size"), 4)
+            .u32(&key("conv_kernel_size"), 2)
+            .u32(&key("conv_group_size"), 16)
+            .u32(&key("selector_rank"), 8)
+            .u32(&key("selector_top_k"), 4)
+            .u32_array(&key("target_layers"), &[1])
+            .u32(&key("attention.sliding_window"), 64)
+            .bool_array(&key("attention.sliding_window_pattern"), &[true])
+            .str_array("tokenizer.ggml.tokens", &["a", "b"])
+            .u32("tokenizer.ggml.mask_token_id", 0)
+            .tensor_f32("selector_hidden.weight", &[64, 8], &values)
+            .tensor_f32("blk.0.attn_conv_proj.weight", &[64, 8], &values);
+        if let Some(tap) = tap {
+            builder = builder.str(&key("target_feature_tap"), tap);
+        }
+        builder.build()
+    };
+    let root = scratch("drafters-tap");
+    let dir = Dir::new(&root);
+    let make = |name: &str, tap: Option<&str>| {
+        let path = root.join(name);
+        fs::write(&path, drafter(tap)).unwrap();
+        path
+    };
+    for (name, n_ctx, tap, wants_suffix) in [
+        ("35b-none", 1_048_576, None, true),
+        ("35b-layer", 1_048_576, Some("layer_input"), false),
+        ("35b-attn", 1_048_576, Some("attn_input"), true),
+        ("flash-none", 262_144, None, false),
+        ("flash-attn", 262_144, Some("attn_input"), true),
+    ] {
+        let mut model = synthetic();
+        model.shape.n_ctx = n_ctx;
+        let model_path = root.join(format!("{name}.gguf"));
+        fs::write(&model_path, trunk(&model)).unwrap();
+        let gguf = Gguf::open(&model_path).unwrap();
+        let path = make(&format!("{name}-dflash.gguf"), tap);
+        let options = LoadOptions::new(&model_path);
+        let wanted = Wanted { kind: Kind::Dflash, origin: Origin::File(path) };
+        let files = Files::of(&dir, &gguf, &wanted, &options).unwrap();
+        assert_eq!(
+            files.about.source.ends_with("-attn-input"),
+            wants_suffix,
+            "{name}: {}",
+            files.about.source
+        );
+        assert_eq!(files.stem.contains("-attn-input"), wants_suffix, "{name}");
+    }
+}
+
 /// A model by name whose file carries the older block, loaded by default with `--window` or
 /// `--draft-vocab`, is loaded without a drafter and without those options, which the log says:
 /// they are no mistake of the operator's where the default drafter is left out, as where a block

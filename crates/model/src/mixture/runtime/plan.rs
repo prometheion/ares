@@ -82,7 +82,7 @@ pub fn step_rows_for(
 /// without (`dflash`), reads a prompt wider than the parts' own scratch layer by layer
 /// ([`ModelOptions::pass_rows`]): its micro-batches take the many-row kernels, K and V
 /// have no exact pool (whose tiles convert per step for every layer at once), no DFlash
-/// drafter reads the residual of a step's rows at some layers, and the placement is one the
+/// drafter reads taps of a step's rows at some layers, and the placement is one the
 /// pass is built for.
 pub fn reads_layer_by_layer(opts: &Options, dflash: bool) -> bool {
     opts.own_rows() >= 2 * MAX_BATCH

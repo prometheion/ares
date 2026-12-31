@@ -14,6 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
+- The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#0)
+
 ### Other
 
 ## 0.1.0 - 2026-12-29
