@@ -490,6 +490,7 @@ async fn run(
                             Err(AcquireError::Failed { reason, .. }) if stop_after_load => {
                                 tell!("stopped before the model was loaded: {reason}");
                                 models.shutdown().await;
+                                wait_for_late_writers(signals.next()).await;
                                 return Ok(());
                             }
                             Err(AcquireError::Failed { reason, .. }) => return Err(reason),
@@ -529,6 +530,7 @@ async fn run(
             }
             if stop_after_load {
                 models.shutdown().await;
+                wait_for_late_writers(signals.next()).await;
                 return Ok(());
             }
             tracing::info!(%address, model = id.as_str(), "listening");
@@ -562,8 +564,19 @@ async fn run(
         // The other models are unloaded in order (their prompt caches are
         // written) while the driver answers, for a while at most; the stuck
         // one is left to the new image.
+        let begun = std::time::Instant::now();
         if tokio::time::timeout(RESTART_UNLOADS, models.shutdown()).await.is_err() {
             tracing::warn!("the other models did not unload in time: restarting without them");
+        }
+        // The new image's exec would end a late writer's thread: the rest of the minute waits
+        // for them, then cuts what is left.
+        let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
+        let finisher = tokio::task::spawn_blocking(ares_runtime::LateWriters::finish);
+        tokio::pin!(finisher);
+        if tokio::time::timeout(left, &mut finisher).await.is_err() {
+            tracing::warn!("the late writers did not finish in time: cutting them");
+            let _ = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut).await;
+            let _ = (&mut finisher).await;
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         restart::restart_in_place(kept, &reason);
@@ -571,9 +584,32 @@ async fn run(
     // Every model is unloaded and the devices are released, whatever became
     // of the HTTP side.
     models.shutdown().await;
+    wait_for_late_writers(at(2)).await;
     served.map_err(|e| format!("the server failed: {e}"))?;
     tell!("stopped");
     Ok(())
+}
+
+/// Waits for the late writers of the prompt cache's drives after the models are unloaded: the
+/// rest of their stop's two minutes. The second signal cuts them at once, then syncs and exits.
+async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
+    tracing::info!("waiting for the prompt cache's late writers (up to 120 s)");
+    let finisher = tokio::task::spawn_blocking(ares_runtime::LateWriters::finish);
+    tokio::pin!(finisher);
+    tokio::pin!(second);
+    tokio::select! {
+        done = &mut finisher => {
+            if let Err(error) = done {
+                tracing::warn!("waiting for the late writers failed: {error}");
+            }
+        }
+        () = &mut second => {
+            tracing::warn!("second signal: cutting the prompt cache's late writers and exiting");
+            let _ = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut).await;
+            let _ = (&mut finisher).await;
+        }
+    }
+    tracing::info!("the prompt cache's late writers have finished");
 }
 
 /// How long a restart in place waits for the models that are not stuck to

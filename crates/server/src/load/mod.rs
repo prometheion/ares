@@ -51,7 +51,7 @@ mod ram;
 mod start;
 mod vram;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -60,7 +60,7 @@ use ares_api::Engine;
 use ares_core::units::{Bytes, MIB};
 use ares_gguf::Gguf;
 use ares_hub::Hub;
-use ares_runtime::{DropWatch, Runtime};
+use ares_runtime::{DropWatch, LateWriters, Runtime};
 
 pub use devices::list_devices;
 pub(crate) use devices::{
@@ -271,6 +271,8 @@ pub struct Loaded {
     /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
     /// the model is gone (`host_heap::Booking`).
     booking: Option<host_heap::Booking>,
+    /// The directory of its prompt cache's store, when its load had one.
+    cache: Option<PathBuf>,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -347,6 +349,7 @@ impl Loaded {
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
             booking: None,
+            cache: None,
         }
     }
 
@@ -355,6 +358,12 @@ impl Loaded {
     /// loaded.
     pub(crate) fn booking(mut self, booking: Option<host_heap::Booking>) -> Self {
         self.booking = booking;
+        self
+    }
+
+    /// The model with the directory of its prompt cache's store, when its load had one.
+    pub(crate) fn with_cache(mut self, cache: Option<PathBuf>) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -402,7 +411,8 @@ impl Loaded {
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, gone, booking, .. } = self;
+        let Self { mut runtime, held, name, free_loaded, gone, booking, cache, .. } = self;
+        let late_writer = cache.as_ref().is_some_and(|dir| LateWriters::holds(dir));
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -462,12 +472,16 @@ impl Loaded {
                     };
                     let back = release.free_after.saturating_sub(release.free_before);
                     tracing::info!(
-                        "device {} ({}): {} released of the {} the model took, {} free",
+                        "device {} ({}): {} released of the {} the model took, {} free{}",
                         info.ordinal,
                         info.name,
                         Bytes(back),
                         Bytes(release.taken),
                         Bytes(after.free),
+                        match late_writer {
+                            true => ", a late writer still holds the device's context",
+                            false => "",
+                        },
                     );
                     checks.push((
                         info.ordinal,
@@ -501,7 +515,7 @@ impl Loaded {
                 (Some(before), Ok(now)) => now.own.saturating_sub(before),
                 _ => fallback,
             };
-            if kept > 16 * MIB {
+            if kept > 16 * MIB && !late_writer {
                 tracing::warn!(
                     "device {ordinal}: {} of what the model took did not come back",
                     Bytes(kept)

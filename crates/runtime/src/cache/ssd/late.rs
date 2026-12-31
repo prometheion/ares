@@ -239,6 +239,11 @@ impl LateWriters {
         }
     }
 
+    /// Whether a late writer still holds a store under the cache directory `cache`.
+    pub fn holds(cache: &Path) -> bool {
+        active().iter().any(|entry| entry.root == cache)
+    }
+
     /// Waits for every late writer in the process to end: each cuts itself at its own limit.
     pub fn finish() {
         loop {
