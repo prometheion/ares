@@ -42,7 +42,7 @@ the release's notes.
 - Prompts of Qwen4-35B on NVIDIA cards 1.5 % faster: its stream mixers are read in a quarter less time (#589)
 - The CPU computes experts in MXFP4 (Mistral 5 Nano) with a kernel of their own (#605)
 - Models with more than 8 query heads a KV head read K and V in RAM faster on CUDA, 12 to 15 times on an RTX 5060 Ti: Mistral 5 Nano keeps more experts in VRAM there and decodes 7 to 9 % faster at short lengths; cold prompts past 100K tokens are read 1.5 % slower (#606)
-- Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#0)
+- Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#624)
 - A load on Vulkan makes five pipelines fewer (#620)
 
 ### Bug fixes
