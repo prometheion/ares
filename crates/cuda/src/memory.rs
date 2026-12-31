@@ -16,26 +16,7 @@ use crate::error::{Error, Result};
 use crate::gate;
 use crate::sys::*;
 
-/// An address in device memory.
-///
-/// This is a plain number: holding one proves nothing about the memory behind
-/// it, which is why the calls that take raw addresses are `unsafe` and the
-/// bounds-checked calls live on [`DeviceBuffer`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DevicePtr(pub(crate) CUdeviceptr);
-
-impl DevicePtr {
-    pub const NULL: DevicePtr = DevicePtr(0);
-
-    /// The address `bytes` further on.
-    pub fn offset(self, bytes: u64) -> DevicePtr {
-        DevicePtr(self.0 + bytes)
-    }
-
-    pub fn as_raw(self) -> u64 {
-        self.0
-    }
-}
+pub use ares_core::DevicePtr;
 
 /// A matrix of weights as its products take it: where its bytes are, and what every output is
 /// multiplied by. An NVFP4 file stores a matrix without its factor, which it keeps beside it
@@ -100,7 +81,7 @@ impl DeviceBuffer {
             Err(e) if e.is_out_of_memory() && gate::settle() => alloc()?,
             other => other?,
         };
-        Ok(Self { device: device.clone(), ptr: DevicePtr(ptr), len })
+        Ok(Self { device: device.clone(), ptr: DevicePtr::from_raw(ptr), len })
     }
 
     pub fn device(&self) -> &Device {
@@ -145,7 +126,7 @@ impl DeviceBuffer {
         // allocation and the source is a valid slice, which the driver has
         // copied out of when the call returns.
         driver.check("cuMemcpyHtoD", unsafe {
-            (driver.api.memcpy_htod)(dst.0, data.as_ptr().cast(), data.len())
+            (driver.api.memcpy_htod)(dst.as_raw(), data.as_ptr().cast(), data.len())
         })?;
         // From ordinary (pageable) memory the driver returns once the data is
         // in its staging buffer; the transfer to the device may still be
@@ -165,7 +146,7 @@ impl DeviceBuffer {
         // SAFETY: the source range was checked against this live allocation
         // and the destination is a valid slice; the call is synchronous.
         driver.check("cuMemcpyDtoH", unsafe {
-            (driver.api.memcpy_dtoh)(out.as_mut_ptr().cast(), src.0, out.len())
+            (driver.api.memcpy_dtoh)(out.as_mut_ptr().cast(), src.as_raw(), out.len())
         })
     }
 }
@@ -174,7 +155,11 @@ impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         // `cuMemFree` may synchronize with the devices as `cuMemFreeHost` does:
         // it goes behind the gate of page-locked memory, where no job runs.
-        gate::retire(DeviceFree { device: self.device.clone(), ptr: self.ptr.0, len: self.len });
+        gate::retire(DeviceFree {
+            device: self.device.clone(),
+            ptr: self.ptr.as_raw(),
+            len: self.len,
+        });
     }
 }
 
@@ -238,7 +223,7 @@ impl PinnedBuffer {
         driver.check("cuMemHostGetDevicePointer", unsafe {
             (driver.api.mem_host_get_device_pointer)(&mut at, buffer.ptr.as_ptr().cast(), 0)
         })?;
-        Ok((buffer, DevicePtr(at)))
+        Ok((buffer, DevicePtr::from_raw(at)))
     }
 
     fn alloc(device: &Device, len: usize, flags: c_uint) -> Result<Self> {
@@ -387,7 +372,7 @@ impl HostRegistration {
         driver.check("cuMemHostGetDevicePointer", unsafe {
             (driver.api.mem_host_get_device_pointer)(&mut at, raw, 0)
         })?;
-        Ok((registration, DevicePtr(at)))
+        Ok((registration, DevicePtr::from_raw(at)))
     }
 }
 

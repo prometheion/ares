@@ -619,7 +619,7 @@ impl Args {
 
     /// A buffer address (`buffer_reference` member).
     pub fn ptr(self, value: DevicePtr) -> Self {
-        self.push(&value.0.to_le_bytes())
+        self.push(&value.as_raw().to_le_bytes())
     }
 
     /// A `uint` member.
@@ -902,7 +902,8 @@ mod tests {
 
     #[test]
     fn arguments_are_laid_out_like_a_std430_block() {
-        let args = Args::new().u32(7).ptr(DevicePtr(0x1122_3344_5566_7788)).u32(9).f32(1.0);
+        let args =
+            Args::new().u32(7).ptr(DevicePtr::from_raw(0x1122_3344_5566_7788)).u32(9).f32(1.0);
         let bytes = args.as_bytes();
         // The u32 first, then padding up to the address's alignment.
         assert_eq!(&bytes[0..4], &7u32.to_le_bytes());

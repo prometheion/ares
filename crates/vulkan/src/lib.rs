@@ -132,7 +132,7 @@ mod tower;
 mod transfer;
 mod weights;
 
-pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
+pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
@@ -173,8 +173,8 @@ pub use layers::{
     partial_wire_bytes,
 };
 pub use memory::{
-    DeviceBuffer, DevicePtr, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory,
-    StagingBuffer, WeightPtr, host_bytes_outside_rss,
+    DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
+    WeightPtr, host_bytes_outside_rss,
 };
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};

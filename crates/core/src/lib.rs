@@ -10,6 +10,7 @@
 pub mod experts;
 pub mod ggml_type;
 pub mod ledger;
+pub mod memory;
 pub mod recurrent;
 pub mod timing;
 pub mod units;
@@ -17,4 +18,5 @@ pub mod units;
 pub use experts::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 pub use ggml_type::GgmlType;
 pub use ledger::{Ledger, LedgerError};
+pub use memory::DevicePtr;
 pub use recurrent::{GatedNorm, LayerForms, OutputGate, RecurrentForm, RecurrentShape};

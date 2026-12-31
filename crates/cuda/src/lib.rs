@@ -54,7 +54,7 @@ mod tower;
 pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
-pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
+pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
@@ -103,7 +103,7 @@ pub use layers::{
     chunks_by_default,
 };
 pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
-pub use memory::{DeviceBuffer, DevicePtr, ExpertTable, HostRegistration, PinnedBuffer, WeightPtr};
+pub use memory::{DeviceBuffer, ExpertTable, HostRegistration, PinnedBuffer, WeightPtr};
 pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, use_is_counted};

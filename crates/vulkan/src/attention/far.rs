@@ -68,7 +68,7 @@ impl FarTable {
     pub fn layer(&self, layer: u32) -> Result<DevicePtr> {
         self.check(layer, 0)?;
         let at = (layer as usize * Self::stride_words(self.pieces) * 8) as u64;
-        Ok(DevicePtr(self.buffer.ptr().offset(at).as_raw() | 1))
+        Ok(DevicePtr::from_raw(self.buffer.ptr().offset(at).as_raw() | 1))
     }
 
     /// Piece `piece` of layer `layer` lies at `at` on the device (`None`: it is not locked any

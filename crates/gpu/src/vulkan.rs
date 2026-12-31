@@ -70,7 +70,7 @@ fn no_far_map(ptr: DevicePtr) -> Result<()> {
 
 /// An address of the Vulkan layer for one of the facade.
 pub(crate) fn vk(ptr: DevicePtr) -> ares_vulkan::DevicePtr {
-    ares_vulkan::DevicePtr::from_raw(ptr.as_raw())
+    ptr
 }
 
 fn vk_weight(w: WeightPtr) -> ares_vulkan::WeightPtr {
@@ -83,7 +83,7 @@ pub(crate) fn vk_table(table: crate::ExpertTable) -> ares_vulkan::ExpertTable {
 
 /// An address of the facade for one of the Vulkan layer.
 pub(crate) fn ptr(vk: ares_vulkan::DevicePtr) -> DevicePtr {
-    DevicePtr::NULL.offset(vk.as_raw())
+    vk
 }
 
 impl crate::Device<Vulkan> for ares_vulkan::Device {
