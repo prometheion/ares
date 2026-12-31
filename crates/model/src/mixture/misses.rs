@@ -271,6 +271,9 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     /// Micro-batches of the layer are still to be enqueued ([`Misses::begin_pass`] with `ahead`). Each
     /// writes its rows of the layer's output, which the sums are added to: the layer does not end before.
     ahead: bool,
+    /// When the last of them was. The device had them to compute until then: what the experts kept the
+    /// layer waiting begins here ([`Misses::waited_alone`]).
+    alone: Instant,
 }
 
 /// What a wide step leaves of the experts of store layer `at` (model layer `layer`) that have a
@@ -339,6 +342,14 @@ impl<B: MixtureGpu> Misses<B> {
     /// Every micro-batch of the layer has been enqueued: the layer may end.
     pub(super) fn all_enqueued(&mut self) {
         self.ahead = false;
+        self.alone = Instant::now();
+    }
+
+    /// What the layer has waited for the experts asked for at `since` with nothing else to run: nothing
+    /// while its micro-batches are being enqueued. The hand-over of a pass and the reads ahead are decided
+    /// by it.
+    fn waited_alone(&self) -> Duration {
+        if self.ahead { Duration::ZERO } else { self.since.max(self.alone).elapsed() }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -394,6 +405,7 @@ impl<B: MixtureGpu> Misses<B> {
             cpu_sums: None,
             rounds_ended: None,
             ahead: false,
+            alone: Instant::now(),
         })
     }
 
@@ -535,7 +547,8 @@ impl<B: MixtureGpu> Misses<B> {
                     {
                         return Ok(Progress::Waiting);
                     }
-                    self.stats.bring_wait += self.since.elapsed();
+                    let waited = self.waited_alone();
+                    self.stats.bring_wait += waited;
                     let model_layer = part.moe_layer(self.layer);
                     let left =
                         self.beyond(feed, env, model_layer, self.arrived.iter().map(|a| a.0));
@@ -564,7 +577,8 @@ impl<B: MixtureGpu> Misses<B> {
                     if !batch.iter().all(|e| feed.store.in_vram(self.at, *e)) {
                         return Ok(Progress::Waiting);
                     }
-                    self.stats.bring_wait += self.since.elapsed();
+                    let waited = self.waited_alone();
+                    self.stats.bring_wait += waited;
                     let model_layer = part.moe_layer(self.layer);
                     let left = self.beyond(feed, env, model_layer, batch.iter().copied());
                     let mut table = vec![0u64; self.resident.len()];
