@@ -121,6 +121,9 @@ impl OpenError {
     }
 }
 
+/// For tests: the fused rows of a DFlash drafter's steps, each with its step's rows.
+pub type DflashFused = Arc<Mutex<Vec<(u32, Vec<f32>)>>>;
+
 /// A `qwen4exp` model file, placed.
 pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     gguf: Arc<Gguf>,
@@ -149,6 +152,8 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     dflash: Option<Arc<crate::dflash::File>>,
     /// The tap the DFlash drafter reads of this model.
     dflash_tap: crate::dflash::Tap,
+    /// For tests: the fused rows of the drafter's last steps, with their rows.
+    dflash_fused: Option<DflashFused>,
     mtp_report: Mutex<Option<MtpReport>>,
     mtp_watch: Arc<Mutex<Watch>>,
     /// The device the drafter runs on when it is not the head's (`pipeline::away`), and
@@ -350,6 +355,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             mtp: None,
             dflash: None,
             dflash_tap: crate::dflash::Tap::LayerInput,
+            dflash_fused: None,
             mtp_report: Mutex::new(None),
             mtp_watch: Arc::default(),
             draft_device: None,
@@ -542,13 +548,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 self.opts.part.pass_rows
             ));
         }
-        if self.placement.tensor.is_none() && self.placement.n_devices() > 1 {
-            return choice(
-                "the DFlash drafter is not built for a split by layers: its taps would have to \
-                 cross to the device of the head"
-                    .into(),
-            );
-        }
+        self.opts.part.dflash_layers =
+            file.config.target_layers.iter().map(|layer| *layer as usize).collect();
         self.dflash = Some(file);
         self.dflash_tap = tap.tap;
         Ok(self)
@@ -660,6 +661,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// with the reference's.
     pub fn take_mtp_chains(&self) -> Vec<MtpDrafted> {
         self.mtp_watch.lock().unwrap_or_else(|e| e.into_inner()).recent.drain(..).collect()
+    }
+
+    /// For tests: records on the head device the fused rows of every DFlash step, with the
+    /// step's rows, for a comparison of the taps across placements. Before the runtime opens
+    /// the parts.
+    pub fn watch_dflash_fused(&mut self) -> DflashFused {
+        let watch = Arc::new(Mutex::new(Vec::new()));
+        self.dflash_fused = Some(watch.clone());
+        watch
     }
 
     /// Renders chat prompts with `options`: whether the model thinks, and the

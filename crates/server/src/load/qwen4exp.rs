@@ -1050,6 +1050,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 mtp_window,
                 trees: plan::SERVED_TREES,
                 lora: self.lora.clone(),
+                dflash_layers: asked
+                    .dflash
+                    .as_ref()
+                    .map(|file| {
+                        file.config.target_layers.iter().map(|layer| *layer as usize).collect()
+                    })
+                    .unwrap_or_default(),
                 ..Options::default()
             },
             pass_rows,
