@@ -10,6 +10,8 @@ the release's notes.
 
 ### Features
 
+- Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
+
 ### Performance
 
 ### Bug fixes

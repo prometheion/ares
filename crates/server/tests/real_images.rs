@@ -215,3 +215,101 @@ fn reads_the_picture(model: &Path, projector: &Path, asking: Asking, ports: u16)
         assert_eq!(ram, vram, "the two homes of the weights answer alike");
     }
 }
+
+/// A decision about the picture chooses what the greedy chat reply to the same
+/// rendered question starts with, for the two questions of the chat test.
+#[test]
+fn the_27b_decides_a_picture_as_its_greedy_chat_reply_does() {
+    let Some((model, projector)) = files("ARES_TEST_QWEN38_27B_IQ2", "ARES_TEST_QWEN3VL_27B")
+    else {
+        return;
+    };
+    let (cuda, vulkan) = (
+        std::env::var_os("ARES_TEST_CUDA").is_some(),
+        std::env::var_os("ARES_TEST_VULKAN").is_some(),
+    );
+    if !cuda && !vulkan {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 and/or ARES_TEST_VULKAN=1");
+        return;
+    }
+    let device = common::test_device().to_string();
+    let projector = projector.display().to_string();
+    let flags = [
+        "--devices",
+        &device,
+        "--context",
+        "8192",
+        "--mmproj",
+        &projector,
+        "--mmproj-weights",
+        "ram",
+        "--chat-var",
+        QWEN.chat_var,
+    ];
+    let port = common::process::port(18971, 9);
+    let server = serve_model(&model, port, &flags, SLOW);
+    let url = data_url("image/png", &shapes());
+    // The criteria of the wire are a JSON object written sorted by key: the
+    // options, sorted, are the labels A and B of the rendered question.
+    let mut options = [
+        ("red_circle_and_blue_square", "a red circle on the left and a blue square on the right"),
+        ("green_triangle_and_yellow_star", "a green triangle and a yellow star"),
+    ];
+    options.sort_by_key(|(key, _)| *key);
+    let letter = |key: &str| if key == options[0].0 { "A" } else { "B" };
+    let mut criteria = serde_json::Map::new();
+    for (key, description) in options {
+        criteria.insert(key.to_owned(), json!(description));
+    }
+    let questions = [
+        "Which shapes do you see in this image, and which colours do they have?",
+        "Welche Formen siehst du auf dem Bild, und welche Farben haben sie?",
+    ];
+    for question in questions {
+        let rendered = format!(
+            "Question: {question}\nA: {} - {}\nB: {} - {}\nAnswer with the letter of one option \
+             only.",
+            options[0].0, options[0].1, options[1].0, options[1].1
+        );
+        let user = format!("\n\n{rendered}");
+        let chat = json!({
+            "model": server.model,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": user},
+            ]}],
+            "max_tokens": 1,
+            "temperature": 0,
+            "logprobs": true,
+            "top_logprobs": 1,
+        });
+        let reply = server.post("/v1/chat/completions", &chat);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let value = reply.json();
+        let token = value["choices"][0]["logprobs"]["content"][0]["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a token: {value}"))
+            .trim()
+            .to_owned();
+        let decision = server.post(
+            "/v1/systemone",
+            &json!({
+                "model": server.model,
+                "state": "",
+                "images": [url],
+                "questions": {"shape": {
+                    "type": "choice",
+                    "instructions": question,
+                    "criteria": criteria,
+                }},
+            }),
+        );
+        assert_eq!(decision.status, 200, "{}", decision.body);
+        let answer = decision.json();
+        let choice = answer["answers"]["shape"]["choice"].as_str().unwrap_or_default();
+        eprintln!("RES decision for {question:?}: {choice:?}; greedy chat starts with {token:?}");
+        assert_eq!(choice, "red_circle_and_blue_square", "{answer}");
+        assert_eq!(token, letter(choice), "{answer}");
+    }
+    server.stop();
+}
