@@ -6830,7 +6830,8 @@ fn a_dflash_tree_in_a_mixture_commits_a_branched_multi_row_path() {
     gpu.vram_headroom += 512 << 20;
     let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
 
-    // Its plain answer has no near tie: the first two tokens lie 0.15 nats apart or more, and the
+    // Its plain answer has no near tie: the two most probable tokens lie 0.15
+    // nats apart or more at each of its 18 tokens, and the
     // logits of a mixture's prompt move by about 0.01 from run to run (#457).
     let prompt = prompt(40, 49);
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
