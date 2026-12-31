@@ -17,7 +17,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Context | `--context`, or the model's own (262 144 for the 27B) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
 | Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too |
 | MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)) |
-| DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
+| DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, in every placement |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |

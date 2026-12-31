@@ -10,6 +10,8 @@ the release's notes.
 
 ### Features
 
+- A mixture split by layers drafts with its DFlash2 drafter on the last device, alone and beside its MTP block (#0)
+
 ### Performance
 
 ### Bug fixes

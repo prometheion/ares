@@ -1280,6 +1280,19 @@ fn dense(block: bool) -> Vec<u8> {
     file.build()
 }
 
+/// A mixture under a layer split drafts by default with the drafters it has, the DFlash
+/// drafter included.
+#[test]
+fn a_mixture_under_a_layer_split_drafts_with_its_dflash_drafter_by_default() {
+    let w = world_with("layer-split-dflash", true, Some(&dflash_file()));
+    let options = LoadOptions { split: Some(SplitKind::Layer), ..w.options.clone() };
+    let gguf = Gguf::open(&options.model).unwrap();
+    let (found, others) = wanted(&options, &gguf).unwrap();
+    let kinds: Vec<Kind> = found.iter().map(|wanted| wanted.kind).collect();
+    assert_eq!(kinds, [Kind::Mtp, Kind::Dflash]);
+    assert!(others.is_empty(), "{others:?}");
+}
+
 #[test]
 fn a_layer_split_drafts_with_what_every_placement_drafts_with() {
     let root = scratch("drafters-layer");
