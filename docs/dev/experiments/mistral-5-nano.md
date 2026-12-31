@@ -339,7 +339,9 @@ rows an expert and takes part at every length; the host plans the experts' round
 scores of the sparse attention run on the tensor cores.
 
 **Before and after**, 2026-12-31, A B A B, each load in an exclusive hold of its own, load average 2 to 11 (its own),
-seconds to the first token, two prompts in each load, no drafts. The rows behind 60 000 tokens and with the MTP block
+seconds to the first token, two prompts in each load, no drafts. The builds measured were ad5360373 against 24dd04c9,
+before two rebases: #621, #622 and #624 came after, and #624 changes decode with the MTP block, which the four agents
+and one row of the table below use. The rows behind 60 000 tokens and with the MTP block
 are from the day before, from a build that ended a layer too early at times (below):
 
 | New tokens | before | after | times as fast |
@@ -390,7 +392,12 @@ loads: 3000 tokens 13.9, 12.3; 13.7, 12.3 s before and 13.5, 11.5; 13.6, 11.6 af
 such a prompt one group, so the cards no longer overlap; it costs nothing here, where the drive is what a prompt
 waits for. With every expert in RAM it was not measured.
 
-**Not measured**: Vulkan, AMD's cards, a single card of machine B, and two cards with every expert in RAM.
+**Flash-Next** (IQ2_S with Q2_0 experts, without a many-row kernel; the RTX 4070 alone, `--devices 0 --ram 12G
+--context 65536 --drafters none`, a fresh prompt cache, one uncounted prompt, A B A B of 12631e86e against the branch at
+426aea43) reads 300, 2000, 6000 and 12 000 new tokens in median 5.94, 11.23, 15.83 and 19.75 s before and 6.15, 11.58,
+16.17 and 20.08 s after (the runs and their load are in the pull request's hand-back; 200 tokens of decode after 12 000
+were 5.7 and 12.0 before against 13.8 and 7.4 tok/s after, as the RAM tier's hits varied). Vulkan, AMD's cards, a single
+card of machine B, and two cards with every expert in RAM were not measured.
 
 **The answers**: the first token's logprobs behind 40 prompts of 300 to 24 500 tokens, cold and behind 8000. The best token is
 the same in all 40. Those within 7 nats differ by 0.022 at the median and 0.18 at 95 % from the build

@@ -45,7 +45,7 @@ the release's notes.
 - Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#624)
 - A load on Vulkan makes five pipelines fewer (#620)
 - Prompts of Mistral 5 Nano whose experts are not all in VRAM are read 1.2 to 2.7 times as fast on an RTX 5060 Ti (300 tokens 1.2, 1000 to 2000 1.8, 6000 2.7, 24 500 1.5 times); four agents take twice as many turns a minute there, and 13 % more on Qwen4-35B: the CPU has a kernel for many rows of an expert and helps at every length, and a pass computes each expert for all its rows at once (#0)
-- Sparse attention scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#0)
+- Sparse attention in mixtures scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#0)
 
 ### Bug fixes
 

@@ -429,8 +429,8 @@ every other request waiting for seconds.
     kept and the next record gives the step up (`RecordView::gives_up_paused`). Each part gives up
     the loan of the pass it kept by the pass's number (`Flow::pass_done`, which marks no loan without
     one), since the first part to begin that step may already have lent to a new pass.
-  - So an arriving request waits for at most one layer's experts of the pass in flight and one
-    micro-batch, then runs its own steps.
+  - So an arriving request waits for at most one layer of the pass in flight: its experts and
+    one micro-batch, or a whole layer where the routers run first; then it runs its own steps.
 - *How far it has got.* After every micro-batch the part raises the step's share
   (`StepContext::share`: micro-batches of the model's layers done, of all of them, the layers before
   a part's own counted). The conductor reads it about once a second and at every pause, for the

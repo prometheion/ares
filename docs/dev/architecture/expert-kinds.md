@@ -239,7 +239,7 @@ kernel that does not take an argument does not compile.
 Mistral's experts read `z = latent_down @ c`, 768 values, and their sum goes through `latent_up @
 (rms(sum) * norm)`. The store's `ExpertShape::n_embd` is the experts' width, so the kernels, the
 host's share, the record's rows and the CPU's sums are 768 wide without a change. The parts
-around them are `part/latent.rs`, which `Part::moe`, `moe_wide` and `fold_experts` call:
+around them are `part/latent.rs`, which `Part::moe`, `route_wide`, `shared_wide` and `fold_experts` call:
 
 | | Up to 8 rows | Many rows | A pass |
 | --- | --- | --- | --- |
