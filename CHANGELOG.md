@@ -14,8 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
-- With both cards on every layer, a long prompt could give a wrong answer (#0)
-- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#0)
+- With both cards on every layer, a long prompt could give a wrong answer (#631)
+- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
 
 ### Other
 
