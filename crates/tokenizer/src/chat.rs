@@ -11,11 +11,14 @@
 //! template that needs more is refused by [`ChatTemplate::new`] with an error
 //! that says what and where.
 
+use std::sync::Arc;
+
 use minijinja::Value;
 
 use ares_api::{Json, Tool, ToolCall};
 
-use crate::jinja::{Program, Refused, given_list, given_mapping};
+use crate::jinja::{Program, Refused, given_list, given_mapping, with_break_char};
+use crate::tokenizer::ControlTexts;
 
 /// Why a conversation could not be turned into a prompt.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -151,6 +154,7 @@ pub struct ChatTemplate {
     source: String,
     bos_token: String,
     eos_token: String,
+    guarded: Arc<ControlTexts>,
 }
 
 impl PartialEq for ChatTemplate {
@@ -190,7 +194,25 @@ impl ChatTemplate {
             source: source.to_owned(),
             bos_token: bos_token.to_owned(),
             eos_token: eos_token.to_owned(),
+            guarded: Arc::new(ControlTexts::default()),
         })
+    }
+
+    pub(crate) fn with_guarded(mut self, guarded: ControlTexts) -> Self {
+        self.guarded = Arc::new(guarded);
+        self
+    }
+
+    /// The tokens this template guards: control and unknown tokens, and the
+    /// user-defined tokens its source writes.
+    pub fn guarded(&self) -> &ControlTexts {
+        &self.guarded
+    }
+
+    /// The guarded set shared with the template, for a caller that keeps it
+    /// while it changes the options the template was chosen from.
+    pub fn guarded_arc(&self) -> Arc<ControlTexts> {
+        Arc::clone(&self.guarded)
     }
 
     /// The text of the template.
@@ -234,6 +256,16 @@ impl ChatTemplate {
         messages: &[Message],
         tools: &[Tool],
         options: &ChatOptions,
+    ) -> Result<String, ChatError> {
+        self.render_with_break(messages, tools, options, None)
+    }
+
+    pub(crate) fn render_with_break(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        options: &ChatOptions,
+        break_char: Option<char>,
     ) -> Result<String, ChatError> {
         let mut variables: Vec<(String, Value)> = Vec::new();
         let mut set = |name: &str, value: Value| match variables.iter_mut().find(|(n, _)| n == name)
@@ -279,8 +311,7 @@ impl ChatTemplate {
         set("bos_token", Value::from(self.bos_token.as_str()));
         set("eos_token", Value::from(self.eos_token.as_str()));
 
-        self.program
-            .render(Value::from_iter(variables))
+        with_break_char(break_char, || self.program.render(Value::from_iter(variables)))
             .map_err(|e| ChatError::Render(describe(&e)))
     }
 }

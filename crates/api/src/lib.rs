@@ -45,7 +45,7 @@ pub use chat::{ChannelFormat, ChatFormat, DsmlFormat, ThinkingFormat, ToolFormat
 pub use decision::{
     ChoiceOption, DecisionError, DecisionRequest, Labels, MAX_BRANCH_TOKENS, MAX_OPTIONS,
     MAX_REQUEST_TOKENS, Question, QuestionKind, Rendered, SINGLE_LABELS, question_prompt,
-    state_text, user_turn,
+    question_prompt_with_images, state_text, user_turn,
 };
 pub use engine::{Engine, LoraAdapter, ModelCard};
 pub use error::EngineError;

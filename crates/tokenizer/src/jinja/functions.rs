@@ -13,7 +13,7 @@ use minijinja::{Environment, Error, ErrorKind, State, Value};
 
 use super::list::{Nesting, joined, list, mapping};
 use super::write::{JsonStyle, text_of, write_value};
-use super::{budget, clock};
+use super::{budget, clock, text_without_breaks};
 
 /// Adds everything to `env`. The names no template can write are the operators' and those that
 /// [`super::translate`](mod@super::translate) puts in.
@@ -1306,8 +1306,12 @@ fn text_method(
                 return Err(unsupported(format!(".{name}() takes one string")));
             };
             budget::bytes(affix.len())?;
-            let found =
-                if name == "startswith" { text.starts_with(affix) } else { text.ends_with(affix) };
+            let (text, affix) = (text_without_breaks(text), text_without_breaks(affix));
+            let found = if name == "startswith" {
+                text.starts_with(affix.as_ref())
+            } else {
+                text.ends_with(affix.as_ref())
+            };
             Value::from(found)
         }
         ("strip" | "lstrip" | "rstrip", 0 | 1) => {

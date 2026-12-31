@@ -125,6 +125,7 @@ fn decision_forks(c: &mut Conductor, id: RequestId) -> mpsc::Receiver<DecisionOu
         id,
         questions: vec![question("q0".into()), question("q1".into())],
         prompts: vec![prompt("y"), prompt("n")],
+        images: vec![Vec::new(), Vec::new()],
         labels: vec![vec![u32::from(b'y')], vec![u32::from(b'n')]],
         shared: state.len(),
         priority: 0,

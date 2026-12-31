@@ -63,9 +63,10 @@ thread_local! {
 struct Marker {
     id: u32,
     text: Box<[u8]>,
-    /// Whether the marker is a control or unknown token, which a marked plain
-    /// position in the text keeps from being cut.
+    /// Whether the marker is a control or unknown token.
     control: bool,
+    /// Whether the marker is a user-defined token.
+    user_defined: bool,
     /// Whether the marker's text is one character, whose break stands before it.
     single_char: bool,
 }
@@ -140,10 +141,10 @@ fn add_id(map: &mut HashMap<Box<str>, Vec<u32>>, text: &str, id: u32) {
     }
 }
 
-/// The control spellings and their proper prefixes, suffixes and middles, worked out once
-/// when the tokenizer is loaded.
+/// The guarded spellings and their proper prefixes, suffixes and middles, worked out once
+/// when a chat template is compiled.
 #[derive(Debug, Default)]
-struct ControlTexts {
+pub struct ControlTexts {
     full: ControlTrie,
     prefixes: HashMap<Box<str>, Vec<u32>>,
     suffixes: HashMap<Box<str>, Vec<u32>>,
@@ -154,15 +155,47 @@ struct ControlTexts {
     max_prefix_bytes: usize,
     max_suffix_bytes: usize,
     max_middle_bytes: usize,
+    ids: Vec<u32>,
+    texts: Vec<Box<str>>,
 }
 
 impl ControlTexts {
-    fn build(markers: &[Marker]) -> Self {
+    /// The guarded markers of a template: every control and unknown token, the
+    /// user-defined tokens the template's source spells that hold more than white space,
+    /// letters and digits, and the beginning and end tokens when they are user-defined.
+    fn for_template(markers: &[Marker], source: &str, bos: &str, eos: &str) -> Self {
+        let guarded = markers.iter().filter(|marker| {
+            if marker.text.is_empty() {
+                return false;
+            }
+            if marker.control {
+                return true;
+            }
+            if !marker.user_defined {
+                return false;
+            }
+            let Ok(text) = std::str::from_utf8(&marker.text) else { return false };
+            if text == bos || text == eos {
+                return true;
+            }
+            !text.chars().all(|c| c.is_whitespace() || c.is_alphanumeric()) && source.contains(text)
+        });
+        Self::build(guarded)
+    }
+
+    fn build<'a>(markers: impl IntoIterator<Item = &'a Marker>) -> Self {
         let mut control =
             Self { full: ControlTrie { nodes: vec![TrieNode::default()] }, ..Self::default() };
-        for marker in markers.iter().filter(|m| m.control && !m.text.is_empty()) {
+        for marker in markers {
+            if marker.text.is_empty() {
+                continue;
+            }
             let Ok(text) = std::str::from_utf8(&marker.text) else { continue };
             let id = marker.id;
+            if !control.ids.contains(&id) {
+                control.ids.push(id);
+                control.texts.push(text.into());
+            }
             if let Some(first) = text.chars().next()
                 && !control.lead_chars.contains(&first)
             {
@@ -210,6 +243,8 @@ impl ControlTexts {
                 }
             }
         }
+        control.ids.sort_unstable();
+        control.ids.dedup();
         control
     }
 
@@ -269,6 +304,21 @@ impl ControlTexts {
         positions.dedup();
         positions
     }
+
+    /// Whether `id` is a guarded token.
+    pub fn contains(&self, id: u32) -> bool {
+        self.ids.binary_search(&id).is_ok()
+    }
+
+    /// The ids of the guarded tokens.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// The texts of the guarded tokens.
+    pub fn texts(&self) -> Vec<&str> {
+        self.texts.iter().map(|text| &**text).collect()
+    }
 }
 
 /// Turns text into token ids and back, as llama.cpp does for the model it was
@@ -286,8 +336,6 @@ pub struct Tokenizer {
     /// defined ones.
     markers_all: Vec<Marker>,
     markers_user: Vec<Marker>,
-    /// The control-token spellings and their proper prefixes, suffixes and middles.
-    control: ControlTexts,
     /// The chat templates of the model file: the default one, and the one for
     /// conversations with tools if the file has it. A template that cannot be
     /// used keeps its error until someone renders a chat.
@@ -324,10 +372,12 @@ impl Tokenizer {
                 let mut chars = text.chars();
                 chars.next().is_some() && chars.next().is_none()
             });
+            let attrs = vocab.attrs[*id as usize];
             Marker {
                 id: *id,
                 text: bytes.into(),
-                control: vocab.attrs[*id as usize] & (attr::CONTROL | attr::UNKNOWN) != 0,
+                control: attrs & (attr::CONTROL | attr::UNKNOWN) != 0,
+                user_defined: attrs & attr::USER_DEFINED != 0,
                 single_char,
             }
         };
@@ -337,7 +387,6 @@ impl Tokenizer {
             .filter(|id| vocab.attrs[**id as usize] & (attr::CONTROL | attr::UNKNOWN) == 0)
             .map(marker)
             .collect();
-        let control = ControlTexts::build(&markers_all);
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let mut tokenizer = Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -345,7 +394,6 @@ impl Tokenizer {
             rules,
             markers_all,
             markers_user,
-            control,
             chat: None,
             chat_tool_use: None,
         };
@@ -356,7 +404,14 @@ impl Tokenizer {
         };
         let (bos, eos) =
             (text_of(tokenizer.vocab.special.bos), text_of(tokenizer.vocab.special.eos));
-        let compile = |key: &str| gguf.str(key).map(|source| ChatTemplate::new(source, &bos, &eos));
+        let markers = &tokenizer.markers_all;
+        let compile = |key: &str| {
+            gguf.str(key).map(|source| {
+                ChatTemplate::new(source, &bos, &eos).map(|template| {
+                    template.with_guarded(ControlTexts::for_template(markers, source, &bos, &eos))
+                })
+            })
+        };
         let (chat, chat_tool_use) =
             (compile("tokenizer.chat_template"), compile("tokenizer.chat_template.tool_use"));
         tokenizer.chat = chat;
@@ -434,10 +489,15 @@ impl Tokenizer {
             .collect()
     }
 
-    /// The byte positions in `text` where a break keeps a control-token spelling
-    /// plain, without the control tokens of `skip`.
-    pub fn control_break_positions(&self, text: &str, skip: &[u32]) -> Vec<usize> {
-        self.control.positions(text, skip)
+    /// The byte positions in `text` where a break keeps a guarded-token spelling
+    /// plain, without the guarded tokens of `skip`.
+    pub fn control_break_positions(
+        &self,
+        text: &str,
+        skip: &[u32],
+        guarded: &ControlTexts,
+    ) -> Vec<usize> {
+        guarded.positions(text, skip)
     }
 
     /// The tokens of `text`.
@@ -455,24 +515,25 @@ impl Tokenizer {
     }
 
     /// Like [`encode`](Self::encode), with `plain_breaks` byte offsets in `text`, in
-    /// ascending order, where a control-token spelling is plain. A control or unknown
-    /// token whose text spans a position strictly inside it is not cut; user-defined
-    /// tokens are cut as before.
+    /// ascending order, where a guarded-token spelling is plain. A guarded token whose
+    /// text spans a position strictly inside it is not cut; a user-defined token that is
+    /// not guarded is cut as before, across a break too.
     pub fn encode_with_plain_breaks(
         &self,
         text: impl AsRef<[u8]>,
         options: EncodeOptions,
         plain_breaks: &[usize],
+        guarded: &ControlTexts,
     ) -> Vec<u32> {
         let text = text.as_ref();
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
-        self.encode_into_with_plain_breaks(text, options, plain_breaks, &mut out);
+        self.encode_into_with_plain_breaks(text, options, plain_breaks, Some(guarded), &mut out);
         out
     }
 
     /// Like [`encode`](Self::encode), appending to `out`.
     pub fn encode_into(&self, text: &[u8], options: EncodeOptions, out: &mut Vec<u32>) {
-        self.encode_into_with_plain_breaks(text, options, &[], out);
+        self.encode_into_with_plain_breaks(text, options, &[], None, out);
     }
 
     fn encode_into_with_plain_breaks(
@@ -480,12 +541,13 @@ impl Tokenizer {
         text: &[u8],
         options: EncodeOptions,
         plain_breaks: &[usize],
+        guarded: Option<&ControlTexts>,
         out: &mut Vec<u32>,
     ) {
         if options.add_special && self.vocab.add_bos {
             out.extend(self.vocab.special.bos);
         }
-        match self.pieces(text, options.parse_special, plain_breaks) {
+        match self.pieces(text, options.parse_special, plain_breaks, guarded) {
             None => self.encode_text(text, out),
             Some(pieces) => {
                 for piece in pieces {
@@ -554,6 +616,7 @@ impl Tokenizer {
         text: &[u8],
         parse_special: bool,
         plain_breaks: &[usize],
+        guarded: Option<&ControlTexts>,
     ) -> Option<Vec<Piece>> {
         let markers = if parse_special { &self.markers_all } else { &self.markers_user };
         // The places where some marker could start, by first byte.
@@ -598,7 +661,9 @@ impl Tokenizer {
                     {
                         continue;
                     }
-                    if marker.control && !plain_breaks.is_empty() {
+                    if !plain_breaks.is_empty()
+                        && guarded.is_some_and(|guarded| guarded.contains(marker.id))
+                    {
                         let gap = plain_breaks.partition_point(|offset| *offset <= candidate);
                         let inside = plain_breaks
                             .get(gap)
@@ -703,7 +768,10 @@ impl Tokenizer {
                 .unwrap_or_default()
         };
         let special = &self.vocab.special;
-        ChatTemplate::new(source, &text_of(special.bos), &text_of(special.eos))
+        let (bos, eos) = (text_of(special.bos), text_of(special.eos));
+        ChatTemplate::new(source, &bos, &eos).map(|template| {
+            template.with_guarded(ControlTexts::for_template(&self.markers_all, source, &bos, &eos))
+        })
     }
 
     /// Whether the model's chat template takes a system message only before
@@ -730,6 +798,30 @@ impl Tokenizer {
         template.tool_format()
     }
 
+    /// The template that renders a conversation with `tools` under `options`:
+    /// the one `options` names, else the model's template for tools when there
+    /// are tools and the file has one, else its default template.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatError::NoTemplate`] if the file has none, or the error of the
+    /// selected template if it cannot be used.
+    pub fn chat_template<'a>(
+        &'a self,
+        tools: &[Tool],
+        options: &'a ChatOptions,
+    ) -> std::result::Result<&'a ChatTemplate, ChatError> {
+        match (&options.template, &self.chat_tool_use, &self.chat) {
+            (Some(given), _, _) => Ok(given.as_ref()),
+            (None, Some(tool_use), _) if !tools.is_empty() => {
+                tool_use.as_ref().map_err(Clone::clone)
+            }
+            (None, _, Some(default)) => default.as_ref().map_err(Clone::clone),
+            (None, Some(tool_use), None) => tool_use.as_ref().map_err(Clone::clone),
+            (None, None, None) => Err(ChatError::NoTemplate),
+        }
+    }
+
     /// The prompt for a conversation, made by the model's chat template.
     ///
     /// A conversation with tools is rendered by the model's template for tools
@@ -752,16 +844,21 @@ impl Tokenizer {
         tools: &[Tool],
         options: &ChatOptions,
     ) -> std::result::Result<String, ChatError> {
-        let template = match (&options.template, &self.chat_tool_use, &self.chat) {
-            (Some(given), _, _) => given.as_ref(),
-            (None, Some(tool_use), _) if !tools.is_empty() => {
-                tool_use.as_ref().map_err(Clone::clone)?
-            }
-            (None, _, Some(default)) => default.as_ref().map_err(Clone::clone)?,
-            (None, Some(tool_use), None) => tool_use.as_ref().map_err(Clone::clone)?,
-            (None, None, None) => return Err(ChatError::NoTemplate),
-        };
-        let mut prompt = template.render(messages, tools, options)?;
+        self.render_chat_with_break(messages, tools, options, None)
+    }
+
+    /// Like [`render_chat`](Self::render_chat), with `break_char` as the
+    /// character the prompt's text carries at the places where a spelling is
+    /// kept plain. Comparisons that ask about text ignore it.
+    pub fn render_chat_with_break(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        options: &ChatOptions,
+        break_char: Option<char>,
+    ) -> std::result::Result<String, ChatError> {
+        let template = self.chat_template(tools, options)?;
+        let mut prompt = template.render_with_break(messages, tools, options, break_char)?;
         let special = &self.vocab.special;
         let text_of = |id: Option<u32>| {
             id.and_then(|id| self.piece(id, true).ok())
