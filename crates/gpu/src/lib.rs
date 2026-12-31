@@ -12,10 +12,11 @@
 //! projector ([`TowerKernels`]). What a backend does not have it refuses by name at the call or
 //! at `load`.
 //!
-//! The plain data of the calls (addresses, shapes, formats, the step record) are
-//! `ares-cuda`'s types; the Vulkan side converts them into its twins, which hold the same
-//! values. (The backend-free crate that both layers would share is a later move: `Refs #42`.)
-//! An address is `ares_cuda::DevicePtr` on both, a plain number.
+//! The plain data of the calls (addresses, shapes, formats, the step record) lives in
+//! `ares-core`, and the sampler's plans in `ares-sampler`; the device layers re-export the
+//! names. The remaining twins (the experts' and q4's data) are converted by the Vulkan side
+//! until they move too (`Refs #42`). An address is `ares_core::DevicePtr` on both, a plain
+//! number.
 //!
 //! Errors of either layer come back as one [`Error`].
 
