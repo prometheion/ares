@@ -27,6 +27,8 @@ mod list;
 mod translate;
 mod write;
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
@@ -37,6 +39,31 @@ use self_cell::self_cell;
 
 pub(crate) use functions::is_space;
 pub(crate) use list::{given_list, given_mapping};
+
+thread_local! {
+    static BREAK_CHAR: Cell<Option<char>> = const { Cell::new(None) };
+}
+
+/// Sets the break character for the duration of `f`: `startswith` and `endswith`
+/// read text without it, while the text itself keeps it.
+pub(crate) fn with_break_char<T>(ch: Option<char>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<char>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BREAK_CHAR.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = BREAK_CHAR.with(|cell| cell.replace(ch));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn text_without_breaks(text: &str) -> Cow<'_, str> {
+    match BREAK_CHAR.with(|cell| cell.get()) {
+        Some(ch) if text.contains(ch) => Cow::Owned(text.chars().filter(|c| *c != ch).collect()),
+        _ => Cow::Borrowed(text),
+    }
+}
 
 /// The filters a template may use.
 const FILTERS: &[&str] = &[

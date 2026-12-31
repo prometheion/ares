@@ -276,24 +276,33 @@ code does not change for it.
 
 ## Control tokens from outside the template
 
-In a conversation only the template writes control tokens. Before rendering, every spelling of a
-control token in text from outside (content of system, user, tool and developer messages, names,
-tool names, descriptions and schemas, tool result ids and string values of
-`chat_template_kwargs`) gets a break character: a private-use character that occurs nowhere in the
-request or in the chat template. A request that holds every candidate is refused. A break goes
-before the last character of a spelling and at the edges through which a trimmed core could join
-a token; trimming uses the template's own white space. After rendering the breaks are removed, and
-each place where one stood keeps any control token spanning it plain, including tokens joined
-through trimming, neighbouring strings or template text. The prompt's text is the sent text letter
-for letter; user-defined tokens in it stay tokens as before.
+In a conversation only the template writes control tokens and the markers the template itself
+writes. Before rendering, every spelling of one of those guarded tokens in text from outside
+(content of system, user, tool and developer messages, names, tool names, descriptions and
+schemas, tool result ids and string values of `chat_template_kwargs`) gets a break character: a
+private-use character that occurs nowhere in the request or in the chat template. A request that
+holds every candidate is refused. A break goes before the last character of a spelling and at
+the edges through which a trimmed core could join a token; trimming uses the template's own
+white space. After rendering the breaks are removed, and each place where one stood keeps any
+guarded token spanning it plain, including tokens joined through trimming, neighbouring strings
+or template text. The prompt's text is the sent text letter for letter. A template's
+`startswith` and `endswith` read the text without the breaks; everything else keeps them.
 
-The assistant's own history is broken too, except, in its text and reasoning, the tags of the format
-that a reply keeps (`preserved_tags`; none in a format of channels). A reply writes no other control
-token, so a spelling in history was generated as plain tokens, and reading it so also matches the
-prompt cache; the preserved tags were tokens when the model wrote them. A raw `/v1/completions`
+The guarded tokens of a template are its control and unknown tokens, its beginning and end tokens
+when they are user-defined, and the user-defined tokens whose text occurs in its source that hold
+more than white space, letters and digits. The other user-defined tokens stay tokens as before,
+because a template that does not write them has no markers of theirs to keep apart. Each template
+carries its own set. The rule covers markers that the template's source holds whole.
+
+The assistant's own history is broken too, except, in its text and reasoning, every guarded
+user-defined token and the control tokens that are tags of its format (`history_tags`; none in a
+format of channels). The text of a reply holds these tokens, so they were tokens when the model
+wrote them. A spelling of any other guarded token was generated as plain tokens, and reading it
+so also matches the prompt cache. Tool calls in the history are written by the template from
+their parts: their names and arguments are outside text and broken too. A raw `/v1/completions`
 prompt keeps the old reading, because the client wrote its markers. Images, boundaries,
-`continue_final` and the token counts of `/tokenize` conversations and `input_tokens` use the same
-path.
+`continue_final` and the token counts of `/tokenize` conversations and `input_tokens` use the
+same path.
 
 The rule covers templates that write outside text whole or trimmed. The `tojson` filter writes a
 private-use character as itself, not as a `\uXXXX` escape, also with `ensure_ascii`.

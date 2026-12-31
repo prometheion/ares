@@ -175,7 +175,9 @@ impl PlanConfig {
     /// `per`: the rows whose vectors fit an item) with `p` pieces takes `n * p` slots. The
     /// tiles share the budget (`target_blocks` over the heads) in proportion to their cells,
     /// and each has at least one piece and one more for every run of a kind of entry: so
-    /// `per` times the budget and two pieces (with a tile mean four) a row. The prefix that
+    /// `per` times the budget and two pieces (with a tile mean four) a row. Dense tiles end at
+    /// 128-cell entry boundaries, which can add one tile for each boundary a window crosses;
+    /// the factor two above counts it. The prefix that
     /// several sequences read together adds as much again for the rows that read it. A row
     /// alone has the budget (at most `max_pieces`) and one piece more for every run. (This is
     /// CUDA's bound for the narrower items of this backend: CUDA's tiles of a prompt hold 128
@@ -218,7 +220,9 @@ impl PlanConfig {
     /// entries (12 bytes). A sequence gives the planner at most two windows a step (its
     /// rows that read together and its rows alone). The rows that are not alone are cut
     /// into tiles of `per` rows, those of a shared prefix into chunks as wide: per window at
-    /// most one more than the rows over a tile's rows. The tiles and chunks share the budget
+    /// most one more than the rows over a tile's rows, and dense tiles end at 128-cell entry
+    /// boundaries, so a window takes at most one more tile for every boundary it crosses. The
+    /// tiles and chunks share the budget
     /// in proportion to their cells, and each has at least one piece and one more for every
     /// run of a kind of entry; a tile of rows alone has the budget (at most `max_pieces`) and
     /// the runs. A row takes 16 bytes and at most 8 in the lists of rows, and each of the
@@ -753,8 +757,10 @@ impl Planner {
             let per = rows_per_tile(d.n_rows, g, max_vecs);
             let mut r = 0;
             while r < d.n_rows {
-                let n = per.min(d.n_rows - r);
-                work += u64::from(d.pos0 + r + n - from);
+                let pos = d.pos0 + r;
+                let entry_end = (pos / ENTRY_CELLS + 1) * ENTRY_CELLS;
+                let n = per.min(d.n_rows - r).min(entry_end - pos);
+                work += u64::from(pos + n - from);
                 r += n;
             }
         }
@@ -819,22 +825,18 @@ impl Planner {
             let per = rows_per_tile(d.n_rows, g, max_vecs);
             let mut r = 0;
             while r < d.n_rows {
-                let n = per.min(d.n_rows - r);
-                let last = d.pos0 + r + n - 1;
+                // A tile ends at an entry boundary, as a window's do, so that every piece of
+                // a row holds a cell it can see.
+                let pos = d.pos0 + r;
+                let entry_end = (pos / ENTRY_CELLS + 1) * ENTRY_CELLS;
+                let n = per.min(d.n_rows - r).min(entry_end - pos);
+                let last = pos + n - 1;
                 let pieces = Self::pieces_of_entries(
                     &d.kinds,
                     from..last + 1,
                     pieces_for(u64::from(last + 1 - from)),
                 );
-                b.tile(
-                    d.table,
-                    d.first_row + r,
-                    n,
-                    d.pos0 + r,
-                    pieces,
-                    true,
-                    shared_pieces[i] as u32,
-                );
+                b.tile(d.table, d.first_row + r, n, pos, pieces, true, shared_pieces[i] as u32);
                 r += n;
             }
         }
@@ -896,6 +898,7 @@ impl Builder {
         causal: bool,
         before: u32,
     ) {
+        debug_assert!(!pieces.is_empty(), "a tile has no piece for its rows");
         let n_pieces = before + pieces.len() as u32;
         let single = n_pieces == 1;
         for i in 0..n_rows {
@@ -1067,6 +1070,39 @@ mod tests {
             let items = &plan.items[range.clone()];
             assert!(items.iter().all(|i| i.n_rows * geo.q_per_kv <= shape.max_vecs()));
             assert!(items.windows(2).all(|w| w[0].total >= w[1].total), "heaviest first");
+        }
+    }
+
+    #[test]
+    fn a_causal_tile_across_an_entry_boundary_has_no_empty_piece() {
+        // A step of 128 rows whose last row is the first cell of the next 128-cell entry.
+        // Every piece of a row must hold a cell that row can see; an empty piece left the
+        // shader to write a zero state, which on class 12.0 became a value that is not finite.
+        let geo = CacheGeometry {
+            k: CacheFormat::F16,
+            v: CacheFormat::F16,
+            head_dim: 256,
+            kv_heads: 2,
+            kv_total: 2,
+            first_kv_head: 0,
+            q_per_kv: 2,
+        };
+        let mut planner = Planner::new(geo, PlanConfig::new(108, 16), 128);
+        planner.dense(0, &[0, 1], 0, 128, 1);
+        let plan = planner.finish();
+        for (i, item) in plan.items.iter().enumerate() {
+            if item.flags & ITEM_CAUSAL == 0 {
+                continue;
+            }
+            let ranges = &plan.ranges[item.ranges_off as usize..][..3 * item.n_ranges as usize];
+            for k in 0..item.n_rows {
+                let row = plan.row_ids[(item.row0 + k) as usize] as usize;
+                let pos = plan.rows[row].pos;
+                assert!(
+                    ranges.chunks(3).any(|r| r[0] <= pos),
+                    "item {i} has no cell for row {row} at {pos}: {ranges:?}"
+                );
+            }
         }
     }
 

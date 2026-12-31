@@ -125,7 +125,7 @@ use ares_state::{
 use crate::cache::{Cache, Checks};
 use crate::config::RuntimeConfig;
 use crate::exec::{Clock, ExecError, Executor, SequenceFault, StepMeta, StepOutput};
-use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};
+use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_names};
 use crate::model::{ContextSpec, Drafter, DrafterKind, LoraModel, Model, TowerJob, Vision};
 use crate::record::{self, Commit, ImageRun, RecordWriter, Row, TableUpdate};
 use crate::sampling::{Context, RequestSampler, StepRows, TokenFilter};

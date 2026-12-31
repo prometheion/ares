@@ -101,7 +101,14 @@ fn email(id: u64) -> DecisionRequest {
         },
         choice("topic", "What is the email about?", &topic_options),
     ];
-    DecisionRequest { model: "q".into(), state, questions, priority: 0, id: RequestId(id) }
+    DecisionRequest {
+        model: "q".into(),
+        state,
+        images: Vec::new(),
+        questions,
+        priority: 0,
+        id: RequestId(id),
+    }
 }
 
 fn decide(runtime: &Runtime, request: DecisionRequest) -> DecisionResult {
@@ -172,7 +179,14 @@ fn small_email(id: u64) -> DecisionRequest {
             },
         },
     ];
-    DecisionRequest { model: "q".into(), state, questions, priority: 0, id: RequestId(id) }
+    DecisionRequest {
+        model: "q".into(),
+        state,
+        images: Vec::new(),
+        questions,
+        priority: 0,
+        id: RequestId(id),
+    }
 }
 
 /// The labels of the synthetic byte-level vocabulary: the bytes of `A`..`Z`,

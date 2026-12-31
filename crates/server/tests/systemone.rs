@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ares_api::{
     Answer, ChoiceOption, DecisionOutcome, DecisionRequest, DecisionResult, EngineError,
-    FinishReason, Json, ModelCard, QuestionKind, Usage, Verdict,
+    FinishReason, Image, Json, ModelCard, QuestionKind, Usage, Verdict,
 };
 use axum::http::{StatusCode, header};
 use common::*;
@@ -771,6 +771,288 @@ async fn an_oversized_body_is_refused_with_413() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(body["detail"].as_str().unwrap().contains("64"), "{body}");
     assert!(engine.decided().is_empty());
+}
+
+// --- images ---------------------------------------------------------------------
+
+/// A PNG of `width` x `height` pixels all in `rgb`.
+fn png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let picture = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let mut bytes = Vec::new();
+    picture.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    bytes
+}
+
+/// `bytes` in base64, padded, in the standard alphabet.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn data_url(bytes: &[u8]) -> String {
+    format!("data:image/png;base64,{}", base64(bytes))
+}
+
+#[tokio::test]
+async fn a_decision_takes_one_picture_ahead_of_the_state() {
+    let engine = deciding();
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let red = png(2, 2, [220, 20, 20]);
+    let body = decision_body(json!({"images": [data_url(&red)]}));
+    let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let request = engine.decided().remove(0);
+    assert_eq!(request.images.len(), 1);
+    assert_eq!(
+        request.images[0],
+        Image { at: 0, width: 2, height: 2, pixels: Arc::new([220, 20, 20].repeat(4)) }
+    );
+    // A data URL's payload alone, as Flide takes it too.
+    let body = decision_body(json!({"images": [base64(&red)]}));
+    let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(engine.decided().remove(0).images, request.images);
+}
+
+#[tokio::test]
+async fn two_pictures_keep_the_order_and_the_pixels_the_client_sent() {
+    let engine = deciding();
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let red = data_url(&png(2, 2, [220, 20, 20]));
+    let green = data_url(&png(2, 3, [20, 200, 20]));
+    let body = decision_body(json!({"images": [red, green]}));
+    let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let request = engine.decided().remove(0);
+    assert_eq!(request.images.len(), 2);
+    assert_eq!(
+        request.images[0],
+        Image { at: 0, width: 2, height: 2, pixels: Arc::new([220, 20, 20].repeat(4)) }
+    );
+    assert_eq!(
+        request.images[1],
+        Image { at: 0, width: 2, height: 3, pixels: Arc::new([20, 200, 20].repeat(6)) }
+    );
+}
+
+#[tokio::test]
+async fn a_batch_reads_each_requests_pictures_and_shares_one_budget() {
+    let engine = deciding();
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let red = data_url(&png(1, 1, [220, 20, 20]));
+    let blue = data_url(&png(1, 1, [20, 40, 220]));
+    let item = |image: &str| {
+        json!({
+            "state": "s",
+            "questions": {"q": {"type": "noul"}},
+            "images": [image],
+        })
+    };
+    let body = json!({"model": "mock", "requests": [item(&red), item(&blue)]}).to_string();
+    let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let decided = engine.decided();
+    assert_eq!(decided.len(), 2);
+    assert_eq!(decided[0].images[0].pixels[..3], [220, 20, 20]);
+    assert_eq!(decided[1].images[0].pixels[..3], [20, 40, 220]);
+
+    // The budget is the body's: 40 images in the first request leave 24 for
+    // the second, whose 25th is refused at its place in the body.
+    let many = vec![red.clone(); 40];
+    let rest = vec![blue.clone(); 25];
+    let first = json!({"state": "s", "questions": {"q": {"type": "noul"}}, "images": many});
+    let second = json!({"state": "s", "questions": {"q": {"type": "noul"}}, "images": rest});
+    let body = json!({"model": "mock", "requests": [first, second]}).to_string();
+    let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (loc, msg, kind) = problem(&answer);
+    assert_eq!(loc, json!(["body", "requests", 1]));
+    assert_eq!(kind, "value_error");
+    assert!(msg.starts_with("images[24]: "), "{msg}");
+    assert!(msg.contains("at most 64 images"), "{msg}");
+    assert_eq!(engine.decided().len(), 2, "the refused batch reaches no engine");
+}
+
+#[tokio::test]
+async fn a_model_without_a_tower_refuses_images_with_flides_words() {
+    let app = app(&deciding()).await;
+    let red = data_url(&png(1, 1, [220, 20, 20]));
+    let cases = [
+        (decision_body(json!({"images": [red.clone()]})), json!(["body"])),
+        (
+            json!({"model": "mock", "requests": [{
+                "state": "s", "questions": {"q": {"type": "noul"}}, "images": [red.clone()]
+            }]})
+            .to_string(),
+            json!(["body", "requests", 0]),
+        ),
+        // Flide checks the model before it reads the entries.
+        (decision_body(json!({"images": [5]})), json!(["body"])),
+    ];
+    for (body, loc) in cases {
+        let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+        assert_eq!(
+            problem(&answer),
+            (loc, "images: this model reads text only".to_owned(), "value_error".to_owned()),
+            "{body}"
+        );
+    }
+    // The list itself is checked first, as Flide's schema does.
+    let cases = [
+        (json!("x"), "Value error, images must be a list"),
+        (json!({"a": 1}), "Value error, images must be a list"),
+    ];
+    for (images, msg) in cases {
+        let body = decision_body(json!({"images": images}));
+        let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+        assert_eq!(
+            problem(&answer),
+            (json!(["body"]), msg.to_owned(), "value_error".to_owned()),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn damaged_images_are_refused_as_the_chat_route_refuses_them() {
+    let engine = deciding();
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let mut cut = png(2, 2, [1, 2, 3]);
+    cut.truncate(cut.len() - 20);
+    let cases: Vec<(Value, &str)> = vec![
+        (json!(5), "images: each image is a data URL or base64 string"),
+        (json!(data_url(b"AAAA")), "not of a format"),
+        (json!(data_url(&cut)), "does not decode"),
+        (json!("data:image/png;base64,!!!!"), "base64 does not decode"),
+        (json!("data:text/plain;base64,aGk="), "not an image"),
+        (json!("data:image/png,rawbytes"), "base64"),
+        (json!("https://example.com/cat.png"), "not fetched from URLs"),
+        (json!("file:///etc/passwd"), "URLs are not read"),
+    ];
+    for (image, words) in cases {
+        let body = decision_body(json!({"images": [image]}));
+        let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+        let (loc, msg, kind) = problem(&answer);
+        assert_eq!(loc, json!(["body"]), "{body}");
+        assert_eq!(kind, "value_error", "{body}");
+        assert!(
+            msg == "images: each image is a data URL or base64 string"
+                || msg.starts_with("images[0]: "),
+            "{body}: {msg}"
+        );
+        assert!(msg.contains(words), "{body}: '{msg}' should mention {words}");
+    }
+    assert!(engine.decided().is_empty(), "no damaged image reaches the engine");
+}
+
+#[tokio::test]
+async fn too_many_images_in_one_request_are_refused() {
+    let engine = deciding();
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let red = data_url(&png(1, 1, [220, 20, 20]));
+    let body = decision_body(json!({"images": vec![red; 65]}));
+    let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (loc, msg, kind) = problem(&answer);
+    assert_eq!(loc, json!(["body"]));
+    assert_eq!(kind, "value_error");
+    assert!(msg.starts_with("images[64]: "), "{msg}");
+    assert!(msg.contains("at most 64 images"), "{msg}");
+    assert!(engine.decided().is_empty());
+}
+
+#[tokio::test]
+async fn files_are_refused_with_words_that_name_them() {
+    let app = app(&deciding()).await;
+    for files in [json!(["data:text/plain;base64,aGk="]), json!("x")] {
+        let body = decision_body(json!({"files": files}));
+        let (status, answer) = json(post(&app, SYSTEMONE, &body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+        assert_eq!(
+            problem(&answer),
+            (
+                json!(["body"]),
+                "files: this route reads no files".to_owned(),
+                "value_error".to_owned()
+            ),
+            "{body}"
+        );
+    }
+    // An empty list or null is nothing, as it was.
+    assert_eq!(received(&decision_body(json!({"files": []}))).await.questions.len(), 1);
+    assert_eq!(received(&decision_body(json!({"files": null}))).await.questions.len(), 1);
+}
+
+#[tokio::test]
+async fn images_in_a_batch_of_several_models_start_nothing_when_one_cannot_read_them() {
+    // `mock` has a tower, `mock-2` has none.
+    let two = vec![
+        ModelCard { id: "mock".into(), context_length: 4096, created: 1 },
+        ModelCard { id: "mock-2".into(), context_length: 8192, created: 2 },
+    ];
+    let engine = MockEngine::with_models(
+        two,
+        Plan::Reject(EngineError::Unsupported("no generation".into())),
+        DecisionPlan::Script(vec![deliver_with(favour_the_first)]),
+    );
+    engine.set_reads_images();
+    let app = app(&engine).await;
+    let red = data_url(&png(1, 1, [220, 20, 20]));
+    let item = |model: &str, images: Vec<Value>| json!({"model": model, "state": "s", "questions": {"q": {"type": "noul"}}, "images": images});
+    let bad = || json!(data_url(b"AAAA"));
+    let cases: Vec<(Vec<Value>, u64, &str)> = vec![
+        // the one without a tower is second, then first: the refusal is at its place
+        (
+            vec![item("mock", vec![json!(red)]), item("mock-2", vec![json!(red)])],
+            1,
+            "images: this model reads text only",
+        ),
+        (
+            vec![item("mock-2", vec![json!(red)]), item("mock", vec![json!(red)])],
+            0,
+            "images: this model reads text only",
+        ),
+        // a broken picture for the model with a tower, the other has none: the first in the body
+        (vec![item("mock", vec![bad()]), item("mock-2", vec![json!(red)])], 0, "images[0]: "),
+        (
+            vec![item("mock-2", vec![json!(red)]), item("mock", vec![bad()])],
+            0,
+            "images: this model reads text only",
+        ),
+    ];
+    for (requests, at, msg) in cases {
+        let body = json!({"requests": requests}).to_string();
+        let (status, value) = json(post(&app, SYSTEMONE, &body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        let (loc, got, _) = problem(&value);
+        assert_eq!(loc, json!(["body", "requests", at]), "{value}");
+        assert!(got.starts_with(msg), "{got}");
+        assert!(engine.decided().is_empty(), "nothing of a refused body runs: {value}");
+    }
+    // Pictures for the model that reads them and none for the other: both run.
+    let body = json!({"requests": [item("mock-2", vec![]), item("mock", vec![json!(red)])]});
+    let (status, value) = json(post(&app, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(engine.decided().len(), 2);
 }
 
 // --- routes ------------------------------------------------------------------
