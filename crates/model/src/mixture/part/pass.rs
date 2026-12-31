@@ -946,6 +946,9 @@ impl<B: MixtureGpu> Part<B> {
         let moe = layer.ffn.moe().ok_or_else(|| invalid("a layer without experts"))?;
         let early = moe.early.ok_or_else(|| invalid("a router that reads behind its mixer"))?;
         self.pass_point(rows, m)?;
+        // The input of the micro-batch before may still be on its way to the host from where the read
+        // below leaves this one's.
+        self.await_cpu_act(stream)?;
         let (write, _) = self.take_write();
         let to = self.router_rows(k, rows, true);
         let result = match self.fixed_step(stream, write, &[(early, to)], rows) {

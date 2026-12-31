@@ -724,9 +724,6 @@ impl<B: MixtureGpu> Part<B> {
         let wide =
             self.wide_state.as_mut().ok_or_else(|| invalid("a wide step without wide state"))?;
         wide.layer = Some(Layer { index: i, tile, rounds: 0, folded: false });
-        // The rows of the micro-batch before may still be on their way to the host from where this
-        // one's go.
-        self.await_cpu_act(stream)?;
         // SAFETY: scratch and weights of this part, sized for the most rows; the mixed
         // input is the fused read's.
         unsafe {
