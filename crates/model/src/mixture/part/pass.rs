@@ -60,7 +60,7 @@ const LAUNCH_HIDDEN: u64 = 104 << 20;
 /// names smaller ones, so that a short prompt has several of each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassPieces {
-    /// [`CHUNK_ROWS`].
+    /// The most rows of a chunk: 8192.
     pub chunk_rows: u32,
     /// The most bytes of the hidden values of a launch: 104 MiB.
     pub launch_hidden: u64,
