@@ -504,7 +504,7 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
         "none",
     ]);
     let mut server = Server::spawn(command, SLOW);
-    // The price of a step is measured after the fill (768021fe0), so wait for the
+    // The price of a step is measured after the fill, so wait for the
     // warm-up phase to begin: the fill is running then.
     server.wait_for_log("load phase warm-up");
     server.signal("TERM");

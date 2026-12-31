@@ -138,7 +138,7 @@ fn qwen4_35b_answers_in_every_placement() {
 /// Vulkan devices (`ARES_TEST_VULKAN=1`): one (`ARES_TEST_DEVICE`), and the devices
 /// `ARES_TEST_DEVICES` names split by layers when it names two. The model loads with its
 /// experts beyond VRAM handed over by a split of the step at each layer's experts (#214), in
-/// wide steps (23e8ee41d), its K and V beyond the near pages in page-locked RAM as on CUDA (the
+/// wide steps, its K and V beyond the near pages in page-locked RAM as on CUDA (the
 /// near pages by the price measured at load, which every device logs), and answers in German and
 /// in English and begins the hash table's answer as the reference does, with every pick of an
 /// expert a hit or a miss. With `ARES_TEST_VULKAN_MAX_BUFFER` (a driver's small largest buffer)
