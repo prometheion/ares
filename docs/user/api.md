@@ -480,6 +480,22 @@ Flide works unchanged.
 | `questions` | a map of question id to `{"type", "instructions", "criteria"}`: `choice` with `criteria` a map of option to description (1 to 256 options), `score` with a list of levels (1 to 256), `noul` with `{"true", "false"}` descriptions (optional); `instructions` (any JSON) optional |
 | `requests` | instead of `state` and `questions`: a list of up to 1024 such requests, answered together; one that fails fails them all |
 
+A question about a picture:
+
+```json
+{
+  "state": "A photo from the door camera.",
+  "images": ["data:image/png;base64,iVBORw0KGgo..."],
+  "questions": {
+    "who": {
+      "type": "choice",
+      "instructions": "Who is at the door?",
+      "criteria": {"parcel": "someone with a parcel", "visitor": "anyone else", "nobody": "no one is there"}
+    }
+  }
+}
+```
+
 The answer is `{"model", "answers", "usage", "meta"}`: a `choice` has the chosen
 key, the `probabilities` of all options and a `confidence`; a `score` the
 expected level (`score`), the `legend` as sent, the `probabilities` and a
@@ -495,7 +511,8 @@ labels, `yes`/`no`, 0 to 9), thinking off, read at the first token of the reply
 as vLLM's and Flide's `/v1/systemone` read a chat model. The questions share
 the pictures and the state: they are computed once (or found in the prompt
 cache) and forked into the questions, and the image tower reads a decision's
-pictures once. Errors are Flide's: 422 with `{"detail": [{"loc", "msg",
+pictures once. A model that begins its reply with a channel of its own and cannot be told not to think (Muse Glimmer)
+answers close to chance, with pictures and without. Errors are Flide's: 422 with `{"detail": [{"loc", "msg",
 "type"}]}` for a request that cannot be served as written, 404 for a model that
 is not served (with several models served), 429 with `Retry-After` when the
 line is full, else `{"detail": "..."}`. The query takes `debias` and `debug`,

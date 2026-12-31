@@ -4,7 +4,7 @@
 //! caffe660df88db747d6da9f95f7d6759fea38698: the request and response of
 //! `flide/api/schema.py` and the route of `flide/api/server.py`, so a client
 //! written for Flide (or for TypeSafe's API, whose shapes Flide follows) works
-//! unchanged:
+//! unchanged (`images` as a later Flide takes them):
 //!
 //! * **A request** is `state` (any JSON, null when left out), `model` (the
 //!   served model's id, or `jev-latest`, the API's default name, for the one
