@@ -698,7 +698,11 @@ per 32 values, as the device does:
   - Without AVX-VNNI pairs of products add up in 16 bits, which Q8_0's and IQ4_NL's codes do not fit:
     those types stay with the decode steps' kernels in pieces of eight rows.
   - The outputs are added to the rows' sums in the order of the tasks, by whichever worker has nothing before it
-    to wait for: the bits do not depend on who ran what here either.
+    to wait for: the bits do not depend on who ran what here either. No worker begins a task more than two for
+    each worker beyond the one that is added next, so a slow one does not pile the others' outputs up.
+  - A job takes ordinary memory for the sums of every row of the step (3 KiB a row on Mistral 5 Nano, 96 MiB for
+    the 32 768 rows of the longest pass the CPU takes part in) and three outputs of 128 rows a worker:
+    `RowsJob::most_bytes`. A load books it in `--ram` with the page-locked buffers, one job a device.
 - CPU and device agree to rounding, not to the bit (the float additions run in another order).
 - Whether a miss goes to the CPU or over the link is the store's cost model (`CostModel`, per pair
   of types, measured): [experts.md](experts.md). Nothing names a type as slow.

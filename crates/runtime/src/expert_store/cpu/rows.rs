@@ -26,6 +26,9 @@ use super::{CpuError, Features, Scratch, act_bytes, tables};
 
 /// The most rows of an expert a task takes: what a worker holds of them fits its core's own cache.
 const TASK_ROWS: usize = 128;
+/// The tasks a thread may be ahead of the one whose output is added next: what waits for a slow task
+/// is bound by it, [`RowsJob::most_bytes`].
+const AHEAD: usize = 2;
 /// The fewest rows an expert is cut into, where the job has few experts for its workers.
 const LEAST_ROWS: usize = 16;
 /// Hidden values that are computed, and multiplied by down, at a time: for few rows down is best
@@ -81,6 +84,9 @@ pub struct RowsJob {
     tasks: Vec<Task>,
     outputs: Mutex<Outputs>,
     out: Scratch<f32>,
+    /// The tasks whose output has been added, and how many beyond them may be begun.
+    added: AtomicUsize,
+    ahead: usize,
     next: AtomicUsize,
     done: AtomicUsize,
     created: Instant,
@@ -199,12 +205,22 @@ impl RowsJob {
             tasks,
             outputs: Mutex::default(),
             out: Scratch::new(n_rows * n_in, 0.0),
+            added: AtomicUsize::new(0),
+            ahead: AHEAD * workers.max(1),
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             created: Instant::now(),
             finished: AtomicU64::new(finished),
             busy: AtomicU64::new(0),
         })
+    }
+
+    /// The most bytes a job of `n_rows` rows of `n_in` values takes with `workers` threads: the sums of
+    /// the rows, and the outputs of the tasks that are computed or wait for those before them.
+    pub fn most_bytes(n_in: usize, n_rows: usize, workers: usize) -> usize {
+        // Each thread may pass the bound with the task it takes.
+        let outputs = (AHEAD + 1) * workers.max(1);
+        (n_rows + outputs * TASK_ROWS) * n_in * 4
     }
 
     /// Whether every task has been claimed.
@@ -216,6 +232,12 @@ impl RowsJob {
     pub fn work(&self) {
         let mut busy = 0;
         while !self.is_claimed() {
+            if self.next.load(Ordering::Relaxed) >= self.added.load(Ordering::Relaxed) + self.ahead
+            {
+                // The threads that have the tasks before go on, and one of them adds.
+                std::thread::yield_now();
+                continue;
+            }
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             let Some(task) = self.tasks.get(index) else { break };
             let start = Instant::now();
@@ -274,6 +296,7 @@ impl RowsJob {
             outputs = self.lock();
             outputs.free.push(output);
             outputs.next += 1;
+            self.added.store(outputs.next, Ordering::Relaxed);
         }
         outputs.adding = false;
     }
@@ -719,6 +742,68 @@ mod tests {
             }
             check(GgmlType::MXFP4, GgmlType::MXFP4, bent, features);
         }
+    }
+
+    /// While one thread is slow with a task, the others stop a few tasks ahead of it, so the
+    /// outputs that wait for it take no more than [`RowsJob::most_bytes`] says; and they go on behind it.
+    #[test]
+    fn the_outputs_behind_a_slow_task_are_bounded() {
+        let features = Features::detect();
+        let ty = GgmlType::MXFP4;
+        let shape = ExpertShape {
+            n_embd: 64,
+            n_ff: 128,
+            n_experts: 64,
+            top_k: 1,
+            gate_ty: ty,
+            down_ty: ty,
+            form: ExpertForm::PLAIN,
+        };
+        if !RowsJob::takes(features, &shape) {
+            return;
+        }
+        let mut rng = Rng(3);
+        let pair = random_matrix(&mut rng, ty, 64 * 128);
+        let down = random_matrix(&mut rng, ty, 64 * 128);
+        let x: Vec<f32> = (0..64 * 64).map(|_| rng.activation()).collect();
+        let act = quantize_activations(&x, 64);
+        let rows: Vec<[(u32, f32); 1]> = (0..64).map(|r| [(r, 0.5)]).collect();
+        let experts: Vec<WideExpert<'_>> = rows
+            .iter()
+            .map(|rows| WideExpert {
+                gate: pair.as_ptr(),
+                up: pair.as_ptr(),
+                down: down.as_ptr(),
+                rows,
+                factors: [1.0; 3],
+            })
+            .collect();
+        // SAFETY: the matrices are whole and outlive the jobs, as the activations do.
+        let job = |workers| unsafe { RowsJob::new(features, &shape, 64, &act, &experts, workers) };
+        let (free, slow) = (job(1).expect("a job"), job(2).expect("a job"));
+        free.work();
+        // This thread has the first task and does not come to deliver it.
+        assert_eq!(slow.next.fetch_add(1, Ordering::Relaxed), 0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| slow.work());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let waiting = slow.lock().waiting.len();
+            let begun = slow.next.load(Ordering::Relaxed);
+            // Both threads may pass the bound of 4 by one.
+            assert!((1..=5).contains(&waiting) && begun <= 6, "{waiting} wait, {begun} begun");
+            let task = &slow.tasks[0];
+            let mut output = vec![0.0; 64];
+            // SAFETY: `takes` said that the CPU has the features.
+            BENCH.with_borrow_mut(|bench| unsafe { slow.compute(bench, task, &mut output) });
+            slow.deliver(0, output);
+            slow.done.fetch_add(1, Ordering::AcqRel);
+        });
+        assert_eq!(slow.done.load(Ordering::Acquire), 64);
+        // `work` marks the end where it does the last task.
+        slow.finished.store(1, Ordering::Release);
+        assert_eq!(slow.sums(), free.sums());
     }
 
     /// The functions of a register against the scalar ones over the range a product can have.
