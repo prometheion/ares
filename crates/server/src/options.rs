@@ -2105,6 +2105,26 @@ mod tests {
                     format!("default differs: OPTIONS has {a:?}, page has {b:?}"),
                 ));
             }
+            for cell in [&row.meaning, &row.default] {
+                for token in backticked(cell) {
+                    let name = token.split('=').next().unwrap_or(token.as_str());
+                    if name.starts_with("ARES_")
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                        && name != variable_of(opt.flag)
+                    {
+                        errors.push(mismatch(
+                            opt,
+                            row,
+                            format!(
+                                "environment variable differs: OPTIONS gives {}, page gives {name}",
+                                variable_of(opt.flag)
+                            ),
+                        ));
+                    }
+                }
+            }
         }
         for opt in OPTIONS {
             if !rows.iter().any(|row| row.flag == opt.flag) {
@@ -2143,6 +2163,47 @@ mod tests {
                 errors.push(format!(
                     "{flag}: named in docs/user/options.md line {} but not an option\n  options.md:{}: {}",
                     index + 1,
+                    index + 1,
+                    trimmed
+                ));
+            }
+        }
+        // The environment examples give the variable of their option.
+        let mut in_environment_table = false;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('|') {
+                in_environment_table = false;
+                continue;
+            }
+            let cells = table_cells(trimmed);
+            if cells.len() >= 2 && cells[0] == "Command line" && cells[1] == "Environment" {
+                in_environment_table = true;
+                continue;
+            }
+            if !in_environment_table || cells.len() < 2 {
+                continue;
+            }
+            let Some(command) = backticked(&cells[0]).into_iter().next() else { continue };
+            let (flag, _) = name_and_placeholder(&command);
+            let flag = flag.split('=').next().unwrap_or(flag);
+            let Some((opt, _)) = find(flag) else {
+                errors.push(format!(
+                    "{flag}: in the environment table of docs/user/options.md line {} but not an option\n  options.md:{}: {}",
+                    index + 1,
+                    index + 1,
+                    trimmed
+                ));
+                continue;
+            };
+            let Some(env) = backticked(&cells[1]).into_iter().next() else { continue };
+            let env = env.split('=').next().unwrap_or(env.as_str());
+            if env != variable_of(opt.flag) {
+                errors.push(format!(
+                    "{}: environment variable differs: OPTIONS gives {}, page gives {env}\n  options.rs help: {}\n  options.md:{}: {}",
+                    opt.flag,
+                    variable_of(opt.flag),
+                    opt.help,
                     index + 1,
                     trimmed
                 ));
