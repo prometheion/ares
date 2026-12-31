@@ -14,7 +14,7 @@ the release's notes.
 
 ### Bug fixes
 
-- A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#0)
+- A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#630)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 
 ### Other
