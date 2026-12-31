@@ -69,7 +69,7 @@ the release's notes.
 - The server's tests with real models expect what the server does today, and `ares_expert_read_in_place_total` is documented (#634)
 - The unused `--mtp-window` option and the MTP links' window code are gone (#642)
 - A study: a cache of n-gram rows larger than 16 MiB saves reads on agent runs up to about 256 MiB, but made no run faster on an RTX 4080; the replay that shows it is an example of `ares-io` (#635)
-- The test of a branched DFlash tree in a mixture no longer fails now and then at a near tie (#0)
+- The test of a branched DFlash tree in a mixture no longer fails now and then at a near tie (#644)
 
 ## 0.1.1 - 2026-12-31
 
