@@ -138,7 +138,7 @@ fn qwen4_35b_answers_in_every_placement() {
 /// Vulkan devices (`ARES_TEST_VULKAN=1`): one (`ARES_TEST_DEVICE`), and the devices
 /// `ARES_TEST_DEVICES` names split by layers when it names two. The model loads with its
 /// experts beyond VRAM handed over by a split of the step at each layer's experts (#214), in
-/// steps of up to eight rows, its K and V beyond the near pages in page-locked RAM as on CUDA (the
+/// wide steps (23e8ee41d), its K and V beyond the near pages in page-locked RAM as on CUDA (the
 /// near pages by the price measured at load, which every device logs), and answers in German and
 /// in English and begins the hash table's answer as the reference does, with every pick of an
 /// expert a hit or a miss. With `ARES_TEST_VULKAN_MAX_BUFFER` (a driver's small largest buffer)
@@ -179,9 +179,19 @@ fn qwen4_35b_answers_on_vulkan_devices() {
         let log = server.logged().join("\n");
         assert!(log.contains("40 layers of width 2048"), "{devices}: {log}");
         assert!(log.contains("handed over by a split at the layer"), "{devices}: {log}");
-        assert!(log.contains("steps of up to 8 rows"), "{devices}: {log}");
-        // The far pool is planned: each device measures what a cell read from RAM costs.
-        assert!(log.contains("a cell read from RAM costs a decode row"), "{devices}: {log}");
+        assert!(
+            log.contains("rows in the parts' own memory")
+                && log.contains("a prompt read alone layer by layer in steps of up to"),
+            "{devices}: prompts are read in wide steps: {log}"
+        );
+        // The far pool is planned only where not all of K and V fit: each device then
+        // measures what a cell read from RAM costs. The IQ3 file fits all of its K and V
+        // in VRAM, and the load says so.
+        if log.contains("K and V of the other 0 pages in RAM") {
+            assert!(log.contains("all the pages of the pool"), "{devices}: {log}");
+        } else {
+            assert!(log.contains("a cell read from RAM costs a decode row"), "{devices}: {log}");
+        }
         assert!(log.contains("the indexer's keys of every page"), "{devices}: {log}");
         if devices.contains(',') {
             assert!(log.contains("Vulkan devices share no layer"), "{devices}: {log}");
