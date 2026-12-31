@@ -16,6 +16,7 @@ pub mod layers;
 pub mod ledger;
 pub mod memory;
 pub mod recurrent;
+pub mod sampler;
 pub mod timing;
 pub mod tower;
 pub mod units;
@@ -39,4 +40,5 @@ pub use layers::{
 pub use ledger::{Ledger, LedgerError};
 pub use memory::DevicePtr;
 pub use recurrent::{GatedNorm, LayerForms, OutputGate, RecurrentForm, RecurrentShape};
+pub use sampler::{Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleStep};
 pub use tower::{HeadShape, PositionGrid};

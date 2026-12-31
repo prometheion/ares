@@ -1867,40 +1867,6 @@ impl crate::PlanBuffers for ares_vulkan::PlanBuffers {
     }
 }
 
-fn sample_batch(b: &SampleBatch) -> ares_vulkan::SampleBatch {
-    ares_vulkan::SampleBatch {
-        logits: vk(b.logits),
-        stride: b.stride,
-        n_rows: b.n_rows,
-        capacity: b.capacity,
-        n_local: b.n_local,
-        tokens: vk(b.tokens),
-        first: b.first,
-        inverse: vk(b.inverse),
-        vocab: b.vocab,
-        params: vk(b.params),
-        entries: vk(b.entries),
-        masks: vk(b.masks),
-        mask_words: b.mask_words,
-        out: vk(b.out),
-        logprobs: vk(b.logprobs),
-        scratch: vk(b.scratch),
-        exchange: vk(b.exchange),
-        devices: b.devices,
-        rank: b.rank,
-    }
-}
-
-impl crate::SamplePlan for ares_vulkan::SamplePlan {
-    fn of<'a>(rows: impl IntoIterator<Item = &'a ares_sampler::SampleRow>) -> Self {
-        ares_vulkan::SamplePlan::of(rows)
-    }
-
-    fn logprobs(&self) -> bool {
-        ares_vulkan::SamplePlan::logprobs(self)
-    }
-}
-
 impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
     fn load(device: &ares_vulkan::Device) -> Result<Self> {
         Ok(ares_vulkan::SamplerKernels::load(device)?)
@@ -1954,14 +1920,7 @@ impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe {
-            ares_vulkan::SamplerKernels::scores(
-                self,
-                stream,
-                &sample_batch(batch),
-                vk(pairs),
-                n,
-                vk(out),
-            )
+            ares_vulkan::SamplerKernels::scores(self, stream, batch, vk(pairs), n, vk(out))
         }?)
     }
 
@@ -1984,13 +1943,9 @@ impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
         }
         // SAFETY: as above.
         let result = unsafe {
-            ares_vulkan::SamplerKernels::sample(
-                self,
-                stream,
-                &sample_batch(batch),
-                plan,
-                |at, n| exchange(ptr(at), n).map_err(Either::Exchange),
-            )
+            ares_vulkan::SamplerKernels::sample(self, stream, batch, plan, |at, n| {
+                exchange(ptr(at), n).map_err(Either::Exchange)
+            })
         };
         match result {
             Ok(()) => Ok(()),
@@ -2966,54 +2921,6 @@ mod tests {
                 q_per_kv: 6,
             }
         );
-        let batch = SampleBatch {
-            logits: at(0x10),
-            stride: 1,
-            n_rows: 2,
-            capacity: 3,
-            n_local: 4,
-            tokens: at(0x20),
-            first: 5,
-            inverse: at(0x30),
-            vocab: 6,
-            params: at(0x40),
-            entries: at(0x50),
-            masks: at(0x60),
-            mask_words: 7,
-            out: at(0x70),
-            logprobs: at(0x80),
-            scratch: at(0x90),
-            exchange: at(0xa0),
-            devices: 8,
-            rank: 9,
-        };
-        let got = sample_batch(&batch);
-        let addresses = [
-            got.logits,
-            got.tokens,
-            got.inverse,
-            got.params,
-            got.entries,
-            got.masks,
-            got.out,
-            got.logprobs,
-            got.scratch,
-            got.exchange,
-        ]
-        .map(ares_vulkan::DevicePtr::as_raw);
-        assert_eq!(addresses, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0]);
-        let numbers = [
-            got.stride,
-            got.n_rows,
-            got.capacity,
-            got.n_local,
-            got.first,
-            got.vocab,
-            got.mask_words,
-            got.devices,
-            got.rank,
-        ];
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// The shapes of the indexer and the n-gram block keep every field: each is set to a value

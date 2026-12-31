@@ -66,9 +66,11 @@ pub use ares_core::layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
     StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
 };
+pub use ares_core::sampler::{Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleStep};
 pub use ares_core::tower::{HeadShape, PositionGrid};
 pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
+pub use ares_sampler::{SampleBatch, SamplePlan};
 pub use attention::{
     AttendBuffers, AttentionKernels, AttnShape, CacheGeometry, FAR_BLOCK_CELLS,
     FAR_BLOCKS_PER_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters, PROMPT_BLOCKS_PER_MULTIPROCESSOR,
@@ -120,8 +122,6 @@ pub use q4::{
     SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use region::DeviceRegion;
-pub use sampler::{
-    Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
-};
+pub use sampler::SamplerKernels;
 pub use stream::{Event, Stream};
 pub use tower::TowerKernels;

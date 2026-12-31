@@ -17,9 +17,11 @@
 pub mod arith;
 pub mod mask;
 pub mod penalties;
+mod plan;
 mod reference;
 mod row;
 
 pub use mask::{TokenMask, mask_allows};
+pub use plan::{SampleBatch, SamplePlan};
 pub use reference::{Kept, Reference, sample_reference};
 pub use row::*;
