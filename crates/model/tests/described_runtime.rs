@@ -384,6 +384,10 @@ fn a_pass_with_every_expert_in_vram_answers_as_steps_do() {
     if enabled() {
         passes_with_every_expert_in_vram::<ares_cuda::Device>();
     }
+}
+
+#[test]
+fn a_pass_with_every_expert_in_vram_answers_as_steps_do_on_vulkan() {
     if vulkan_enabled() {
         passes_with_every_expert_in_vram::<ares_vulkan::Device>();
     }
