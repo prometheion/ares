@@ -147,6 +147,15 @@ impl<B: Gpu> Links<B> {
         Ok(Self { collective, lanes, abort: AtomicBool::new(false) })
     }
 
+    /// The bytes of device memory the paths hold on device part `index`. They are taken before
+    /// the parts open and are in no part's ledger.
+    pub(crate) fn device_bytes(&self, index: usize) -> u64 {
+        let sums = self.collective.as_ref().map_or(0, |c| c.mesh.device_bytes(index));
+        // Hop `i` goes from part `i` to the next, on whose device its parcels land.
+        let hop = index.checked_sub(1).and_then(|hop| self.lanes.get(hop));
+        sums + hop.map_or(0, |link| link.lane.device_bytes())
+    }
+
     /// Makes every thread that waits in a rendezvous or for a parcel give up
     /// with [`ModelError::Aborted`], and every later wait too. The kernels
     /// that wait on a device for a flag of another are let go as well

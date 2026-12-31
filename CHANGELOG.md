@@ -24,6 +24,7 @@ the release's notes.
 - Mistral 5 Nano (`nemochonk`), by name as `mistral-5-nano` (#603)
 - Mistral 5 Nano drafts with its MTP block, which is fetched, on CUDA and Vulkan, on one card and split by layers (#609)
 - Mistral 5 Nano reads images with `--mmproj mistral-5-nano`, which fetches its projector, on CUDA and Vulkan (#614)
+- `ares_vram_bytes` in `/metrics` follows a mixture's expert slots while the model serves, by the engine's own books, without the driver's own memory (#625)
 
 ### Performance
 

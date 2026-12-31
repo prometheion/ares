@@ -751,6 +751,15 @@ impl Mesh {
         self.slot_bytes
     }
 
+    /// The bytes of device memory the mesh holds on device `rank`: where the others' partials
+    /// and parcels arrive and its own parcels leave.
+    pub fn device_bytes(&self, rank: usize) -> u64 {
+        let member = &self.members[rank];
+        let push = member.push.as_ref().map_or(0, |p| p.recv.len() + p.flags.len() + p.peers.len());
+        let slots = member.slots.as_ref().map_or(0, |s| s.outbox.len() + s.inbox.len());
+        member.inbox.len() + push + slots
+    }
+
     /// The bytes one pushed sum may write per device, or 0 when the mesh has
     /// no push path (a pair of devices without peer access, or one device).
     pub fn push_bytes(&self) -> u64 {
@@ -1036,6 +1045,11 @@ impl Lane {
             sent_count: AtomicU32::new(0),
             released_count: AtomicU32::new(0),
         })
+    }
+
+    /// The bytes of device memory the ring takes, on the receiving device.
+    pub fn device_bytes(&self) -> u64 {
+        self.inbox.len()
     }
 
     /// The number of parcels the ring holds.

@@ -1778,6 +1778,10 @@ impl crate::Mesh<Cuda> for ares_cuda::Mesh {
         Ok(ares_cuda::Mesh::with_slots(self, slots, slot_bytes)?)
     }
 
+    fn device_bytes(&self, rank: usize) -> u64 {
+        ares_cuda::Mesh::device_bytes(self, rank)
+    }
+
     fn release_waiters(&self) -> Result<()> {
         Ok(ares_cuda::Mesh::release_waiters(self)?)
     }
@@ -1839,6 +1843,10 @@ impl crate::Lane<Cuda> for ares_cuda::Lane {
         max_values: u32,
     ) -> Result<Self> {
         Ok(ares_cuda::Lane::new(mesh, from, to, slots, max_values)?)
+    }
+
+    fn device_bytes(&self) -> u64 {
+        ares_cuda::Lane::device_bytes(self)
     }
 
     unsafe fn send_f32(

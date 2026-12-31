@@ -1119,6 +1119,12 @@ impl<B: MixtureGpu> Model for Mixture<B> {
         Some(*totals)
     }
 
+    fn vram_beside_booked(&self) -> Vec<(u32, i64)> {
+        let mut beside = self.flow.get().map_or_else(Vec::new, |flow| flow.vram_since_booked());
+        beside.extend(self.away_report().map(|away| (away.ordinal, away.taken as i64)));
+        beside
+    }
+
     fn expert_counts(&self) -> Option<ExpertCounts> {
         // What the store and the wide steps counted and the totals have not taken yet, beside
         // the totals: both under the feed lock, under which the totals take them, so that each

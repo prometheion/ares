@@ -233,6 +233,9 @@ impl Model for Wrapped {
     fn expert_counts(&self) -> Option<ares_api::ExpertCounts> {
         self.inner.expert_counts()
     }
+    fn vram_beside_booked(&self) -> Vec<(u32, i64)> {
+        self.inner.vram_beside_booked()
+    }
     fn saves_inside_steps(&self) -> u32 {
         self.inner.saves_inside_steps()
     }

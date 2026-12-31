@@ -2077,7 +2077,6 @@ fn log_taken(
             + report.kept_bytes
             + draft;
         let (taken, free) = h.taken()?;
-        crate::progress::took(h.device.ordinal(), taken);
         crate::progress::fact(
             &format!("Device {}", h.device.ordinal()),
             format_args!(

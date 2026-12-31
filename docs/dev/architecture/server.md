@@ -422,8 +422,16 @@ its rows, so requests that ran together each count all of them.
   `progress.rs` keeps a load's account (the phase a client sees, which each of `phases.rs`'s
   phases sets as it begins: `Phase::shown`; bytes uploaded since it began: `ares_model::
   uploaded_bytes`, a counter of `blocks/arena.rs`'s `Reader::upload`) for `GET /v1/models` and
-  `/models/sse`, and at its end the load's time and the VRAM it took of each device
-  (`Lease::loaded_in`), for `ares_last_load_seconds` and `ares_vram_bytes{device}`.
+  `/models/sse`, and at its end the load's time (`Lease::loaded_in`), for
+  `ares_last_load_seconds`. `ares_vram_bytes{device}` is read from the engine at every scrape
+  (`Engine::vram_held`), and from its own books, since the device's free memory does not say which
+  model holds what: the bytes in each part's ledger once it is open, with the buffers of the paths
+  between the devices (`Executor::vram_booked`; `Links::device_bytes`: they are there before the
+  ledgers), and what the model holds beside them now (`Model::vram_beside_booked`): the pieces the
+  tier of experts has given back or taken since (as last seen, where a step holds the store), and
+  a drafter on a device of its own. Slots lent to a wide step stay counted, since the memory stays
+  the model's. What no ledger books is missing: the driver's context, the kernels' code, the
+  rounding of allocations.
   `ares_thinking_tokens_total` is added by the request's stream when it ends (`bridge.rs`,
   `Flight::counters_text`); `ares_unread_tool_calls_total` by the reply when it ends
   (`generate.rs`, from `Sorter::unread_calls`): the calls the model opened that stayed text.

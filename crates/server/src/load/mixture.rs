@@ -2592,7 +2592,6 @@ fn log_taken<B: MixtureGpu>(
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
         let taken = h.free.saturating_sub(free);
-        crate::progress::took(h.device.ordinal(), taken);
         log_device_loaded(h.device.ordinal(), &report, parallel, taken, free);
         if !report.layer_slots.is_empty() {
             // The split the store planned (`Tier::plan`: by the usage profile's heat, value per
