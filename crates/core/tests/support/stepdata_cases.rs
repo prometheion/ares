@@ -432,3 +432,35 @@ fn the_golden_bytes_of_the_plain_data_do_not_change() {
         panic!("the golden bytes changed at byte {at}");
     }
 }
+
+#[test]
+fn the_moved_plain_data_matches_the_values_before_the_move() {
+    // The expected numbers are from before the move (`c04566513`: `crates/cuda/src/attention.rs`,
+    // `crates/cuda/src/attention/plan.rs`, `crates/cuda/src/sampler.rs` and Vulkan's twins).
+    use ares_core::attention::{ITEM_CAUSAL, ITEM_CONVERTED, ITEM_FINAL, ITEM_SLIDING, ITEM_TENSOR};
+    assert_eq!((ITEM_CONVERTED, ITEM_CAUSAL, ITEM_FINAL, ITEM_TENSOR, ITEM_SLIDING), (1, 2, 4, 8, 16));
+    assert_eq!(SAMPLE_MAX_VOCAB, 262_144);
+    assert_eq!(Phase::Mirostat1 as u32, 7);
+    let cases = [
+        (CacheFormat::Q8, CacheFormat::Q5, 256, 4, 8, 2, 6, 281_500_780_594_241, 524_288, 57_856, 231_424),
+        (CacheFormat::F16, CacheFormat::F16, 128, 8, 8, 0, 8, 140_771_848_620_032, 524_288, 65_536, 524_288),
+        (CacheFormat::Q4, CacheFormat::Q4, 256, 4, 8, 2, 6, 281_500_780_594_261, 524_288, 37_888, 151_552),
+    ];
+    for (k, v, head_dim, kv_heads, kv_total, first_kv_head, q_per_kv, config, exact, head, entry) in cases {
+        let geo = CacheGeometry { k, v, head_dim, kv_heads, kv_total, first_kv_head, q_per_kv };
+        assert_eq!(
+            (geo.config(), geo.exact_entry_bytes(), geo.converted_head_bytes(), geo.converted_entry_bytes()),
+            (config, exact, head, entry),
+        );
+    }
+    for (flags, expected) in [
+        (0, false),
+        (ITEM_CONVERTED, true),
+        (ITEM_CONVERTED | ITEM_TENSOR, false),
+        (ITEM_TENSOR, false),
+        (ITEM_CONVERTED | ITEM_SLIDING, true),
+        (ITEM_CONVERTED | ITEM_CAUSAL | ITEM_FINAL | ITEM_SLIDING, true),
+    ] {
+        assert_eq!(AttnItem { flags, ..AttnItem::default() }.direct(), expected, "{flags}");
+    }
+}
