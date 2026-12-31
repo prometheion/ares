@@ -65,8 +65,8 @@ pub use mtp::{BlockBytes, BlockPlan, MtpDrafted, MtpReport, MtpTimes};
 pub use open::PartReport;
 pub use options::{HandOver, InRam, ModelOptions, Spread, WorkerLag, insist_on_in_ram};
 pub use part::{
-    ExpertAt, MtpWindow, Options, PAGE_ENTRY, PHASES, Part, PartSetup, PassPieces, Phase, Ports,
-    Profile, StepEnv, pause_mtp_window,
+    ExpertAt, Options, PAGE_ENTRY, PHASES, Part, PartSetup, PassPieces, Phase, Ports, Profile,
+    StepEnv,
 };
 pub use placement::{
     DeviceMemory, DevicePlan, PartPlan, Placement, TensorChoice, TensorPlan, ram_tier_bytes,
@@ -75,10 +75,9 @@ pub use placement::{
 pub use prune::{PruneMask, PruneSetup, PruneStats};
 pub use roles::{LayerTrial, RoleMemory, RoleTime, RoleTrial};
 pub use runtime::{
-    ExpertCosts, Mixture, NearPrice, OpenError, StageReport, TierWant, WindowPrice, away_bytes,
-    batch_rows, drafter_bytes, memory_of, near_price, page_parts, page_parts_for, place, place_for,
+    ExpertCosts, Mixture, NearPrice, OpenError, StageReport, TierWant, away_bytes, batch_rows,
+    drafter_bytes, memory_of, near_price, page_parts, page_parts_for, place, place_for,
     reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
-    window_price,
 };
 pub use session::{
     IndexerOut, LayerOut, Probe, Rows, Session, SessionOptions, StepTime, StoreRef, Wanted,

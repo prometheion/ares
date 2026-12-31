@@ -390,11 +390,6 @@ pub struct LoadOptions {
     pub loras: Vec<LoraOption>,
     /// Load the adapters without applying them: their scales start at 0.
     pub lora_init_without_apply: bool,
-    /// Whether a mixture's MTP links attend over a window of the newest cells past the
-    /// indexer's dense limit, where the load measures that it costs a link no more than the
-    /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
-    /// from 128K to 508K tokens (`docs/dev/experiments/qwen4-35b.md`).
-    pub mtp_window: bool,
     /// The projector the model reads images through (`--mmproj`): the image
     /// tower's GGUF beside the model's. `None`: the model reads no images.
     pub mmproj: Option<PathBuf>,
@@ -475,7 +470,6 @@ impl LoadOptions {
             expert_prune: None,
             loras: Vec::new(),
             lora_init_without_apply: false,
-            mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
             image_max_tokens: None,

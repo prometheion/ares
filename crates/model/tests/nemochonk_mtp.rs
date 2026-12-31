@@ -16,8 +16,7 @@ use ares_api::Sampling;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_model::mixture::{
-    BlockBytes, BlockPlan, Mixture, MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options,
-    Spread,
+    BlockBytes, BlockPlan, Mixture, MixtureGpu, ModelOptions, MtpDrafted, Options, Spread,
 };
 use ares_model::nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
 use ares_model::nemochonk::{
@@ -82,9 +81,6 @@ struct How {
     cache: bool,
     /// Without the block.
     plain: bool,
-    /// The cells the block's links read instead of the indexer's picks (0: the picks), and the
-    /// copies of far blocks that hold them.
-    window: MtpWindow,
 }
 
 /// The options of the model's parts.
@@ -99,7 +95,6 @@ fn options(how: How) -> Options {
         cells: CELLS,
         pool_pages: PAGES,
         near_pages: how.far.then_some(1),
-        mtp_window: how.window,
         ..Options::default()
     }
 }
@@ -197,15 +192,12 @@ impl Judged {
 /// The chains that `chains` made for a sequence of `tokens`, of which the last was written, against
 /// the reference: it follows the model over the cells before each chain, and then the chain's own
 /// drafts. A chain of another sequence is passed over by its token.
-fn judge(made: &Made, chains: &[MtpDrafted], tokens: &[u32], window: MtpWindow) -> Judged {
+fn judge(made: &Made, chains: &[MtpDrafted], tokens: &[u32]) -> Judged {
     let (gguf, file) = (Gguf::open(&made.model).unwrap(), Gguf::open(&made.block).unwrap());
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
     let head = MtpWeights::load(&file, &config).unwrap();
-    let mut reference = Reference::new(&config, &weights);
-    if window.cells > 0 {
-        reference = reference.block_window(window.cells as usize);
-    }
+    let reference = Reference::new(&config, &weights);
     let n = config.n_embd;
     let trunk = reference.window(&SequenceState::new(&config), tokens, LogitRows::None).unwrap();
     let cells = tokens.len() - 1;
@@ -247,9 +239,8 @@ fn judge(made: &Made, chains: &[MtpDrafted], tokens: &[u32], window: MtpWindow) 
 /// the row is right once in twenty times.
 const RIGHT: f64 = 0.8;
 
-/// Every way a prompt is read and its sequence goes on, on one device and split by layers; `copies`
-/// of far blocks hold a window whose cells lie in RAM, where the backend keeps some.
-fn chains_are_the_references<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(copies: u32) {
+/// Every way a prompt is read and its sequence goes on, on one device and split by layers.
+fn chains_are_the_references<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>() {
     let made = made();
     let mut wrong = Vec::new();
     for parts in 1..=D::count().min(2) {
@@ -257,11 +248,6 @@ fn chains_are_the_references<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backe
             ("steps", How::default()),
             ("a pass", How { pass: true, ..How::default() }),
             ("K and V in RAM", How { far: true, ..How::default() }),
-            ("a window", How { window: MtpWindow { cells: 160, copies: 0 }, ..How::default() }),
-            (
-                "a window in RAM",
-                How { far: true, window: MtpWindow { cells: 160, copies }, ..How::default() },
-            ),
         ] {
             let what = format!("{parts} device(s), {name}");
             let devices = (0..parts).map(|d| D::open(d)).collect();
@@ -272,7 +258,7 @@ fn chains_are_the_references<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backe
                 let prompt = prompt(n, 100 + id);
                 let answer = ask(&runtime, id, &prompt, 24).tokens;
                 let tokens: Vec<u32> = prompt.iter().chain(&answer).copied().collect();
-                let judged = judge(&made, &model.take_mtp_chains(), &tokens, how.window);
+                let judged = judge(&made, &model.take_mtp_chains(), &tokens);
                 eprintln!("RES {what}, a prompt of {n}: {judged:?}");
                 assert!(judged.chains >= 15, "{what}: {} chains", judged.chains);
                 all.add(&judged);
@@ -293,7 +279,7 @@ fn chains_are_the_references<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backe
                 let of = |slot: u32| -> Vec<MtpDrafted> {
                     chains.iter().filter(|c| c.slot == slot).cloned().collect()
                 };
-                let judged = [0, 1].map(|slot| judge(&made, &of(slot), &tokens, how.window));
+                let judged = [0, 1].map(|slot| judge(&made, &of(slot), &tokens));
                 let judged = judged.into_iter().max_by_key(|j| j.chains).unwrap();
                 eprintln!("RES {what}, beside another, a prompt of {}: {judged:?}", prompt.len());
                 assert!(judged.chains >= 15, "{what}: {} chains", judged.chains);
@@ -324,14 +310,14 @@ fn chains_are_the_references<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backe
 #[test]
 fn a_chain_of_three_drafts_what_the_reference_drafts() {
     if enabled() {
-        chains_are_the_references::<ares_cuda::Device>(1024);
+        chains_are_the_references::<ares_cuda::Device>();
     }
 }
 
 #[test]
 fn a_chain_of_three_drafts_what_the_reference_drafts_on_vulkan() {
     if vulkan_enabled() {
-        chains_are_the_references::<ares_vulkan::Device>(0);
+        chains_are_the_references::<ares_vulkan::Device>();
     }
 }
 
@@ -387,14 +373,14 @@ fn replies_are_the_same<D: TestDevice<Gpu: MixtureGpu + ares_runtime::Backend>>(
             assert_eq!(drafted, plain, "{what}: drafts changed a reply");
             assert!(cached >= 128, "{what}: {cached} tokens from the cache");
             let tokens: Vec<u32> = repeats.iter().chain(&drafted[1]).copied().collect();
-            let judged = judge(&made, &chains, &tokens, MtpWindow::default());
+            let judged = judge(&made, &chains, &tokens);
             eprintln!(
                 "RES {what}: {cached} tokens from the cache, {:.3} right, {judged:?}",
                 judged.right()
             );
             assert!(judged.chains >= 20 && judged.right() >= RIGHT, "{what}: {judged:?}");
             let (chains, tokens, cached, taken) = behind;
-            let judged = judge(&made, &chains, &tokens, MtpWindow::default());
+            let judged = judge(&made, &chains, &tokens);
             eprintln!(
                 "RES {what}: behind windows of which {taken} drafts were accepted, {cached} tokens \
                  from the cache, {:.3} right, {judged:?}",
