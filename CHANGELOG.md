@@ -24,6 +24,7 @@ the release's notes.
 - A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
 - A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
 - The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#633)
+- The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#628)
 
 ### Other
 
