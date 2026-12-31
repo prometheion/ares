@@ -125,10 +125,11 @@ drafter (`src/models/qwen4exp/decode/dflash2.cpp`) takes as its taps "the next l
 (the hyper-connection read's mixed rows, before attention)", "what the drafter was trained on"
 (`include/basalt/models/qwen4exp/decode/dflash2.hpp`, `decode/verify/record_layer.cpp`), and finds
 each row's 16 candidates on an int8 head by tensor cores without writing the logits
-(`head_topk`, from NInfer's fused linear top-k). *Ares* taps the plain mean of the four streams R
-after the first mixer's read (`crates/model/src/mixture/part/dflash.rs`, "Its taps"),
-not the read's mixed rows, which are normed and gated per stream (`hc8_gr.cu`: mixed[d] = mean_c
-xn[c,d] * sigmoid(q_up[c,d] . lo)). Its own record says it does not know which one the drafter was
+(`head_topk`, from NInfer's fused linear top-k). *Ares* tapped the plain mean of the four streams R
+after the first mixer's read when this was written, not the read's mixed rows, which are normed and
+gated per stream (`hc8_gr.cu`: mixed[d] = mean_c xn[c,d] * sigmoid(q_up[c,d] . lo)); since #544 it
+taps the mixed rows for the 35B (`crates/model/src/mixture/part/dflash.rs`, "Its taps").
+Its record of that time did not know which one the drafter was
 trained on ("RadixArk's DFlash2 drafter" in [`qwen4-35b.md`](../experiments/qwen4-35b.md)).
 
 **Launches.** Nearly every kernel starts as a programmatic dependent launch (`include/basalt/kernels/pdl.hpp`:
@@ -229,7 +230,8 @@ and Blackwell; "9.0+" Blackwell here (Hopper too); "12.0a" an arch-specific buil
 (`sm_120a`, and `sm_121a` for the GB10), which neither runs on 8.x nor is portable PTX: such kernels
 need a module of their own, loaded only on such a device.
 
-1. **DFlash 2's taps on qwen4exp: the read's mixed rows.** (All. GGUF: nothing to carry. An idea
+1. **DFlash 2's taps on qwen4exp: the read's mixed rows.** (Done, #544.
+   All. GGUF: nothing to carry. An idea
    from Basalt, a change of a few lines.) Hand the drafter the block input of the layer after each
    target layer, as the first mixer's read writes it (normed and gated per stream), instead of the
    plain mean of the four streams. Basalt says that is what the drafter was trained on and runs
