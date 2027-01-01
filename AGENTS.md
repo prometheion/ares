@@ -20,9 +20,10 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
 - It runs GGUF models of the newest architectures only: recurrent hybrids, with dense or sparse
   attention. An architecture, tokenizer or format it does not support is refused by name.
 - It runs on CUDA 13 on the GPU classes that are tested (`TESTED` in `crates/cuda/build.rs`), and
-  on AMD's RDNA 4 through HIP. Every other GPU runs through the Vulkan backend: integrated and
-  Intel GPUs, older cards, AMD cards HIP does not reach (RDNA 3 and 2 until one has run on HIP,
-  older ones, any machine without ROCm).
+  on AMD's RDNA 4 through HIP. Turing (RTX 20, GTX 16) is in a default build, so it runs through
+  CUDA. Every other GPU runs through the Vulkan backend: integrated and Intel GPUs, older cards, AMD
+  cards HIP does not reach (RDNA 3 and 2 until one has run on HIP, older ones, any machine without
+  ROCm).
 - It has two weight paths:
   - A dense model lives wholly on the GPUs.
   - A mixture of experts keeps its experts in tiers of VRAM, RAM and the SSD, and the CPU

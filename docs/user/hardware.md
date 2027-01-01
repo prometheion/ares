@@ -30,9 +30,11 @@ and 99 KiB of shared memory per block. It has paths of its own. These were run a
 reference on Ampere and Ada cards, but not on a Turing card, and none of them is tuned
 ([#26](https://github.com/prometheion/ares/issues/26)).
 
-Until someone runs the tests on one, a Turing card is safest on the Vulkan backend
-(`--backend vulkan`): a default build and the release binary have code for 7.5 and run a Turing
-card through CUDA. [dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one.
+A Turing card belongs on CUDA: a default build and the release binary have code for 7.5 and run
+it there. Vulkan is no safer: its kernels for NVIDIA's layouts were removed (#42), so on a Turing
+card it reads prompts and batched decode more slowly (16 rows of the 27B took 96.8 ms a pass
+against 33.6 with them, measured on an RTX 4070 and an RTX 3060, not on a Turing card).
+[dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on a Turing card.
 
 </details>
 
