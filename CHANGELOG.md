@@ -8,7 +8,7 @@ the release's notes.
 
 ### Breaking changes
 
-- Vulkan is for the GPUs CUDA and HIP do not run: integrated GPUs, Intel and older cards. On NVIDIA cards that CUDA runs it is slower (no device layouts), and two AMD cards on RADV hand rows over through the host (#0)
+- Vulkan is for the GPUs CUDA and HIP do not run: integrated GPUs, Intel and older cards. On NVIDIA cards that CUDA runs it is slower (no device layouts), and two AMD cards on RADV hand rows over through the host (#653)
 - A request that names no temperature is no longer greedy: it takes the server's options or the model file's `general.sampling.*` defaults (`temp`, `top_k`, `top_p`, `min_p`); `--temperature 0` or `"temperature": 0` brings that back (#588)
 
 ### Features
