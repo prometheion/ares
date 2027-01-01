@@ -402,17 +402,28 @@ static __device__ void attn_prompt_body(
         }
     }
     float qsA = 1.0f, qsB = 1.0f;  // the scales of the integer queries (I8)
-    for (int v = warp * 16; v < warp * 16 + 16; ++v) {
-        float x[GROUPS];
+    // All of the warp's queries are asked for before the first is prepared: one wait for memory in
+    // place of 16.
+    float xs[16][GROUPS];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int v = warp * 16 + i;
+        const float* at = q;
+        if (v < nvec) {
+            const size_t row = row_ids[it.row0 + v / G];
+            const size_t head = (size_t)(g.head0 + it.kv_head) * G + v % G;
+            at = q + (row * g.kv_total * G + head) * D + lane;
+        }
+#pragma unroll
+        for (int gi = 0; gi < GROUPS; ++gi) xs[i][gi] = v < nvec ? at[gi * 32] : 0.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int v = warp * 16 + i;
+        float (&x)[GROUPS] = xs[i];
 #pragma unroll
         for (int gi = 0; gi < GROUPS; ++gi) {
-            x[gi] = 0.0f;
-            if (v < nvec) {
-                const size_t row = row_ids[it.row0 + v / G];
-                const size_t head = (size_t)(g.head0 + it.kv_head) * G + v % G;
-                x[gi] = q[(row * g.kv_total * G + head) * D + gi * 32 + lane];
-                if (conv && fmt_rotated(g.kf)) x[gi] = rotate32(x[gi], lane);
-            }
+            if (conv && fmt_rotated(g.kf)) x[gi] = rotate32(x[gi], lane);
             x[gi] *= scale_log2;
         }
         if constexpr (I8) {

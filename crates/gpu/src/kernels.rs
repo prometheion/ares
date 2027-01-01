@@ -237,6 +237,50 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_batch: u32,
     ) -> Result<()>;
 
+    /// Up to how many rows [`Kernels::matvec_rows`] is faster on the device than the tile kernels
+    /// for the matrix at `w` (`ares_cuda::Kernels::measure_rows`); 0 on a backend without it.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::measure_rows`.
+    unsafe fn measure_rows(
+        &self,
+        ty: GgmlType,
+        w: WeightPtr,
+        n_in: u32,
+        n_out: u32,
+        precision: Precision,
+    ) -> Result<u32> {
+        let _ = (ty, w, n_in, n_out, precision);
+        Ok(0)
+    }
+
+    /// [`Kernels::matvec`] for a few more rows than a decode step has
+    /// (`ares_cuda::Kernels::matvec_rows`). A backend without it keeps this, which refuses.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matvec_rows`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn matvec_rows(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        w: WeightPtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        let _ = (stream, ty, w, q, y, n_in, n_out);
+        Err(ares_vulkan::Error::Invalid {
+            what: "weight kernel batch",
+            detail: format!("{n_batch} rows in one launch on this backend"),
+        }
+        .into())
+    }
+
     /// `y[b] = W x[b]` as [`Kernels::matvec`] with the activations as they are: the f32
     /// section of the prepared rows at `q` ([`Kernels::quantize_activations`]' layout), each
     /// weight decoded as ggml does and summed in f32. For the matrices the engine multiplies

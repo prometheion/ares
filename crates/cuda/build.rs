@@ -113,6 +113,8 @@ const MODULES: &[&str] = &[
     "q4_read_tiles",
     "mmv_exact",
     "mmvq_two",
+    "mmvq_wide",
+    "mm_stream",
     "tower",
     "sampler",
     "dflash",

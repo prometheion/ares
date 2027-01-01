@@ -130,6 +130,27 @@ The blocks of each matrix are those of its own launch and run the same code (`ar
 | Dense pipeline | not used (the trait's default: two launches) |
 | Vulkan | not built: `has_matvec_two` is false, the call is refused, the mixture makes separate launches |
 
+### Steps of 9 to 64 rows over the file's layout
+
+The tile kernels decode a matrix into the shared memory of large blocks, so they take as long for 9
+rows as for 64, and more than twice as long as a decode kernel for 8. `Kernels::matvec_rows`
+(`src/kernels/rows.rs`) stands between the two families: one launch that reads and decodes the
+matrix once, as it streams.
+
+| Types | Kernel | Rows |
+| --- | --- | --- |
+| With an int8 tile kernel | `ares_mm_st{16,32,64}_*` (`mm_stream.cuh`): a warp decodes 8 weight rows by 128 values into a tile of its own and multiplies it with every row on the tensor cores | 9 to 64 |
+| The others, the floats too | `ares_mmvq_wide_*` (`mmvq_wide.cu`): the decode kernel with one output row a warp in place of two | 9 to 16 |
+
+- **Who uses it:** wide steps of a mixture (`Part::in_one_launch`). Dense models keep the device layout,
+  which is faster still and has no jump.
+- **The choice:** `Kernels::measure_rows` times both ways at 16, 32 and 64 rows for each type and shape
+  when a part opens. Large float matrices keep the tile kernels.
+- **Same arithmetic** as the decode kernels: int8 activations, exact integer sums of 32 values.
+- **Not on AMD's cards** (`mm_stream`) nor through Vulkan: they keep the tile kernels.
+
+Numbers: [prompt-attention.md](../experiments/prompt-attention.md#steps-of-9-to-64-rows).
+
 ## The device layout
 
 `Kernels::rearrange` (`kernels/mmr.cuh`) rearranges a matrix once at load into the order the
@@ -944,6 +965,34 @@ f32 registers, the next chunk's stored rows loaded into registers while the tens
   `PostF16`, `PostBoth`): the summed partials are RMS-normed by `post_weight` with `post_eps` and
   added to the residual before the next half's norm, which is then written as the mode says.
   Muse Glimmer applies its post-attention and post-FFN norms this way under a tensor split.
+
+### Rows that pick their cells, read together
+
+`Plan::read_together`, `AttentionKernels::attend_together`, `kernels/attn_union.cuh`. The rows of a
+prompt past an indexer's dense limit each read a list of some 2000 cells. Neighbouring rows pick much
+the same ones, so a tile of up to 128 query vectors (16 rows of Qwen4-35B, 10 of Flash-Next) walks the
+union of their lists once, on the prompt kernel. Numbers and what fell:
+[experiments/prompt-attention.md](../experiments/prompt-attention.md).
+
+- **Records.** `ares_attn_union` runs behind the hand-over of the lists, a block a tile: a bitmap of
+  the blocks of 4 cells any row picked, then a record for every 8 of them (32 cells, one chunk of the
+  prompt kernel): where each block lies (the pool, the far pool, or the copy of a far block in VRAM) and
+  a word per row with a bit per cell. They lie in the block scores' scratch, which the selection was the
+  last to read, so they cost no VRAM.
+- **The kernel** (`ares_attn_d*_u128i` for K in `q8`, `_u128` for `f16`) is the prompt kernel with its
+  cells from the records. The tile of K and V is decoded once for all rows. A warp then computes only the
+  blocks its own rows picked: `ldmatrix` takes an address from every lane, so it gathers them out of the
+  shared tile, and a cell one of its rows did not pick gets no weight.
+- **The choice** is the device's, tile by tile. The rows keep their own items on the direct kernel; a
+  tile that is taken marks them `ITEM_SKIP`, one that is not has empty items. It is taken where its
+  union has at most a share of the cells its rows read on their own, which
+  `AttentionKernels::measure_together` measures at load from both ways over one list.
+- **Who.** Rows of prompts in steps of more than eight rows. Rows of replies and draft windows keep
+  their items, so their bits do not depend on the step. Formats with a mean (`q7` to `q4`), rows with
+  exact cells, Turing, AMD's cards and Vulkan read row by row.
+- **Accuracy** is the prompt kernel's: about 1e-3 of a head's largest output.
+- Where tiles and rows are in one piece, a row is finished by its item, without a partial state and the
+  merge.
 
 ### Converting a tile
 

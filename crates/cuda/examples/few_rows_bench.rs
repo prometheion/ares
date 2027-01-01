@@ -3,7 +3,8 @@
 //! layout, at 1 to 16 activation rows.
 //!
 //! The file's layout runs what `Kernels::product` runs there: the integer decode kernels
-//! up to their rows (`Kernels::decode_kernel_rows`), the tile kernels above. The device
+//! up to their rows (`Kernels::decode_kernel_rows`), the tile kernels above, and from 9 to 64
+//! rows the kernels for a few more rows beside them (`Kernels::matvec_rows`). The device
 //! layout runs the few-row kernels. The matrices of a pool larger than any L2 cache are
 //! walked in turn, as the matrices of a model are, so every launch reads its weights from
 //! memory; the products of both layouts are timed in turn, in bursts, and the fastest
@@ -28,8 +29,8 @@
 use ares_core::GgmlType;
 use ares_core::ggml_type::ALL_TYPES;
 use ares_cuda::{
-    Device, DeviceBuffer, Event, FewPlan, Kernels, Precision, Result, Stream, Wait, WeightLayout,
-    devices,
+    ActivationForm, Device, DeviceBuffer, Event, FewPlan, Kernels, MAX_BATCH, Precision, Result,
+    Stream, Wait, WeightLayout, devices,
 };
 
 const BURST: u32 = 16;
@@ -115,6 +116,8 @@ fn pool(device: &Device, copies: usize, host: &[u8]) -> Result<Vec<DeviceBuffer>
 enum Launch {
     /// `Kernels::product` over the file's layout.
     File,
+    /// `Kernels::matvec_rows` over the file's layout: the kernels for a few more rows.
+    Streamed,
     /// `Kernels::product` over the device layout, as a model runs it.
     Device,
     /// One launch of the few-row kernels over the device layout.
@@ -192,6 +195,10 @@ fn shape(
         // launch of the family; each reads the activations in the form its layout asks.
         let mut names = vec!["file".to_string()];
         let mut launches = vec![Launch::File];
+        if n > MAX_BATCH && n <= Kernels::matvec_rows_most(ty) {
+            names.push("streamed".to_string());
+            launches.push(Launch::Streamed);
+        }
         if device_bytes.is_some() {
             names.push("device".to_string());
             launches.push(Launch::Device);
@@ -205,12 +212,14 @@ fn shape(
         let mut acts = Vec::new();
         for launch in &launches {
             let layout = match launch {
-                Launch::File => WeightLayout::File,
+                Launch::File | Launch::Streamed => WeightLayout::File,
                 Launch::Device | Launch::Plan(_) => WeightLayout::Device,
             };
-            let Ok(form) = kernels.activation_form(ty, layout, Precision::Fast, n) else {
-                break;
+            let form = match launch {
+                Launch::Streamed => Ok(ActivationForm::Int8),
+                _ => kernels.activation_form(ty, layout, Precision::Fast, n),
             };
+            let Ok(form) = form else { break };
             let act = DeviceBuffer::new(device, Kernels::activation_bytes(form, n_in, n))?;
             // SAFETY: the buffer was sized for these rows just above.
             unsafe { kernels.prepare_activations(&stream, form, x.ptr(), act.ptr(), n_in, n)? };
@@ -239,6 +248,16 @@ fn shape(
                                 ty,
                                 WeightLayout::File,
                                 Precision::Fast,
+                                files[at].ptr(),
+                                act,
+                                y.ptr(),
+                                n_in,
+                                n_out,
+                                n,
+                            )?,
+                            Launch::Streamed => kernels.matvec_rows(
+                                &stream,
+                                ty,
                                 files[at].ptr(),
                                 act,
                                 y.ptr(),

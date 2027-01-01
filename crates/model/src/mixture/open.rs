@@ -269,6 +269,9 @@ pub struct PartReport {
     /// The path of the tile kernels each quantized dense type takes in wide
     /// steps, measured on the device.
     pub paths: Vec<ares_gpu::PrefillChoice>,
+    /// Up to which share of its rows' cells a tile of a prompt's rows reads the cells they picked
+    /// together, as measured.
+    pub reads_together: Option<f32>,
     /// Which decode kernels the experts of each shape of the part's layers take, measured on
     /// the device.
     pub experts: Vec<(ares_gpu::ExpertShape, ares_gpu::ExpertChoice)>,
@@ -314,6 +317,7 @@ impl PartReport {
             upload: part.upload_time(),
             full_rate: part.tensor_cores_full_rate(),
             paths: part.prefill_paths(),
+            reads_together: part.reads_together(),
             experts: part.expert_choices(),
             mixer_reads: part.mixer_read_choices(),
             dflash: part.dflash().map(|d| d.layouts().clone()),

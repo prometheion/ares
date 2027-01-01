@@ -1,0 +1,98 @@
+# Attention in the prompts of the mixtures
+
+2027-01-01, Qwen4-35B-A3B IQ3_XXS on an RTX 4070, K and V in `q8`. How the kernel works:
+[kernels.md](../architecture/kernels.md#rows-that-pick-their-cells-read-together).
+
+## Where the time went
+
+A row past the dense limit reads the 2048 cells its indexer picked. Each row was an item of its own on
+the direct kernel (integer dot products for the scores, f32 sums for the output, no tensor cores). In
+a 14K prompt that was the largest kernel: 590 ms of 3.7 s.
+
+| What was asked | Answer |
+| --- | --- |
+| Memory? | No. A layer of 512 rows takes 2350 us at 4K cells, where K and V fit the L2 cache, and 2400 at 63K, where they do not |
+| Arithmetic? | Yes: 8 query heads, 256 values and 2048 cells a row, each product on the CUDA cores |
+| The same work twice? | Yes: 512 rows load 1.1 GB of a sequence that has 16 MB at 15K cells |
+
+Neighbouring rows pick much the same cells. Blocks in the union of a tile's picks, over the blocks of
+one row (a text of code, prose and tool output, the mean of 10 layers):
+
+| Cells | 2 rows | 4 | 8 | 16 | 32 | 16 rows put together by likeness |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 1.21 | 1.43 | 1.62 | 1.81 | 1.94 | 1.69 |
+| 8K | 1.24 | 1.49 | 1.77 | 2.05 | 2.32 | 1.94 |
+| 16K | 1.36 | 1.84 | 2.47 | 3.35 | 4.32 | 2.78 |
+| 62K | 1.40 | 1.97 | 2.77 | 3.83 | 5.30 | 3.55 |
+
+## What others do
+
+- **Basalt**, after NInfer: eight rows walk the union of their blocks on the tensor cores, in f16; a tile
+  whose union is too large goes row by row.
+- **Strata**: two rows share a block, whose threads merge their two lists; each warp takes a quarter of
+  the values.
+- **Radiance**: a union of eight rows, off, since it gained nothing in the served engine.
+- **TensorFold**: nothing of the kind found.
+
+## What was built
+
+Tiles of up to 16 rows (128 query vectors) over the union of their blocks, on the prompt kernel with
+integer scores. Two things are Ares's own: a warp computes only the blocks its two rows picked, which it
+gathers out of the shared tile with the address `ldmatrix` takes from every lane; and the device decides
+for each tile, by a share measured at load, whether the union pays.
+
+A layer of 512 rows, `picked_attention_bench` with picks that overlap as the recorded ones do (RTX 4070,
+shared, fastest of several rounds):
+
+| Cells | Alone, us | Together, us | |
+| ---: | ---: | ---: | ---: |
+| 4K | 2355 | BENCH4 | |
+| 8K | 2352 | BENCH8 | |
+| 16K | 2400 | BENCH16 | |
+| 63K | 2390 | BENCH63 | |
+
+Gathering each warp's own blocks gave 840 to 1336 us before the cheaper scores; asking for all queries
+of a warp before the first is prepared took another 110 us off. Largest difference to the kernel
+before: 8e-4 of a head's largest output.
+
+## Whole runs
+
+TABLE-RUNS
+
+## What fell
+
+- *The products of a group of values in flight together*, unrolled by hand: 1855 us in place of 1226. The
+  registers ran over into the stack.
+- *Rows put together by likeness* in place of their order: 15 % fewer blocks at most, for a sort on the
+  device. Some 1 % of a prompt's kernel time; not built.
+
+- *`q8` cells loaded in words of 8 bytes*: 1.5 % slower (866 for 853 us).
+- *FP8 or NVFP4 cells* to save the decode: less exact than `q8` at the same size
+  ([kv-real-data.md, section 15](../studies/kv-real-data.md)).
+
+## Steps of 9 to 64 rows
+
+A step of 9 rows took longer than two of 8: the dense products went from the decode kernels to the
+tile kernels, which take the same time for 9 rows as for 64. us a launch (RTX 4070, shared):
+
+| Matrix | Rows | Tile kernel | One launch | Device layout |
+| --- | ---: | ---: | ---: | ---: |
+| Q5_K 8192x2048 | 9 | 77 | 38 | 27 |
+| | 32 | 48 | 41 | 29 |
+| | 64 | 59 | 63 | 39 |
+| IQ4_XS 4096x2048 | 9 | 36 | 15 | 12 |
+| | 32 | 22 | 19 | 20 |
+| Q8_0 512x2048 | 9 | 21 | 8.8 | 4.1 |
+| | 64 | 27 | 18 | 23 |
+| F32 256x2048 | 9 | 29 | 12 | none |
+| BF16 2048x2048 | 9 | 29 | 36 | none |
+
+ms a step of the 35B (`qwen4exp_run --prefill 2048 --rows R --breakdown`, shared):
+
+TABLE-STEPS
+
+- *The decode kernels with 32 rows a launch* (`dp4a` on the CUDA cores, no tensor cores): 20.4 ms of
+  dense products at 32 rows for 9.9 with the tile kernels. Only the form for 16 rows stayed, for types
+  without an int8 tile kernel.
+- **Next:** the mixture's dense matrices in the device layout. It is the fastest of the three from 9
+  rows to 64 for the large matrices, and the experts are then what is left of the jump.

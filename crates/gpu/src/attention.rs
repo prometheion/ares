@@ -46,6 +46,12 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         let _ = geo;
         Ok(())
     }
+    /// What [`AttentionKernels::measure_together`] found, for the load log: how many times the
+    /// cells of one of its rows a tile's union may have, in 256ths of all its rows' cells
+    /// (`ares_cuda::AttentionKernels::union_share`).
+    fn union_share(&self) -> Option<u32> {
+        None
+    }
     /// The rows of the plan's tiles that gain by reading the cells they picked together
     /// ([`Plan::read_together`]), in front of [`AttentionKernels::attend`]; `room` is scratch for
     /// it, as many bytes as it says. A backend without such kernels makes no tiles and keeps

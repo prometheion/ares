@@ -545,6 +545,35 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::matvec(self, stream, ty, w, q, y, n_in, n_out, n_batch) }?)
     }
 
+    unsafe fn measure_rows(
+        &self,
+        ty: GgmlType,
+        w: WeightPtr,
+        n_in: u32,
+        n_out: u32,
+        precision: Precision,
+    ) -> Result<u32> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::measure_rows(self, ty, w, n_in, n_out, precision) }?)
+    }
+
+    unsafe fn matvec_rows(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: WeightPtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matvec_rows(self, stream, ty, w, q, y, n_in, n_out, n_batch)
+        }?)
+    }
+
     unsafe fn matvec_exact(
         &self,
         stream: &Stream,
@@ -1356,6 +1385,10 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
 
     fn measure_together(&mut self, geo: &CacheGeometry) -> Result<()> {
         Ok(ares_cuda::AttentionKernels::measure_together(self, geo)?)
+    }
+
+    fn union_share(&self) -> Option<u32> {
+        ares_cuda::AttentionKernels::union_share(self)
     }
 
     unsafe fn attend_together(

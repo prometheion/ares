@@ -1337,6 +1337,14 @@ impl<B: MixtureGpu> Part<B> {
         self.kernels.tensor_cores_full_rate()
     }
 
+    /// The share of its rows' cells up to which a tile of a prompt's rows reads the cells they
+    /// picked together ([`ares_gpu::AttentionKernels::measure_together`]); none without an
+    /// attention layer, wide steps or the kernels.
+    pub fn reads_together(&self) -> Option<f32> {
+        let share = self.attention.as_ref()?.union_share()?;
+        (self.opts.max_rows > MAX_BATCH).then_some(share as f32 / 256.0)
+    }
+
     /// The path of the tile kernels each quantized dense type takes in wide steps,
     /// measured on the device when the part was opened; none without wide steps.
     pub fn prefill_paths(&self) -> Vec<ares_gpu::PrefillChoice> {

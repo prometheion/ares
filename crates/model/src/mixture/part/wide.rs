@@ -19,6 +19,10 @@
 //!   a few rows), on CUDA those of [`Part::wide_read`]. A mixer that shares the layer pushes the
 //!   mixed input to its worker as f32 rows with a flag per row, and the worker prepares it
 //!   ([`Part::prepare_arrival`]).
+//! - **Steps of 9 to 64 rows** multiply each dense matrix that gains by it in one launch of
+//!   kernels that read and decode it once, as it streams (`Kernels::matvec_rows`): the tile
+//!   kernels take as long for 9 rows as for 64. Up to how many rows is measured per type and
+//!   shape when the part is opened ([`Part::in_one_launch`]).
 //! - **The router** is such a float product and picks for every row
 //!   ([`ExpertKernels::pick_rows`]): it leaves the ids and weights of the picks, not the
 //!   groups of the decode kernels, which hold eight rows.
@@ -39,6 +43,8 @@
 //!   of a few thousand rows to another first token (#362). What the CPU computes is its own
 //!   arithmetic (int8 activations, as the decode kernels), so a step in which the CPU takes
 //!   experts depends on which it takes.
+
+use std::collections::{HashMap, HashSet};
 
 use ares_gpu::{ExpertShape, PrefillChoice, PrefillPath};
 use ares_quant::act;
@@ -128,6 +134,11 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     forms: Vec<(GgmlType, ActivationForm)>,
     f16: bool,
     int8: bool,
+    /// Up to how many rows the matrices of a type and shape are multiplied in one launch of the
+    /// kernels for a few more rows than a decode step's, as measured; the most of them for a
+    /// quantized matrix, which makes the steps prepare int8 rows.
+    few: HashMap<MatShape, u32>,
+    few_int8: u32,
     /// The widest input of a float product the scratch for its f16 form holds.
     float_width: u32,
     /// The address tables of a layer as the host wrote them: per layer
@@ -200,6 +211,47 @@ fn dense_types<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<GgmlType> {
     types
 }
 
+/// The matrices of a part that its wide steps multiply, one of each type and shape.
+fn matrices<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<Mat> {
+    let mut all: Vec<Mat> = Vec::new();
+    for layer in &w.layers {
+        match &layer.core {
+            MixerW::Recurrent(r) => {
+                all.extend(r.qkv.matrices());
+                all.extend([r.z, r.alpha, r.beta, r.out]);
+            }
+            MixerW::Attention(a) => {
+                all.extend([a.q, a.k, a.v, a.out]);
+                all.extend(
+                    a.indexer.iter().flat_map(|ix| [Some(ix.q), Some(ix.k), ix.weights]).flatten(),
+                );
+            }
+            MixerW::Empty => {}
+        }
+        let (part, latent) = match &layer.ffn {
+            FfnW::Experts(moe) => (moe.shared.as_ref(), moe.latent),
+            FfnW::Dense(part) => (Some(part), None),
+            FfnW::None => (None, None),
+        };
+        all.extend(
+            part.iter()
+                .flat_map(|part| [part.inp, part.gate, Some(part.up), Some(part.down)])
+                .flatten(),
+        );
+        all.extend(latent.iter().flat_map(|latent| [latent.down, latent.up]));
+    }
+    let mut seen = HashSet::new();
+    all.retain(|m| seen.insert(shape_of(m)));
+    all
+}
+
+/// The type and the shape of a matrix.
+type MatShape = (GgmlType, u32, u32);
+
+fn shape_of(m: &Mat) -> MatShape {
+    (m.ty, m.n_in, m.n_out)
+}
+
 pub(super) fn is_float(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
 }
@@ -256,6 +308,23 @@ impl<B: MixtureGpu> State<B> {
             .collect::<Result<Vec<_>, _>>()?;
         let f16 = forms.iter().any(|(_, form)| *form == ActivationForm::F16);
         let int8 = forms.iter().any(|(_, form)| *form == ActivationForm::Int8);
+        let mut few = HashMap::new();
+        if opts.precision == Precision::Fast {
+            for m in matrices(w) {
+                // SAFETY: the matrix lies in the part's arena as the file stores it.
+                let rows = unsafe {
+                    kernels.measure_rows(m.ty, w.mat(&m), m.n_in, m.n_out, opts.precision)
+                };
+                match rows {
+                    Err(e) if e.is_out_of_memory() => {}
+                    other => {
+                        few.insert(shape_of(&m), other?);
+                    }
+                }
+            }
+        }
+        let quantized = few.iter().filter(|((ty, ..), _)| !is_float(*ty));
+        let few_int8 = quantized.map(|(_, rows)| *rows).max().unwrap_or(0);
         let layers = shapes.len();
         // The widths the frame sized the scratch of the float products with
         // ([`float_f16_bytes`]): the streams' where the part has the mixers.
@@ -274,6 +343,8 @@ impl<B: MixtureGpu> State<B> {
             forms,
             f16,
             int8,
+            few,
+            few_int8,
             cpu_rows,
             host_act: B::PinnedBuffer::new(device, act_bytes.max(16))?,
             sums_rows,
@@ -323,7 +394,17 @@ impl<B: MixtureGpu> Part<B> {
     /// Whether a product of a step of `rows` rows reads those outputs as int8 rows: every
     /// product of a decode step does, a product of a wide step where its type's form is int8.
     pub(super) fn wide_int8(&self, rows: u32) -> bool {
-        !Self::is_wide(rows) || self.wide_state.as_ref().is_none_or(|w| w.int8 || !w.f16)
+        !Self::is_wide(rows)
+            || self.wide_state.as_ref().is_none_or(|w| w.int8 || !w.f16 || rows <= w.few_int8)
+    }
+
+    /// Whether the product of a wide step of `rows` rows with `m` is one launch of the kernels for
+    /// a few more rows than a decode step's (`ares_gpu::Kernels::matvec_rows`), which was the faster
+    /// way up to some number of rows when the state was opened: the tile kernels take as long
+    /// for 9 rows as for 64.
+    fn in_one_launch(&self, m: &Mat, rows: u32) -> bool {
+        let few = self.wide_state.as_ref().and_then(|w| w.few.get(&shape_of(m)));
+        few.is_some_and(|most| rows <= *most)
     }
 
     /// Whether a product of a step of `rows` rows with `m` reads its rows in the int8 layout: for
@@ -351,6 +432,13 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let wide =
             self.wide_state.as_ref().ok_or_else(|| invalid("a wide step without wide state"))?;
+        if self.in_one_launch(m, rows) {
+            let (w, k) = (self.w.mat(m), &self.kernels);
+            // SAFETY: the caller's guarantee: `act` holds the int8 layout of the rows with their
+            // f32 values ([`Part::reads_int8`]).
+            unsafe { k.matvec_rows(stream, m.ty, w, act, y, m.n_in, m.n_out, rows)? };
+            return Ok(());
+        }
         if is_float(m.ty) {
             // SAFETY: the caller's guarantee.
             return unsafe { self.wide_float(stream, m, act, y, rows) };
@@ -403,6 +491,12 @@ impl<B: MixtureGpu> Part<B> {
         y: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
+        if is_float(m.ty) && self.in_one_launch(m, rows) {
+            let (w, k) = (self.w.mat(m), &self.kernels);
+            // SAFETY: the caller's guarantee; it reads the rows' f32 values.
+            unsafe { k.matvec_rows(stream, m.ty, w, act, y, m.n_in, m.n_out, rows)? };
+            return Ok(());
+        }
         let Some(path) = self.float_tiles(m)? else {
             // SAFETY: the caller's.
             return unsafe { self.float_chunks(stream, m, act, y, rows) };

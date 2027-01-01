@@ -2457,6 +2457,14 @@ fn log_taken<B: MixtureGpu>(
             h.device.ordinal(),
             products_line(report.full_rate, true, None, &report.paths, &[])
         );
+        if let Some(share) = report.reads_together {
+            tracing::info!(
+                "device {}: neighbouring rows of a prompt read the cells they picked together \
+                 where those are at most {:.0} % of what each alone would read (measured)",
+                h.device.ordinal(),
+                100.0 * share
+            );
+        }
         if let Some(line) = experts_line(&report.experts) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
@@ -2871,6 +2879,7 @@ mod tests {
             upload: std::time::Duration::from_millis(988),
             full_rate: false,
             paths: Vec::new(),
+            reads_together: None,
             experts: Vec::new(),
             mixer_reads: Vec::new(),
             dflash: None,
