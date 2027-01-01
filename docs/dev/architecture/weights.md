@@ -205,19 +205,20 @@ of the experts and of the n-gram table spread their reads over them.
   between the chunks that come back over their bytes while several are there. A lone read goes to
   the drive with the shorter access time; a burst is shared by throughput.
 - The numbers of a drive count whole until a second after the last of them; then the drive counts
-  as twice as fast with every second, so a slower drive is tried again after a while, a far slower
-  one seldom. A drive that is silent for longer than its pace says is late by at least that and
+  as twice as fast with every second while nothing is at it, so a slower drive is tried again with
+  one chunk after a while, a far slower one seldom. A drive that is silent for longer than its pace says is late by at least that and
   gets no more while another answers.
 - Where the best drive is at its depth, another takes the chunk only if it has it before all
   drives together are done with what waits: a slow drive does not hold up the end of a burst.
 - Demand goes before prefetches on every drive, as with one.
 - A copy is checked at the load: its size, its GGUF header (every byte before the first tensor)
-  and 64 KiB at 16 places. A copy on a drive that is read already is left out with a warning; a
+  and samples (64 KiB at 16 places, 4 KiB at 1024). A copy on a drive that is read already is left out with a warning; a
   file without a copy is read where the model is.
 - A copy that fails a read, or is found cut, is dropped for the rest of the load and the read is
   made from another (`Reader::dropped_copies`; the server warns within 20 s). The model's own file
   is one of the copies here. Only the last copy's errors reach a step. A drive that never answers
-  holds the reads it has until the kernel gives up on them.
+  holds the reads it has until the kernel gives up on them (30 s for NVMe, and then a reset): the
+  step's own limit of 30 s comes first and ends the running replies.
 - What each drive gave, and how long its reads took, is in `/metrics` (`ares_drive_*`) and in the
   step profile.
 

@@ -84,7 +84,8 @@ pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Mixture<B>>) {
                 if !dropped.contains(&path) {
                     tracing::warn!(
                         "{} gives no reads any more ({why}) and is left out: the model goes on \
-                         from its other copies until the next load",
+                         from its other copies. The next load refuses a place it cannot read: \
+                         take it out of --model-copy before",
                         path.display()
                     );
                     dropped.push(path);

@@ -556,6 +556,20 @@ struct Asked {
     projector: Option<Projector>,
     /// The copies of the model's files on other drives (`--model-copy`).
     copies: ModelCopies,
+    /// The model's file with the most bytes of experts, and which of its parts that is: what a
+    /// miss is read from.
+    experts_file: (PathBuf, usize),
+}
+
+/// The file of `gguf` with the most bytes of experts, and which part it is.
+fn experts_file(gguf: &Gguf) -> (PathBuf, usize) {
+    let mut bytes = vec![0u64; gguf.n_parts()];
+    for tensor in gguf.tensors().iter().filter(|tensor| tensor.name.contains("_exps.")) {
+        bytes[usize::from(tensor.part)] += tensor.size;
+    }
+    // Of equals the first, as in a file whose experts have other names.
+    let part = (0..bytes.len()).rev().max_by_key(|part| bytes[*part]).unwrap_or(0);
+    (gguf.path(part as u16).to_owned(), part)
 }
 
 /// Takes the copies of the model's files that lie on drives of their own, and says in the log
@@ -737,6 +751,7 @@ impl Asked {
             prune,
             projector,
             copies,
+            experts_file: experts_file(gguf),
         })
     }
 
@@ -1448,11 +1463,12 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let rate_of = |file: &Path| {
             crate::selfcheck::drive::random_rate(file, NEAR_DRIVE_READ, NEAR_DRIVE_ROUNDS)
         };
-        let drive = (held < 1.0).then(|| rate_of(&self.options.model));
+        let (file, part) = &self.asked.experts_file;
+        let drive = (held < 1.0).then(|| rate_of(file));
         // The copies on other drives add their rates: each read goes to the drive that has it
         // first. One that cannot be read here is the reader's to drop.
         let copies = match held < 1.0 {
-            true => self.asked.copies.of_part(0),
+            true => self.asked.copies.of_part(*part),
             false => &[],
         };
         let more: Vec<f64> = copies
@@ -2991,6 +3007,7 @@ mod tests {
         let file = crate::load::test_dflash_file(&path, None);
         let asked = Asked {
             copies: ModelCopies::default(),
+            experts_file: (PathBuf::new(), 0),
             kv: (CacheFormat::Q8, CacheFormat::Q8),
             parallel: 1,
             window: 4,
@@ -3051,6 +3068,7 @@ mod tests {
 
         let asked = Asked {
             copies: ModelCopies::default(),
+            experts_file: (PathBuf::new(), 0),
             kv: (CacheFormat::Q8, CacheFormat::Q5),
             parallel: 4,
             window: 8,
@@ -3265,6 +3283,25 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    #[test]
+    fn the_drive_is_priced_by_the_file_that_holds_the_experts() {
+        use ares_gguf::GgufBuilder;
+        let dir = std::env::temp_dir().join(format!("ares-server-experts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) =
+            (dir.join("m-00001-of-00002.gguf"), dir.join("m-00002-of-00002.gguf"));
+        let head = GgufBuilder::new().u16("split.count", 2);
+        let head = head.tensor_f32("output.weight", &[64, 64], &[0.0; 4096]);
+        let experts = head.tensor_f32("blk.0.ffn_up_exps.weight", &[4, 4, 4], &[0.0; 64]);
+        std::fs::write(&first, experts.build()).unwrap();
+        let more =
+            GgufBuilder::new().tensor_f32("blk.1.ffn_up_exps.weight", &[8, 8, 8], &[0.0; 512]);
+        std::fs::write(&second, more.build()).unwrap();
+        let found = experts_file(&Gguf::open(&first).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, (second, 1));
+    }
+
     /// `--model-copy`: a copy is found beside the model's name, one on the model's own drive is
     /// left out, and a place without one is refused with the option's name.
     #[test]
@@ -3462,6 +3499,7 @@ mod tests {
     fn mixture_asked(options: &LoadOptions) -> Asked {
         Asked {
             copies: ModelCopies::default(),
+            experts_file: (PathBuf::new(), 0),
             kv: (CacheFormat::Q8, CacheFormat::Q8),
             parallel: options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS),
             window: 1,

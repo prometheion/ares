@@ -731,8 +731,8 @@ pub const OPTIONS: &[Opt] = &[
          number of drives. The experts and the rows of the n-gram table that are read while \
          the model runs then come from all of the drives, each read from the one that will \
          have it first. The files are found by their names; a file without a copy is read \
-         where the model is. A file of another size, another GGUF header or other bytes at 16 \
-         places is refused; a copy on a drive that is read already is left out with a \
+         where the model is. A file of another size, another GGUF header or other bytes \
+         in samples of it is refused; a copy on a drive that is read already is left out with a \
          warning, and so is one that stops giving reads while the model serves [default: \
          none]",
     )
