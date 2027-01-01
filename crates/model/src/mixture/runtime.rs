@@ -77,9 +77,9 @@ pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
-    TierWant, away_bytes, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
-    page_parts_for, place, place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
-    tier_want,
+    DRAFTER_MARGIN, TierWant, away_bytes, away_bytes_of, batch_rows, drafter_bytes, memory_of,
+    mtp_page_bytes, page_parts, page_parts_for, place, place_for, reads_layer_by_layer,
+    slot_floors, step_rows, step_rows_for, tier_want,
 };
 use plan::{place_in, widest_rows};
 
@@ -517,9 +517,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// runtime opens the parts.
     /// Takes a DFlash drafter: windows then take its drafts as well, as many
     /// rows as `opts.part.window_rows` allows. It runs on the device that
-    /// holds the streams of every layer it reads and the output head: one
-    /// device, or the mixer of two devices on every layer. Before the runtime
-    /// opens the parts.
+    /// holds the output head: one device, the mixer of two devices on every
+    /// layer, or the last device of a split by layers, to which the devices
+    /// before send the taps of their layers (`opts.part.dflash_layers` names
+    /// them before the placement). Before the runtime opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
         if self.opts.part.window_rows < 2 {

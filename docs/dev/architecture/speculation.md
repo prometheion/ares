@@ -63,8 +63,9 @@ where the answers gain at least four times as much (`COST` and `GAIN_PER_COST` i
   block takes little VRAM, and it is asked only where that pays.
 - A file whose block is older than the table's (`older_by_default`) does not draft with it.
 - What `--drafters` names drafts without the comparison.
-- A mixture under a layer split compares its MTP block with none only; its DFlash drafter drafts
-  there only when `--drafters` names it.
+- A mixture with `--split layer` compares its MTP block with none only; its DFlash drafter drafts
+  there only when `--drafters` names it. Cards that are split by layers without that option compare
+  all lineups, as one card does.
 
 Qwen4-35B-A3B's block on two 12 GiB cards makes answers 45 % faster and prompts 2 to 3 % slower,
 so it drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)). The lineups of the 27B, Flash-Next and

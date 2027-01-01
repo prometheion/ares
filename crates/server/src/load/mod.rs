@@ -730,6 +730,17 @@ pub(crate) mod outlook {
         qwen4exp::drafter_rows(gguf)
     }
 
+    /// What a DFlash drafter of `file_bytes` that reads `layers` takes of the head's device beside
+    /// the mixture of `gguf`.
+    pub(crate) fn dflash_bytes(
+        gguf: &Gguf,
+        options: &LoadOptions,
+        file_bytes: u64,
+        layers: &[u32],
+    ) -> Result<u64, LoadError> {
+        qwen4exp::dflash_bytes(gguf, options, file_bytes, layers)
+    }
+
     /// Refuses what `options` ask of the model of `gguf` that no load would do; `promised`: a
     /// drafter takes part that is not there yet.
     pub(crate) fn check(

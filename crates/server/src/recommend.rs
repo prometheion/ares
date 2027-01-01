@@ -299,8 +299,14 @@ fn view_of(
         // experts' (which are in the tiers), and its pools and buffers.
         let gguf = hollow(false)?;
         let drafter =
-            if block { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 }
-                + dflash;
+            if block { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
+        let drafter = match dflash {
+            0 => drafter,
+            bytes => {
+                drafter
+                    + outlook::dflash_bytes(&gguf, options, bytes, dflash_layers).map_err(said)?
+            }
+        };
         // The context follows the RAM: the plan is made with the RAM the engine would have.
         let options = LoadOptions { ram: Some(engine_ram(options, machine)), ..options.clone() };
         // Vulkan devices that take no host pages (AMD's drivers) share no RAM tier, which only an

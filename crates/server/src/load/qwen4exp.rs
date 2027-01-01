@@ -34,10 +34,11 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::qwen4exp::device::{
-    DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
-    Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
-    mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for, profile_key,
-    reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
+    DRAFTER_MARGIN, DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options,
+    Placement, PruneSetup, Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, away_bytes_of,
+    batch_rows, drafter_bytes, memory_of, mtp_page_bytes, near_price, page_parts, page_parts_for,
+    place, place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
+    tier_want, window_price,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_model::vision::Projector;
@@ -543,6 +544,36 @@ pub(super) const LAYER_SPLIT_AWAY: &str = "--draft-device: a mixture split by la
                                            DFlash drafter on the device with the output head, not \
                                            on a card of its own";
 
+/// Whether `options` alone say that a mixture is split by layers: `--split layer`, or devices
+/// named without a split that share no layer ([`hold_and_spread`]): several on Vulkan, more than
+/// two on CUDA. Two CUDA devices that cannot write each other's memory are split by layers too,
+/// which only the open devices say.
+pub(super) fn split_by_layers(options: &LoadOptions) -> bool {
+    match (options.split, options.devices.as_ref().map_or(0, Vec::len)) {
+        (Some(split), _) => split == SplitKind::Layer,
+        (None, 0 | 1) => false,
+        (None, 2) => backend(options).is_ok_and(|backend| backend == Backend::Vulkan),
+        (None, _) => true,
+    }
+}
+
+/// What the DFlash drafter of `file_bytes` that reads `layers` takes of the head's device, for an
+/// outlook of the model of `gguf` with `options`: what a load counts there.
+pub(super) fn dflash_bytes(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    file_bytes: u64,
+    layers: &[u32],
+) -> Result<u64, LoadError> {
+    Ok(match options.draft_device {
+        Some(DraftDevice::Own(..)) => {
+            let config = Config::from_gguf(gguf).map_err(|e| LoadError::Model(e.to_string()))?;
+            away_bytes_of(layers.len(), config.n_embd)
+        }
+        _ => file_bytes + DRAFTER_MARGIN,
+    })
+}
+
 /// Why `--draft-device` is refused for a load that drafts with no DFlash drafter.
 pub(super) const NO_DFLASH: &str = "--draft-device without a DFlash drafter does nothing";
 
@@ -643,7 +674,7 @@ impl Asked {
         // A drafter on a device of its own takes nothing of the head's but the rows of its taps
         // before they go (`ares_model::pipeline::away`).
         if let Some(DraftDevice::Own(..)) = options.draft_device
-            && options.split == Some(SplitKind::Layer)
+            && split_by_layers(options)
         {
             return Err(refuse(LAYER_SPLIT_AWAY));
         }

@@ -206,7 +206,8 @@ The card must be of the model's backend, and the drafter the DFlash drafter alon
 not go there, and a DFlash drafter that drafts together with it stays beside the model. A model that
 drafts with its MTP block by default (Flash-Next, the 35B) drafts with its DFlash drafter alone where
 `--draft-device` names a card. Not built yet: the MTP block there, the 27B, and a card the model uses
-too. On Vulkan a card that two drivers list (RADV and AMDVLK) is one card under two names: with
+too. A mixture split by layers keeps its drafter on the card with the output head and refuses a card
+of its own. On Vulkan a card that two drivers list (RADV and AMDVLK) is one card under two names: with
 the model on one, the other is not a card of the drafter's own.
 
 ### Device names
