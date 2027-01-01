@@ -36,7 +36,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ares_gguf::Gguf;
-use ares_io::{Buffer, Class, Config, ExpertMap, FileId, FixedRegion, Read, Reader};
+use ares_io::{Buffer, Class, Config, ExpertMap, FileId, FixedRegion, ModelCopies, Read, Reader};
 
 struct Args {
     model: String,
@@ -188,8 +188,9 @@ fn run() -> Result<(), String> {
         fixed_regions,
         ..Config::default()
     };
-    let reader =
-        Reader::open_gguf_mirrored(&gguf, &args.mirrors, config).map_err(|e| e.to_string())?;
+    let reader = ModelCopies::find(&gguf, &args.mirrors)
+        .and_then(|copies| Reader::open_gguf_copies(&gguf, &copies, &[], config))
+        .map_err(|e| e.to_string())?;
 
     println!("model      {}", args.model);
     println!(

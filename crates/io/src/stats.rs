@@ -76,12 +76,18 @@ pub struct DriveStats {
     /// Chunks at the drive right now, and the most there have been.
     pub in_flight: usize,
     pub peak_in_flight: usize,
+    /// The time in which something was at the drive: `bytes` over it is what the drive gives
+    /// while it is asked.
+    pub busy: Duration,
+    /// Chunks of demand reads that came back, and the time from when each went to the drive to
+    /// when it was there, summed over them.
+    pub demand_chunks: u64,
+    pub demand_time: Duration,
     /// How long a chunk that has the drive to itself has lately taken per
     /// MiB, in nanoseconds; 0 until one has been measured.
     pub alone_ns_per_mib: u64,
-    /// How long chunks that shared the drive have lately taken per MiB,
-    /// divided by how many there were: the inverse of the drive's throughput
-    /// under load. 0 until it has been measured. The reader weighs the drives
+    /// The nanoseconds the drive has lately needed for a MiB while several
+    /// chunks were there: the inverse of its throughput under load. 0 until it has been measured. The reader weighs the drives
     /// by these two numbers when a file has copies on several.
     pub shared_ns_per_mib: u64,
 }

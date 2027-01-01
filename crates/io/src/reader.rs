@@ -2,7 +2,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 use ares_core::units::{KIB, MIB};
 use ares_gguf::Gguf;
 
+use crate::copies::ModelCopies;
 use crate::error::{Error, Result};
-use crate::file::{self, CopyInfo, DiskKey, DriveId, DriveInfo, FileId, FileInfo, IoMode, Span};
+use crate::file::{
+    self, CopyInfo, DiskKey, DriveId, DriveInfo, DroppedCopy, FileId, FileInfo, IoMode, Span,
+};
 use crate::request::{Cancel, Completion, Key, Promote, Read, Rejected};
 use crate::sched::{Limits, Sched, finish_stats};
 use crate::stats::{DriveStats, Stats};
@@ -215,13 +218,18 @@ impl Shared {
 ///
 /// The files may be on different drives, and a file may have copies with the
 /// same bytes on several ([`Reader::open_copies`],
-/// [`Reader::open_gguf_mirrored`]). Every drive has its own depth, so two
+/// [`Reader::open_gguf_copies`]). Every drive has its own depth, so two
 /// drives carry twice the chunks of one. A chunk of a file with copies goes
-/// to the drive that is expected to deliver it soonest: what is at the drive
-/// already, at the pace the drive has shown lately, so a faster drive gets
-/// more and an idle one is used first. A read whose drives are all busy does
+/// to the drive that is expected to deliver it soonest: the bytes at the drive
+/// already and its own, at the pace the drive has shown lately, so a faster drive
+/// gets more and a slow one does not hold up what a faster one has sooner. It
+/// makes no difference how many drives there are. A read whose drives are all busy does
 /// not hold up a later one that an idle drive can serve; within what a drive
 /// can serve, the order above holds.
+///
+/// A copy that fails a read, while another copy of the file still gives reads, is
+/// dropped ([`Reader::dropped_copies`]) and the read is made from the other. Only
+/// the last copy's errors reach the completions.
 ///
 /// # Completion
 ///
@@ -387,43 +395,23 @@ impl Reader {
     /// Opens every part of a GGUF model. [`FileId`] `n` is part `n`, which is
     /// what `TensorInfo::part` holds, so tensors can be read without a lookup.
     pub fn open_gguf(gguf: &Gguf, config: Config) -> Result<Self> {
-        Self::open_gguf_mirrored(gguf, &[] as &[&Path], config)
+        Self::open_gguf_copies(gguf, &ModelCopies::default(), &[], config)
     }
 
-    /// Opens every part of a GGUF model together with its mirrors: copies of
-    /// the model on other drives, which the reads are spread over.
-    ///
-    /// A mirror is a directory that holds a copy of every part under the same
-    /// file name. For a model of one file it may also be the path of the copy
-    /// itself. [`FileId`] `n` is part `n`, as for [`Reader::open_gguf`].
-    pub fn open_gguf_mirrored<P: AsRef<Path>>(
+    /// Opens every part of a GGUF model together with its copies on other drives, which the
+    /// reads are spread over, and behind them the files `more`, which have none. [`FileId`] `n`
+    /// is part `n`, as for [`Reader::open_gguf`], and then those of `more` in their order.
+    pub fn open_gguf_copies(
         gguf: &Gguf,
-        mirrors: &[P],
+        copies: &ModelCopies,
+        more: &[&Path],
         config: Config,
     ) -> Result<Self> {
-        let n_parts = gguf.n_parts();
-        let mut files = Vec::with_capacity(n_parts);
-        for part in 0..n_parts {
-            let path = gguf.path(part as u16);
-            let mut copies = vec![path.to_path_buf()];
-            for mirror in mirrors {
-                let mirror = mirror.as_ref();
-                let refuse = |reason| Error::Mirror { mirror: mirror.to_owned(), reason };
-                if mirror.is_dir() {
-                    let name =
-                        path.file_name().ok_or_else(|| refuse("the model has no file name"))?;
-                    copies.push(mirror.join(name));
-                } else if n_parts == 1 {
-                    copies.push(mirror.to_owned());
-                } else {
-                    return Err(refuse(
-                        "a model of several files needs a directory that holds a copy of every \
-                         part under the same file name",
-                    ));
-                }
-            }
-            files.push(copies);
-        }
+        let parts = (0..gguf.n_parts()).map(|part| {
+            let others = copies.of_part(part).iter().map(PathBuf::as_path);
+            std::iter::once(gguf.path(part as u16)).chain(others).collect::<Vec<&Path>>()
+        });
+        let files: Vec<Vec<&Path>> = parts.chain(more.iter().map(|path| vec![*path])).collect();
         Self::open_copies(&files, config)
     }
 
@@ -444,7 +432,14 @@ impl Reader {
     /// What each drive has delivered and is doing, in the order of
     /// [`Reader::drives`].
     pub fn drive_stats(&self) -> Vec<DriveStats> {
-        self.shared.lock().drive_stats()
+        self.shared.lock().drive_stats(Instant::now())
+    }
+
+    /// The copies of files that stopped giving reads, in the order they were dropped: a read
+    /// they did not give came from another copy of the file, and no further one is asked of
+    /// them. The caller says so; the reader goes on.
+    pub fn dropped_copies(&self) -> Vec<DroppedCopy> {
+        self.shared.lock().dropped().to_vec()
     }
 
     /// The files and how each is read. A file that could not be read with

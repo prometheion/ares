@@ -1,0 +1,185 @@
+//! The copies of a model's files on other drives: where they are, and what is checked before
+//! a byte of one is used.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use ares_gguf::Gguf;
+
+use crate::error::{Error, Result};
+use crate::file;
+
+/// The copies of the files of a model ([`ModelCopies::find`]); none by default.
+#[derive(Clone, Debug, Default)]
+pub struct ModelCopies {
+    /// The copies of each part of the model, without the model's own file.
+    parts: Vec<Vec<PathBuf>>,
+}
+
+/// A copy that [`ModelCopies::on_other_drives`] left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SameDrive {
+    pub path: PathBuf,
+    /// The file on the same drive that is read instead, and the drive's name.
+    pub beside: PathBuf,
+    pub drive: String,
+}
+
+impl ModelCopies {
+    /// Finds the copies of the parts of `gguf` at `places` and checks them.
+    ///
+    /// A place is a directory that holds copies under the parts' file names, or such a copy
+    /// itself, whose directory is then searched (as the path of a split model names one of its
+    /// files). For a model of one file it may be a copy under any name. A place need not hold
+    /// every part: the others are read where the model is ([`ModelCopies::missing`]).
+    ///
+    /// # Errors
+    ///
+    /// A place without a copy of any part, and a copy that is not the part: another size,
+    /// another header (the metadata, and the names, shapes, types and offsets of the tensors),
+    /// or other bytes at one of 16 places spread over the file. That catches another quant,
+    /// another version and a half-written copy; it does not prove the copies equal.
+    pub fn find<P: AsRef<Path>>(gguf: &Gguf, places: &[P]) -> Result<Self> {
+        let n_parts = gguf.n_parts();
+        let mut parts = vec![Vec::new(); n_parts];
+        for place in places {
+            let place = place.as_ref();
+            let refuse = |reason: String| Error::Copies { place: place.to_owned(), reason };
+            let found = std::fs::metadata(place).map_err(|e| refuse(e.to_string()))?;
+            if !found.is_dir() && n_parts == 1 {
+                parts[0].push(place.to_owned());
+                continue;
+            }
+            let dir = match found.is_dir() {
+                true => place,
+                false
+                    if (0..n_parts)
+                        .any(|n| gguf.path(n as u16).file_name() == place.file_name()) =>
+                {
+                    place.parent().unwrap_or(Path::new(""))
+                }
+                false => {
+                    return Err(refuse(format!(
+                        "the model has {n_parts} files and none of this name; name the directory \
+                         of the copies"
+                    )));
+                }
+            };
+            let mut any = false;
+            for (part, copies) in parts.iter_mut().enumerate() {
+                let Some(name) = gguf.path(part as u16).file_name() else { continue };
+                let copy = dir.join(name);
+                // What is there and cannot be read is an error of its own, below.
+                if copy.symlink_metadata().is_ok() {
+                    any = true;
+                    copies.push(copy);
+                }
+            }
+            if !any {
+                let first = gguf.path(0).file_name().unwrap_or_default().to_string_lossy();
+                return Err(refuse(format!("no copy of a file of the model there (no {first})")));
+            }
+        }
+        for (part, copies) in parts.iter().enumerate() {
+            for copy in copies {
+                check(gguf, part as u16, copy)?;
+            }
+        }
+        Ok(Self { parts })
+    }
+
+    /// Leaves out every copy on a drive that is read already, by the model's own file or by a
+    /// copy before it: two files on one drive are no faster than one. Returns those left out.
+    pub fn on_other_drives(&mut self, gguf: &Gguf) -> Result<Vec<SameDrive>> {
+        let mut left_out = Vec::new();
+        for (part, copies) in self.parts.iter_mut().enumerate() {
+            let own = gguf.path(part as u16);
+            let mut held = vec![(file::disk_of(own)?, own.to_owned())];
+            for path in std::mem::take(copies) {
+                let disk = file::disk_of(&path)?;
+                match held.iter().find(|(held, _)| *held == disk) {
+                    Some((_, beside)) => left_out.push(SameDrive {
+                        path,
+                        beside: beside.clone(),
+                        drive: disk.info().name,
+                    }),
+                    None => {
+                        held.push((disk, path.clone()));
+                        copies.push(path);
+                    }
+                }
+            }
+        }
+        Ok(left_out)
+    }
+
+    /// The copies of part `part` of the model.
+    pub fn of_part(&self, part: usize) -> &[PathBuf] {
+        self.parts.get(part).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether no part has a copy.
+    pub fn is_empty(&self) -> bool {
+        self.parts.iter().all(Vec::is_empty)
+    }
+
+    /// The parts without a copy, if any part has one.
+    pub fn missing(&self) -> Vec<usize> {
+        match self.is_empty() {
+            true => Vec::new(),
+            false => (0..self.parts.len()).filter(|part| self.parts[*part].is_empty()).collect(),
+        }
+    }
+}
+
+/// Checks that `copy` is part `part` of `gguf`, as far as [`ModelCopies::find`] says.
+fn check(gguf: &Gguf, part: u16, copy: &Path) -> Result<()> {
+    let own = file::open(gguf.path(part), false)?;
+    let other = file::open(copy, false)?;
+    let pair = [own, other];
+    file::check_sizes(&pair)?;
+    // The header is everything before the part's first tensor.
+    let header = gguf.tensors().iter().filter(|t| t.part == part).map(|t| t.offset).min();
+    let header = header.unwrap_or(pair[0].size).min(pair[0].size);
+    if let Some(at) = first_difference(&pair[0].file, gguf.path(part), &pair[1].file, copy, header)?
+    {
+        return Err(Error::CopyHeader {
+            path: gguf.path(part).to_owned(),
+            other: copy.to_owned(),
+            offset: at,
+        });
+    }
+    file::check_copies(&pair)
+}
+
+/// The first of the `len` first bytes in which two files differ.
+fn first_difference(
+    a: &File,
+    a_path: &Path,
+    b: &File,
+    b_path: &Path,
+    len: u64,
+) -> Result<Option<u64>> {
+    const PIECE: usize = 1 << 20;
+    let read = |file: &File, path: &Path, offset: u64, into: &mut [u8]| {
+        file.read_exact_at(into, offset).map_err(|source| Error::Io {
+            path: path.to_owned(),
+            offset,
+            len: into.len(),
+            source,
+        })
+    };
+    let (mut left, mut right) = (vec![0u8; PIECE], vec![0u8; PIECE]);
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(PIECE as u64) as usize;
+        read(a, a_path, at, &mut left[..n])?;
+        read(b, b_path, at, &mut right[..n])?;
+        if let Some(differs) = left[..n].iter().zip(&right[..n]).position(|(a, b)| a != b) {
+            return Ok(Some(at + differs as u64));
+        }
+        at += n as u64;
+    }
+    Ok(None)
+}

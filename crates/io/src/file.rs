@@ -112,6 +112,18 @@ pub struct DriveInfo {
     pub device: Option<(u32, u32)>,
 }
 
+/// A copy of a file that stopped giving reads while another still does: it is not read any more
+/// ([`Reader::dropped_copies`](crate::Reader::dropped_copies)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedCopy {
+    pub path: PathBuf,
+    /// The drive it is on.
+    pub drive: DriveId,
+    /// The offset of the read it did not give, and why.
+    pub offset: u64,
+    pub why: String,
+}
+
 /// One copy of a file: where it is and how it is read.
 #[derive(Clone, Debug)]
 pub struct CopyInfo {
@@ -248,6 +260,26 @@ pub(crate) fn open(path: &Path, direct: bool) -> Result<OpenCopy> {
 const SAMPLE_BYTES: u64 = 64 * 1024;
 const SAMPLES: u64 = 16;
 
+/// Checks that the copies of a file have one size.
+pub(crate) fn check_sizes(copies: &[OpenCopy]) -> Result<()> {
+    let Some((first, others)) = copies.split_first() else { return Ok(()) };
+    match others.iter().find(|other| other.size != first.size) {
+        Some(other) => Err(Error::CopySize {
+            path: first.path.clone(),
+            size: first.size,
+            other: other.path.clone(),
+            other_size: other.size,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The drive the file `path` is on.
+pub(crate) fn disk_of(path: &Path) -> Result<DiskKey> {
+    let file = File::open(path).map_err(|source| Error::Open { path: path.to_owned(), source })?;
+    Ok(probe(&file).disk)
+}
+
 /// Checks that the copies of a file are the same bytes, as far as that is
 /// cheap at open: the sizes are equal, and so are the contents at 16 places
 /// of 64 KiB spread evenly from the start to the end (a file of up to 1 MiB
@@ -259,19 +291,10 @@ const SAMPLES: u64 = 16;
 pub(crate) fn check_copies(copies: &[OpenCopy]) -> Result<()> {
     use std::os::unix::fs::FileExt;
 
+    check_sizes(copies)?;
     let Some((first, others)) = copies.split_first() else { return Ok(()) };
     if others.is_empty() {
         return Ok(());
-    }
-    for other in others {
-        if other.size != first.size {
-            return Err(Error::CopySize {
-                path: first.path.clone(),
-                size: first.size,
-                other: other.path.clone(),
-                other_size: other.size,
-            });
-        }
     }
     let size = first.size;
     let whole = size <= SAMPLE_BYTES * SAMPLES;
