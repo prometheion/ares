@@ -7,7 +7,8 @@
 //! (`kernels/mmvq_wide.cu`). Both read and decode a matrix once, while it streams, where the tile
 //! kernels ([`Kernels::matmul`]) decode it into the shared memory of large blocks and take as
 //! long for 9 rows as for 64. [`Kernels::rows_in_one_launch`] says where a wide step takes them: a
-//! rule and no measurement, so that a prompt of a few rows has the same bits after every load.
+//! rule and no measurement, so this choice adds no variation of its own to the bits of a step from
+//! load to load.
 
 use std::sync::{Arc, OnceLock};
 
@@ -88,12 +89,19 @@ pub(super) struct Lazy(Arc<OnceLock<RowKernels>>);
 
 impl Kernels {
     /// Loads the kernels of [`Kernels::matvec_rows`], which would else load in the first step that
-    /// runs one: for a model whose wide steps use them, before its slots take what VRAM is left.
+    /// runs one. CUDA brings a kernel's code to the card at its first launch, so what VRAM it takes is
+    /// neither booked nor taken here.
     pub fn prepare_rows(&self) -> Result<()> {
-        if self.device.info().gfx.is_some() {
+        if !self.has_row_kernels() {
             return Ok(());
         }
         self.rows(GgmlType::F32).map(|_| ())
+    }
+
+    /// Whether wide steps use the kernels here: on NVIDIA's cards from Ampere on.
+    fn has_row_kernels(&self) -> bool {
+        let info = self.device.info();
+        !info.turing_paths() && info.gfx.is_none()
     }
 
     fn rows(&self, ty: GgmlType) -> Result<Option<&Kernel>> {
@@ -110,19 +118,22 @@ impl Kernels {
     /// of [`Kernels::matvec_rows`]: 0 where the tile kernels are the faster from 9 rows on.
     ///
     /// Timed on an RTX 4070 and an RTX 3060 (`examples/few_rows_bench.rs`, docs/dev/experiments/
-    /// prompt-attention.md): on the tensor cores faster up to 32 rows for every type, where the
-    /// tile kernels' blocks are full; for the other quantized types up to 16. A float matrix has
+    /// prompt-attention.md): on the tensor cores faster up to 32 rows, where the
+    /// tile kernels' blocks are full (but for IQ2_S, 14 % slower at 32 rows on the RTX 3060); for the other quantized types up to 16. A float matrix has
     /// nothing to decode, and its products on the CUDA cores gain only where the tile kernels leave
     /// the device idle: where its tiles of 64 rows are fewer than a quarter of the multiprocessors.
-    /// Not on AMD's cards, where nothing of it was timed.
+    /// Not on Turing nor on AMD's cards, where nothing of it was timed.
     pub fn rows_in_one_launch(&self, ty: GgmlType, n_out: u32) -> u32 {
-        let info = self.device.info();
-        let Some(t) = types::info(ty).filter(|_| info.gfx.is_none()) else { return 0 };
+        let Some(t) = types::info(ty).filter(|_| self.has_row_kernels()) else { return 0 };
         if t.tile.int8 {
             return STREAM_ROWS[1];
         }
         let float = matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
-        if float && 4 * n_out.div_ceil(64) >= info.multiprocessors { 0 } else { WIDE_ROWS }
+        if float && 4 * n_out.div_ceil(64) >= self.device.info().multiprocessors {
+            0
+        } else {
+            WIDE_ROWS
+        }
     }
 
     /// The most rows one launch of [`Kernels::matvec_rows`] takes of a matrix of `ty`.

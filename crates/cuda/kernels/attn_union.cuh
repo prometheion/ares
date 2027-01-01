@@ -32,6 +32,11 @@
 #define UNION_PLACE 0xc0000000u
 #define UNION_FAR 0x40000000u
 #define UNION_COPY 0x80000000u
+// The last cell (0 to 3) of the block that any row of the tile picked. Those behind it may never
+// have been written: the tail of a sequence whose length is no multiple of 4. A weight of 0 does
+// not hide what lies there (0 times a NaN is a NaN), so the prompt kernel reads zeros for them.
+#define UNION_LAST_SHIFT 28
+#define UNION_LAST (3u << UNION_LAST_SHIFT)
 #define UNION_THREADS 256
 #define PROMPT_CHUNK_CELLS 32u
 
@@ -39,7 +44,7 @@
 static __device__ __forceinline__ const uint8_t* union_rows(
     const AttnGeo& g, const uint8_t* conv_pool, const uint8_t* far_pool, const uint8_t* far_blocks,
     uint32_t block, int r, int h, int side) {
-    const uint32_t at = block & ~UNION_PLACE, place = block & UNION_PLACE;
+    const uint32_t at = block & ~(UNION_PLACE | UNION_LAST), place = block & UNION_PLACE;
     if (place == UNION_COPY) {
         const uint8_t* b = far_blocks + (size_t)at * g.far_block_c + (size_t)h * g.far_head_c;
         return side == 0 ? b + r * g.rbk : b + (size_t)ATTN_FAR_BLOCK_CELLS * g.rbk + r * g.rbv;
@@ -53,15 +58,15 @@ static __device__ __forceinline__ const uint8_t* union_rows(
 // The records of a step's tiles, a thread block a tile.
 //   items   the plan's items: those of the tiles' rows, filled by ares_q4_hand_over
 //   unions  the tiles' items, [tile][piece][KV head]: table, row0, n_rows, kv_head, slot and, in
-//           swap_tile, the index of the first item of the tile's first row (a row's `own_pieces`
-//           pieces one behind the other, each its KV heads beside each other)
-//   rows    the plan's rows: with more than one piece a row's states are as many as its tile has
+//           swap_tile, the index of the first item of the tile's first row (an item a KV head,
+//           row behind row)
+//   rows    the plan's rows: a row's states are as many as its tile has pieces, or its own one
 //   recs    room for `room` records a tile
 //   words   32-bit words that hold a bit per block of the longest row
 //   most    the union is taken where its cells are at most `most` / 256 of the cells its rows
 //           read on their own, all added up
 extern "C" __global__ void __launch_bounds__(UNION_THREADS) ares_attn_union(
-    AttnItem* items, AttnItem* unions, uint32_t pieces, uint32_t own_pieces, AttnRow* rows, const uint32_t* ranges,
+    AttnItem* items, AttnItem* unions, uint32_t pieces, AttnRow* rows, const uint32_t* ranges,
     const uint32_t* tables, const int* far_map, uint32_t* recs, uint32_t room, uint32_t words,
     uint32_t most, uint64_t cfg) {
     extern __shared__ __align__(16) uint8_t smem[];
@@ -77,7 +82,7 @@ extern "C" __global__ void __launch_bounds__(UNION_THREADS) ares_attn_union(
     for (uint32_t i = tid; i < words; i += UNION_THREADS) bits[i] = 0u;
     __syncthreads();
     uint32_t cells = 0;
-    for (uint32_t o = 0; o < first.n_rows * own_pieces; ++o) {
+    for (uint32_t o = 0; o < first.n_rows; ++o) {
         const AttnItem row = own[o * H];
         const uint32_t* list = ranges + row.ranges_off;
         cells += row.total;
@@ -107,14 +112,14 @@ extern "C" __global__ void __launch_bounds__(UNION_THREADS) ares_attn_union(
     }
     const uint32_t chunks = (total + UNION_BLOCKS - 1) / UNION_BLOCKS;
     const bool take = chunks != 0 && chunks <= room && (uint64_t)chunks * (PROMPT_CHUNK_CELLS * 256) <= (uint64_t)cells * most;
-    for (uint32_t i = tid; i < first.n_rows * own_pieces * H; i += UNION_THREADS) {
+    for (uint32_t i = tid; i < first.n_rows * H; i += UNION_THREADS) {
         own[i].flags = take ? own[i].flags | ITEM_SKIP : own[i].flags & ~ITEM_SKIP;
     }
     // An empty piece writes no partial state, so a union of fewer chunks than pieces has as many
     // pieces as chunks, and its rows that many states.
     const uint32_t filled = min(pieces, chunks);
     if ((first.flags & ITEM_FINAL) == 0) {
-        for (uint32_t r = tid; r < first.n_rows; r += UNION_THREADS) rows[first.row0 + r].n_slots = take ? filled : own_pieces;
+        for (uint32_t r = tid; r < first.n_rows; r += UNION_THREADS) rows[first.row0 + r].n_slots = take ? filled : 1u;
     }
     const uint32_t base = tile * room * UNION_RECORD;
     for (uint32_t i = tid; i < pieces * H; i += UNION_THREADS) {
@@ -151,7 +156,7 @@ extern "C" __global__ void __launch_bounds__(UNION_THREADS) ares_attn_union(
         }
     }
     __syncthreads();
-    for (uint32_t o = 0; o < first.n_rows * own_pieces; ++o) {
+    for (uint32_t o = 0; o < first.n_rows; ++o) {
         const AttnItem row = own[o * H];
         const uint32_t* list = ranges + row.ranges_off;
         for (uint32_t i = tid; i < row.n_ranges; i += UNION_THREADS) {
@@ -160,10 +165,22 @@ extern "C" __global__ void __launch_bounds__(UNION_THREADS) ares_attn_union(
                 const uint32_t b = cell / ATTN_FAR_BLOCK_CELLS, in = cell % ATTN_FAR_BLOCK_CELLS;
                 const uint32_t n = min(end - cell, ATTN_FAR_BLOCK_CELLS - in);
                 const uint32_t k = before[b / 32] + __popc(bits[b / 32] & ((1u << (b % 32)) - 1u));
-                atomicOr(&rec[k / UNION_BLOCKS * UNION_RECORD + UNION_BLOCKS + o / own_pieces],
+                atomicOr(&rec[k / UNION_BLOCKS * UNION_RECORD + UNION_BLOCKS + o],
                          ((1u << n) - 1u) << in << (k % UNION_BLOCKS * ATTN_FAR_BLOCK_CELLS));
                 cell += n;
             }
+        }
+    }
+    __syncthreads();
+    for (uint32_t i = tid; i < chunks; i += UNION_THREADS) {
+        uint32_t* r = rec + i * UNION_RECORD;
+        uint32_t any = 0u;
+#pragma unroll
+        for (uint32_t k = 0; k < UNION_ROWS; ++k) any |= r[UNION_BLOCKS + k];
+#pragma unroll
+        for (uint32_t k = 0; k < UNION_BLOCKS; ++k) {
+            const uint32_t cells4 = (any >> (k * ATTN_FAR_BLOCK_CELLS)) & 15u;
+            if (cells4 != 0) r[k] |= (31u - __clz(cells4)) << UNION_LAST_SHIFT;
         }
     }
 }

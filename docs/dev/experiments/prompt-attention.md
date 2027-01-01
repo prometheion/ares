@@ -67,13 +67,13 @@ RTX 4070, before and after in turn; load 3 to 8.
 | The final build, cold prompts of 14K to 17K through the server, s (exclusive, 4 rounds of 3) | 4.92 | 4.60 | -6.5 % |
 | The same, four agents, turns a minute (4 rounds of 32 turns) | 40.1 | 40.2 | +0.2 % |
 | An earlier build, the same prompts (exclusive, 2 rounds of 3) | 5.46 | 5.10 | -7 % |
-| The same, one prompt of 58K, s (2 rounds) | 23.6 | 20.3 | -14 % |
 | The same, four agents, turns a minute (5 rounds, every pair better) | 38.64 | 39.33 | +1.8 % |
 
 The server's runs have both parts of this page. So long prompts gain, and **four agents gain 0 to 2 %**:
-most of what they send lies in the prompt cache. The 58K prompts
-scatter: in another run the build of before took 20.2 to 20.7 s, so their gain is not certain. The final
-build stands on #652, the earlier one on #645.
+most of what they send lies in the prompt cache. The final build stands on #652, the earlier one on
+#645. Prompts of 58K scattered more than they differed.
+
+Nothing of this page has run on a card of class 12.0. There are times of the RTX 4070 and the RTX 3060.
 
 Accuracy, logits of 128 rows behind prompts of 4K and 16K in code, German, prose and tool output:
 
@@ -94,10 +94,9 @@ answers a small rounding with other picks of experts, which is likely most of th
 - *Rows put together by likeness* in place of their order: 15 % fewer blocks at most, for a sort on the
   device. Some 1 % of a prompt's kernel time; not built.
 - *`q8` cells loaded in words of 8 bytes*: 1.5 % slower (866 for 853 us).
-- *The share measured at load*: 57 and 52 % on the two cards, a little other each time, and with it the
-  bits of a prompt after every load. Half is the rule.
-- *FP8 or NVFP4 cells* to save the decode: less exact than `q8` at the same size
-  ([kv-real-data.md, section 15](../studies/kv-real-data.md)).
+- *The share measured at load*: 57 and 52 % on the two cards, a little other each time. Half is the rule.
+- *Tiles for steps of up to 34 rows*: there a row alone is cut into 2 to 7 pieces that fill the card, and
+  takes some 110 to 150 us a layer with its selection, for 140 to 180 of the tiles alone. Such steps keep their rows.
 
 ## Steps of 9 to 32 rows
 
@@ -121,7 +120,9 @@ Q6_K, Q3_K, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_XS and Q4_0 lie between these. The other
 timed. So the rule: types with an int8 tile kernel up to 32 rows, other quantized types up to 16, floats
 up to 16 where the matrix is small for the card.
 
-ms a step of the 35B on the RTX 4070 (`qwen4exp_run --prefill 2048 --rows R --breakdown`, shared):
+In the server, both builds in turn (exclusive, 4 rounds), a step of 16 rows takes 25.3 ms for 28.9 (-12 %), one of
+32 rows 34.5 for 35.1 (-2 %). Its parts, device ms, one run a build (`qwen4exp_run --prefill 2048 --rows R
+--breakdown`, shared):
 
 | Rows | Dense products before | now | Whole step before | now |
 | ---: | ---: | ---: | ---: | ---: |

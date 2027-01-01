@@ -534,7 +534,11 @@ static __device__ void attn_prompt_body(
         unit_of(i, side, row, grp);
         const int f = side == 0 ? kf : vf;
         uint32_t cell = start + (uint32_t)c * C + row;
-        if constexpr (UNION) cell = block_now[i] == UNION_NO_BLOCK ? end : 0u;
+        if constexpr (UNION) {
+            // no block, or a cell behind the last one picked of its block (UNION_LAST)
+            const bool last = (uint32_t)(row % 4) <= (block_now[i] >> UNION_LAST_SHIFT & 3u);
+            cell = block_now[i] != UNION_NO_BLOCK && last ? 0u : end;
+        }
         if (I8 && side == 0) {
             int8_t* kt = reinterpret_cast<int8_t*>(Kraw + kbuf * KTILE);
             float* sc = ksc + (kbuf * GROUPS + grp) * C + row;

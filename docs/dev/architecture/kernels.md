@@ -144,11 +144,11 @@ matrix once, as it streams.
 
 - **Who uses it:** wide steps of a mixture (`Part::in_one_launch`). Dense models keep the device layout,
   which is faster still and has no jump.
-- **The choice** is a rule (`Kernels::rows_in_one_launch`) and no measurement: a prompt of a few rows
-  has to have the same bits after every load. Of the floats only matrices whose tiles of 64 rows
+- **The choice** is a rule (`Kernels::rows_in_one_launch`) and no measurement, so it
+  adds no variation of its own to the bits of a step from load to load. Of the floats only matrices whose tiles of 64 rows
   are fewer than a quarter of the device's multiprocessors take it: there the tile kernels leave it idle.
 - **Same arithmetic** as the decode kernels: int8 activations, exact integer sums of 32 values.
-- **Not on AMD's cards**, where nothing of it was timed, nor through Vulkan: they keep the tile kernels.
+- **Not on Turing nor on AMD's cards**, where nothing of it was timed, nor through Vulkan: they keep the tile kernels.
 - The modules open with a mixture that has wide steps (`Kernels::prepare_rows`: 1 ms, no VRAM yet on an RTX
   4070). CUDA brings a kernel's code to the card at its first launch. A dense model has none of it.
 
@@ -986,12 +986,17 @@ union of their lists once, on the prompt kernel. Numbers and what fell:
   cells from the records. The tile of K and V is decoded once for all rows. A warp then computes only the
   blocks its own rows picked: `ldmatrix` takes an address from every lane, so it gathers them out of the
   shared tile, and a cell one of its rows did not pick gets no weight.
+- **Cells nobody wrote.** The last block of a sequence may have some, with any bytes in them. A weight of 0
+  does not hide a NaN, so a record says for each block which cell is the last one picked, and the kernel
+  takes zeros for those behind it.
 - **The choice** is the device's, tile by tile. The rows keep their own items on the direct kernel; a
   tile that is taken marks them `ITEM_SKIP`, one that is not has empty items. It is taken where its
   union has at most half the cells its rows read on their own: both ways take as long at 57 % on an
-  RTX 4070 and 52 % on an RTX 3060. A rule and no measurement at load, so that a prompt has the same
-  bits after every load.
-- **Who.** Rows of prompts in steps of more than eight rows. Rows of replies and draft windows keep
+  RTX 4070 and 52 % on an RTX 3060. A rule and no measurement at load, so it adds no variation of its own
+  from load to load. The tiles start at the first row of a prompt's part in the step, so the last bits
+  of a prompt's rows follow how it was cut, resumed or read beside others.
+- **Who.** Rows of prompts in steps with so many that a row alone is one item (35 on 46 multiprocessors
+  with two KV heads): fewer are cut to fill the device. Rows of replies and draft windows keep
   their items, so their bits do not depend on the step. Formats with a mean (`q7` to `q4`), rows with
   exact cells, Turing, AMD's cards and Vulkan read row by row.
 - **Accuracy** is the prompt kernel's: about 1e-3 of a head's largest output.

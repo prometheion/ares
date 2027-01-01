@@ -651,9 +651,22 @@ fn build(
     geo: &CacheGeometry,
     rng: &mut Rng,
 ) -> (Pools, DevSeq) {
+    build_over(0, kernels, stream, case, geo, rng)
+}
+
+/// [`build`] in a converted pool whose every byte was `stale` before.
+fn build_over(
+    stale: u8,
+    kernels: &AttentionKernels,
+    stream: &Stream,
+    case: &Case,
+    geo: &CacheGeometry,
+    rng: &mut Rng,
+) -> (Pools, DevSeq) {
     let device = kernels.device();
     let entries = (case.hist + case.rows).div_ceil(TILE) + 2;
     let mut pools = Pools::new(device, *geo, entries as u32 + 6, entries as u32 + 2);
+    pools.converted.write(0, &vec![stale; pools.converted.len() as usize]).unwrap();
     let status = zeroed(device, 4);
     let mut seq = DevSeq::new(device, geo, KvPolicy::new(case.k, case.v), entries + 2);
     let total = geo.kv_total as usize;
@@ -1902,11 +1915,50 @@ fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
     }
 }
 
+/// K and V of `pools` and the table of `seq` with every other tile in a far pool, and a copy in VRAM
+/// for every other block there: the far pool, the map of its blocks and the copies. What a kernel
+/// must not read holds 0x7e, which is no number: the near entries of the far tiles, and the far
+/// blocks that have a copy.
+fn with_far_tiles(
+    device: &Device,
+    geo: &CacheGeometry,
+    pools: &mut Pools,
+    seq: &mut DevSeq,
+) -> [DeviceBuffer; 3] {
+    let (entry, head) = (geo.converted_entry_bytes() as usize, geo.converted_head_bytes() as usize);
+    let (rk, rv) = (geo.k.row_bytes(geo.head_dim) as usize, geo.v.row_bytes(geo.head_dim) as usize);
+    let mut near = download(&pools.converted, pools.converted.len() as usize);
+    let mut far = near.clone();
+    let mut map = vec![u32::MAX; near.len() / entry * 32];
+    let mut copies: Vec<u8> = Vec::new();
+    for table in seq.table.iter_mut().skip(1).step_by(2) {
+        let slot = (*table & !CONVERTED) as usize;
+        *table |= ares_core::attention::FAR_ENTRY;
+        near[slot * entry..][..entry].fill(0x7e);
+        for block in (slot % 2..32).step_by(2) {
+            map[slot * 32 + block] =
+                (copies.len() / (geo.kv_heads as usize * 4 * (rk + rv))) as u32;
+            for h in 0..geo.kv_heads as usize {
+                let at = slot * entry + h * head;
+                for (rows, row) in [(at, rk), (at + TILE * rk, rv)] {
+                    let stored = &mut far[rows + 4 * block * row..][..4 * row];
+                    copies.extend_from_slice(stored);
+                    stored.fill(0x7e);
+                }
+            }
+        }
+    }
+    pools.converted = upload(device, &near);
+    [upload(device, &far), upload(device, &u32_bytes(&map)), upload(device, &copies)]
+}
+
 /// The rows of a prompt that read the cells they picked together (`Plan::read_together`) against
 /// the reference, each over its own cells: tiles that are full and not, rows of two sequences, query
 /// heads that fill a tile of the product and that do not, blocks picked whole and in part, one
-/// piece and several, more pieces than the cells of a short sequence fill, and a tile whose rows
-/// share too little and keep their own items.
+/// piece and several, more pieces than the cells of a short sequence fill, tiles in the far pool and
+/// copies of their blocks, the share the engine has, and a tile whose rows share too little and keep
+/// their own items. Cells never written hold 0x7e, which is no number. Each case says which way
+/// its rows take, and the items tell which they took.
 #[test]
 fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
     let Some(devices) = gpus() else { return };
@@ -1918,21 +1970,24 @@ fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
         let stream = Stream::new(device, 0).unwrap();
         let mut rng = Rng(0x0707_1e5e);
         let long = [1500, 900];
-        for (format, d, g, rows, single, pieces, share, cells) in [
-            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, 256u32, [1500, 900]),
-            (KvFormat::Q8, 256, 12, [33, 2], false, 1, 256, long),
-            (KvFormat::Q8, 256, 16, [20, 9], true, 4, 256, long),
-            (KvFormat::Q8, 128, 6, [40, 5], false, 1, 256, long),
-            (KvFormat::F16, 256, 8, [17, 30], false, 3, 256, long),
-            (KvFormat::F16, 128, 4, [18, 3], true, 1, 256, long),
-            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 0, long),
-            (KvFormat::Q8, 128, 4, [20, 9], false, 8, 256, [60, 40]),
-            (KvFormat::F16, 256, 8, [17, 30], false, 8, 256, [60, 40]),
+        for (format, d, g, rows, single, pieces, share, cells, far) in [
+            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, 256u32, long, false),
+            (KvFormat::Q8, 256, 12, [33, 2], false, 1, 256, long, false),
+            (KvFormat::Q8, 256, 16, [20, 9], true, 4, 256, long, false),
+            (KvFormat::Q8, 128, 6, [40, 5], false, 1, 256, long, false),
+            (KvFormat::F16, 256, 8, [17, 30], false, 3, 256, long, false),
+            (KvFormat::F16, 128, 4, [18, 3], true, 1, 256, long, false),
+            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 0, long, true),
+            (KvFormat::Q8, 128, 4, [20, 9], false, 8, 256, [60, 40], false),
+            (KvFormat::F16, 256, 8, [17, 30], false, 8, 256, [60, 41], false),
+            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 256, long, true),
+            (KvFormat::F16, 128, 8, [33, 18], false, 1, 256, [1501, 899], true),
+            (KvFormat::Q8, 256, 8, [64, 32], false, 1, 128, [1502, 903], false),
         ] {
             let geo = CacheGeometry { q_per_kv: g, ..test_geometry(format, format, d) };
             let case = |hist, rows| Case { k: format, v: format, d, hist, rows };
             let built = [(cells[0], rows[0]), (cells[1], rows[1])]
-                .map(|(h, n)| build(&kernels, &stream, &case(h, n), &geo, &mut rng));
+                .map(|(h, n)| build_over(0x7e, &kernels, &stream, &case(h, n), &geo, &mut rng));
             let n = rows[0] + rows[1];
             let q_total = (geo.kv_total * g) as usize;
             let q: Vec<f32> = (0..n * q_total * d).map(|_| rng.kv_value(0.0)).collect();
@@ -1940,7 +1995,10 @@ fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
             let (q_dev, gate_dev) =
                 (upload(device, &f32_bytes(&q)), upload(device, &f32_bytes(&gate)));
             let scale = 1.0 / (d as f32).sqrt();
-            for (at, (pools, seq)) in built.iter().enumerate() {
+            for (at, (mut pools, mut seq)) in built.into_iter().enumerate() {
+                let far = far.then(|| with_far_tiles(device, &geo, &mut pools, &mut seq));
+                let far_ptr =
+                    |i: usize| far.as_ref().map_or(ares_cuda::DevicePtr::NULL, |far| far[i].ptr());
                 // One sequence's pools a launch: the other's rows are in the plan as rows without
                 // items, as those of another group would be.
                 let own = if at == 0 { 0..rows[0] as u32 } else { rows[0] as u32..n as u32 };
@@ -2015,15 +2073,19 @@ fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
                 let scratch = zeroed(device, plan.state_bytes(&geo).max(16));
                 let room = zeroed(device, 1 << 20);
                 let table = upload(device, &u32_bytes(&seq.table));
-                let buffers = plan.upload(device).unwrap();
+                let mut bytes = vec![0; plan.layout().bytes as usize];
+                plan.write(&mut bytes);
+                let on_device = upload(device, &bytes);
+                // SAFETY: the buffer holds the plan and lives until the results are read.
+                let buffers = unsafe { plan.on_device(on_device.ptr()) };
                 let args = AttendBuffers {
                     tables: table.ptr(),
                     exact_pool: pools.exact.ptr(),
                     converted_pool: pools.converted.ptr(),
-                    far_pool: ares_cuda::DevicePtr::NULL,
+                    far_pool: far_ptr(0),
                     far_in_host: false,
-                    far_map: ares_cuda::DevicePtr::NULL,
-                    far_blocks: ares_cuda::DevicePtr::NULL,
+                    far_map: far_ptr(1),
+                    far_blocks: far_ptr(2),
                     q: q_dev.ptr(),
                     gate: Some(gate_dev.ptr()),
                     out: out.ptr(),
@@ -2048,6 +2110,13 @@ fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
                     }
                 }
                 stream.synchronize().unwrap();
+                // Every row reads in its tile, or none does.
+                let items = download(&on_device, union.items.start * 48);
+                for item in items.as_chunks::<48>().0 {
+                    let flags = u32::from_le_bytes(item[28..32].try_into().unwrap());
+                    let skips = flags & ares_core::attention::ITEM_SKIP != 0;
+                    assert_eq!(skips, share != 0, "{format:?} d={d} g={g} share={share}");
+                }
                 let bytes = download(&out, n * q_total * d * 4);
                 let got: Vec<f32> =
                     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();

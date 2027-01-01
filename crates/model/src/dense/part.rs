@@ -893,8 +893,7 @@ impl<B: Gpu> Part<B> {
         let attention_kernels = B::AttentionKernels::load(device)?;
         // A geometry the device's kernels cannot attend for (Turing at a head size of 256 and
         // more than 16 query heads a KV head) is refused here, not at the first step.
-        let whole = geometry(c, opts.kv, c.attention.n_head_kv as u32);
-        attention_kernels.check(&whole)?;
+        attention_kernels.check(&geometry(c, opts.kv, c.attention.n_head_kv as u32))?;
         let plan_config = attention_kernels.plan_config();
         // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
         // specification, as the mixture's default.

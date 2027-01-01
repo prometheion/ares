@@ -34,8 +34,9 @@ const ITEM_COST: f32 = 0.06;
 const MAX_PIECES: u32 = 8;
 
 /// [`UnionKernels::most`]: half. With rows of 8 query heads over `q8` both ways take as long at 57 % on
-/// an RTX 4070 and 52 % on an RTX 3060, later with fewer heads, 128 values or `f16`. A rule and no
-/// measurement at load: times that differ a little would give a prompt other bits after every load.
+/// an RTX 4070 and 52 % on an RTX 3060, later with fewer heads, 128 values or `f16`. More heads were
+/// not timed. A rule and no measurement at load, so this choice adds no variation of its own to
+/// the bits of a prompt from load to load.
 const MOST: u32 = 128;
 
 /// The most rows of a tile whose rows have `geo`'s query heads.
@@ -49,8 +50,6 @@ pub struct UnionTiles {
     /// Their items in [`Plan::items`], `[tile][piece][KV head]`.
     pub items: Range<usize>,
     pub pieces: u32,
-    /// The pieces each of the tiles' rows has on its own.
-    own_pieces: u32,
 }
 
 /// The tiles on the device.
@@ -59,7 +58,6 @@ pub(super) struct UnionBuffers {
     first: u64,
     tiles: u32,
     pieces: u32,
-    own_pieces: u32,
     /// Cells of the longest row.
     cells: u32,
 }
@@ -72,7 +70,6 @@ impl UnionBuffers {
             first: union.items.start as u64,
             tiles: union.items.len() as u32 / (union.pieces * heads),
             pieces: union.pieces,
-            own_pieces: union.own_pieces,
             cells: plan.rows.iter().map(|r| r.pos + 1).max().unwrap_or(0),
         })
     }
@@ -81,7 +78,9 @@ impl UnionBuffers {
 impl Plan {
     /// Lets neighbouring rows of `prompts` (ranges of the step's rows that no reply waits on, each
     /// of one sequence) read the cells they picked together: for a plan of device-made lists whose
-    /// rows read converted entries alone, in formats without a mean. The rows keep their own items,
+    /// rows read converted entries alone, in formats without a mean. Only where a row alone is one
+    /// piece: fewer rows are cut to fill the device, and so spread they take less time than a tile
+    /// (docs/dev/experiments/prompt-attention.md). The rows keep their own items,
     /// and the device decides for each tile which of the two run. `blocks` is how many blocks of
     /// the prompt kernel run at once ([`PlanConfig::prompt_blocks`](super::PlanConfig)) and
     /// `most_slots` the partial states reserved.
@@ -110,16 +109,14 @@ impl Plan {
                 first[row] = Some(at as u32);
             }
         }
-        // Tiles of neighbouring rows of one sequence that are cut alike.
+        // Tiles of neighbouring rows of one sequence, each in one piece.
         let mut tiles: Vec<Range<u32>> = Vec::new();
-        let mut own_pieces = None;
         for rows in prompts {
             let alike = rows.clone().all(|r| {
                 let (row, r) = (&self.rows[r as usize], r as usize);
-                let pieces = *own_pieces.get_or_insert(row.n_slots);
                 first[r].is_some()
                     && !exact[r]
-                    && row.n_slots == pieces
+                    && row.n_slots == 1
                     && row.table == self.rows[rows.start as usize].table
             });
             let n = rows.end - rows.start;
@@ -132,23 +129,24 @@ impl Plan {
                 (0..count).map(|t| rows.start + n * t / count..rows.start + n * (t + 1) / count),
             );
         }
-        let (Some(own_pieces), false) = (own_pieces, tiles.is_empty()) else { return };
+        if tiles.is_empty() {
+            return;
+        }
         let in_tiles: u64 = tiles.iter().map(|t| u64::from(t.end - t.start)).sum();
-        let others = u64::from(self.state_slots) - in_tiles * u64::from(own_pieces);
+        let others = u64::from(self.state_slots) - in_tiles;
         let room = (most_slots.saturating_sub(others) / in_tiles).min(u64::from(MAX_PIECES)) as u32;
         let pieces = cut(tiles.len() as u32 * h, blocks, room.max(1));
-        // The partial states: a row of a tile has room for the more of the two cuts, and none
-        // where both are one piece.
-        let slots = pieces.max(own_pieces);
-        let alone = slots == 1;
+        // The partial states: a row of a tile has room for the tile's pieces, and none where that
+        // is one.
+        let alone = pieces == 1;
         let mut tiled = vec![false; self.rows.len()];
         tiles.iter().flat_map(Clone::clone).for_each(|r| tiled[r as usize] = true);
         let mut next = 0;
         for (row, tiled) in self.rows.iter_mut().zip(&tiled) {
             row.slot_base = next;
             if *tiled {
-                row.n_slots = if alone { 0 } else { own_pieces };
-                next += if alone { 0 } else { slots };
+                row.n_slots = u32::from(!alone);
+                next += if alone { 0 } else { pieces };
             } else {
                 next += row.n_slots;
             }
@@ -179,7 +177,7 @@ impl Plan {
                 }
             }
         }
-        self.union = Some(UnionTiles { items: start..self.items.len(), pieces, own_pieces });
+        self.union = Some(UnionTiles { items: start..self.items.len(), pieces });
     }
 }
 
@@ -274,7 +272,6 @@ impl AttentionKernels {
             .ptr(plan.items)
             .ptr(items)
             .u32(tiles.pieces)
-            .u32(tiles.own_pieces)
             .ptr(plan.rows)
             .ptr(plan.ranges)
             .ptr(buffers.tables)
@@ -372,18 +369,15 @@ mod tests {
     /// than the kernel, and the partial states stay within what is reserved and do not overlap.
     #[test]
     fn the_tiles_hold_every_row_of_the_prompts_within_the_reserved_states() {
-        for (g, n, pieces, blocks, slots) in [
-            (8, 512, 1, 46, 1024),
-            (8, 512, 1, 46, 512),
-            (12, 37, 2, 28, 300),
-            (16, 9, 3, 46, 4096),
-        ] {
+        for (g, n, blocks, slots) in
+            [(8, 512, 46, 1024), (8, 512, 46, 515), (12, 37, 28, 300), (16, 9, 46, 4096)]
+        {
             let geo = geo(CacheFormat::Q8, g);
-            let mut plan = listed(n + 3, pieces, u32::MAX);
+            let mut plan = listed(n + 3, 1, u32::MAX);
             let prompts = [0..n / 2, n / 2..n];
             plan.read_together(&geo, &prompts, blocks, slots);
             let union = plan.union.clone().expect("tiles");
-            assert!(u64::from(plan.state_slots) <= slots.max(u64::from((n + 3) * pieces)));
+            assert!(u64::from(plan.state_slots) <= slots.max(u64::from(n + 3)));
             let mut seen = vec![0; n as usize + 3];
             for item in &plan.items[union.items.clone()] {
                 assert!(item.n_rows * g <= TILE_VECS && item.slot < union.pieces);
@@ -395,15 +389,15 @@ mod tests {
                 }
             }
             assert!(seen[..n as usize].iter().all(|s| *s == 1) && seen[n as usize..] == [0; 3]);
-            let whole = pieces.max(union.pieces) == 1;
-            let tiled = if whole { 0 } else { pieces.max(union.pieces) };
+            let whole = union.pieces == 1;
+            let tiled = if whole { 0 } else { union.pieces };
             let mut end = 0;
             for (r, row) in plan.rows.iter().enumerate() {
                 assert!(row.slot_base >= end, "row {r}");
-                end = row.slot_base + if r < n as usize { tiled } else { pieces };
+                end = row.slot_base + if r < n as usize { tiled } else { 1 };
             }
             assert_eq!(plan.items[0].flags & ITEM_FINAL != 0, whole, "a row in one piece is done");
-            assert_eq!(plan.rows[0].n_slots, if whole { 0 } else { pieces });
+            assert_eq!(plan.rows[0].n_slots, u32::from(!whole));
             assert!(plan.needs_merge);
         }
     }
@@ -419,17 +413,19 @@ mod tests {
         assert_eq!(cut(64, 28, 2), 2);
     }
 
-    /// Rows that read exact entries too, formats with a mean and single rows stay as they are.
+    /// Rows that read exact entries too, rows cut into pieces, formats with a mean and single rows
+    /// stay as they are.
     #[test]
     fn rows_no_tile_can_hold_keep_their_plan() {
         let all = std::slice::from_ref(&(0..32));
-        for (format, exact, prompts) in [
-            (CacheFormat::Q8, 20, all),
-            (CacheFormat::Q6, u32::MAX, all),
-            (CacheFormat::Q8, u32::MAX, std::slice::from_ref(&(3..4))),
-            (CacheFormat::Q8, u32::MAX, &[]),
+        for (format, pieces, exact, prompts) in [
+            (CacheFormat::Q8, 1, 20, all),
+            (CacheFormat::Q8, 2, u32::MAX, all),
+            (CacheFormat::Q6, 1, u32::MAX, all),
+            (CacheFormat::Q8, 1, u32::MAX, std::slice::from_ref(&(3..4))),
+            (CacheFormat::Q8, 1, u32::MAX, &[]),
         ] {
-            let mut plan = listed(32, 1, exact);
+            let mut plan = listed(32, pieces, exact);
             let before = format!("{plan:?}");
             plan.read_together(&geo(format, 8), prompts, 46, 4096);
             assert_eq!(format!("{plan:?}"), before);

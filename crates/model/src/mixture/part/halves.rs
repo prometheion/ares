@@ -509,7 +509,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 self.at(self.f.s.attn_state),
                 // The selection in front of this was the last to read the block scores.
                 match step_plan.hands {
-                    Some(_) => (self.at(self.f.s.scores), self.f.scores_bytes),
+                    Some(_) => (self.at(self.f.s.scores), self.f.s.scores_bytes),
                     None => (DevicePtr::NULL, 0),
                 },
                 1.0 / (geo.head_dim as f32).sqrt(),

@@ -28,7 +28,9 @@ is the branch at head `b85c4346`, with the mask as a template parameter.
 The non-sliding prompt kernels, the ones every other model runs, have the registers and spills
 they have on main: the template removes what `ce1b22cc` added (three registers at head size 128,
 12 spill stores and 12 loads at head size 256) and no more. The sliding variants are new.
-At Muse Glimmer's head size 128 no prompt kernel spills.
+At Muse Glimmer's head size 128 no prompt kernel spilled then. Since 2027-01-01 a warp asks for all its
+queries at once ([prompt-attention.md](prompt-attention.md)), and two of head size 128 spill two or
+three registers each; whether that costs time there was not measured.
 
 ## Qwen3.5 prompt A/B (nothing slower)
 

@@ -154,13 +154,3 @@ $K run --data $W/q27b --heads 24 --kv 4 --hd 256 --set head --stride 4 --threads
    --out results_head_q27b.tsv
 python3 -I $T/built_tables.py results_q08.tsv -- results_head_q08.tsv head
 ```
-
-## 8. Float formats at the same bytes (`--set floats`)
-
-Section 15 of the notes: `q8`, `q5` and `q4` as built against FP8 (E4M3) and NVFP4, as they are, after
-the rotation, and less the mean of a tile, on K alone, V alone and both. `run` also prints `B` lines: the
-bits a value of K and of V takes with its scales and means.
-
-```sh
-$K run --data $W/q08 --set floats --stride 4 --threads 6 --out results_floats_q08.tsv
-```

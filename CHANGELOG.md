@@ -53,7 +53,7 @@ the release's notes.
 - Sparse attention in mixtures scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#636)
 - A prompt that shares only the first part of a long earlier one resumes inside it where the experts need the RAM: on an RTX 4080 the 35B reads 280K tokens, half of them cached, in 53 to 56 s, 86 to 88 s before (#616)
 - Prompts of Qwen4-35B (IQ3_XXS) on an RTX 4070 are read about 6 % sooner at 14K to 17K tokens: rows that pick much the same cells read them together (#N)
-- Steps of 9 to 32 rows of a mixture on NVIDIA cards from Ampere on, as drafts of several requests make them, are 5 to 17 % shorter (35B on an RTX 4070): the dense matrices are read in one launch made for a few rows (#N)
+- Steps of a mixture of 9 to 32 rows, as drafts of several requests make them, are shorter on NVIDIA cards from Ampere on: the 35B's on an RTX 4070 about 12 % at 16 rows and 2 % at 32 (#N)
 
 ### Bug fixes
 
