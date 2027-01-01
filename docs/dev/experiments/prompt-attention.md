@@ -61,7 +61,7 @@ RTX 4070, before and after in turn.
 
 | Run | Before | After | |
 | --- | ---: | ---: | ---: |
-| Attention, device ms a step of 512 rows, 14K prompt (`qwen4exp_run`) | 22.0 | 10.1 | halved |
+| Attention, device ms a step of 512 rows, 14K prompt (`qwen4exp_run`) | 22.0 | 9.3 | -58 % |
 | The whole step, device ms | 210.9 | 198.3 | -6 % |
 | 14K prompt, second reading, s (`qwen4exp_run`, shared, 2 rounds) | 5.95 | 5.60 | -6 % |
 | Cold prompts of 14K to 17K through the server, s (exclusive, 2 rounds of 3) | 5.46 | 5.10 | -7 % |
@@ -94,39 +94,44 @@ answers a small rounding with other picks of experts, which is likely most of th
 - *FP8 or NVFP4 cells* to save the decode: less exact than `q8` at the same size
   ([kv-real-data.md, section 15](../studies/kv-real-data.md)).
 
-## Steps of 9 to 64 rows
+## Steps of 9 to 32 rows
 
-A step of 9 rows took longer than two of 8: the dense products went from the decode kernels to the
-tile kernels, which take the same time for 9 rows as for 64. us a launch (RTX 4070, shared):
+A step of 9 rows took nearly as long as two of 8: the dense products went from the decode kernels to the
+tile kernels, which take the same time for 9 rows as for 64. us a launch over the file's layout, tile
+kernel to one launch (`few_rows_bench`, shared, matrices of 2048 columns):
 
-| Matrix | Rows | Tile kernel | One launch | Device layout |
-| --- | ---: | ---: | ---: | ---: |
-| Q5_K 8192x2048 | 9 | 77 | 38 | 27 |
-| | 32 | 48 | 41 | 29 |
-| | 64 | 59 | 63 | 39 |
-| IQ4_XS 4096x2048 | 9 | 36 | 15 | 12 |
-| | 32 | 22 | 19 | 20 |
-| Q8_0 512x2048 | 9 | 21 | 8.8 | 4.1 |
-| | 64 | 27 | 18 | 23 |
-| F32 256x2048 | 9 | 29 | 12 | none |
-| BF16 2048x2048 | 9 | 29 | 36 | none |
+| Matrix | RTX 4070, 9 rows | 16 | 32 | RTX 3060, 9 rows | 16 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_K, 2048 rows | 27 to 10 | 24 to 11 | 20 to 15 | 49 to 18 | 44 to 19 | 32 to 26 |
+| Q5_K, 8192 | 78 to 39 | 66 to 40 | 48 to 42 | 130 to 80 | 115 to 82 | 94 to 90 |
+| IQ4_XS, 512 | 12 to 7 | 12 to 7 | 12 to 10 | 22 to 10 | 22 to 10 | 22 to 14 |
+| IQ2_S, 2048 | 23 to 11 | 21 to 11 | 18 to 16 | 50 to 20 | 44 to 21 | 37 to 42 |
+| Q8_0, 256 | 21 to 9 | 22 to 9 | 22 to 12 | 35 to 13 | 34 to 13 | 34 to 18 |
+| IQ2_XXS, 2048 | 27 to 11 | 24 to 18 | | 52 to 25 | 45 to 41 | |
+| F32, 256 | 29 to 11 | 29 to 16 | | 41 to 17 | 41 to 24 | |
+| BF16, 768 | 21 to 13 | 21 to 20 | | 35 to 24 | 33 to 39 | |
+| F32, 1024 | 34 to 26 | 34 to 34 | | 50 to 50 | 47 to 74 | |
 
-ms a step of the 35B (`qwen4exp_run --prefill 2048 --rows R --breakdown`, shared):
+Q6_K, Q3_K, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_XS and Q4_0 lie between these. The other low-bit types were not
+timed. So the rule: types with an int8 tile kernel up to 32 rows, other quantized types up to 16, floats
+up to 16 where the matrix is small for the card.
+
+ms a step of the 35B on the RTX 4070 (`qwen4exp_run --prefill 2048 --rows R --breakdown`, shared):
 
 | Rows | Dense products before | now | Whole step before | now |
 | ---: | ---: | ---: | ---: | ---: |
 | 8 | 4.2 | 4.2 | 15.4 | 14.8 |
-| 9 | 11.6 | 5.9 | 28.2 | 22.3 |
-| 16 | 10.9 | 6.7 | 31.3 | 26.7 |
-| 24 | 10.2 | 8.6 | 33.5 | 32.0 |
-| 32 | 9.9 | 8.7 | 36.3 | 34.5 |
-| 48 | 13.3 | 12.4 | 44.7 | 44.0 |
-| 64 | 12.6 | 11.7 | 48.3 | 47.2 |
+ROWS-FINAL
 
 What is left between 8 and 9 rows: the experts (7.1 to 11.4 ms) and the stream mixers (2.0 to 3.4).
 
+What fell here:
+
 - *The decode kernels with 32 rows a launch* (`dp4a` on the CUDA cores, no tensor cores): 20.4 ms of
-  dense products at 32 rows for 9.9 with the tile kernels. Only the form for 16 rows stayed, for types
-  without an int8 tile kernel.
-- **Next:** the mixture's dense matrices in the device layout. It is the fastest of the three from 9
-  rows to 64 for the large matrices, and the experts are then what is left of the jump.
+  dense products at 32 rows for 9.9 with the tile kernels.
+- *The tensor-core form for 64 rows*: faster for some types and slower for others, 2 % of a step.
+- *A choice measured at load*: tiny matrices came out either way, and a prompt of 12 rows had other bits
+  after another load.
+
+**Next:** the mixture's dense matrices in the device layout. At 9 to 32 rows it takes 27 to 29 us for the
+Q5_K matrix above, where one launch takes 39 to 42.

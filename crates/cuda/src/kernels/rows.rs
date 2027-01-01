@@ -90,6 +90,9 @@ impl Kernels {
     /// Loads the kernels of [`Kernels::matvec_rows`], which would else load in the first step that
     /// runs one: for a model whose wide steps use them, before its slots take what VRAM is left.
     pub fn prepare_rows(&self) -> Result<()> {
+        if self.device.info().gfx.is_some() {
+            return Ok(());
+        }
         self.rows(GgmlType::F32).map(|_| ())
     }
 
@@ -106,18 +109,20 @@ impl Kernels {
     /// Up to how many rows a wide step multiplies a matrix of `ty` with `n_out` rows in one launch
     /// of [`Kernels::matvec_rows`]: 0 where the tile kernels are the faster from 9 rows on.
     ///
-    /// On the tensor cores up to 32 rows: from there the small tile kernels' blocks are full. On the
-    /// decode kernels 16 rows cost about twice what eight do, so they gain only where the tile
-    /// kernels leave the device idle: a matrix whose tiles of 64 rows, one a block for 16 rows of
-    /// activations, are fewer than half of its multiprocessors. Measured on an RTX 4070 and an RTX
-    /// 3060 (`examples/few_rows_bench.rs`).
+    /// Timed on an RTX 4070 and an RTX 3060 (`examples/few_rows_bench.rs`, docs/dev/experiments/
+    /// prompt-attention.md): on the tensor cores faster up to 32 rows for every type, where the
+    /// tile kernels' blocks are full; for the other quantized types up to 16. A float matrix has
+    /// nothing to decode, and its products on the CUDA cores gain only where the tile kernels leave
+    /// the device idle: where its tiles of 64 rows are fewer than a quarter of the multiprocessors.
+    /// Not on AMD's cards, where nothing of it was timed.
     pub fn rows_in_one_launch(&self, ty: GgmlType, n_out: u32) -> u32 {
-        let idle = 2 * n_out.div_ceil(64) < self.device.info().multiprocessors;
-        match types::info(ty) {
-            Some(t) if t.tile.int8 && self.device.info().gfx.is_none() => STREAM_ROWS[1],
-            Some(t) if !t.tile.int8 && idle => WIDE_ROWS,
-            _ => 0,
+        let info = self.device.info();
+        let Some(t) = types::info(ty).filter(|_| info.gfx.is_none()) else { return 0 };
+        if t.tile.int8 {
+            return STREAM_ROWS[1];
         }
+        let float = matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+        if float && 4 * n_out.div_ceil(64) >= info.multiprocessors { 0 } else { WIDE_ROWS }
     }
 
     /// The most rows one launch of [`Kernels::matvec_rows`] takes of a matrix of `ty`.

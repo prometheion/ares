@@ -140,15 +140,15 @@ matrix once, as it streams.
 | Types | Kernel | Rows |
 | --- | --- | --- |
 | With an int8 tile kernel | `ares_mm_st{16,32}_*` (`mm_stream.cuh`): a warp decodes 8 weight rows by 128 values into a tile of its own and multiplies it with every row on the tensor cores | 9 to 32 |
-| The others, the floats too | `ares_mmvq_wide_*` (`mmvq_wide.cu`): the decode kernel with one output row a warp in place of two | 9 to 16, for matrices of few rows |
+| The others, the floats too | `ares_mmvq_wide_*` (`mmvq_wide.cu`): the decode kernel with one output row a warp in place of two | 9 to 16 |
 
 - **Who uses it:** wide steps of a mixture (`Part::in_one_launch`). Dense models keep the device layout,
   which is faster still and has no jump.
 - **The choice** is a rule (`Kernels::rows_in_one_launch`) and no measurement: a prompt of a few rows
-  has to have the same bits after every load. A matrix of the second kind takes it where its tiles of 64
-  rows are fewer than half of the device's multiprocessors, so that the tile kernels leave it idle.
+  has to have the same bits after every load. Of the floats only matrices whose tiles of 64 rows
+  are fewer than a quarter of the device's multiprocessors take it: there the tile kernels leave it idle.
 - **Same arithmetic** as the decode kernels: int8 activations, exact integer sums of 32 values.
-- **Not on AMD's cards** (`mm_stream`) nor through Vulkan: they keep the tile kernels.
+- **Not on AMD's cards**, where nothing of it was timed, nor through Vulkan: they keep the tile kernels.
 - The modules load when a mixture with wide steps opens (`Kernels::prepare_rows`): VRAM-MIB MiB, LOAD-MS ms on an
   RTX 4070. A dense model has none of it.
 
