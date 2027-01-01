@@ -282,7 +282,7 @@ impl CallRule<'_> {
         }
         let mut rules = Vec::new();
         let mut uses_text = false;
-        let mut room = Room::new();
+        let mut room = Room::new(self.tools.len());
         let (mut first, mut next) = (Vec::new(), Vec::new());
         for (index, tool) in self.tools.iter().enumerate() {
             let name = tool.name;
@@ -444,7 +444,8 @@ fn arguments_schema(tool: &Callable<'_>, room: &mut Room) -> Result<String, Erro
         schema.insert("additionalProperties", Json::Bool(false));
     }
     room.note_options(&schema)?;
-    Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
+    Ok(serde_json::to_string(&with_options(schema, &mut room.remainders)?)
+        .expect("a JSON value is JSON"))
 }
 
 /// The schema of one argument as the engine reads it inside a grammar: with
@@ -460,7 +461,8 @@ fn embedded<'a>(
         _ => document.taken_out(schema, room)?,
     };
     room.note_options(&schema)?;
-    Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
+    Ok(serde_json::to_string(&with_options(schema, &mut room.remainders)?)
+        .expect("a JSON value is JSON"))
 }
 
 #[cfg(test)]

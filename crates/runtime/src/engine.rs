@@ -21,6 +21,7 @@ use crate::error::RuntimeError;
 use crate::exec::{ExecError, Executor};
 use crate::gpu::{GpuConfig, GpuExecutor};
 use crate::guard::Guard;
+use crate::image::ImageSpan;
 use crate::model::{Backend, EncodedPrompt, LoraModel, Model};
 use crate::sampling::TokenFilter;
 use crate::structured::Grammars;
@@ -448,14 +449,32 @@ impl Runtime {
         }
         request.validate()?;
         // Each question as a prompt of its own, thinking off, as Flide's
-        // next_token format asks a chat model.
+        // next_token format asks a chat model. A request's pictures stand
+        // ahead of the state in every prompt, with their spans.
         let mut prompts = Vec::with_capacity(request.questions.len());
+        let mut images: Vec<Vec<ImageSpan>> = Vec::with_capacity(request.questions.len());
         let mut tokens = Vec::with_capacity(request.questions.len());
         for question in &request.questions {
             let rendered = question.render(labels)?;
-            prompts.push(
-                self.model.encode(&ares_api::question_prompt(&request.state, &rendered.text))?,
-            );
+            let encoded =
+                self.model.encode_with_boundaries(&ares_api::question_prompt_with_images(
+                    &request.state,
+                    &rendered.text,
+                    &request.images,
+                ))?;
+            // Every question reads the same pictures, and the model prepared (resized
+            // and named) its own copy of each: keep the first question's, so that a
+            // request of many questions holds each picture's pixels once.
+            let mut spans = encoded.images;
+            if let Some(first) = images.first() {
+                for (span, kept) in spans.iter_mut().zip(first) {
+                    if span.image.name == kept.image.name {
+                        span.image = kept.image.clone();
+                    }
+                }
+            }
+            prompts.push(encoded.tokens);
+            images.push(spans);
             tokens.push(rendered.tokens);
         }
         // The start every prompt shares: each keeps at least its last token,
@@ -495,6 +514,7 @@ impl Runtime {
             id: request.id,
             questions: request.questions,
             prompts,
+            images,
             labels: tokens,
             shared,
             priority: request.priority,

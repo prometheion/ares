@@ -10,9 +10,16 @@ the release's notes.
 
 ### Features
 
+- Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
 - A mixture split by layers drafts with its named DFlash2 drafter on the last device, alone and beside its MTP block (#0)
 
 ### Performance
+
+### Bug fixes
+
+### Other
+
+## 0.1.1 - 2026-12-31
 
 ### Bug fixes
 
@@ -26,8 +33,12 @@ the release's notes.
 - A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
 - A JSON argument whose string holds the closing tag no longer ends at the tag and arrives whole (#595)
 - The DFlash2 drafter of Qwen4-35B-A3B reads the state it was trained on: more of its drafts are right (#633)
-
-### Other
+- The markers a chat template writes for thinking, tool calls and results stay text when a message or a tool's result spells them (#628)
+- With both cards on every layer, a long prompt could give a wrong answer (#631)
+- With both cards on every layer, a request that came while a long prompt was read could stop the engine (#631)
+- Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
+- A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#630)
+- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
 
 ## 0.1.0 - 2026-12-29
 

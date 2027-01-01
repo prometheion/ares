@@ -263,24 +263,33 @@ code does not change for it.
 
 ## Control tokens from outside the template
 
-In a conversation only the template writes control tokens. Before rendering, every spelling of a
-control token in text from outside (content of system, user, tool and developer messages, names,
-tool names, descriptions and schemas, tool result ids and string values of
-`chat_template_kwargs`) gets a break character: a private-use character that occurs nowhere in the
-request or in the chat template. A request that holds every candidate is refused. A break goes
-before the last character of a spelling and at the edges through which a trimmed core could join
-a token; trimming uses the template's own white space. After rendering the breaks are removed, and
-each place where one stood keeps any control token spanning it plain, including tokens joined
-through trimming, neighbouring strings or template text. The prompt's text is the sent text letter
-for letter; user-defined tokens in it stay tokens as before.
+In a conversation only the template writes control tokens and the markers the template itself
+writes. Before rendering, every spelling of one of those guarded tokens in text from outside
+(content of system, user, tool and developer messages, names, tool names, descriptions and
+schemas, tool result ids and string values of `chat_template_kwargs`) gets a break character: a
+private-use character that occurs nowhere in the request or in the chat template. A request that
+holds every candidate is refused. A break goes before the last character of a spelling and at
+the edges through which a trimmed core could join a token; trimming uses the template's own
+white space. After rendering the breaks are removed, and each place where one stood keeps any
+guarded token spanning it plain, including tokens joined through trimming, neighbouring strings
+or template text. The prompt's text is the sent text letter for letter. A template's
+`startswith` and `endswith` read the text without the breaks; everything else keeps them.
 
-The assistant's own history is broken too, except, in its text and reasoning, the tags of the format
-that a reply keeps (`preserved_tags`; none in a format of channels). A reply writes no other control
-token, so a spelling in history was generated as plain tokens, and reading it so also matches the
-prompt cache; the preserved tags were tokens when the model wrote them. A raw `/v1/completions`
+The guarded tokens of a template are its control and unknown tokens, its beginning and end tokens
+when they are user-defined, and the user-defined tokens whose text occurs in its source that hold
+more than white space, letters and digits. The other user-defined tokens stay tokens as before,
+because a template that does not write them has no markers of theirs to keep apart. Each template
+carries its own set. The rule covers markers that the template's source holds whole.
+
+The assistant's own history is broken too, except, in its text and reasoning, every guarded
+user-defined token and the control tokens that are tags of its format (`history_tags`; none in a
+format of channels). The text of a reply holds these tokens, so they were tokens when the model
+wrote them. A spelling of any other guarded token was generated as plain tokens, and reading it
+so also matches the prompt cache. Tool calls in the history are written by the template from
+their parts: their names and arguments are outside text and broken too. A raw `/v1/completions`
 prompt keeps the old reading, because the client wrote its markers. Images, boundaries,
-`continue_final` and the token counts of `/tokenize` conversations and `input_tokens` use the same
-path.
+`continue_final` and the token counts of `/tokenize` conversations and `input_tokens` use the
+same path.
 
 The rule covers templates that write outside text whole or trimmed. The `tojson` filter writes a
 private-use character as itself, not as a `\uXXXX` escape.
@@ -505,6 +514,20 @@ engine's Lark syntax, after llama-server's grammar for this format
   schema after 50 000 of them ("schema too large", a 400). So a grammar is compiled on a thread of
   its own with a stack for that many (600 MiB, taken only as far as it is used: about 250 MB at
   the very most). The same holds for the schema of a `response_format`.
+- Copies made by merging schemas are bounded in the patched llguidance, and a merged pattern in
+  the patched derivre behind it (`vendor/llguidance/src/json`, `vendor/derivre/src/relevance.rs`,
+  see their ARES.md): copied schema bytes past 100 MiB (`max_copied_bytes` beside `max_size`) or
+  one `And` derivative of merged patterns past 4096 branches is refused with a 400 naming schema
+  copies or schema patterns. At most two grammars compile at once in a process, also when clients
+  leave: the bridge takes an async semaphore of two inside `hand_over` before its `SUBMISSIONS`
+  turn, only for a request with a structure, and holds both permits in the blocking closure until
+  the compile has ended and the prompt is tokenized. Comparing `patternProperties` costs the cube
+  of the count in each object; one schema may spend 32 << 20 over all its objects (`check_disjoint`
+  refuses more before comparing any pair), and the sum over the tools of one request is not
+  bounded by that check. An object with more than 21,845 required members is refused before
+  ordering them. A refused tool's message names the tool as
+  the client wrote it, keeps the engine's reason and is at most 500 characters. Tools' Lark rules
+  are built on a blocking thread (`CallRule::lark` takes tens of milliseconds for 300 tools).
 - The engine numbers the symbols of a grammar with 16 bits and panics when they are too many, which
   ends a server built for release. So Ares builds the grammar first, counts them as the engine
   will, and refuses a grammar of 65 525 or more with a 400. This holds for a grammar of any kind.

@@ -4,6 +4,8 @@
 // Merges the pieces of a row (the states of its items) into the output, with the sigmoid gate
 // as epilogue: `m` the largest log2 sum of exponentials of the pieces, each piece weighted by
 // exp2(its sum - m). Grid (rows, local query heads), workgroup 256.
+// Every piece holds a cell the rows see; the planner keeps that by cutting dense tiles at
+// 128-cell entry boundaries (crates/vulkan/src/attention/plan.rs).
 layout(local_size_x = 256) in;
 
 layout(push_constant, std430) uniform Push {

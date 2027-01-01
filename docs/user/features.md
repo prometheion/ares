@@ -80,7 +80,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | llama.cpp's web UI | its chat page works against Ares ([api.md](api.md#llamacpps-web-ui)) |
 | Documents | text files and the text of PDFs in a prompt, on all three APIs ([api.md](api.md#documents)) |
 | Prompt progress | llama.cpp's `return_progress` on streams ([api.md](api.md#prompt-progress)) |
-| Decisions (Jev mode) | `/v1/systemone` as Flide serves it: questions about a state answered from the labels' logits ([api.md](api.md#decisions)) |
+| Decisions (Jev mode) | `/v1/systemone` as Flide serves it: questions about a state answered from the labels' logits; with a vision tower (`--mmproj`) its `images` are read once for all the questions ([api.md](api.md#decisions)) |
 
 ## Server
 

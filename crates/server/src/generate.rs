@@ -65,7 +65,7 @@ pub(crate) async fn prepare(
     lease.defaults().apply(parsed);
     let format = format.unwrap_or(lease.reasoning_format());
     let thinking = reasoning::apply(parsed, &**lease.engine(), format)?;
-    let calls = tools::apply(parsed, &**lease.engine(), &thinking)?;
+    let calls = tools::apply(parsed, &**lease.engine(), &thinking).await?;
     log_request(app, parsed, api, purpose);
     Ok((Sorter::new(thinking.splitter, calls), lease))
 }
@@ -254,21 +254,23 @@ pub(crate) struct End {
 
 impl Generation {
     /// Hands `request` to the engine of `lease`; `sorter` sorts its reply.
-    pub fn start(
+    pub async fn start(
         app: &App,
         lease: &Lease,
         request: GenerateRequest,
         sorter: Sorter,
+        tool_names: Vec<String>,
     ) -> Result<Self, ApiError> {
         let stops = request.stop.clone();
         let run = Run::start(
-            lease.engine(),
+            lease,
             request,
             app.config.event_buffer,
-            lease.flight(),
             app.stop.clone(),
             app.config.log_text,
-        )?;
+            tool_names,
+        )
+        .await?;
         Ok(Self { run, sorter, stops, progress: false, live_timings: false, _lease: lease.clone() })
     }
 

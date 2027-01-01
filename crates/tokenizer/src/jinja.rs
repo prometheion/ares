@@ -17,6 +17,8 @@
 //! their own, as llama.cpp ignores them), and the names in [`FILTERS`],
 //! [`TESTS`] and [`METHODS`].
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -25,6 +27,31 @@ use minijinja::value::{Kwargs, Rest, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 
 use crate::json::{float_json, float_repr, write_string};
+
+thread_local! {
+    static BREAK_CHAR: Cell<Option<char>> = const { Cell::new(None) };
+}
+
+/// Sets the break character for the duration of `f`: `startswith` and `endswith`
+/// read text without it, while the text itself keeps it.
+pub(crate) fn with_break_char<T>(ch: Option<char>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<char>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BREAK_CHAR.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = BREAK_CHAR.with(|cell| cell.replace(ch));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn text_without_breaks(text: &str) -> Cow<'_, str> {
+    match BREAK_CHAR.with(|cell| cell.get()) {
+        Some(ch) if text.contains(ch) => Cow::Owned(text.chars().filter(|c| *c != ch).collect()),
+        _ => Cow::Borrowed(text),
+    }
+}
 
 /// The filters a template may use.
 const FILTERS: &[&str] = &[
@@ -1071,10 +1098,12 @@ fn call_method(_state: &State, value: &Value, name: &str, args: &[Value]) -> Res
             let (Some(text), Some(affix), 1) = (value.as_str(), text_arg(0)?, args.len()) else {
                 return Err(unsupported(format!(".{name}() takes one string")));
             };
+            let text = text_without_breaks(text);
+            let affix = text_without_breaks(&affix);
             Ok(Value::from(if name == "startswith" {
-                text.starts_with(&affix)
+                text.starts_with(affix.as_ref())
             } else {
-                text.ends_with(&affix)
+                text.ends_with(affix.as_ref())
             }))
         }
         (ValueKind::String, "strip" | "lstrip" | "rstrip") => {

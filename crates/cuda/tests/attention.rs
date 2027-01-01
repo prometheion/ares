@@ -620,7 +620,17 @@ struct Error {
 
 impl Error {
     fn worse(self, other: Error) -> Error {
-        Error { max_rel: self.max_rel.max(other.max_rel), rms_rel: self.rms_rel.max(other.rms_rel) }
+        let max_rel = if self.max_rel.is_nan() || other.max_rel.is_nan() {
+            f64::INFINITY
+        } else {
+            self.max_rel.max(other.max_rel)
+        };
+        let rms_rel = if self.rms_rel.is_nan() || other.rms_rel.is_nan() {
+            f64::INFINITY
+        } else {
+            self.rms_rel.max(other.rms_rel)
+        };
+        Error { max_rel, rms_rel }
     }
 }
 
@@ -813,7 +823,8 @@ fn attend_many_q(
                 let rms = (want.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt().max(1e-30);
                 let (mut max, mut sq) = (0.0f64, 0.0f64);
                 for (w, k) in want.iter().zip(&got[at..at + d]) {
-                    let diff = (w - f64::from(*k)).abs();
+                    let diff =
+                        if k.is_finite() { (w - f64::from(*k)).abs() } else { f64::INFINITY };
                     max = max.max(diff);
                     sq += diff * diff;
                 }
@@ -979,6 +990,49 @@ fn check_refuses_the_geometries_no_kernel_of_the_device_holds() {
 
 /// One case from the environment, for investigations:
 /// `ARES_ATTN_CASE=k,v,hist,rows[,d]`.
+#[test]
+fn a_prompt_step_from_an_odd_position_over_a_128_cell_boundary_equals_the_reference() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x9157);
+    let pairs = [
+        (KvFormat::F16, KvFormat::F16),
+        (KvFormat::Q8, KvFormat::Q8),
+        (KvFormat::Q4, KvFormat::Q4),
+    ];
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        for g in [2u32, 6] {
+            for (k, v) in pairs {
+                let mut geo = test_geometry(k, v, 256);
+                geo.q_per_kv = g;
+                let mut pools = Pools::new(device, geo, 60, 160);
+                let seq = build_seq(&kernels, &stream, &geo, &mut pools, 400, 600, &mut rng);
+                // A prompt step from odd positions across cell 128: two rows at 127, and 128
+                // rows starting at 1 (a prompt-cache resume).
+                let err = attend_many(
+                    &kernels,
+                    &stream,
+                    &geo,
+                    &pools,
+                    &[&seq, &seq],
+                    &[Look::At(127, 2), Look::At(1, 128)],
+                    true,
+                    128,
+                    &mut rng,
+                );
+                assert!(
+                    err.max_rel < 8e-3,
+                    "{} {k}/{v} g {g}: max {:.2e} rms {:.2e}",
+                    device.info().name,
+                    err.max_rel,
+                    err.rms_rel
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn one_case_from_the_environment() {
     let Some(devices) = gpus() else { return };
@@ -1365,7 +1419,8 @@ fn sliding_error(
                 let rms = (want.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt().max(1e-30);
                 let (mut max, mut sq) = (0.0f64, 0.0f64);
                 for (w, k) in want.iter().zip(&got[at..at + d]) {
-                    let diff = (w - f64::from(*k)).abs();
+                    let diff =
+                        if k.is_finite() { (w - f64::from(*k)).abs() } else { f64::INFINITY };
                     max = max.max(diff);
                     sq += diff * diff;
                 }
@@ -1448,7 +1503,8 @@ fn window_error(
                 let rms = (want.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt().max(1e-30);
                 let (mut max, mut sq) = (0.0f64, 0.0f64);
                 for (w, k) in want.iter().zip(&got[at..at + d]) {
-                    let diff = (w - f64::from(*k)).abs();
+                    let diff =
+                        if k.is_finite() { (w - f64::from(*k)).abs() } else { f64::INFINITY };
                     max = max.max(diff);
                     sq += diff * diff;
                 }

@@ -96,6 +96,20 @@ pub(crate) fn short_name(name: &ImageName) -> String {
     name[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The names of the cells of `prompt` for the prefix cache: a text cell's is
+/// its token, an image cell's its own ([`cell_name`]).
+pub(crate) fn cell_names(prompt: &[u32], images: &[ImageSpan]) -> Vec<u64> {
+    let mut names: Vec<u64> = prompt.iter().map(|t| u64::from(*t)).collect();
+    for span in images {
+        for j in 0..span.image.rows() {
+            if let Some(name) = names.get_mut((span.first + j) as usize) {
+                *name = cell_name(&span.image.name, j);
+            }
+        }
+    }
+    names
+}
+
 impl ImageInput {
     /// The image's rows, which is the cells it takes.
     pub fn rows(&self) -> u32 {

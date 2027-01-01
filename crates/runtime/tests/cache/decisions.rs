@@ -94,6 +94,7 @@ fn decision(state: &str, questions: Vec<Question>) -> DecisionRequest {
     DecisionRequest {
         model: "synthetic".into(),
         state: string(state),
+        images: Vec::new(),
         questions,
         priority: 0,
         id: fresh_id(),

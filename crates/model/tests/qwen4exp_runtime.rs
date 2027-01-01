@@ -154,6 +154,9 @@ thread_local! {
     /// How the passes of the models this test thread opens are handed over from device to device
     /// ([`handing_as`]).
     static HANDING: std::cell::Cell<HandOver> = const { std::cell::Cell::new(HandOver::Groups) };
+    /// Whether the worker of the models this test thread opens on two devices that share every layer
+    /// holds experts only ([`with_worker_of_experts`]).
+    static EXPERTS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sets how the passes of the models this thread opens are handed over until the guard drops: the
@@ -166,6 +169,19 @@ fn handing_as(handing: HandOver) -> impl Drop {
         }
     }
     Restore(HANDING.replace(handing))
+}
+
+/// Sets until the guard drops whether the worker of the models this thread opens holds experts only
+/// (`core_share` 1, the shared expert on the mixer), as the trial at load keeps it on the two
+/// development cards, or half of the recurrent heads and the shared expert too.
+fn with_worker_of_experts(only: bool) -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPERTS_ONLY.set(self.0);
+        }
+    }
+    Restore(EXPERTS_ONLY.replace(only))
 }
 
 fn options(
@@ -191,8 +207,8 @@ fn options(
         spread: match placement {
             Placement::Shared => Spread::Tensor {
                 mixer: Some(0),
-                core_share: Some(0.5),
-                shared_on_mixer: Some(false),
+                core_share: Some(if EXPERTS_ONLY.get() { 1.0 } else { 0.5 }),
+                shared_on_mixer: Some(EXPERTS_ONLY.get()),
                 worker_shares: None,
             },
             _ => Spread::Layers,
@@ -3335,7 +3351,7 @@ fn start_shared(
     stall: Duration,
     lag: Option<WorkerLag>,
     wrapped: impl FnOnce(Wrapped) -> Arc<dyn Model>,
-) -> Runtime {
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::Shared);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -3356,7 +3372,7 @@ fn start_shared(
     let mut gpu = GpuConfig::new(&config, &*model);
     gpu.ram_limit += 256 << 20;
     gpu.vram_headroom = 512 << 20;
-    Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts")
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
 /// What an engine that has gone left behind: the threads of its devices, and the bytes this
@@ -3394,7 +3410,7 @@ fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
     for rows in [20, 40, 64] {
         let prompt = prompt(rows, 5);
         let lag = Some(WorkerLag::Overtaken);
-        let runtime =
+        let (runtime, _) =
             start_shared(&path, 16, Duration::from_secs(10), lag, |model| Arc::new(model));
         let answer = submit(&runtime, 1, &prompt, 8).recv_timeout(Duration::from_secs(60));
         let failure = runtime.failure();
@@ -3405,6 +3421,87 @@ fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
         assert_eq!(answer.len(), 8);
         assert_near_the_reference(&format!("{rows} rows"), &path, &prompt, &answer[..2]);
     }
+}
+
+/// With both devices on every layer, a worker whose thread stands still after it has seen that the
+/// mixer has not let a piece of a pass run, until the mixer has let it run and paused the pass before
+/// the next, runs the piece as well. It took the pause for that piece and left it out, and both
+/// devices waited for each other until the engine gave the step up: with a request that cut into a
+/// long prompt on a busy machine.
+#[test]
+fn a_pause_that_overtakes_the_workers_look_leaves_no_piece_of_a_pass_out() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (long, short) = (prompt(480, 7), prompt(12, 8));
+    let lag = Some(WorkerLag::BetweenLooks);
+    let (runtime, model) =
+        start_shared(&path, 16, Duration::from_secs(5), lag, |model| Arc::new(model));
+    let long_rx = submit(&runtime, 1, &long, 8);
+    let begun = std::time::Instant::now();
+    while model.between_looks() != Some(true) {
+        assert!(begun.elapsed() < Duration::from_secs(60), "the worker never reached its hold");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let short_rx = submit(&runtime, 2, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(60));
+    let long_got = long_rx.recv_timeout(Duration::from_secs(60));
+    let paused = runtime.snapshot().map_or(0, |s| s.counters.steps_paused);
+    let failure = runtime.failure();
+    drop(model);
+    runtime.shutdown();
+    let answer = |got: Result<Result<Vec<u32>, String>, _>| {
+        got.expect("the request ends within a minute")
+            .unwrap_or_else(|e| panic!("{e} (the engine: {failure:?})"))
+    };
+    let (short_got, long_got) = (answer(short_got), answer(long_got));
+    assert!(paused >= 1, "the long prompt's pass never paused");
+    assert_near_the_reference("short", &path, &short, &short_got);
+    assert_near_the_reference("long", &path, &long, &long_got[..1]);
+}
+
+/// With both devices on every layer, a pass whose worker's thread stands still in the first layer
+/// between its wait for a micro-batch's input and the kernel that reads it gives the bits of one that
+/// is not held back. The worker has one buffer for the rows the mixer sends; in the first layer
+/// nothing kept the mixer from writing the next micro-batch's there before the worker had read, and
+/// the answer came from a mix of two micro-batches' rows. In both roles of the worker: with shared
+/// recurrent heads the mixer gets one micro-batch ahead there at most, with experts only nothing holds
+/// it at all. Every miss is uploaded, as the CPU's share, which goes by its times, moves the bits.
+#[test]
+fn a_worker_late_to_read_its_input_in_the_first_layer_of_a_pass_changes_no_bit() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let prompt = prompt(400, 5);
+    let mut wrong = Vec::new();
+    for role in ["shared heads", "experts only"] {
+        let _role = with_worker_of_experts(role == "experts only");
+        let [free, late] = [None, Some(WorkerLag::Input(Duration::from_millis(2)))].map(|lag| {
+            let (runtime, _) = start_serving_with_lag(
+                &path,
+                Placement::Shared,
+                16,
+                512,
+                32,
+                Serve::Stream,
+                None,
+                RuntimeConfig::default(),
+                lag,
+            );
+            let (tokens, probs) = ask_sampled(&runtime, 1, &prompt, 1, probed(), true);
+            runtime.shutdown();
+            let best: Vec<(u32, u32)> =
+                probs[0].alternatives.iter().map(|a| (a.token, a.logprob.to_bits())).collect();
+            (tokens, best)
+        });
+        assert_near_the_reference_after_drift(role, &path, &prompt, &free.0);
+        if free != late {
+            wrong.push(role);
+        }
+    }
+    assert!(wrong.is_empty(), "the late worker read another micro-batch's rows: {wrong:?}");
 }
 
 /// How an engine on two devices comes to its end in
@@ -3437,7 +3534,7 @@ fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
     let stall = Duration::from_secs(3);
     // What an engine that answers holds of each device.
     let healthy = |what: &str| {
-        let runtime = start_shared(&path, 16, stall, None, |model| Arc::new(model));
+        let (runtime, _) = start_shared(&path, 16, stall, None, |model| Arc::new(model));
         let answer = ask(&runtime, 1, &short, 8);
         let (_, up) = left_behind();
         runtime.shutdown();
@@ -3462,7 +3559,7 @@ fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
             End::Fails(device, step) => (None, Some(Fault { device, step, how: Failure::Error })),
             End::Panics(device, step) => (None, Some(Fault { device, step, how: Failure::Panic })),
         };
-        let runtime = start_shared(&path, 16, stall, lag, |model| match fault {
+        let (runtime, _) = start_shared(&path, 16, stall, lag, |model| match fault {
             Some(fault) => Arc::new(Faulty::new(model, fault)),
             None => Arc::new(model),
         });
