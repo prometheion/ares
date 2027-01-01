@@ -4793,7 +4793,12 @@ fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
             .wait(Duration::from_secs(30))
             .unwrap_or_else(|| panic!("{placement:?}: the tiers are still held"));
         let back = free();
-        assert_eq!(dropped.thread, "holder", "{placement:?}");
+        // The watch of the devices' memory may be at a look of its own just then: it lets go last.
+        assert!(
+            ["holder", "ares-vram"].contains(&dropped.thread.as_str()),
+            "{placement:?}: {}",
+            dropped.thread
+        );
         assert!(dropped.at >= lets_go, "{placement:?}: the tiers went before they were let go");
         holder.join().unwrap();
         std::thread::sleep(Duration::from_millis(200));
