@@ -315,38 +315,68 @@ impl AttentionKernels {
     }
 }
 
-/// The steps the two ways are timed on: rows, cells and how often.
+/// The steps the two ways are timed on: some rows, a whole number of tiles, that pick
+/// `MEASURED_BLOCKS` blocks of 4 cells each, every other one; how often they run.
 const MEASURED_ROWS: u32 = 256;
-const MEASURED_CELLS: u32 = 4096;
+const MEASURED_BLOCKS: u32 = 512;
 const MEASURED_ROUNDS: usize = 3;
+/// How many of its blocks a row leaves for new ones behind the row before it, in the two
+/// unions timed: none, and so that 16 rows have the cells of 2.9 in their union, as a text of some
+/// 10K tokens has.
+const MEASURED_STEPS: [u32; 2] = [0, 64];
+
+/// The blocks of the union of `rows` measured rows.
+fn measured_union(rows: u32, step: u32) -> u32 {
+    MEASURED_BLOCKS + (rows - 1) * step
+}
+
+/// The cells of the sequence they pick from: whole entries.
+fn measured_cells() -> u32 {
+    (8 * measured_union(TILE_ROWS, MEASURED_STEPS[1])).next_multiple_of(ENTRY_CELLS)
+}
+
+/// The share of its rows' cells, in 256ths, at which the union of a tile of `rows` rows takes as
+/// long as its rows alone: the time together goes linearly with the cells of the union.
+/// `unions` are the two measured, in cells of one row, and `together` their times.
+fn break_even(rows: u32, unions: [f32; 2], together: [f32; 2], alone: f32) -> u32 {
+    let slope = (together[1] - together[0]) / (unions[1] - unions[0]);
+    let even = unions[0] + (alone - together[0]) / slope;
+    // Two times the wrong way round say that the cells of the union cost next to nothing.
+    let share = if slope > 0.0 { even / rows as f32 } else { 1.0 };
+    (256.0 * share).clamp(0.0, 256.0) as u32
+}
 
 impl AttentionKernels {
     /// Times both ways to read picked cells on this device for rows of `geo` and keeps how much
-    /// of its rows' cells a tile's union may have ([`AttentionKernels::union_share`]). For a step
-    /// of rows that all pick the same half of a short sequence, so that the union's time is that
-    /// of its chunks with every row at work in each. Nothing to do without the kernels or for a
-    /// geometry they do not take; the rule stays as it is where the device has no room.
+    /// of its rows' cells a tile's union may have ([`AttentionKernels::union_share`]): the rows
+    /// alone, and together where all pick the same and where each leaves some of the cells of the
+    /// one before. Nothing to do without the kernels or for a geometry they do not take; the
+    /// rule stays as it is where the device has no room.
     pub fn measure_together(&mut self, geo: &CacheGeometry) -> Result<()> {
-        let mut plan = measured_plan(geo);
-        let own = plan.clone();
-        let config = self.plan_config();
-        plan.read_together(
-            geo,
-            std::slice::from_ref(&(0..MEASURED_ROWS)),
-            config.prompt_blocks,
-            u64::from(MEASURED_ROWS * MAX_PIECES),
-        );
-        if self.union.is_none() || plan.union.is_none() {
+        if self.union.is_none() {
             return Ok(());
         }
-        match self.time_together(geo, &own, &plan) {
-            Ok([alone, together]) => {
-                // The union is one row's cells for a whole tile here; its time goes with its cells.
-                let tiles = MEASURED_ROWS.div_ceil(rows_of_tile(geo));
-                let share = f64::from(tiles) / f64::from(MEASURED_ROWS);
-                let most = (256.0 * share * f64::from(alone / together)).clamp(0.0, 256.0);
+        let per = rows_of_tile(geo).max(1);
+        let rows = MEASURED_ROWS / per * per;
+        let config = self.plan_config();
+        let own = measured_plan(geo, rows, MEASURED_STEPS[1]);
+        let mut plans = vec![own];
+        for step in MEASURED_STEPS {
+            let mut plan = measured_plan(geo, rows, step);
+            let most = u64::from(rows * MAX_PIECES);
+            plan.read_together(geo, std::slice::from_ref(&(0..rows)), config.prompt_blocks, most);
+            if plan.union.is_none() {
+                return Ok(());
+            }
+            plans.push(plan);
+        }
+        match self.time_together(geo, rows, &plans) {
+            Ok(times) => {
+                let unions = MEASURED_STEPS
+                    .map(|step| measured_union(per, step) as f32 / MEASURED_BLOCKS as f32);
+                let most = break_even(per, unions, [times[1], times[2]], times[0]);
                 if let Some(union) = &mut self.union {
-                    union.most = most as u32;
+                    union.most = most;
                 }
                 Ok(())
             }
@@ -361,8 +391,8 @@ impl AttentionKernels {
         self.union.as_ref().map(|union| union.most)
     }
 
-    /// The milliseconds of the rows of `own` alone and of those of `plan` together.
-    fn time_together(&self, geo: &CacheGeometry, own: &Plan, plan: &Plan) -> Result<[f32; 2]> {
+    /// The milliseconds of each of `plans` of `rows` rows, with and without tiles.
+    fn time_together(&self, geo: &CacheGeometry, rows: u32, plans: &[Plan]) -> Result<Vec<f32>> {
         let device = &self.device;
         let stream = Stream::new(device, 0)?;
         let kernels = self.clone().with_union_share(u32::MAX);
@@ -372,15 +402,16 @@ impl AttentionKernels {
             unsafe { stream.fill(buffer.ptr(), 0, buffer.len() as usize)? };
             Ok(buffer)
         };
-        let tiles = MEASURED_CELLS / ENTRY_CELLS;
+        let tiles = measured_cells() / ENTRY_CELLS;
         let table: Vec<u8> = (0..tiles).flat_map(|t| (t | 1 << 31).to_le_bytes()).collect();
         let tables = DeviceBuffer::new(device, table.len() as u64)?;
         tables.write(0, &table)?;
         let pool = zeros(u64::from(tiles) * geo.converted_entry_bytes())?;
-        let values = u64::from(MEASURED_ROWS * geo.kv_total * geo.q_per_kv * geo.head_dim) * 4;
+        let values = u64::from(rows * geo.kv_total * geo.q_per_kv * geo.head_dim) * 4;
         let (q, out) = (zeros(values)?, zeros(values)?);
-        let scratch = zeros(plan.state_bytes(geo).max(own.state_bytes(geo)))?;
-        let room = zeros(u64::from(MEASURED_CELLS) * 256)?;
+        let states = plans.iter().map(|plan| plan.state_bytes(geo)).max();
+        let scratch = zeros(states.unwrap_or(0))?;
+        let room = zeros(u64::from(measured_cells()) * 256)?;
         let buffers = AttendBuffers {
             tables: tables.ptr(),
             exact_pool: DevicePtr::NULL,
@@ -394,45 +425,51 @@ impl AttentionKernels {
             out: out.ptr(),
             scratch: scratch.ptr(),
         };
-        let plans = [own.upload(device)?, plan.upload(device)?];
+        let plans = plans.iter().map(|plan| plan.upload(device)).collect::<Result<Vec<_>>>()?;
         let (start, stop) = (Event::timed(device)?, Event::timed(device)?);
-        let times = ares_core::timing::fastest(2, 2, MEASURED_ROUNDS, |way| -> Result<f32> {
+        ares_core::timing::fastest(plans.len(), 2, MEASURED_ROUNDS, |way| -> Result<f32> {
             start.record(&stream)?;
             // SAFETY: the plans name the cells of the pool, whose buffers have their sizes.
             unsafe {
-                if way == 1 {
+                if plans[way].union.is_some() {
                     let room = (room.ptr(), room.len());
-                    kernels.attend_together(&stream, geo, &plans[1], &buffers, 1.0, room)?;
+                    kernels.attend_together(&stream, geo, &plans[way], &buffers, 1.0, room)?;
                 }
                 kernels.attend(&stream, geo, &plans[way], &buffers, 1.0)?;
             }
             stop.record(&stream)?;
             stop.synchronize()?;
             stop.elapsed_ms_since(&start)
-        })?;
-        Ok([times[0], times[1]])
+        })
     }
 }
 
-/// The plan of [`MEASURED_ROWS`] rows that each read every other block of 4 cells, a piece a row,
-/// as the selection's hand-over leaves it.
-fn measured_plan(geo: &CacheGeometry) -> Plan {
-    let blocks = MEASURED_CELLS / 8;
+/// The plan of `rows` rows that each read every other one of [`MEASURED_BLOCKS`] blocks of 4 cells,
+/// a piece a row, as the selection's hand-over leaves it. A row of a tile begins `step` of them
+/// behind the one before.
+fn measured_plan(geo: &CacheGeometry, rows: u32, step: u32) -> Plan {
+    let blocks = MEASURED_BLOCKS;
+    let per = rows_of_tile(geo).max(1);
+    let first = |r: u32| 8 * step * r;
     let mut plan = Plan {
-        rows: (0..MEASURED_ROWS)
-            .map(|r| AttnRow { table: 0, pos: MEASURED_CELLS - 1, slot_base: r, n_slots: 1 })
+        rows: (0..rows)
+            .map(|r| AttnRow { table: 0, pos: measured_cells() - 1, slot_base: r, n_slots: 1 })
             .collect(),
-        row_ids: (0..MEASURED_ROWS).collect(),
-        ranges: (0..blocks).flat_map(|b| [8 * b, 8 * b + 4, 4 * b]).collect(),
-        state_slots: MEASURED_ROWS,
+        row_ids: (0..rows).collect(),
+        ranges: (0..per)
+            .flat_map(|r| (0..blocks).map(move |b| (first(r) + 8 * b, 4 * b)))
+            .flat_map(|(at, sum)| [at, at + 4, sum])
+            .collect(),
+        state_slots: rows,
         needs_merge: true,
         ..Plan::default()
     };
-    for row0 in 0..MEASURED_ROWS {
+    for row0 in 0..rows {
         plan.items.extend((0..geo.kv_heads).map(|kv_head| AttnItem {
             row0,
             n_rows: 1,
             kv_head,
+            ranges_off: 3 * blocks * (row0 % per),
             n_ranges: blocks,
             total: 4 * blocks,
             flags: ITEM_CONVERTED,
@@ -491,6 +528,17 @@ mod tests {
             }
         }
         plan
+    }
+
+    /// With a fixed part and a part that goes with the cells of the union the share is where the
+    /// two ways meet, and all rows go together where the cells cost nothing.
+    #[test]
+    fn a_tile_may_have_the_cells_at_which_both_ways_take_as_long() {
+        assert_eq!(break_even(16, [1.0, 3.0], [500.0, 1000.0], 2250.0), 128);
+        assert_eq!(break_even(16, [1.0, 3.0], [500.0, 500.0], 2250.0), 256);
+        assert_eq!(break_even(16, [1.0, 3.0], [500.0, 1000.0], 100.0), 0);
+        assert!(measured_cells() >= 8 * measured_union(16, 64));
+        assert!(measured_cells().is_multiple_of(ENTRY_CELLS));
     }
 
     /// Every row of the prompts is in one tile, the tiles are near equal and hold no more vectors

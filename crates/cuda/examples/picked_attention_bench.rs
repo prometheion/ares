@@ -117,7 +117,10 @@ fn main() -> Result<()> {
         let device = Device::open(info.ordinal, Wait::Block)?;
         let kernels = AttentionKernels::load(&device)?.with_union_share(most);
         let stream = Stream::new(&device, 0)?;
-        println!("\n## {}\n", info.name);
+        let mut measured = kernels.clone();
+        measured.measure_together(&geo)?;
+        let share = measured.union_share().map_or(0.0, |share| f64::from(share) / 2.56);
+        println!("\n## {}: together up to {share:.0} % of the rows' cells\n", info.name);
         println!(
             "| cells | rows | union of 16 / a row's | alone, us | together, us | pieces of a tile | \
              alone / together | largest difference |"

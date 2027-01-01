@@ -986,7 +986,8 @@ union of their lists once, on the prompt kernel. Numbers and what fell:
 - **The choice** is the device's, tile by tile. The rows keep their own items on the direct kernel; a
   tile that is taken marks them `ITEM_SKIP`, one that is not has empty items. It is taken where its
   union has at most a share of the cells its rows read on their own, which
-  `AttentionKernels::measure_together` measures at load from both ways over one list.
+  `AttentionKernels::measure_together` measures at load: the rows alone, a tile whose rows pick the same
+  and one whose union has the cells of three of them. The time goes linearly with the union.
 - **Who.** Rows of prompts in steps of more than eight rows. Rows of replies and draft windows keep
   their items, so their bits do not depend on the step. Formats with a mean (`q7` to `q4`), rows with
   exact cells, Turing, AMD's cards and Vulkan read row by row.
