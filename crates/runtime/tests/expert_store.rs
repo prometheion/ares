@@ -376,6 +376,27 @@ fn a_guess_does_not_read_what_vram_holds() {
     assert_eq!(stats.guess_reads, 1, "only the expert no tier held is read: {stats:?}");
 }
 
+/// A guess for an expert whose demand read is on its way into RAM waits for the lane that read
+/// holds. When it gets to the front, VRAM has taken the expert (its upload has begun): the guess
+/// leaves the list then. It neither reads the expert again nor keeps the store from settling.
+#[test]
+fn a_guess_whose_expert_vram_took_meanwhile_leaves_the_list() {
+    let mut rig = rig(4, 8, |config| {
+        recent_first(config);
+        config.read_lanes = 1;
+    });
+    let named = cold(&rig, 1, 1)[0];
+    rig.store.begin_step().unwrap();
+    assert_eq!(rig.store.routed(1, &[named]).unwrap(), 1);
+    rig.store.guess_experts(1, &[named]);
+    rig.settle();
+    rig.assert_usable(1, named);
+    assert!(rig.store.is_settled(), "the guess is still on the list: {:?}", rig.store);
+    rig.store.end_step().unwrap();
+    rig.settle();
+    assert_eq!(rig.store.take_stats().guess_reads, 0);
+}
+
 #[test]
 fn reads_ahead_start_where_predictions_have_been_picked_more_often_than_not() {
     let mut rig = rig(4, 8, recent_first);

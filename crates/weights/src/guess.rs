@@ -13,6 +13,17 @@ struct Waiting {
     expert: u32,
 }
 
+/// What a reader of the guesses says of one that is next in line ([`GuessQueue::start_where`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Read it now, as this [`Want`].
+    Start(Want),
+    /// Not now: it stays on the list.
+    Wait,
+    /// Never: it leaves the list.
+    Drop,
+}
+
 /// A read that [`GuessQueue::start`] started: read `swap.load` of `layer`
 /// into the slot of `swap`, then commit it in that layer's [`SlotSet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,27 +113,35 @@ impl GuessQueue {
     /// guess that no slot can be taken for (every slot of its layer is
     /// loading or needed by the step) stays and is tried again.
     pub fn start(&mut self, sets: &mut [SlotSet], heat: &ExpertHeat, step: u64) -> Option<Started> {
-        self.start_where(sets, heat, step, &mut |_, _| Some(Want::Guess))
+        self.start_where(sets, heat, step, &mut |_, _| Verdict::Start(Want::Guess))
     }
 
     /// [`GuessQueue::start`] for the guesses `allowed(layer, expert)` lets start now, each
-    /// read as the [`Want`] it gives ([`Want::Guess`], or [`Want::Spare`] for one that may
-    /// take only room nobody uses); the others (`None`) wait as they are: a reader that keeps
-    /// one kind of guess within bounds of its own.
+    /// read as the [`Want`] it gives ([`Verdict::Start`]: [`Want::Guess`], or [`Want::Spare`]
+    /// for one that may take only room nobody uses); the ones it says [`Verdict::Wait`] for
+    /// wait as they are (a reader that keeps one kind of guess within bounds of its own), and
+    /// those it says [`Verdict::Drop`] for are dropped (another tier holds the expert).
     pub fn start_where(
         &mut self,
         sets: &mut [SlotSet],
         heat: &ExpertHeat,
         step: u64,
-        allowed: &mut dyn FnMut(usize, u32) -> Option<Want>,
+        allowed: &mut dyn FnMut(usize, u32) -> Verdict,
     ) -> Option<Started> {
         self.waiting.retain(|w| w.step >= step);
         let mut at = 0;
         while at < self.waiting.len() {
             let w = self.waiting[at];
-            let Some(want) = allowed(w.layer, w.expert) else {
-                at += 1;
-                continue;
+            let want = match allowed(w.layer, w.expert) {
+                Verdict::Start(want) => want,
+                Verdict::Wait => {
+                    at += 1;
+                    continue;
+                }
+                Verdict::Drop => {
+                    self.waiting.remove(at);
+                    continue;
+                }
             };
             match sets[w.layer].start_read(w.expert, want, step, heat.layer(w.layer)) {
                 Start::Slot(swap) => {
@@ -203,7 +222,10 @@ mod tests {
         let mut queue = GuessQueue::new();
         queue.guess(&mut sets, 0, &[5, 6], 1);
         queue.guess(&mut sets, 1, &[7], 1);
-        let only_one = &mut |layer: usize, _| (layer == 1).then_some(Want::Guess);
+        let only_one = &mut |layer: usize, _| match layer {
+            1 => Verdict::Start(Want::Guess),
+            _ => Verdict::Wait,
+        };
         let started = queue.start_where(&mut sets, &heat, 1, only_one).unwrap();
         assert_eq!((started.layer, started.swap.load), (1, 7));
         sets[1].commit(&started.swap);
@@ -212,6 +234,21 @@ mod tests {
         assert!(sets[0].contains(0) && sets[0].contains(1), "and have taken nothing");
         let started = queue.start(&mut sets, &heat, 1).unwrap();
         assert_eq!((started.layer, started.swap.load), (0, 5));
+    }
+
+    #[test]
+    fn a_guess_the_reader_drops_leaves_the_list_and_the_next_one_starts() {
+        let (mut sets, heat) = tiers(1);
+        let mut queue = GuessQueue::new();
+        queue.guess(&mut sets, 0, &[5, 6], 1);
+        let mut no_five = |_: usize, expert: u32| match expert {
+            5 => Verdict::Drop,
+            _ => Verdict::Start(Want::Guess),
+        };
+        let started = queue.start_where(&mut sets, &heat, 1, &mut no_five).unwrap();
+        assert_eq!(started.swap.load, 6);
+        sets[0].commit(&started.swap);
+        assert!(queue.is_empty(), "expert 5 is gone, not waiting");
     }
 
     #[test]

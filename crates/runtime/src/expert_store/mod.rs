@@ -99,7 +99,7 @@ use std::time::Instant;
 
 use ares_core::LedgerError;
 use ares_io::{Buffer, Class, Completion, ExpertMap, Read, Reader};
-use ares_weights::{ExpertHeat, GuessQueue, SlotSet, Start, Swap, Want};
+use ares_weights::{ExpertHeat, GuessQueue, SlotSet, Start, Swap, Verdict, Want};
 
 pub use balance::Balanced;
 pub use device::{CudaSlots, SlotDevice, SlotMemory, Slots, VRAM_PIECE};
@@ -1795,10 +1795,13 @@ impl<D: SlotDevice> ExpertStore<D> {
                 &mut self.ram.sets,
                 &self.ram_worth,
                 self.step,
-                // An expert that VRAM took since it was guessed is not read.
+                // An expert that VRAM took since it was guessed is not read, and is not kept.
                 &mut |layer, expert| {
-                    let held = vram[layer].contains(expert) || vram[layer].is_loading(expert);
-                    if held { None } else { ahead.may_start(layer, expert) }
+                    if vram[layer].contains(expert) || vram[layer].is_loading(expert) {
+                        Verdict::Drop
+                    } else {
+                        ahead.may_start(layer, expert).map_or(Verdict::Wait, Verdict::Start)
+                    }
                 },
             ) else {
                 break;
