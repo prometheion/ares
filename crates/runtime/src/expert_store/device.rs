@@ -109,6 +109,13 @@ pub trait SlotDevice {
         Ok(())
     }
 
+    /// The other way round: makes the copies out of slots and the moves enqueued from now on run
+    /// behind the uploads and table entries enqueued so far. The entry of an expert that has just
+    /// come into a slot may still wait there when the expert is moved to another.
+    fn order_moves(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Publishes `record` for `expert` of `layer` in the layer's table of experts in RAM
     /// (`ares_cuda::FarExpert`, #219): the kernels read the expert where it lies from then on.
     /// With `now` the record is enqueued at once, in the order of the uploads and table
@@ -906,6 +913,14 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
         let event = self.event()?;
         event.record(&self.down)?;
         self.stream.wait_event(&event)?;
+        self.spare.push(event);
+        Ok(())
+    }
+
+    fn order_moves(&mut self) -> Result<(), StoreError> {
+        let event = self.event()?;
+        event.record(&self.stream)?;
+        self.down.wait_event(&event)?;
         self.spare.push(event);
         Ok(())
     }

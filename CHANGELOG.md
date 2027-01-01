@@ -16,6 +16,8 @@ the release's notes.
 
 ### Bug fixes
 
+- A mixture no longer computes an expert from the wrong place in VRAM after long prompts that follow each other at once, which gave wrong numbers or ended the model with "writing K and V reported status 0x1" (#0)
+
 ### Other
 
 ## 0.1.1 - 2026-12-31
