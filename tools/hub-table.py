@@ -440,7 +440,7 @@ def model(entry, keep, written):
         out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
                    f"                revision: \"{mtp_revision}\",\n            }},")
         out.append("            file: " + rust_file(12, entry["mtp"], *mtp_listed[entry["mtp"]]).lstrip()
-                   + ",\n        }),")
+                   + ",\n            target_layers: &[],\n        }),")
     else:
         out.append("        mtp: None,")
     out.append(f"        mtp_by_default: {str(entry['mtp_by_default']).lower()},")
@@ -449,12 +449,17 @@ def model(entry, keep, written):
     else:
         dflash_repository, dflash_revision, dflash = entry["dflash"]
         dflash_files = files(dflash_repository, dflash_revision)
+        dflash_url = f"{BASE}/{dflash_repository}/resolve/{dflash_revision}/{dflash}"
+        dflash_layers = header(dflash_url, dflash, keep)["meta"].get("dflash.target_layers")
+        if not isinstance(dflash_layers, list) or not all(isinstance(l, int) for l in dflash_layers):
+            raise SystemExit(f"{dflash}: no dflash.target_layers list")
         out.append("        dflash: Some(Single {")
         out.append(f"            source: Source {{\n                repository: "
                    f"\"{dflash_repository}\",\n                revision: \"{dflash_revision}\","
                    f"\n            }},")
         out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
-                   + ",\n        }),")
+                   + ",\n            target_layers: &[" + ", ".join(str(l) for l in dflash_layers)
+                   + "],\n        }),")
     def norm_lines(norms, pad):
         for name, sha in norms:
             out.append(f"{pad}Norm {{\n{pad}    tensor: \"{name}\",\n{pad}    sha256: \"{sha}\",\n{pad}}},")

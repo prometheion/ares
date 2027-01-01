@@ -7,6 +7,7 @@
 //! first load measures it, as one of the lineups it compares (`super::survey`).
 //! `--draft-device` names the device, or `head`, and measures nothing.
 
+use crate::load::qwen4exp::split_by_layers;
 use crate::plan::{Backend, LoadOptions};
 
 /// A device of the machine: its backend and its driver's number.
@@ -18,6 +19,9 @@ pub(super) type Device = (Backend, u32);
 /// model's card).
 pub(super) fn free_device(options: &LoadOptions) -> Option<Device> {
     options.devices.as_ref()?;
+    if split_by_layers(options) {
+        return None;
+    }
     let (backend, _) = crate::load::devices::backend_of(options).ok()?;
     let candidates: Vec<Candidate> = match backend {
         Backend::Cuda => ares_cuda::devices()
@@ -85,6 +89,7 @@ fn free_among(options: &LoadOptions, candidates: &[Candidate]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::SplitKind;
 
     /// A device of `ordinal` with `room` on the GPU `gpu` (its UUID and PCI address).
     fn candidate(ordinal: u32, room: Option<u64>, gpu: u8) -> Candidate {
@@ -107,6 +112,33 @@ mod tests {
         assert_eq!(free_among(&options, &rooms), Some(2));
         options.devices = Some(vec![0, 1, 2]);
         assert_eq!(free_among(&options, &rooms), None, "the drafter does not go to device 3");
+    }
+
+    /// A mixture split by layers keeps its DFlash drafter on the device with the head, so the
+    /// survey does not offer a card of its own even where the load leaves one unused: where
+    /// `--split layer` asks for the layers, and where the named devices can share none.
+    #[test]
+    fn a_layer_split_offers_no_free_device_of_its_own() {
+        let mut options = LoadOptions::new("m");
+        options.backend = Some(Backend::Cuda);
+        assert!(!split_by_layers(&options), "no device is named");
+        options.devices = Some(vec![0, 1]);
+        assert!(!split_by_layers(&options), "two CUDA devices may share every layer");
+        options.backend = Some(Backend::Vulkan);
+        assert!(split_by_layers(&options), "Vulkan devices share no layer");
+        options.split = Some(SplitKind::Single);
+        assert!(!split_by_layers(&options));
+        options.split = None;
+        options.backend = Some(Backend::Cuda);
+        options.devices = Some(vec![0, 1, 2]);
+        assert!(split_by_layers(&options), "more than two share every layer only when asked");
+        assert_eq!(free_device(&options), None);
+        options.split = Some(SplitKind::Tensor);
+        assert!(!split_by_layers(&options));
+        options.devices = Some(vec![0, 1]);
+        options.split = Some(SplitKind::Layer);
+        assert!(split_by_layers(&options));
+        assert_eq!(free_device(&options), None);
     }
 
     /// One AMD card under RADV and AMDVLK is two Vulkan devices of one GPU: with the model on

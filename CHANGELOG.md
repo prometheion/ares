@@ -11,6 +11,7 @@ the release's notes.
 ### Features
 
 - Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
+- A mixture split by layers drafts with its named DFlash2 drafter on the last device, alone and beside its MTP block (#646)
 
 ### Performance
 
