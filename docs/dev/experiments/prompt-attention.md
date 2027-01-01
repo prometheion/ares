@@ -123,9 +123,12 @@ ms a step of the 35B on the RTX 4070 (`qwen4exp_run --prefill 2048 --rows R --br
 | Rows | Dense products before | now | Whole step before | now |
 | ---: | ---: | ---: | ---: | ---: |
 | 8 | 4.2 | 4.2 | 15.4 | 14.8 |
-ROWS-FINAL
+| 9 | 11.6 | 5.9 | 28.3 | 23.4 |
+| 16 | 10.9 | 6.8 | 31.6 | 30.0 |
+| 24 | 10.4 | 8.3 | 35.1 | 32.7 |
+| 32 | 10.1 | 8.5 | 37.0 | 35.1 |
 
-What is left between 8 and 9 rows: the experts (7.1 to 11.4 ms) and the stream mixers (2.0 to 3.4).
+What is left between 8 and 9 rows: the experts (7.1 to some 12 ms) and the stream mixers (2.0 to 3.4).
 
 What fell here:
 

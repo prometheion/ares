@@ -149,8 +149,8 @@ matrix once, as it streams.
   are fewer than a quarter of the device's multiprocessors take it: there the tile kernels leave it idle.
 - **Same arithmetic** as the decode kernels: int8 activations, exact integer sums of 32 values.
 - **Not on AMD's cards**, where nothing of it was timed, nor through Vulkan: they keep the tile kernels.
-- The modules load when a mixture with wide steps opens (`Kernels::prepare_rows`): VRAM-MIB MiB, LOAD-MS ms on an
-  RTX 4070. A dense model has none of it.
+- The modules open with a mixture that has wide steps (`Kernels::prepare_rows`: 1 ms, no VRAM yet on an RTX
+  4070). CUDA brings a kernel's code to the card at its first launch. A dense model has none of it.
 
 Numbers: [prompt-attention.md](../experiments/prompt-attention.md#steps-of-9-to-32-rows).
 
