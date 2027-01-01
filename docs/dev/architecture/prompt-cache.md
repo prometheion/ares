@@ -267,7 +267,12 @@ drive's rate for up to a minute.
     as they always were until 0.1.1. Nothing is given up for an earlier end: what is stored is what
     0.1.1 stored. Checkpoints are the larger part: they lie in RAM already, but in places that go
     with the devices, and each is copied out through a buffer.
-  - Measured: MEASURED
+  - Measured: the 27B (IQ2_XXS) at `--ram 4G` with four prompts of 5,800 tokens, 2.1 GB to write at
+    about 19 MB/s. The RTX 4070 was free 1.2 s after SIGTERM (109 s before), and the process ended
+    after 105 s (110 s before). At `--ram 2G` it was held as before (112 s and 114 s). Qwen4-35B-A3B
+    (IQ3_XXS) on both cards at `--ram 12G` with six such prompts, 1.3 GB to write on a shared drive:
+    free after 0.9 to 2.2 s in three stops, and after 1.0, 1.5 and 19.5 s with the stop of 0.1.1. A
+    restart found the same tokens in every pair of these stops.
   - `what_a_stop_stored_before_it_still_stores` (`cache/tests.rs`) compares it with the stop of 0.1.1
     on random caches, limits and drives, record by record.
 - **Who waits for a late writer** (`LateWriters`). Its buffers stay page-locked, count under `--ram`
