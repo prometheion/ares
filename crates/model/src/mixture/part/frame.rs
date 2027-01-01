@@ -431,6 +431,8 @@ pub(crate) struct Frame {
     pub(super) exact_host: u64,
     /// Bytes of partial attention states the scratch holds for a plan.
     pub(super) attn_state_bytes: u64,
+    /// Bytes of the block scores, which the rows of a prompt that read together use after them.
+    pub(super) scores_bytes: u64,
     pub(super) recurrent: Vec<Option<RecurrentAt>>,
     pub(super) attention: Vec<Option<AttentionAt>>,
     pub(super) ngram_history: Option<u64>,
@@ -751,7 +753,8 @@ impl Frame {
         // (256 KiB a row at 262 144 cells): a step scores and selects its rows
         // a few hundred at a time (`blocks/indexer.rs`), so the scratch does not
         // grow with the rows.
-        s.scores = take!(indexer.scores_bytes(whole, att, opts.cells));
+        let scores_bytes = indexer.scores_bytes(whole, att, opts.cells);
+        s.scores = take!(scores_bytes);
         s.counts = take!(whole * 16);
         // The most partial states a plan makes: the planner's bound for dense
         // rows (`PlanConfig::state_slots_bound`, as the 27B: a row that reads its
@@ -894,6 +897,7 @@ impl Frame {
             exact_device,
             exact_host,
             attn_state_bytes,
+            scores_bytes,
             recurrent,
             attention,
             ngram_history,

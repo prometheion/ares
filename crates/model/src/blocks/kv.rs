@@ -1588,7 +1588,8 @@ impl<B: Gpu> Group<B> {
     /// queries `q` into `out` (gated by `gate` where the model has one), with
     /// `scratch` for the partial states. `far` is where the kernels read the
     /// layer's far entries when not in the far pool: a copy of its first slots
-    /// in VRAM.
+    /// in VRAM. `room` is scratch for the rows of a prompt that read their cells together
+    /// ([`AttentionKernels::attend_together`]), none for a plan without such.
     ///
     /// # Safety
     ///
@@ -1607,6 +1608,7 @@ impl<B: Gpu> Group<B> {
         gate: Option<DevicePtr>,
         out: DevicePtr,
         scratch: DevicePtr,
+        room: (DevicePtr, u64),
         scale: f32,
         far: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
@@ -1637,7 +1639,10 @@ impl<B: Gpu> Group<B> {
             scratch,
         };
         // SAFETY: the caller's contract.
-        unsafe { kernels.attend(stream, &layer.geo, plan, &buffers, scale)? };
+        unsafe {
+            kernels.attend_together(stream, &layer.geo, plan, &buffers, scale, room)?;
+            kernels.attend(stream, &layer.geo, plan, &buffers, scale)?;
+        }
         Ok(())
     }
 

@@ -1354,6 +1354,27 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         Ok(unsafe { ares_cuda::AttentionKernels::attend(self, stream, geo, plan, buffers, scale) }?)
     }
 
+    fn measure_together(&mut self, geo: &CacheGeometry) -> Result<()> {
+        Ok(ares_cuda::AttentionKernels::measure_together(self, geo)?)
+    }
+
+    unsafe fn attend_together(
+        &self,
+        stream: &ares_cuda::Stream,
+        geo: &CacheGeometry,
+        plan: &ares_cuda::PlanBuffers,
+        buffers: &AttendBuffers,
+        scale: f32,
+        room: (DevicePtr, u64),
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee.
+        Ok(unsafe {
+            ares_cuda::AttentionKernels::attend_together(
+                self, stream, geo, plan, buffers, scale, room,
+            )
+        }?)
+    }
+
     unsafe fn append(
         &self,
         stream: &Stream,
@@ -1624,6 +1645,16 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
     fn list_arrays(&self) -> (u64, u64) {
         let layout = self.layout();
         (layout.items, layout.ranges)
+    }
+
+    fn read_together(
+        &mut self,
+        geo: &CacheGeometry,
+        config: &ares_cuda::PlanConfig,
+        prompts: &[std::ops::Range<u32>],
+        most_slots: u64,
+    ) {
+        ares_cuda::Plan::read_together(self, geo, prompts, config.prompt_blocks, most_slots);
     }
 
     crate::attention::listed_plan!(ares_cuda);

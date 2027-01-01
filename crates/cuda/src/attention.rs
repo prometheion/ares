@@ -127,11 +127,14 @@
 
 mod far;
 mod plan;
+mod union;
 
 pub use far::{FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters};
 pub use plan::{
     AttnShape, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanConfig, Planner,
 };
+
+pub use union::UnionTiles;
 
 pub use ares_core::attention::{AttnItem, AttnRow, ENTRY_CELLS};
 use ares_core::attention::{CacheFormat, CacheGeometry, ITEM_SLIDING, PlanLayout};
@@ -190,6 +193,8 @@ pub struct AttentionKernels {
     /// The direct kernels by head size and the vectors their registers hold.
     direct: Vec<(u32, u32, Function)>,
     merge: Vec<(u32, Function)>,
+    /// The kernels that read rows together, where the device has them.
+    union: Option<union::UnionKernels>,
     far_resolve: Function,
     far_copy: Function,
     far_reset: Function,
@@ -212,6 +217,7 @@ pub struct PlanBuffers {
     n_rows: u32,
     state_slots: u64,
     needs_merge: bool,
+    union: Option<union::UnionBuffers>,
 }
 
 impl PlanBuffers {
@@ -312,6 +318,7 @@ impl Plan {
             n_rows: self.rows.len() as u32,
             state_slots: u64::from(self.state_slots),
             needs_merge: self.needs_merge,
+            union: union::UnionBuffers::of(self),
         }
     }
 
@@ -460,6 +467,9 @@ impl AttentionKernels {
             held_vecs,
             direct,
             merge,
+            union: union::has_kernels(device)
+                .then(|| union::UnionKernels::load(&module))
+                .transpose()?,
             far_resolve: module.function("ares_attn_far_resolve")?,
             far_copy: module.function("ares_attn_far_copy")?,
             far_reset: module.function("ares_attn_far_reset")?,

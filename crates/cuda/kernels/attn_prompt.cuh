@@ -25,6 +25,7 @@
 #pragma once
 
 #include "attn_decode.cuh"
+#include "attn_union.cuh"
 
 #define PROMPT_CHUNK 32
 #define PROMPT_Q_MAX 16383.0f  // the largest query code of the integer scores (15 bits)
@@ -88,6 +89,31 @@ static __device__ __forceinline__ void mma_u8s8(int (&c)[4], const uint32_t (&a)
         "{%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+// The scores of 16 vectors against 8 cells over a group of 32 values, added to `s`: the queries'
+// high (signed) and low (7 bits) bytes each times the codes of K, neither waiting for the other,
+// exact in int32, then the scales of the cells' group (two cells a lane).
+static __device__ __forceinline__ void group_scores(
+    float (&s)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t b0, uint32_t b1, float2 ks) {
+    int hi[4] = {0, 0, 0, 0}, lo[4] = {0, 0, 0, 0};
+    mma_s8(hi, ah, b0, b1);
+    mma_u8s8(lo, al, b0, b1);
+    s[0] = fmaf((float)(hi[0] * 128 + lo[0]), ks.x, s[0]);
+    s[1] = fmaf((float)(hi[1] * 128 + lo[1]), ks.y, s[1]);
+    s[2] = fmaf((float)(hi[2] * 128 + lo[2]), ks.x, s[2]);
+    s[3] = fmaf((float)(hi[3] * 128 + lo[3]), ks.y, s[3]);
+}
+
+// 2^x for the weights: an x below -126 gives 0.
+static __device__ __forceinline__ float prompt_exp2(float x) {
+#if ARES_HIP
+    return exp2f(x);
+#else
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 #endif
 }
 
@@ -293,11 +319,16 @@ __host__ __device__ constexpr int prompt_smem_bytes(int d, int vecs, bool i8) {
 // tensor cores read the other: a chunk's first phase computes its scores and decodes its V
 // and the next chunk's K, the second its weights and P V. Otherwise K is an f16 tile, the
 // query f16, and a chunk's tiles are complete before it starts.
-template <int D, bool I8, bool SLIDING>
+//
+// UNION: the item is a tile of rows that each read a list of cells of their own
+// (attn_union.cuh): `ranges` holds the records of its chunks, 8 blocks of 4 cells that at least
+// one of its rows picked, and for every row a bit per cell of the chunk that says whether it did.
+// The cells of all rows are loaded and decoded once; a cell a row did not pick gets no weight.
+template <int D, bool I8, bool SLIDING, bool UNION = false>
 static __device__ void attn_prompt_body(
     const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids,
     const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,
-    const uint8_t* far_pool, const float* q, const float* gate, float* out, float* st_acc,
+    const uint8_t* far_pool, const uint8_t* far_blocks, const float* q, const float* gate, float* out, float* st_acc,
     float* st_lse, uint64_t cfg, float scale_log2) {
     constexpr int VECS = 16 * prompt_warps<D>();
     constexpr int NT = prompt_warps<D>() * 32;
@@ -330,10 +361,15 @@ static __device__ void attn_prompt_body(
     const int kf = conv ? g.kf : FMT_F16, vf = conv ? g.vf : FMT_F16;
     const int G = g.G;
     const int nvec = (int)it.n_rows * G;
-    const bool k_mean = conv && fmt_has_mean(g.kf), v_mean = conv && fmt_has_mean(g.vf);
+    // (the formats of a union have no mean: its chunks are of several tiles)
+    const bool k_mean = !UNION && conv && fmt_has_mean(g.kf), v_mean = !UNION && conv && fmt_has_mean(g.vf);
     const size_t head_c = (size_t)it.kv_head * g.head_c;
     const size_t head_e = (size_t)it.kv_head * g.head_e;
-    const uint32_t start = ranges[it.ranges_off], end = start + it.total;
+    static_assert(!UNION || !SLIDING, "the rows of a union have no window");
+    // (a union counts its cells from 0: the cell of a place in the walk is in the chunk's record)
+    const uint32_t start = UNION ? 0u : ranges[it.ranges_off], end = start + it.total;
+    if (UNION && it.total == 0) return;
+    const uint32_t* recs = ranges + it.ranges_off;
 
     // ---- vectors: the warp's 16 (A: 16 warp + gq, B: + 8), their limits, and the scaled,
     // possibly rotated, queries with (I8) their scales
@@ -421,7 +457,9 @@ static __device__ void attn_prompt_body(
 
     // ---- the stored rows of a chunk: which group of which side and row a thread takes
     const int n_chunks = (int)((it.total + C - 1) / C);
-    auto entry_of = [&](uint32_t cell) -> uint32_t { return tables[it.table + cell / ATTN_TILE_CELLS]; };
+    auto entry_of = [&](uint32_t cell) -> uint32_t {
+        return UNION ? 0u : tables[it.table + cell / ATTN_TILE_CELLS];
+    };
     const int rbk = GROUPS * fmt_group_bytes(kf), rbv = GROUPS * fmt_group_bytes(vf);
     uint32_t raw[PER][PROMPT_RAW_WORDS];
     bool raw_odd[PER];
@@ -440,11 +478,37 @@ static __device__ void attn_prompt_body(
         return side == 0 ? head + g.k_rows_off + (size_t)r * rbk + grp * fmt_group_bytes(kf)
                          : head + g.v_rows_off + (size_t)r * rbv + grp * fmt_group_bytes(vf);
     };
+    // (UNION) the block of the chunk's record a unit reads, asked for a chunk ahead of the load of
+    // its rows: a load whose address waits for another load is not waited for twice
+    uint32_t block_now[PER] = {}, block_next[PER] = {};
+    auto ask_block = [&](int i, int c) {
+        if constexpr (UNION) {
+            int side, row, grp;
+            unit_of(i, side, row, grp);
+            block_next[i] = c < n_chunks ? __ldg(recs + c * UNION_RECORD + row / 4) : UNION_NO_BLOCK;
+        }
+    };
+    // (UNION) where the group of a unit is stored
+    auto block_group = [&](uint32_t block, int side, int row, int grp) -> const uint8_t* {
+        return union_rows(g, conv_pool, far_pool, far_blocks, block, row % 4, (int)it.kv_head, side) +
+               grp * fmt_group_bytes(side == 0 ? kf : vf);
+    };
     // the stored group of unit i of chunk c into its registers (quantized sides)
     auto prefetch = [&](int i, int c) {
         int side, row, grp;
         unit_of(i, side, row, grp);
         const int f = side == 0 ? kf : vf;
+        if constexpr (UNION) {
+            const uint32_t block = block_next[i];
+            block_now[i] = block;
+            if (f != FMT_F16 && block != UNION_NO_BLOCK) {
+                const uint8_t* p = block_group(block, side, row, grp);
+                raw_odd[i] = (reinterpret_cast<uintptr_t>(p) & 2) != 0;
+                prompt_load_any(f, p, raw[i]);
+            }
+            ask_block(i, c + 1);
+            return;
+        }
         const uint32_t cell = start + (uint32_t)c * C + row;
         if (f != FMT_F16 && cell < end) {
             const uint8_t* p = conv_group(entry_of(cell), cell, side, grp);
@@ -458,7 +522,8 @@ static __device__ void attn_prompt_body(
         int side, row, grp;
         unit_of(i, side, row, grp);
         const int f = side == 0 ? kf : vf;
-        const uint32_t cell = start + (uint32_t)c * C + row;
+        uint32_t cell = start + (uint32_t)c * C + row;
+        if constexpr (UNION) cell = block_now[i] == UNION_NO_BLOCK ? end : 0u;
         if (I8 && side == 0) {
             int8_t* kt = reinterpret_cast<int8_t*>(Kraw + kbuf * KTILE);
             float* sc = ksc + (kbuf * GROUPS + grp) * C + row;
@@ -482,10 +547,12 @@ static __device__ void attn_prompt_body(
             prompt_decode_halves_any<D>(f, raw[i], tile, row, grp);
         } else {
             const uint32_t ent = entry_of(cell), r = cell % ATTN_TILE_CELLS;
-            const uint8_t* src = conv ? conv_group(ent, cell, side, grp)
+            const uint8_t* src = UNION ? block_group(block_now[i], side, row, grp)
+                               : conv ? conv_group(ent, cell, side, grp)
                                       : exact_pool + (size_t)ent * g.entry_e + head_e +
                                             (size_t)side * ATTN_TILE_CELLS * 2 * D + (size_t)r * 2 * D + grp * 64;
-            const bool link = conv && (ent & ATTN_FAR_BIT) != 0 && g.far_host;
+            const bool link = UNION ? (block_now[i] & UNION_PLACE) == UNION_FAR && g.far_host
+                                    : conv && (ent & ATTN_FAR_BIT) != 0 && g.far_host;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 __half* dst = tile + swz<D>(row, 32 * grp + 8 * p);
@@ -504,6 +571,52 @@ static __device__ void attn_prompt_body(
     uint32_t cur_ent = 0xffffffffu;
     const bool warp_active = warp * 16 < nvec;
     const bool f16_sides = kf == FMT_F16 || vf == FMT_F16;
+    // (UNION) the cells of this chunk and the next that the rows of the vectors A and B picked
+    uint32_t pickA = 0u, pickB = 0u, pickA_next = 0u, pickB_next = 0u;
+    auto ask_picks = [&](int c) {
+        if constexpr (UNION) {
+            pickA = pickA_next;
+            pickB = pickB_next;
+            const uint32_t* m = recs + c * UNION_RECORD + PROMPT_CHUNK / 4;
+            pickA_next = c < n_chunks && vA < nvec ? __ldg(m + vA / G) : 0u;
+            pickB_next = c < n_chunks && vB < nvec ? __ldg(m + vB / G) : 0u;
+        }
+    };
+    // (UNION) A warp computes only the blocks of the chunk that one of its rows picked, moved up
+    // next to each other: ldmatrix takes an address a lane, so cells from anywhere in the shared
+    // tile make a fragment. `order` has the numbers of those blocks, 4 bits each, `halves` how
+    // many times 16 cells they fill, and the picks move with them.
+    uint32_t order = 0u;
+    int halves = 0;
+    auto compact = [&]() {
+        if constexpr (UNION) {
+            uint32_t any = pickA | pickB;
+#pragma unroll
+            for (int h = 4; h < 32; h <<= 1) any |= __shfl_xor_sync(0xffffffffu, any, h);
+            uint32_t a = 0u, b = 0u;
+            int k = 0;
+            order = 0u;
+#pragma unroll
+            for (int j = 0; j < (int)UNION_BLOCKS; ++j) {
+                if (((any >> (4 * j)) & 15u) != 0) {
+                    a |= ((pickA >> (4 * j)) & 15u) << k;
+                    b |= ((pickB >> (4 * j)) & 15u) << k;
+                    order |= (uint32_t)j << k;
+                    k += 4;
+                }
+            }
+            pickA = a;
+            pickB = b;
+            halves = (k + 15) / 16;
+        }
+    };
+    // the cell of the chunk at place `p` of the blocks moved up
+    auto cell_at = [&](int p) -> int { return (int)((order >> (p & ~3)) & 15u) * 4 + (p & 3); };
+    if constexpr (UNION) {
+        ask_picks(0);
+#pragma unroll
+        for (int i = 0; i < PER; ++i) ask_block(i, 0);
+    }
 
     // adds the weighted V mean of the tile `ent` to the accumulator
     auto flush_mean = [&](uint32_t ent) {
@@ -605,7 +718,43 @@ static __device__ void attn_prompt_body(
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
         const uint32_t kb = (uint32_t)(kbuf * KTILE);
-        if constexpr (I8) {
+        if constexpr (UNION) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (h >= halves) break;
+                const int r = cell_at(h * 16 + ((lane >> 4) & 1) * 8 + (lane & 7));
+                const uint32_t kr = sbase + (uint32_t)(VECS * D * 2) + kb + (uint32_t)r * QROW;
+                uint32_t kat[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) kat[j] = kr + (uint32_t)(((2 * j + ((lane >> 3) & 1)) ^ (r & 7)) * 16);
+                const int c0 = cell_at(h * 16 + 2 * tq), c1 = cell_at(h * 16 + 8 + 2 * tq);
+                if constexpr (I8) {
+#pragma unroll
+                    for (int gi = 0; gi < GROUPS; ++gi) {
+                        uint32_t ah[4], al[4], b[4];
+                        const uint32_t at = (uint32_t)(128 * (gi / 4));
+                        ldsm_x4(ah, qa[gi % 4] + at);
+                        ldsm_x4(al, qa[gi % 4] + at + VECS * D);
+                        ldsm_x4(b, kat[gi % 4] + at);
+                        const float* sc = ksc + (kbuf * GROUPS + gi) * C;
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt)
+                            group_scores(s[2 * h + nt], ah, al, b[2 * nt], b[2 * nt + 1],
+                                         *reinterpret_cast<const float2*>(sc + (nt ? c1 : c0)));
+                    }
+                } else {
+#pragma unroll
+                    for (int ks = 0; ks < D / 16; ++ks) {
+                        uint32_t a[4], b[4];
+                        const uint32_t at = (uint32_t)(128 * (ks / 4));
+                        ldsm_x4(a, qa[ks % 4] + at);
+                        ldsm_x4(b, kat[ks % 4] + at);
+                        mma_f32(s[2 * h], a, b[0], b[1]);
+                        mma_f32(s[2 * h + 1], a, b[2], b[3]);
+                    }
+                }
+            }
+        } else if constexpr (I8) {
 #pragma unroll
             for (int gi = 0; gi < GROUPS; ++gi) {
                 uint32_t ah[4], al[4], b[4], b2[4];
@@ -619,16 +768,7 @@ static __device__ void attn_prompt_body(
                 for (int nt = 0; nt < 4; ++nt) {
                     const uint32_t b0 = nt < 2 ? b[2 * nt] : b2[2 * nt - 4];
                     const uint32_t b1 = nt < 2 ? b[2 * nt + 1] : b2[2 * nt - 3];
-                    int acc[4] = {0, 0, 0, 0};
-                    mma_s8(acc, ah, b0, b1);
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) acc[e] <<= 7;
-                    mma_u8s8(acc, al, b0, b1);
-                    const float2 ks = *reinterpret_cast<const float2*>(sc + nt * 8);
-                    s[nt][0] = fmaf((float)acc[0], ks.x, s[nt][0]);
-                    s[nt][1] = fmaf((float)acc[1], ks.y, s[nt][1]);
-                    s[nt][2] = fmaf((float)acc[2], ks.x, s[nt][2]);
-                    s[nt][3] = fmaf((float)acc[3], ks.y, s[nt][3]);
+                    group_scores(s[nt], ah, al, b0, b1, *reinterpret_cast<const float2*>(sc + nt * 8));
                 }
             }
         } else {
@@ -650,14 +790,18 @@ static __device__ void attn_prompt_body(
     // of this thread), then O += P V with P V of the chunk summed in f16
     auto weights_and_pv = [&](float (&s)[4][4], uint32_t c0) {
         const bool mask =
-            c0 + C - 1 > lim_min || c0 + C > end || (SLIDING && c0 < low_max);
+            UNION || c0 + C - 1 > lim_min || c0 + C > end || (SLIDING && c0 < low_max);
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 // the scale of the integer queries (1 for f16) and the mean term in one step
                 float a = fmaf(s[nt][j], qsA, mdA), b = fmaf(s[nt][2 + j], qsB, mdB);
-                if (mask) {
+                if constexpr (UNION) {
+                    const uint32_t bit = 1u << (nt * 8 + 2 * tq + j);
+                    a = (pickA & bit) != 0 ? a : -INFINITY;
+                    b = (pickB & bit) != 0 ? b : -INFINITY;
+                } else if (mask) {
                     const uint32_t cell = c0 + nt * 8 + 2 * tq + j;
                     if constexpr (SLIDING) {
                         a = (cell < end && cell <= limA && cell >= lowA) ? a : -INFINITY;
@@ -681,16 +825,16 @@ static __device__ void attn_prompt_body(
         cB = fmaxf(cB, __shfl_xor_sync(0xffffffffu, cB, 2));
         const float nA = fmaxf(mA, cA), nB = fmaxf(mB, cB);
         const float uA = nA == -INFINITY ? 0.0f : nA, uB = nB == -INFINITY ? 0.0f : nB;
-        const float alphaA = exp2f(mA - uA), alphaB = exp2f(mB - uB);  // exp2(-inf) = 0
+        const float alphaA = prompt_exp2(mA - uA), alphaB = prompt_exp2(mB - uB);  // exp2(-inf) = 0
         mA = nA;
         mB = nB;
         float sumA = 0.0f, sumB = 0.0f;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-            s[nt][0] = exp2f(s[nt][0] - uA);
-            s[nt][1] = exp2f(s[nt][1] - uA);
-            s[nt][2] = exp2f(s[nt][2] - uB);
-            s[nt][3] = exp2f(s[nt][3] - uB);
+            s[nt][0] = prompt_exp2(s[nt][0] - uA);
+            s[nt][1] = prompt_exp2(s[nt][1] - uA);
+            s[nt][2] = prompt_exp2(s[nt][2] - uB);
+            s[nt][3] = prompt_exp2(s[nt][3] - uB);
             sumA += s[nt][0] + s[nt][1];
             sumB += s[nt][2] + s[nt][3];
         }
@@ -716,6 +860,42 @@ static __device__ void attn_prompt_body(
             pa[k][1] = pack_half2(s[2 * k][2], s[2 * k][3]);
             pa[k][2] = pack_half2(s[2 * k + 1][0], s[2 * k + 1][1]);
             pa[k][3] = pack_half2(s[2 * k + 1][2], s[2 * k + 1][3]);
+        }
+        if constexpr (UNION) {
+            uint32_t vat[2][4];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = cell_at(h * 16 + ((lane >> 3) & 1) * 8 + (lane & 7));
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    vat[h][j] = smem_addr(Vt) + (uint32_t)r * (2 * D) + (uint32_t)(((2 * j + (lane >> 4)) ^ (r & 7)) * 16);
+            }
+#pragma unroll
+            for (int dt = 0; dt < D / 16; ++dt) {
+                const uint32_t at = (uint32_t)(128 * (dt / 4));
+                uint32_t t0[2] = {0u, 0u}, t1[2] = {0u, 0u}, b[4];
+                ldsm_x4_trans(b, vat[0][dt % 4] + at);
+                mma_f16_f16(t0, pa[0], b[0], b[1]);
+                mma_f16_f16(t1, pa[0], b[2], b[3]);
+                if (halves > 1) {
+                    ldsm_x4_trans(b, vat[1][dt % 4] + at);
+                    mma_f16_f16(t0, pa[1], b[0], b[1]);
+                    mma_f16_f16(t1, pa[1], b[2], b[3]);
+                }
+                const float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(&t0[0]));
+                const float2 y0 = __half22float2(*reinterpret_cast<const __half2*>(&t0[1]));
+                const float2 x1 = __half22float2(*reinterpret_cast<const __half2*>(&t1[0]));
+                const float2 y1 = __half22float2(*reinterpret_cast<const __half2*>(&t1[1]));
+                o[2 * dt][0] += x0.x;
+                o[2 * dt][1] += x0.y;
+                o[2 * dt][2] += y0.x;
+                o[2 * dt][3] += y0.y;
+                o[2 * dt + 1][0] += x1.x;
+                o[2 * dt + 1][1] += x1.y;
+                o[2 * dt + 1][2] += y1.x;
+                o[2 * dt + 1][3] += y1.y;
+            }
+            return;
         }
 #pragma unroll
         for (int dt = 0; dt < D / 16; ++dt) {
@@ -780,7 +960,7 @@ static __device__ void attn_prompt_body(
                     }
                 }
                 if (vf == FMT_F16) cp_async_commit();
-                if (c == 0 || c0 % ATTN_TILE_CELLS == 0) new_tile(entry_of(c0));
+                if (!UNION && (c == 0 || c0 % ATTN_TILE_CELLS == 0)) new_tile(entry_of(c0));
             };
             // the K tile of chunk c + 1 and the stored K of chunk c + 2
             auto decode_k = [&]() {
@@ -797,6 +977,8 @@ static __device__ void attn_prompt_body(
                 // its first phase)
                 if (k_mean && c + 1 < n_chunks && (c0 + C) % ATTN_TILE_CELLS == 0) build_mean(entry_of(c0 + C));
             };
+            ask_picks(c + 1);
+            compact();
             __syncthreads();  // K tile c & 1 is complete; every warp is done with the V tile
             float s[4][4];
             if (compute_first) {
@@ -809,22 +991,24 @@ static __device__ void attn_prompt_body(
             if (vf == FMT_F16) cp_async_wait<0>();
             __syncthreads();  // the V tile is complete
             if (compute_first) {
-                if (warp_active) weights_and_pv(s, c0);
+                if (warp_active && (!UNION || halves > 0)) weights_and_pv(s, c0);
                 decode_k();
             } else {
                 decode_k();
-                if (warp_active) weights_and_pv(s, c0);
+                if (warp_active && (!UNION || halves > 0)) weights_and_pv(s, c0);
             }
         }
     } else {
         for (int i = 0; i < PER; ++i) prefetch(i, 0);
         for (int c = 0; c < n_chunks; ++c) {
             const uint32_t c0 = start + (uint32_t)c * C;
+            ask_picks(c + 1);
+            compact();
             __syncthreads();  // every warp is done with the tiles of the previous chunk
 #pragma unroll
             for (int i = 0; i < PER; ++i) fill(i, c, 0);
             if (f16_sides) cp_async_commit();
-            if (c == 0 || c0 % ATTN_TILE_CELLS == 0) new_tile(entry_of(c0));
+            if (!UNION && (c == 0 || c0 % ATTN_TILE_CELLS == 0)) new_tile(entry_of(c0));
 #pragma unroll
             for (int i = 0; i < PER; ++i)
                 if (c + 1 < n_chunks) prefetch(i, c + 1);
@@ -956,8 +1140,22 @@ static __device__ void attn_prompt_body(
            blocks hold the same bytes, attn_far.cuh). */                                              \
         (void)rawcap;                                                                                 \
         (void)far_map;                                                                                \
-        (void)far_blocks;                                                                             \
         ATTN_PROMPT_BODY(D, I8, SLIDING)(                                                              \
-            items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, q, gate, out,      \
-            st_acc, st_lse, cfg, scale_log2);                                                         \
+            items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, far_blocks, q,     \
+            gate, out, st_acc, st_lse, cfg, scale_log2);                                                         \
     }
+
+#if !ARES_HIP
+#define ARES_ATTN_UNION(NAME, D, I8)                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * prompt_warps<D>(), 1) NAME(                      \
+        const AttnItem* items, const uint32_t* recs, const AttnRow* rows, const uint32_t* row_ids,    \
+        const uint32_t* tables, const uint8_t* conv_pool, const uint8_t* far_pool,                   \
+        const uint8_t* far_blocks, const float* q, const float* gate, float* out, float* st_acc,     \
+        float* st_lse, uint64_t cfg, float scale_log2) {                                              \
+        attn_prompt_body<D, I8, false, true>(                                                         \
+            items, recs, rows, row_ids, tables, nullptr, conv_pool, far_pool, far_blocks, q, gate,    \
+            out, st_acc, st_lse, cfg, scale_log2);                                                    \
+    }
+#else
+#define ARES_ATTN_UNION(NAME, D, I8)
+#endif

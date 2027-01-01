@@ -39,6 +39,29 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         buffers: &AttendBuffers,
         scale: f32,
     ) -> Result<()>;
+    /// Measures on this device when rows of `geo` gain by reading the cells they picked together
+    /// (`ares_cuda::AttentionKernels::measure_together`), for a model whose prompts do. A backend
+    /// without such kernels keeps this.
+    fn measure_together(&mut self, geo: &CacheGeometry) -> Result<()> {
+        let _ = geo;
+        Ok(())
+    }
+    /// The rows of the plan's tiles that gain by reading the cells they picked together
+    /// ([`Plan::read_together`]), in front of [`AttentionKernels::attend`]; `room` is scratch for
+    /// it, as many bytes as it says. A backend without such kernels makes no tiles and keeps
+    /// this.
+    unsafe fn attend_together(
+        &self,
+        stream: &B::Stream,
+        geo: &CacheGeometry,
+        plan: &B::PlanBuffers,
+        buffers: &AttendBuffers,
+        scale: f32,
+        room: (DevicePtr, u64),
+    ) -> Result<()> {
+        let _ = (stream, geo, plan, buffers, scale, room);
+        Ok(())
+    }
     unsafe fn append(
         &self,
         stream: &B::Stream,
@@ -245,6 +268,20 @@ pub trait Plan<B: Gpu>: Clone + Send + std::fmt::Debug {
     ) -> (Self, Vec<ListHandOver>)
     where
         Self: Sized;
+
+    /// Lets the rows of a listed plan that belong to prompts (`prompts`, ranges of the step's rows,
+    /// each of one sequence) read the cells they picked together where the backend has kernels
+    /// for it (`ares_cuda::Plan::read_together`): the device decides for each tile of rows. The
+    /// plan then takes at most `most_slots` state slots, or as many as it did.
+    fn read_together(
+        &mut self,
+        geo: &CacheGeometry,
+        config: &B::PlanConfig,
+        prompts: &[Range<u32>],
+        most_slots: u64,
+    ) {
+        let _ = (geo, config, prompts, most_slots);
+    }
 
     /// The plan of a step whose rows only write keys and values: each of `rows` (of the
     /// step's `n_rows`) with its table and position, and nothing to read (`converted` and

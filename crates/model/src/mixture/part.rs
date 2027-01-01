@@ -985,10 +985,13 @@ impl<B: MixtureGpu> Part<B> {
         if !f.attention.iter().any(Option::is_some) {
             return Ok((f, None));
         }
-        let kernels = B::AttentionKernels::load(device)?;
+        let mut kernels = B::AttentionKernels::load(device)?;
         // Refused here where the device's kernels cannot attend for the geometry (Turing at a
         // head size of 256 and more than 16 query heads a KV head), not at the first step.
         kernels.check(&f.geo)?;
+        if opts.max_rows > MAX_BATCH {
+            kernels.measure_together(&f.geo)?;
+        }
         let config = B::plan_config(&kernels, f.plan_config);
         Ok((Frame::new_for(c, opts, shape, mp, &[], config)?, Some(kernels)))
     }
@@ -2184,8 +2187,14 @@ impl<B: MixtureGpu> Part<B> {
             config.target_blocks(),
             geo.kv_heads,
         );
-        let (plan, hands) =
+        let (mut plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        // The rows of a wide step's prompts may read the cells they picked together.
+        if n_rows > MAX_BATCH {
+            let prompts = indexer::prompt_rows(env.segments);
+            let slots = self.f.attn_state_bytes / geo.state_slot_bytes();
+            plan.read_together(&geo, &config, &prompts, slots);
+        }
         self.check_states(&plan)?;
         Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows, far })
     }

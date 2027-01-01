@@ -276,9 +276,21 @@ impl<B: Gpu> Part<B> {
                 gate,
                 out,
                 self.at(self.s.attn_state),
+                self.room_together(),
                 scale,
                 stage,
             )
+        }
+    }
+
+    /// The scratch in which the rows of a prompt that read their picked cells together keep
+    /// their tiles: the block scores, which the selection in front was the last to read.
+    fn room_together(&self) -> (DevicePtr, u64) {
+        match &self.indexer {
+            Some(index) if index.listed.iter().any(|l| l.group == self.group) => {
+                (self.at(self.s.scores), self.s.scores_bytes)
+            }
+            _ => (DevicePtr::NULL, 0),
         }
     }
 

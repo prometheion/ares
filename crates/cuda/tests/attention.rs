@@ -1901,3 +1901,173 @@ fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
         }
     }
 }
+
+/// The rows of a prompt that read the cells they picked together (`Plan::read_together`) against
+/// the reference, each over its own cells: tiles that are full and not, rows of two sequences, query
+/// heads that fill a tile of the product and that do not, blocks picked whole and in part, one
+/// piece and several, and a tile whose rows share too little and keep their own items.
+#[test]
+fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        if !kernels.reads_together() {
+            continue;
+        }
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = Rng(0x0707_1e5e);
+        for (format, d, g, rows, single, pieces, share) in [
+            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, 256u32),
+            (KvFormat::Q8, 256, 12, [33, 2], false, 1, 256),
+            (KvFormat::Q8, 256, 16, [20, 9], true, 4, 256),
+            (KvFormat::Q8, 128, 6, [40, 5], false, 1, 256),
+            (KvFormat::F16, 256, 8, [17, 30], false, 3, 256),
+            (KvFormat::F16, 128, 4, [18, 3], true, 1, 256),
+            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 0),
+        ] {
+            let geo = CacheGeometry { q_per_kv: g, ..test_geometry(format, format, d) };
+            let case = |hist, rows| Case { k: format, v: format, d, hist, rows };
+            let built = [(1500, rows[0]), (900, rows[1])]
+                .map(|(h, n)| build(&kernels, &stream, &case(h, n), &geo, &mut rng));
+            let n = rows[0] + rows[1];
+            let q_total = (geo.kv_total * g) as usize;
+            let q: Vec<f32> = (0..n * q_total * d).map(|_| rng.kv_value(0.0)).collect();
+            let gate: Vec<f32> = (0..n * q_total * d).map(|_| 2.0 * rng.gaussian()).collect();
+            let (q_dev, gate_dev) =
+                (upload(device, &f32_bytes(&q)), upload(device, &f32_bytes(&gate)));
+            let scale = 1.0 / (d as f32).sqrt();
+            for (at, (pools, seq)) in built.iter().enumerate() {
+                // One sequence's pools a launch: the other's rows are in the plan as rows without
+                // items, as those of another group would be.
+                let own = if at == 0 { 0..rows[0] as u32 } else { rows[0] as u32..n as u32 };
+                let pos0 = seq.len - own.len();
+                let cells_of = |rng: &mut Rng, pos: usize| -> Vec<std::ops::Range<usize>> {
+                    let mut picked: Vec<std::ops::Range<usize>> = Vec::new();
+                    let mut add = |from: usize, to: usize| match picked.last_mut() {
+                        Some(last) if last.end == from => last.end = to,
+                        _ => picked.push(from..to),
+                    };
+                    for block in 0..(pos + 1) / 4 {
+                        // A third of the blocks is liked by every row, the rest now and then.
+                        let odds = if block % 3 == 0 { 8 } else { 1 };
+                        if rng.next() % 10 < odds {
+                            if single {
+                                let c = block * 4 + (rng.next() % 4) as usize;
+                                add(c, c + 1);
+                            } else {
+                                add(block * 4, block * 4 + 4);
+                            }
+                        }
+                    }
+                    if !(pos + 1).is_multiple_of(4) && !single {
+                        add((pos + 1) / 4 * 4, pos + 1);
+                    }
+                    picked
+                };
+                let picks: Vec<_> = (0..own.len()).map(|r| cells_of(&mut rng, pos0 + r)).collect();
+                let heads = geo.kv_heads;
+                let mut plan = ares_cuda::Plan {
+                    rows: vec![AttnRow::default(); n],
+                    row_ids: (0..n as u32).collect(),
+                    needs_merge: true,
+                    ..Default::default()
+                };
+                for (r, ranges) in own.clone().zip(&picks) {
+                    let (off, mut total) = (plan.ranges.len() as u32, 0);
+                    for range in ranges {
+                        plan.ranges.extend([range.start as u32, range.end as u32, total]);
+                        total += (range.end - range.start) as u32;
+                    }
+                    plan.rows[r as usize] = AttnRow {
+                        table: 0,
+                        pos: (pos0 as u32) + r - own.start,
+                        slot_base: plan.state_slots,
+                        n_slots: 1,
+                    };
+                    plan.state_slots += 1;
+                    plan.items.extend((0..heads).map(|kv_head| ares_cuda::AttnItem {
+                        row0: r,
+                        n_rows: 1,
+                        kv_head,
+                        ranges_off: off,
+                        n_ranges: ranges.len() as u32,
+                        total,
+                        flags: 1,
+                        ..Default::default()
+                    }));
+                }
+                plan.groups.push((ares_cuda::AttnShape::for_vecs(g), 0..plan.items.len()));
+                let blocks = config(&kernels, device.info().multiprocessors).prompt_blocks;
+                plan.read_together(
+                    &geo,
+                    std::slice::from_ref(&own),
+                    blocks,
+                    pieces * own.len() as u64,
+                );
+                let union = plan.union.as_ref().expect("the rows have tiles");
+                assert!(u64::from(union.pieces) <= pieces);
+                assert_eq!(plan.needs_merge, union.pieces > 1, "one piece needs no merge");
+                let out = zeroed(device, (n * q_total * d * 4) as u64);
+                let scratch = zeroed(device, plan.state_bytes(&geo).max(16));
+                let room = zeroed(device, 1 << 20);
+                let table = upload(device, &u32_bytes(&seq.table));
+                let buffers = plan.upload(device).unwrap();
+                let args = AttendBuffers {
+                    tables: table.ptr(),
+                    exact_pool: pools.exact.ptr(),
+                    converted_pool: pools.converted.ptr(),
+                    far_pool: ares_cuda::DevicePtr::NULL,
+                    far_in_host: false,
+                    far_map: ares_cuda::DevicePtr::NULL,
+                    far_blocks: ares_cuda::DevicePtr::NULL,
+                    q: q_dev.ptr(),
+                    gate: Some(gate_dev.ptr()),
+                    out: out.ptr(),
+                    scratch: scratch.ptr(),
+                };
+                let kernels = kernels.clone().with_union_share(share);
+                // Twice with one plan, as the layers of a step have it.
+                for _ in 0..2 {
+                    // SAFETY: the buffers have the sizes the plan and the geometry give.
+                    unsafe {
+                        kernels
+                            .attend_together(
+                                &stream,
+                                &geo,
+                                &buffers,
+                                &args,
+                                scale,
+                                (room.ptr(), room.len()),
+                            )
+                            .unwrap();
+                        kernels.attend(&stream, &geo, &buffers, &args, scale).unwrap();
+                    }
+                }
+                stream.synchronize().unwrap();
+                let bytes = download(&out, n * q_total * d * 4);
+                let got: Vec<f32> =
+                    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                let mut worst = 0.0f64;
+                for (r, ranges) in own.clone().zip(&picks) {
+                    for hg in 0..(heads * g) as usize {
+                        let head = geo.first_kv_head as usize * g as usize + hg;
+                        let at = (r as usize * q_total + head) * d;
+                        let want = seq.heads[hg / g as usize]
+                            .attend(&q[at..at + d], scale, ranges)
+                            .unwrap();
+                        let want: Vec<f64> = (want.output.iter().zip(&gate[at..at + d]))
+                            .map(|(w, gt)| f64::from(*w) / (1.0 + (-f64::from(*gt)).exp()))
+                            .collect();
+                        let big = want.iter().fold(1e-30f64, |m, x| m.max(x.abs()));
+                        for (w, k) in want.iter().zip(&got[at..at + d]) {
+                            let off = (w - f64::from(*k)).abs() / big;
+                            worst = worst.max(if off.is_finite() { off } else { f64::INFINITY });
+                        }
+                    }
+                }
+                println!("{format:?} d={d} g={g} rows={} share={share}: {worst:.1e}", own.len());
+                assert!(worst < 6e-3, "{format:?} d={d} g={g} share={share}: {worst}");
+            }
+        }
+    }
+}

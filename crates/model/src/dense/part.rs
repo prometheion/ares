@@ -890,10 +890,14 @@ impl<B: Gpu> Part<B> {
         let exact_slots = kv::slots_for(opts.kv.0, opts.kv.1, sizing);
         // How the planner cuts a step on this device (for its multiprocessors on CUDA, for
         // what it was measured to run at once on Vulkan).
-        let attention_kernels = B::AttentionKernels::load(device)?;
+        let mut attention_kernels = B::AttentionKernels::load(device)?;
         // A geometry the device's kernels cannot attend for (Turing at a head size of 256 and
         // more than 16 query heads a KV head) is refused here, not at the first step.
-        attention_kernels.check(&geometry(c, opts.kv, c.attention.n_head_kv as u32))?;
+        let whole = geometry(c, opts.kv, c.attention.n_head_kv as u32);
+        attention_kernels.check(&whole)?;
+        if c.attention_indexer().is_some() && opts.max_rows > ares_gpu::MAX_BATCH {
+            attention_kernels.measure_together(&whole)?;
+        }
         let plan_config = attention_kernels.plan_config();
         // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
         // specification, as the mixture's default.
@@ -1590,8 +1594,14 @@ impl<B: Gpu> Part<B> {
             geo.kv_heads,
         );
         let cap = index.indexer.list_cap();
-        let (plan, hands) =
+        let (mut plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        // The rows of a wide step's prompts may read the cells they picked together.
+        if n_rows > ares_gpu::MAX_BATCH {
+            let prompts = indexer::prompt_rows(&group.segments);
+            let slots = self.s.attn_state_bytes / geo.state_slot_bytes();
+            plan.read_together(&geo, &self.plan_config, &prompts, slots);
+        }
         let state = plan.state_bytes(&geo);
         if state > self.s.attn_state_bytes {
             return Err(invalid(format!(
