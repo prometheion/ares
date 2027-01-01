@@ -7,7 +7,7 @@
 //! first load measures it, as one of the lineups it compares (`super::survey`).
 //! `--draft-device` names the device, or `head`, and measures nothing.
 
-use crate::plan::{Backend, LoadOptions};
+use crate::plan::{Backend, LoadOptions, SplitKind};
 
 /// A device of the machine: its backend and its driver's number.
 pub(super) type Device = (Backend, u32);
@@ -18,6 +18,9 @@ pub(super) type Device = (Backend, u32);
 /// model's card).
 pub(super) fn free_device(options: &LoadOptions) -> Option<Device> {
     options.devices.as_ref()?;
+    if options.split == Some(SplitKind::Layer) {
+        return None;
+    }
     let (backend, _) = crate::load::devices::backend_of(options).ok()?;
     let candidates: Vec<Candidate> = match backend {
         Backend::Cuda => ares_cuda::devices()
@@ -44,7 +47,7 @@ pub(super) fn free_device(options: &LoadOptions) -> Option<Device> {
             })
             .collect(),
     };
-    free_among(options, &candidates).map(|ordinal| (backend, ordinal))
+    free_for(options, &candidates).map(|ordinal| (backend, ordinal))
 }
 
 /// A device of the load's backend, as [`free_among`] weighs it.
@@ -71,6 +74,13 @@ impl Candidate {
 /// Of the devices `candidates` of the load's backend, the one with the most room that a load
 /// with `options` does not use, neither by its number nor by its GPU; `None` where `--devices`
 /// is not given (a load takes every device) or leaves none out.
+fn free_for(options: &LoadOptions, candidates: &[Candidate]) -> Option<u32> {
+    if options.split == Some(SplitKind::Layer) {
+        return None;
+    }
+    free_among(options, candidates)
+}
+
 fn free_among(options: &LoadOptions, candidates: &[Candidate]) -> Option<u32> {
     let named = options.devices.as_ref()?;
     let used: Vec<&Candidate> = candidates.iter().filter(|c| named.contains(&c.ordinal)).collect();
@@ -107,6 +117,18 @@ mod tests {
         assert_eq!(free_among(&options, &rooms), Some(2));
         options.devices = Some(vec![0, 1, 2]);
         assert_eq!(free_among(&options, &rooms), None, "the drafter does not go to device 3");
+    }
+
+    /// A mixture split by layers keeps its DFlash drafter on the device with the head, so the
+    /// survey does not offer a card of its own even where the load leaves one unused.
+    #[test]
+    fn a_layer_split_offers_no_free_device_of_its_own() {
+        let mut options = LoadOptions::new("m");
+        options.devices = Some(vec![0]);
+        options.split = Some(SplitKind::Layer);
+        assert_eq!(free_device(&options), None);
+        let rooms = [candidate(0, Some(10 << 30), 1), candidate(1, Some(12 << 30), 2)];
+        assert_eq!(free_for(&options, &rooms), None);
     }
 
     /// One AMD card under RADV and AMDVLK is two Vulkan devices of one GPU: with the model on

@@ -538,6 +538,11 @@ struct Asked {
 pub(super) const MTP_AWAY: &str = "--draft-device: the MTP block on a device of its own is not \
                                    built yet; the DFlash drafter goes there (--drafters dflash)";
 
+/// Why `--draft-device` is refused for a mixture split by layers.
+pub(super) const LAYER_SPLIT_AWAY: &str = "--draft-device: a mixture split by layers keeps its \
+                                           DFlash drafter on the device with the output head, not \
+                                           on a card of its own";
+
 /// Why `--draft-device` is refused for a load that drafts with no DFlash drafter.
 pub(super) const NO_DFLASH: &str = "--draft-device without a DFlash drafter does nothing";
 
@@ -637,6 +642,11 @@ impl Asked {
         };
         // A drafter on a device of its own takes nothing of the head's but the rows of its taps
         // before they go (`ares_model::pipeline::away`).
+        if let Some(DraftDevice::Own(..)) = options.draft_device
+            && options.split == Some(SplitKind::Layer)
+        {
+            return Err(refuse(LAYER_SPLIT_AWAY));
+        }
         if let Some(DraftDevice::Own(..)) = options.draft_device
             && mtp.is_some()
         {

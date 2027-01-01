@@ -1787,6 +1787,22 @@ fn a_header_alone_that_carries_its_block_is_checked_for_drafting() {
     }
 }
 
+/// A mixture split by layers cannot run its DFlash drafter on a card of its own: the server
+/// refuses an explicit `--draft-device` before a device or a file is opened.
+#[test]
+fn a_draft_device_is_refused_for_a_mixture_under_a_layer_split() {
+    let w = world_with("layer-device", true, Some(&dflash_file()));
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    let options = LoadOptions {
+        drafters: Some(vec![Drafter::Dflash]),
+        draft_device: Some(DraftDevice::Own(1, None)),
+        split: Some(SplitKind::Layer),
+        ..w.options.clone()
+    };
+    let error = check(&gguf, &options).unwrap_err().to_string();
+    assert!(error.contains("split by layers") && error.contains("card of its own"), "{error}");
+}
+
 /// A drafter on a device of its own is the DFlash drafter: the MTP block there is not built, and
 /// the option without a model drafter does nothing. Both are refused from the options alone.
 #[test]

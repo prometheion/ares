@@ -609,15 +609,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     ) -> Result<Self, OpenError> {
         let device = ares_gpu::device_of(device).clone();
         let choice = |why: String| Err(OpenError::Choice(why));
-        if self.mtp.is_some() {
-            return choice(
-                "--draft-device: the MTP block on a device of its own is not built yet; the \
-                 DFlash drafter goes there"
-                    .into(),
-            );
-        }
-        if self.dflash.is_none() {
-            return choice("--draft-device without a model drafter does nothing".into());
+        if let Err(why) =
+            draft_device_refusal(&self.placement, self.mtp.is_some(), self.dflash.is_some())
+        {
+            return choice(why);
         }
         let (_, uuid) = B::identity(&device);
         if let Some(index) = part_on(&self.ordinals, &self.uuids, device.ordinal(), uuid) {
@@ -1321,8 +1316,59 @@ fn part_on(ordinals: &[u32], uuids: &[[u8; 16]], ordinal: u32, uuid: [u8; 16]) -
     ordinals.iter().zip(uuids).position(|(o, u)| *o == ordinal || (known && *u == uuid))
 }
 
+/// Why a mixture cannot run its DFlash drafter on a device of its own under `placement` or
+/// without that drafter, or `Ok(())` when its own device is allowed.
+fn draft_device_refusal(placement: &Placement, mtp: bool, dflash: bool) -> Result<(), String> {
+    if mtp {
+        return Err("--draft-device: the MTP block on a device of its own is not built yet; the \
+                    DFlash drafter goes there"
+            .into());
+    }
+    if !dflash {
+        return Err("--draft-device without a model drafter does nothing".into());
+    }
+    if placement.tensor.is_none() && placement.n_devices() > 1 {
+        return Err(
+            "--draft-device: a mixture split by layers keeps its DFlash drafter on the device \
+             with the output head, not on a card of its own"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::mixture::placement::DevicePlan;
+
+    /// A mixture split by layers keeps its DFlash drafter on the device with the head; a
+    /// `--draft-device` is refused in plain words. One device still allows a drafter of its own.
+    #[test]
+    fn with_draft_device_refuses_a_layer_split() {
+        let plan = |head: bool| DevicePlan {
+            layers: 0..4,
+            head,
+            weights: 0,
+            state: 0,
+            pools: 0,
+            step: 0,
+            slots: 0,
+            experts: 0,
+        };
+        let layer = Placement {
+            devices: vec![plan(false), plan(true)],
+            tensor: None,
+            trial: None,
+            layers: None,
+        };
+        let said = draft_device_refusal(&layer, false, true).unwrap_err();
+        assert!(said.contains("split by layers") && said.contains("card of its own"), "{said}");
+        assert!(said.contains("output head"), "{said}");
+        let one = Placement { devices: vec![plan(true)], tensor: None, trial: None, layers: None };
+        assert!(draft_device_refusal(&one, false, true).is_ok());
+    }
+
     /// The drafter's own device is refused where the model has a part on it, by its number or,
     /// on Vulkan, by its GPU: one card listed once for each of two drivers (RADV and AMDVLK)
     /// is one GPU under two numbers.
