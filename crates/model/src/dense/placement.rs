@@ -513,10 +513,9 @@ impl Placement {
         let Some(draft) = self.draft.as_ref().filter(|_| self.split == Split::Layer) else {
             return Vec::new();
         };
-        let holds = |d: &DevicePlan, layer: usize| d.blocks.get(layer).is_some_and(Option::is_some);
-        (self.devices[..draft.device].iter())
-            .map(|d| (0..layers.len()).filter(|tap| holds(d, layers[*tap])).collect())
-            .collect()
+        crate::pipeline::handover::taps_before(layers, draft.device, |device, layer| {
+            self.devices[device].blocks.get(layer).is_some_and(Option::is_some)
+        })
     }
 
     /// The draft plan when the next-token-prediction block drafts.

@@ -351,6 +351,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
                 older: &[],
             },
+            target_layers: &[],
         }),
         mtp_by_default: true,
         dflash: Some(Single {
@@ -364,6 +365,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "651a1b2930c9825080480f79cf38057e681c9b175d580a357c14f67cf77ccf49",
                 older: &[],
             },
+            target_layers: &[6, 20, 34, 48, 62],
         }),
         family: &[
             &[
@@ -837,6 +839,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
                 older: &[],
             },
+            target_layers: &[],
         }),
         mtp_by_default: true,
         dflash: Some(Single {
@@ -850,6 +853,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "541f4d6ee230747a34d4a2c6890e6e08cc8b19c461226dc1829701a544e46e8a",
                 older: &[],
             },
+            target_layers: &[6, 16, 26, 36, 46],
         }),
         family: &[
             &[
@@ -1400,6 +1404,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
                 older: &[],
             },
+            target_layers: &[],
         }),
         mtp_by_default: true,
         dflash: None,
@@ -1636,6 +1641,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
                 older: &[],
             },
+            target_layers: &[2, 14, 26, 38, 50],
         }),
         family: &[
             &[

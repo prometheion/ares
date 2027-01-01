@@ -423,6 +423,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         weights: &Weights<'_>,
     ) -> Result<Option<Arc<crate::blocks::rows::HostTable>>, ModelError> {
         let Some(file) = &self.dflash else { return Ok(None) };
+        let layers: Vec<usize> =
+            file.config.target_layers.iter().map(|layer| *layer as usize).collect();
+        part.open_taps(&self.placement, &layers, index, self.dflash_tap, cx.device, cx.ledger)?;
         if index != self.head_device() {
             return Ok(None);
         }

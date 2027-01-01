@@ -292,7 +292,8 @@ mod tests {
                 Quant { name, files: kept, table: false }
             })
             .collect();
-        let drafter = || Single { source: SOURCE, file: file("mtp.gguf", 10, 9).0 };
+        let drafter =
+            || Single { source: SOURCE, file: file("mtp.gguf", 10, 9).0, target_layers: &[] };
         let named = Named {
             name: "tiny",
             title: "Tiny",

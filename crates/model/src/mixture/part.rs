@@ -222,6 +222,10 @@ pub struct Options {
     pub trees: bool,
     /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
     pub lora: Option<Arc<crate::lora::LoraSet>>,
+    /// The model's layers a DFlash drafter reads, in its order (`dflash.target_layers`): the
+    /// plan counts the rows of its taps on a device that gives them (`--split layer`). Empty
+    /// without a drafter.
+    pub dflash_layers: Vec<usize>,
 }
 
 /// The window of the newest cells an MTP block's links attend over past the indexer's dense
@@ -287,6 +291,7 @@ impl Default for Options {
             mtp_window: MtpWindow::default(),
             trees: true,
             lora: None,
+            dflash_layers: Vec::new(),
         }
     }
 }
@@ -737,6 +742,11 @@ pub struct Part<B: MixtureGpu = Cuda> {
     dflash: crate::pipeline::dflash::Hooks<B>,
     /// The tap the DFlash drafter reads of this model.
     dflash_tap: crate::dflash::Tap,
+    /// The taps of a DFlash drafter on another device that this part gives or passes
+    /// (`pipeline::handover`).
+    taps: Option<crate::pipeline::handover::Taps<B>>,
+    /// The tap kernel on a device that gives the mean of the streams (`layer_input`).
+    tap_kernels: Option<B::DflashKernels>,
     /// The token embedding table on the host, for the part that embeds.
     token_rows: Option<Arc<HostTable>>,
     /// Rows of the next step that another source computed (`blocks/rows.rs`).
@@ -1236,6 +1246,8 @@ impl<B: MixtureGpu> Part<B> {
             predict,
             dflash: Default::default(),
             dflash_tap: crate::dflash::Tap::LayerInput,
+            taps: None,
+            tap_kernels: None,
             token_rows: None,
             spliced: Vec::new(),
             head_tokens: None,
