@@ -178,7 +178,9 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
   - The slots belong to every layer of the pool, so the layers give their coldest slots in
     proportion to what they have above a loan's floor (a row's picks, 10 for Flash-Next,
     `ExpertStore::scratch_floor`). What those held is evicted as usual; experts in the lent slots
-    that stay move on the device into the slots given (`SlotDevice::adopt`). The bookkeeping is the
+    that stay move on the device into the slots given (`SlotDevice::adopt`), behind the table entries the
+    store has written so far (`SlotDevice::order_moves`): a promotion's may still be on its way, and the
+    last one written is what the kernels read. The bookkeeping is the
     RAM tier's for the pieces it gives back (`Tier::vacate`).
   - A lent number is set aside in its `SlotSet` (`SlotSet::set_aside`): nothing takes it until the
     loan ends (`Tier::reopen`). This loan of scratch is not an upload "on loan" (`SlotSet::lend`);
@@ -400,6 +402,9 @@ every other request waiting for seconds.
   mixed input to the host where they lie among the pass's rows, the misses are split between the CPU
   and the link from the pass's picks as a wide step's are, and the CPU's sums go into their chunks'
   rows (`a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses`).
+  A step between the pieces of a paused pass waits for the copy of the micro-batch before it, since it
+  writes the scratch the copy reads, and a prompt read there leaves its own rows for the CPU behind the
+  pass's (`the_cpu_reads_the_rows_of_a_paused_pass_whatever_runs_between_its_pieces`).
 - *Guesses.* A pass guesses a layer's experts once its first micro-batches are on their way (as many
   as the ring sends ahead; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
   does not run the wide step's next-layer router.

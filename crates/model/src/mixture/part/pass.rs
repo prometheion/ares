@@ -636,6 +636,13 @@ impl<B: MixtureGpu> Part<B> {
         self.f.layer_slot.get(i).cloned().unwrap_or(0..0)
     }
 
+    /// While a pass is paused on the part: the rows of its running group, whose mixed input the CPU
+    /// may still have to read ([`Part::cpu_act`]).
+    pub(super) fn paused_rows(&self) -> Option<u32> {
+        let state = self.pass.as_ref().filter(|p| !p.active && !p.micro.is_empty())?;
+        Some(state.at.chunks.get(state.group.clone())?.iter().map(|c| c.rows).sum())
+    }
+
     /// Whether a pass runs on the part (it is open and not paused).
     pub fn in_pass(&self) -> bool {
         self.pass.as_ref().is_some_and(|p| p.active && !p.micro.is_empty())
@@ -807,6 +814,7 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         self.check(env)?;
         let stream = env.stream;
+        self.await_cpu_act(stream)?;
         let dims = env.record.dims();
         let n = dims.n_rows;
         let (wide, n_embd, hc) = (u64::from(self.wide), u64::from(self.n), u64::from(self.hc));
