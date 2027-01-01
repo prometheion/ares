@@ -53,100 +53,6 @@ struct Plan {
     segments: HashSet<u32>,
 }
 
-/// How much faster than it was so far the drive may get in the rest of the stop's time and still
-/// not reach what the stop gives up ([`Stop::look`]).
-const FASTER: f64 = 2.0;
-/// The part of the stop's time that is one [`Watched`] stretch: 5 s of two minutes.
-const STRETCH: u32 = 24;
-/// The stretches before anything is given up: a drive that stood still in one was not slow.
-const STRETCHES: u32 = 2;
-/// How long the stop waits for the writer before it looks again at what the drive will reach.
-const MOMENT: Duration = Duration::from_millis(100);
-
-/// How fast the writer wrote since the stop began, by stretches of the time it was writing.
-#[derive(Default)]
-pub(super) struct Watched {
-    stretch: Duration,
-    bytes: u64,
-    took: Duration,
-    stretches: u32,
-    /// The most bytes a second in one of the stretches.
-    fastest: f64,
-}
-
-impl Watched {
-    fn new(stretch: Duration) -> Self {
-        Self { stretch, ..Self::default() }
-    }
-
-    /// A record of `bytes` took the writer `took`.
-    pub(super) fn wrote(&mut self, bytes: u64, took: Duration) {
-        (self.bytes, self.took) = (self.bytes + bytes, self.took + took);
-        if self.took >= self.stretch && !self.took.is_zero() {
-            self.fastest = self.fastest.max(self.bytes as f64 / self.took.as_secs_f64());
-            self.stretches += 1;
-            (self.bytes, self.took) = (0, Duration::ZERO);
-        }
-    }
-
-    fn rate(&self) -> Option<f64> {
-        (self.stretches >= STRETCHES).then_some(self.fastest)
-    }
-}
-
-/// A stop on its way through its plan, while the devices are still held ([`Cache::drain`]).
-struct Stop {
-    plan: Vec<(Kind, ChainHash)>,
-    /// The record of the plan that goes now.
-    at: usize,
-    /// The drive does not reach what the plan has from here on.
-    reach: usize,
-    /// From here on no page of the plan has a buffer left to take.
-    taken: usize,
-    /// Pages and tails that are not written: nothing finds what follows them in their texts.
-    lost: HashSet<ChainHash>,
-    ends: Instant,
-    looked: Option<Instant>,
-    /// The memory the machine can spare for more buffers of checkpoints.
-    spare: u64,
-}
-
-impl Stop {
-    /// What the drive cannot reach any more, were it [`FASTER`] than in its fastest stretch so far:
-    /// the stop need not hold the devices for that, and its buffers are free for what comes before
-    /// it. A drive that has shown no rate yet may reach everything.
-    fn look(&mut self, ssd: &Ssd) {
-        let Some(rate) = ssd.watched.rate() else { return };
-        if self.looked.is_some_and(|looked| looked.elapsed() < MOMENT) {
-            return;
-        }
-        self.looked = Some(Instant::now());
-        let left = self.ends.saturating_duration_since(Instant::now()).as_secs_f64();
-        let reaches = (FASTER * rate * left) as u64;
-        let goes = |(kind, hash): &(Kind, ChainHash)| {
-            !self.lost.contains(hash) && !ssd.has_or_queued(*kind, *hash)
-        };
-        let rest = &self.plan[self.at..];
-        let sizes: Vec<u64> = rest
-            .iter()
-            .map(|record| if goes(record) { ssd.room_of(record.0) } else { 0 })
-            .collect();
-        // The bytes before each record: what the writer has comes first.
-        let mut before = ssd.waiting_bytes();
-        let fits = sizes.iter().take_while(|size| {
-            let begins = before < reaches;
-            before += **size;
-            begins
-        });
-        self.reach = self.at + fits.count();
-    }
-
-    /// Whether the drive does not reach the record that goes now.
-    fn beyond(&self) -> bool {
-        self.at >= self.reach
-    }
-}
-
 /// Whether every page of the text up to `hash` is where `follows` looks. `known` keeps the
 /// answers.
 pub(super) fn is_whole(
@@ -185,18 +91,16 @@ impl Cache {
     /// The order is the same whether or not the drive kept up before. Of what the directory
     /// cannot hold, the end of this order is not written ([`Cache::plan_stop`]).
     ///
-    /// The devices can go when this returns: [`Late`] writes the queue without them, until
-    /// [`SsdConfig::stop_limit`] after now. So what lies in RAM costs no wait, and what lies on the
-    /// devices alone waits only for a buffer. It gets one that holds nothing, one of a page the
-    /// drive has, or a new one; one of a page at the end of the plan which the drive will not
-    /// reach ([`Stop::look`]); and otherwise the next the writer gives back. What the drive can
-    /// take in its time is never given up for an earlier end.
+    /// The devices can go when this returns: [`Late`] writes the queue without them, until `ends`
+    /// ([`LateWriters::stop_ends`]). So what lies in RAM costs no wait, and what lies on the devices
+    /// alone waits only for a buffer, as long as the stop has for the drive.
     ///
     /// [`Late`]: late::Late
     pub(crate) fn drain(
         &mut self,
         pool: &mut PagePool,
         exec: &mut dyn Executor,
+        ends: Instant,
     ) -> Option<late::Late> {
         self.release_landed(pool);
         self.settle_leaving(pool, exec);
@@ -208,8 +112,6 @@ impl Cache {
             job.failed = true;
             taken_back.extend(job.state_parts.take().map(|parts| (job.unwritten(), parts)));
         }
-        let ends = Instant::now() + ssd.stop_limit;
-        ssd.watched = Watched::new(ssd.stop_limit / STRETCH);
         self.draining = Some(ends);
         ssd.hold(false);
         for (unwritten, parts) in taken_back {
@@ -225,53 +127,27 @@ impl Cache {
         let plan = self.plan_stop(&states, replaced, &left_behind);
         self.used_in_order(&plan);
         self.keep_planned(&plan);
-        let mut stop = Stop {
-            at: 0,
-            reach: plan.len(),
-            taken: plan.len(),
-            lost: HashSet::new(),
-            ends,
-            looked: None,
-            spare: self
-                .books
-                .as_ref()
-                .and_then(crate::ram::PinnedRam::spare_of_the_machine)
-                .unwrap_or(0),
-            plan,
-        };
-        let (mut batch, mut notes) = (Vec::new(), Vec::new());
-        while stop.at < stop.plan.len() && !self.stop_is_over() {
-            let (kind, hash) = stop.plan[stop.at];
-            let before = self.follows_at_stop(hash).map(|(before, _)| before);
-            if before.is_some_and(|before| stop.lost.contains(&before)) {
-                stop.lost.insert(hash);
-            }
-            if !stop.lost.contains(&hash) {
-                match kind {
-                    Kind::Page => {
-                        self.stop_page(pool, exec, hash, &mut stop, &mut batch, &mut notes);
-                    }
-                    Kind::State => {
-                        self.carry_out(
-                            pool,
-                            exec,
-                            std::mem::take(&mut batch),
-                            std::mem::take(&mut notes),
-                        );
-                        self.stop_state(pool, exec, hash, &left_behind, &mut stop);
+        let books = self.books.as_ref();
+        let spare = books.and_then(crate::ram::PinnedRam::spare_of_the_machine).unwrap_or(0);
+        let mut run = Vec::new();
+        for record in &plan {
+            match *record {
+                (Kind::Page, hash) => run.push(hash),
+                (Kind::State, hash) => {
+                    self.stop_pages(pool, exec, &std::mem::take(&mut run));
+                    if !self.stop_is_over() {
+                        self.stop_state(pool, exec, hash, &left_behind, spare);
                     }
                 }
             }
-            stop.at += 1;
         }
-        self.carry_out(pool, exec, batch, notes);
+        self.stop_pages(pool, exec, &run);
 
         let mut ssd = self.ssd.take()?;
         for job in &mut ssd.jobs {
             std::mem::take(&mut job.held).release(pool);
         }
         ssd.jobs.clear();
-        let Stop { plan, .. } = stop;
         let dropped = plan.iter().filter(|(kind, hash)| !ssd.has_or_queued(*kind, *hash)).count();
         let wanted = states[..replaced].iter().map(|(_, hash)| *hash).collect();
         Some(late::Late { ssd, plan, wanted, dropped, ends })
@@ -280,7 +156,9 @@ impl Cache {
     /// [`Cache::drain`] and all that follows, for a test that looks at the level afterwards.
     #[cfg(test)]
     pub(crate) fn drain_all(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
-        self.ssd = self.drain(pool, exec).map(|late| late.write(|| false));
+        let limit = self.ssd.as_ref().expect("a level on SSD").stop_limit;
+        let late = self.drain(pool, exec, Instant::now() + limit);
+        self.ssd = late.map(|late| late.write(|ends| ends));
     }
 
     /// Of the pages in RAM those of `plan` are kept until they are written, also where the devices,
@@ -545,11 +423,11 @@ impl Cache {
         exec: &mut dyn Executor,
         hash: ChainHash,
         left_behind: &HashSet<ChainHash>,
-        stop: &mut Stop,
+        spare: u64,
     ) {
         if self.ssd.as_ref().is_none_or(|ssd| ssd.has_or_queued(Kind::State, hash))
             || !self.due_at_stop(hash, left_behind)
-            || !self.stop_state_room(stop)
+            || !self.stop_state_room(spare)
         {
             return;
         }
@@ -579,133 +457,84 @@ impl Cache {
 
     /// Waits until a buffer for a checkpoint is there ([`Cache::state_room`] takes it). Past the
     /// buffers the plan of the RAM counts ([`SsdConfig::transit_ram`]) more are made, as far as
-    /// the engine's limit and the machine have room. `false` when none is to be had, or the
-    /// drive does not reach the checkpoint.
-    fn stop_state_room(&mut self, stop: &mut Stop) -> bool {
+    /// the engine's limit has room for them and a page, and the machine for them: it had `spare`
+    /// when the stop began. `false` when none is to be had.
+    fn stop_state_room(&mut self, spare: u64) -> bool {
         loop {
             let Some(ssd) = &mut self.ssd else { return false };
             if ssd.spare_state_buffers() > 0 {
                 return true;
             }
-            let (more, one) = (ssd.more_state_bytes(), ssd.room_of(Kind::State));
+            let (one, page) = (ssd.durable.state_room(), ssd.durable.page_room());
+            let more = ssd.more_state_bytes() + one;
             if let Some(books) = &self.books
-                && books.unbooked() >= more + one
-                && stop.spare >= more + one
+                && books.unbooked() >= more + page
+                && spare >= more
                 && books.spare_of_the_machine().is_some_and(|spare| spare >= one)
             {
                 ssd.state_buffers += 1;
                 return true;
             }
-            stop.look(ssd);
-            if stop.beyond() || self.stop_is_over() {
-                return false;
-            }
-            if self.wait_for_writer_at_most(Some(Kind::State), MOMENT) == Wait::Idle {
+            if self.wait_for_writer(Some(Kind::State)) != Wait::Done {
                 return false;
             }
         }
     }
 
-    /// The page or tail `hash` goes to the drive, unless it has it: from its buffer in RAM, or
-    /// from the devices through one, a batch at a time.
-    fn stop_page(
-        &mut self,
-        pool: &mut PagePool,
-        exec: &mut dyn Executor,
-        hash: ChainHash,
-        stop: &mut Stop,
-        batch: &mut Vec<Transfer>,
-        notes: &mut Vec<Note>,
-    ) {
-        if self.ssd.as_ref().is_none_or(|ssd| ssd.has_or_queued(Kind::Page, hash)) {
-            return;
-        }
-        // The state of a tail may have found no buffer.
-        let stated = |ssd: &Ssd| ssd.has_or_queued(Kind::State, hash);
-        if self.is_tail(hash) && !self.ssd.as_ref().is_some_and(stated) {
-            return;
-        }
-        if let Some(ram) = self.in_ram.as_ref().filter(|ram| ram.get(hash).is_some()) {
-            if ram.ready(hash) {
-                self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
-                self.clean(Item::Page, hash);
+    /// The pages and tails `names` go to the drive in this order, unless it has
+    /// them: from their buffers in RAM, or from the devices through buffers of
+    /// RAM, a batch at a time.
+    fn stop_pages(&mut self, pool: &mut PagePool, exec: &mut dyn Executor, names: &[ChainHash]) {
+        let (mut batch, mut notes) = (Vec::new(), Vec::new());
+        for hash in names.iter().copied() {
+            if self.stop_is_over() {
+                break;
             }
-            return;
-        }
-        let index = &self.index;
-        let page = index.page(hash).map(|(page, ..)| page).or_else(|| index.tail_page(hash));
-        let (Some(page), Some((parent, depth))) = (page, self.follows_at_stop(hash)) else {
-            return;
-        };
-        let Some(parts) = self.stop_page_room(pool, exec, stop, batch, notes) else {
-            if let Some(ram) = &mut self.in_ram {
-                ram.counters.pages_dropped += 1;
-            }
-            stop.lost.insert(hash);
-            return;
-        };
-        self.ssd.as_mut().expect("checked above").queue(Kind::Page, hash);
-        batch.push(Transfer {
-            kind: TransferKind::PageOut,
-            object: page.0,
-            keep_form: false,
-            tail: false,
-            parts,
-            ok: false,
-        });
-        notes.push(Note::CardsOut { hash, parent, depth });
-        if batch.len() as u64 >= RESERVE {
-            self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
-        }
-    }
-
-    /// A buffer for the page of the devices that goes now ([`Cache::drain`]).
-    fn stop_page_room(
-        &mut self,
-        pool: &mut PagePool,
-        exec: &mut dyn Executor,
-        stop: &mut Stop,
-        batch: &mut Vec<Transfer>,
-        notes: &mut Vec<Note>,
-    ) -> Option<Vec<TransitPart>> {
-        loop {
-            if let Some(parts) = self.ram_buffer() {
-                return Some(parts);
-            }
-            if !batch.is_empty() {
-                self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
+            if self.ssd.as_ref().is_none_or(|ssd| ssd.has_or_queued(Kind::Page, hash)) {
                 continue;
             }
-            stop.look(self.ssd.as_ref()?);
-            if stop.beyond() || self.stop_is_over() {
-                return None;
-            }
-            if self.take_unreached(stop) {
+            // The state of a tail may have found no buffer.
+            let stated = |ssd: &Ssd| ssd.has_or_queued(Kind::State, hash);
+            if self.is_tail(hash) && !self.ssd.as_ref().is_some_and(stated) {
                 continue;
             }
-            if self.wait_for_writer_at_most(Some(Kind::Page), MOMENT) == Wait::Idle {
-                // The writer has no page: it gets the next one of the plan that lies in RAM.
-                let ram = self.in_ram.as_ref()?;
-                let next = stop.plan[stop.at..]
-                    .iter()
-                    .find(|(kind, hash)| *kind == Kind::Page && ram.ready(*hash))?;
-                self.clean(Item::Page, next.1);
+            if let Some(ram) = self.in_ram.as_ref().filter(|ram| ram.get(hash).is_some()) {
+                if ram.ready(hash) {
+                    self.carry_out(
+                        pool,
+                        exec,
+                        std::mem::take(&mut batch),
+                        std::mem::take(&mut notes),
+                    );
+                    self.clean(Item::Page, hash);
+                }
+                continue;
+            }
+            let index = &self.index;
+            let page = index.page(hash).map(|(page, ..)| page).or_else(|| index.tail_page(hash));
+            let (Some(page), Some((parent, depth))) = (page, self.follows_at_stop(hash)) else {
+                continue;
+            };
+            let Some(parts) = self.page_room(pool, exec, &mut batch, &mut notes, Some(0)) else {
+                if let Some(ram) = &mut self.in_ram {
+                    ram.counters.pages_dropped += 1;
+                }
+                continue;
+            };
+            self.ssd.as_mut().expect("checked above").queue(Kind::Page, hash);
+            batch.push(Transfer {
+                kind: TransferKind::PageOut,
+                object: page.0,
+                keep_form: false,
+                tail: false,
+                parts,
+                ok: false,
+            });
+            notes.push(Note::CardsOut { hash, parent, depth });
+            if batch.len() as u64 >= RESERVE {
+                self.carry_out(pool, exec, std::mem::take(&mut batch), std::mem::take(&mut notes));
             }
         }
-    }
-
-    /// Gives up the last page of the plan that lies in RAM and that the drive does not reach.
-    fn take_unreached(&mut self, stop: &mut Stop) -> bool {
-        let Some(ram) = &self.in_ram else { return false };
-        while stop.taken > stop.reach {
-            stop.taken -= 1;
-            let (kind, hash) = stop.plan[stop.taken];
-            if kind == Kind::Page && ram.ready(hash) {
-                self.ram_give_up(Item::Page, hash);
-                stop.lost.insert(hash);
-                return true;
-            }
-        }
-        false
+        self.carry_out(pool, exec, batch, notes);
     }
 }

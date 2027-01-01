@@ -435,9 +435,7 @@ impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
             None => log_all_in_vram(context),
         }
         let booking = Booking::of(&self.held, budget.page_locked());
-        Ok(Loaded::new(runtime, self.name, self.held, budget.takes(self.site))
-            .with_cache(budget.ssd.as_ref())
-            .booking(booking))
+        Ok(Loaded::new(runtime, self.name, self.held, budget.takes(self.site)).booking(booking))
     }
 }
 

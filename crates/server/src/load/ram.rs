@@ -145,7 +145,6 @@ impl Budget {
         // not in the books of page-locked memory, and they count against the
         // limit here.
         let ssd = options.cache.as_ref().map(|dir| SsdConfig {
-            model: super::late_name(options),
             write_budget: options.cache_write_budget,
             log: Some(SsdLog(Arc::new(|warn, line| match warn {
                 true => tracing::warn!("{line}"),

@@ -17,7 +17,7 @@ the release's notes.
 
 ### Bug fixes
 
-- With `--cache`, a stop or an unload frees the GPUs without waiting for the drive; the process can live up to two minutes longer and writes the prompt cache. A load of another model cuts that after ten seconds (#29)
+- With `--cache`, a stop or an unload frees the GPUs before the drive has the whole prompt cache, where `--ram` has room for what only they hold; the next load still waits until it is written (#29)
 
 ### Other
 

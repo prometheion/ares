@@ -688,6 +688,11 @@ impl Cache {
         self
     }
 
+    /// When the time of a stop that begins now is over ([`LateWriters::stop_ends`]).
+    pub(crate) fn stop_ends(&self) -> Instant {
+        self.ssd.as_ref().map_or_else(Instant::now, ssd::Ssd::stop_ends)
+    }
+
     /// The engine has gone: only what its late writer still holds is in its books.
     pub(crate) fn retire(&self) {
         if let Some(books) = &self.books {

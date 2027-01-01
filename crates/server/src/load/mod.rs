@@ -271,8 +271,6 @@ pub struct Loaded {
     /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
     /// the model is gone (`host_heap::Booking`).
     booking: Option<host_heap::Booking>,
-    /// What its late writer is called, when it has a prompt cache on SSD ([`late_name`]).
-    late: Option<String>,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -349,7 +347,6 @@ impl Loaded {
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
             booking: None,
-            late: None,
         }
     }
 
@@ -358,12 +355,6 @@ impl Loaded {
     /// loaded.
     pub(crate) fn booking(mut self, booking: Option<host_heap::Booking>) -> Self {
         self.booking = booking;
-        self
-    }
-
-    /// The model has the prompt cache `ssd` on SSD, when it has one.
-    pub(crate) fn with_cache(mut self, ssd: Option<&ares_runtime::SsdConfig>) -> Self {
-        self.late = ssd.map(|ssd| ssd.model.clone());
         self
     }
 
@@ -411,9 +402,10 @@ impl Loaded {
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, gone, booking, late, .. } = self;
-        // Its page-locked buffers keep the devices' contexts open until they are written.
-        let late_writer = late.is_some_and(|model| LateWriters::writes(&model));
+        let Self { mut runtime, held, name, free_loaded, gone, booking, .. } = self;
+        // The page-locked buffers of a prompt cache keep the devices' contexts open until they are
+        // written.
+        let late_writer = LateWriters::busy();
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -481,7 +473,7 @@ impl Loaded {
                         Bytes(after.free),
                         match late_writer {
                             true =>
-                                "; the prompt cache is still being written, which keeps its context",
+                                "; a prompt cache is still being written, which keeps its context",
                             false => "",
                         },
                     );
@@ -633,13 +625,19 @@ impl Loader for DeviceLoader {
         // What is kept of the drafters is for the RAM that was named; each load has what the
         // other models leave of it.
         options.ram = site.named_ram;
-        let loaded = crate::names::resolve(&options).and_then(|options| {
+        // Here for the choice of the drafters, which reads files and devices before a load does.
+        let free = wait_for_late_writers(&self.stop);
+        let loaded = free.and_then(|()| crate::names::resolve(&options)).and_then(|options| {
             let mut one = |options: &LoadOptions| {
                 let options = LoadOptions { ram: site.ram, ..options.clone() };
                 load_until(&options, site, &self.stop)
             };
-            let (mode, rooms) = (self.drafters, &vram::rooms);
-            drafters::load(&options, mode, site.beside, &self.stop, rooms, &mut one)
+            // Read when the devices are free of the load before.
+            let rooms = |options: &LoadOptions| {
+                let _ = wait_for_late_writers(&self.stop);
+                vram::rooms(options)
+            };
+            drafters::load(&options, self.drafters, site.beside, &self.stop, &rooms, &mut one)
         });
         match loaded {
             Ok(loaded) => {
@@ -879,13 +877,7 @@ fn load_until(
     let begun = Instant::now();
     let options = &crate::names::resolve(options)?;
     // Before anything is planned: what the last model's prompt cache still holds is free then.
-    if LateWriters::busy() {
-        crate::tell!(
-            "waiting for the prompt cache of the model before: until it is written if this is the \
-             same model, ten seconds if it is another"
-        );
-        LateWriters::before_load(&late_name(options));
-    }
+    wait_for_late_writers(stop)?;
     let gguf = open(options)?;
     debug_assert!(!gguf.is_hollow(), "a model opened from its file");
     crate::progress::total(gguf.file_size());
@@ -913,10 +905,17 @@ fn load_until(
     (model.load)(gguf, options, site, stop, begun)
 }
 
-/// What the late writer of the model of `options` is called ([`LateWriters`]): a reload knows its
-/// own by the model's file.
-fn late_name(options: &LoadOptions) -> String {
-    options.model.display().to_string()
+/// Waits until the prompt caches of the models before are on the drive. Refuses the load when
+/// `stop` is set meanwhile.
+fn wait_for_late_writers(stop: &AtomicBool) -> Result<(), LoadError> {
+    if LateWriters::busy() {
+        crate::tell!("waiting until the prompt cache of the model before is written");
+        let ended = LateWriters::finish(|| stop.load(Ordering::Acquire));
+        if !ended && stop.load(Ordering::Acquire) {
+            return Err(refuse("stopped before the model was loaded"));
+        }
+    }
+    Ok(())
 }
 
 /// The end of the load of `loaded` for people: what drafts, and whether a `stop` came meanwhile.

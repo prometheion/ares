@@ -155,15 +155,18 @@ conversation is long, and every turn sends all of it again.
 - **What it costs:** space on the drive (`--cache-size`), writes that wear it
   (`--cache-write-budget` limits them), and a longer stop, which writes what RAM and the GPUs hold.
   Texts under 2048 tokens are not kept.
-- **Stopping the server:** the GPUs are free first, as soon as RAM has taken what only they hold. The
-  process then writes for up to two minutes, and the last flush of a busy drive can add to that. Stop
-  it with Ctrl-C or SIGTERM and let it finish (`docker stop -t 180`, or `TimeoutStopSec=180` in a
-  systemd unit: their defaults are 10 s and 90 s). One more signal during this wait cuts it. What is
-  not written is read again: the conversations used longest ago come last, so they are the first to
-  miss.
-- **Unloading a model:** the same, while the server goes on. If the same model is loaded again, the
-  load waits until everything is written. If another model is loaded, it waits ten seconds; what is
-  not on the drive by then is dropped, the newest conversations last.
+- **Stopping the server:** what is not on the drive yet is written, for up to two minutes for each
+  loaded model, and the last flush of a busy drive can add to that. Where `--ram` and the machine have
+  room for what only the GPUs hold, the GPUs are free before that; with too little room they wait for
+  the drive. Stop the server with Ctrl-C or SIGTERM and let it finish (`docker stop -t 180`, or
+  `TimeoutStopSec=180` in a systemd unit, for one model: their defaults are 10 s and 90 s). A second
+  signal ends the running requests and does not cut the writing. A third ends the process at once.
+  What is not written is read again: the conversations used longest ago come last, so they are the
+  first to miss. Start the next server when the old process has ended: one that starts
+  earlier finds the cache in use and runs without it.
+- **Unloading a model:** the same, while the server goes on. The next load, of this model or another,
+  waits until everything is written. So a switch to another model takes as long in all as if the
+  GPUs had waited.
 - **Privacy:** what is kept is computed from your conversations: use a directory that only you can read.
 
 | Option | Meaning | Default |
@@ -398,7 +401,7 @@ cache or not:
 | --- | --- |
 | load of the 27B (Q4_K_S), until it serves | 22 to 44 s |
 | load of Flash-Next (IQ2_XS, `--ram` 8 to 16 GiB), until it serves | 40 to 66 s; its first load on a machine longer by the warm-up that writes its usage profile |
-| unload | 1 to 10 s; more with `--cache` when RAM has no room for what only the GPUs hold, until the drive has made some |
+| unload | 1 to 10 s; more with `--cache` when `--ram` has no room for what only the GPUs hold, until the drive has made some |
 
 ```ini
 [*]

@@ -181,8 +181,6 @@ pub struct SsdConfig {
     /// How long the drive has at most to take what an engine that ends still holds
     /// ([`SsdConfig::new`]: two minutes). What a next start needs goes first.
     pub stop_limit: Duration,
-    /// What the model is called where a load asks for it ([`LateWriters::before_load`]).
-    pub model: String,
     /// The most bytes the level writes in a day (any 24 hours), `--cache-write-budget`:
     /// once they are written, it keeps only what RAM holds until the oldest of them is a day
     /// old, and reads on as before. `None`: no limit.
@@ -263,7 +261,6 @@ impl SsdConfig {
             min_cells: 2048,
             patience: PATIENCE,
             stop_limit: STOP_LIMIT,
-            model: String::new(),
             write_budget: None,
             log: None,
             before_write: None,
@@ -519,10 +516,10 @@ fn write_one(
     done: &Sender<WriteDone>,
 ) -> bool {
     let WriteJob { kind, hash, parent, depth, parts, .. } = job;
-    let begun = Instant::now();
     if let Some(gate) = &shared.before_write {
         (gate.0)();
     }
+    let begun = Instant::now();
     let bytes = shared.write(kind, hash, parent, depth, &parts).ok();
     *unsynced = unsynced.or(Some(begun));
     let ns = begun.elapsed().as_nanos() as u64;
@@ -689,10 +686,6 @@ pub(crate) struct Ssd {
     writing_states: usize,
     /// The most buffers for checkpoints the level makes: [`STATE_BUFFERS`], and more as it stops.
     state_buffers: usize,
-    /// How fast the writer is as the level stops.
-    watched: stop::Watched,
-    /// [`SsdConfig::model`].
-    model: String,
     /// What was written in the last day, and the most a day may take.
     pub(super) day: WrittenDay,
     budget: Option<u64>,
@@ -880,8 +873,6 @@ impl Ssd {
             writing: 0,
             writing_states: 0,
             state_buffers: STATE_BUFFERS,
-            watched: stop::Watched::default(),
-            model: config.model.clone(),
             day: WrittenDay::new(Some(config.dir.join(day::FILE)), day::now()),
             budget: config.write_budget,
             log: config.log.clone(),
@@ -975,9 +966,6 @@ impl Ssd {
                 self.counters.bytes_written += bytes;
             }
         }
-        if done.bytes.is_some_and(|bytes| bytes > 0) {
-            self.watched.wrote(self.room_of(done.kind), Duration::from_nanos(done.ns));
-        }
         if let Some(bytes) = done.bytes {
             self.day.add(bytes, day::now());
         }
@@ -994,24 +982,15 @@ impl Ssd {
         dropped
     }
 
-    /// The most bytes a record of `kind` has.
-    fn room_of(&self, kind: Kind) -> u64 {
-        match kind {
-            Kind::Page => self.durable.page_room(),
-            Kind::State => self.durable.state_room(),
-        }
-    }
-
-    /// The bytes with the writer, by [`Ssd::room_of`] each record.
-    fn waiting_bytes(&self) -> u64 {
-        self.with_writer(Some(Kind::Page)) as u64 * self.room_of(Kind::Page)
-            + self.writing_states as u64 * self.room_of(Kind::State)
+    /// When the time of a stop that begins now is over ([`LateWriters::stop_ends`]).
+    pub(super) fn stop_ends(&self) -> Instant {
+        LateWriters::stop_ends(self.stop_limit)
     }
 
     /// The bytes of the buffers for checkpoints past those the engine's plan counts
     /// ([`SsdConfig::transit_ram`]).
     pub(super) fn more_state_bytes(&self) -> u64 {
-        (self.state_buffers - STATE_BUFFERS) as u64 * self.room_of(Kind::State)
+        (self.state_buffers - STATE_BUFFERS) as u64 * self.durable.state_room()
     }
 
     /// The directory of the store.

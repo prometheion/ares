@@ -1,4 +1,5 @@
-//! A server load waits for the prompt cache's late writers before it opens the model or plans.
+//! A load and the end of the server wait for what the prompt caches of the models before still
+//! write.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,11 +9,14 @@ use std::time::{Duration, Instant};
 use ares_api::{Engine, Event, EventSink, GenerateRequest, Prompt, RequestId, Sampling};
 use ares_runtime::testing::HostExecutor;
 use ares_runtime::{
-    Machine, PinnedRam, Rule, Runtime, RuntimeConfig, Split, SsdConfig, SsdGate, SyntheticConfig,
-    SyntheticModel,
+    LateWriters, Machine, PinnedRam, Rule, Runtime, RuntimeConfig, Split, SsdConfig, SsdGate,
+    SyntheticConfig, SyntheticModel,
 };
-use ares_server::load;
+use ares_server::load::{self, DeviceLoader};
+use ares_server::models::{Models, SystemClock};
+use ares_server::options::ModelOptions;
 use ares_server::plan::LoadOptions;
+use ares_server::preset::Presets;
 
 const PAGE: u32 = 16;
 const CHECKPOINT: u64 = 4096;
@@ -77,10 +81,11 @@ fn ask(rt: &Runtime, prompt: &str) -> String {
     "done".to_owned()
 }
 
-/// The server's load waits for the late writer before it opens the model, so that planning reads
-/// an `available` the released buffers raised.
+/// A load waits for the late writer before it plans, so that the planning reads what the machine
+/// has without its buffers. Once the server stops, the load ends at once and the end of the server
+/// waits; neither cuts the writer.
 #[test]
-fn the_server_load_waits_for_late_buffers_before_it_plans_with_a_rising_available() {
+fn a_load_and_the_end_of_the_server_wait_for_the_late_writer() {
     let dir = TempDir::new("rising");
     let held = Arc::new(Mutex::new(None::<PinnedRam>));
     let used_by = held.clone();
@@ -110,18 +115,17 @@ fn the_server_load_waits_for_late_buffers_before_it_plans_with_a_rising_availabl
     let ram = PinnedRam::following(RAM_LIMIT, &machine);
     *held.lock().unwrap_or_else(|e| e.into_inner()) = Some(ram.clone());
 
-    let armed = Arc::new(AtomicBool::new(false));
-    let slow = armed.clone();
+    let shut = Arc::new(AtomicBool::new(false));
+    let stands = shut.clone();
     let before_write = SsdGate(Arc::new(move || {
-        if slow.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(5));
+        while stands.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }));
     let at = SsdConfig {
         min_cells: 48,
         segment_bytes: 64 << 10,
         patience: Duration::from_secs(600),
-        stop_limit: Duration::from_secs(30),
         before_write: Some(before_write),
         ..SsdConfig::new(&dir.0, 1 << 30)
     };
@@ -143,17 +147,49 @@ fn the_server_load_waits_for_late_buffers_before_it_plans_with_a_rising_availabl
         .with_ram(ram.clone());
     let rt = Runtime::start(model, Box::new(host), runtime_config).expect("the engine starts");
     let _ = ask(&rt, &"a".repeat(200));
-    armed.store(true, Ordering::SeqCst);
+    shut.store(true, Ordering::SeqCst);
     rt.shutdown();
     drop(rt);
     assert!(ram.used() > 0, "the late writer holds no buffer of the old engine");
 
     assert!(load::follow(machine.clone()), "the server's machine was already set");
-    let missing = dir.0.join("missing.gguf");
-    let loader = std::thread::spawn(move || load::load(&LoadOptions::new(missing)));
-    let result = loader.join().expect("the load thread");
-    let error = result.expect_err("the missing file cannot be opened");
-    assert!(error.to_string().contains("cannot open the model"), "{error}");
-    let look = machine.look().expect("the machine says what it has");
-    assert_eq!(look.available, HIGH, "the server load went on before the late buffers were let go");
+    let missing = LoadOptions::new(dir.0.join("missing.gguf"));
+    let waits = |work: Box<dyn FnOnce() -> String + Send>| {
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || done.send(work()));
+        ended
+    };
+    let (options, seen) = (missing.clone(), machine.clone());
+    let load = waits(Box::new(move || {
+        let error = load::load(&options).expect_err("the file is missing");
+        let look = seen.look().expect("the machine says what it has");
+        assert_eq!(look.available, HIGH, "the load went on before the late buffers were let go");
+        error.to_string()
+    }));
+    let presets = Presets::single(ModelOptions { load: missing, ..ModelOptions::default() });
+    let server = waits(Box::new(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let id = presets.models[0].id.clone();
+            let clock = Arc::new(SystemClock::default());
+            let models = Arc::new(Models::start(presets, Arc::new(DeviceLoader::default()), clock));
+            let asked = models.clone();
+            let loading = tokio::spawn(async move { asked.wait_loaded(&id).await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            models.stop_loads();
+            let ended = tokio::time::timeout(Duration::from_secs(20), loading).await;
+            let ended = format!("{:?}", ended.expect("the load ends at the stop").unwrap());
+            assert!(LateWriters::busy(), "the stop cut the writer");
+            models.shutdown().await;
+            assert!(!LateWriters::busy(), "the server did not wait");
+            ended
+        })
+    }));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(load.try_recv().is_err() && server.try_recv().is_err(), "they did not wait");
+    shut.store(false, Ordering::SeqCst);
+    let ended = server.recv_timeout(Duration::from_secs(60)).expect("the server ends");
+    assert!(ended.contains("stopped before the model was loaded"), "{ended}");
+    let error = load.recv_timeout(Duration::from_secs(60)).expect("the load ends");
+    assert!(error.contains("cannot open the model"), "{error}");
 }

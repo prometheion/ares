@@ -1213,7 +1213,10 @@ impl Conductor {
             self.copies_alone();
         }
         let late = match (&mut self.cache, &self.failed) {
-            (Some(cache), None) => cache.drain(&mut self.pool, &mut *self.exec),
+            (Some(cache), None) => {
+                let ends = cache.stop_ends();
+                cache.drain(&mut self.pool, &mut *self.exec, ends)
+            }
             _ => None,
         };
         self.exec.shutdown();

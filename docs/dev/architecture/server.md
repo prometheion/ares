@@ -23,9 +23,8 @@ What a request means, field by field, is in [API](api.md). The options a user se
 
 A client that disconnects frees its sequence. The first signal lets running requests finish;
 the second ends them, and the third ends the process at once. The devices are released before the
-process exits. After that the prompt cache's late writers have the rest of their two minutes
-([Prompt cache](prompt-cache.md)); one more signal during this wait cuts it, whatever signals came
-before.
+process exits, and after them the prompt caches are written to the end
+([Prompt cache](prompt-cache.md)).
 
 ## Where the code is
 
@@ -731,10 +730,10 @@ nothing loaded holds no device memory.
 
 Without `--cache` the prefix cache does not outlive its model: its cells are VRAM pages and its
 checkpoints page-locked RAM, and keeping them would keep the memory the unload is for. With
-`--cache` what is worth keeping is written to the SSD, for the most part after the devices are
-free, and a load of the same file with the same formats and split waits for that and resumes from
-there ([Prompt cache](prompt-cache.md)). A load of another model waits ten seconds for it, before
-anything is planned (`LateWriters::before_load`), and then cuts it.
+`--cache` what is worth keeping is written to the SSD, after the devices are free where `--ram` has
+room for what only they hold, and a load of the same file with the same formats and split resumes
+from there ([Prompt cache](prompt-cache.md)). Every load waits until it is written, before anything
+is planned.
 
 ### Endpoints
 
@@ -769,9 +768,7 @@ running requests; a forced unload is not built.
   finishes only its weights: the loader is told (`Loader::stop`, `Models::stop_loads`) and the
   fill of the expert tiers that follows ends at its next turn (`Qwen4Exp::with_stop`). Nothing more
   is loaded, and a request waiting for an unloaded model is told the server stops
-  (`Models::drain`). Loaded models serve running requests until the shutdown. One task counts the
-  signals from the start to the end of the process (`Signals::counted` in `main.rs`), so the third
-  ends it also while models are unloaded.
+  (`Models::drain`). Loaded models serve running requests until the shutdown.
 
 ### Limits
 

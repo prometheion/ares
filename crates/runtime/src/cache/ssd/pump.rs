@@ -196,11 +196,6 @@ impl Cache {
     /// has none of the `kind` that is wanted. This is the one place where the
     /// step loop waits for the drive.
     pub(in crate::cache) fn wait_for_writer(&mut self, kind: Option<Kind>) -> Wait {
-        self.wait_for_writer_at_most(kind, Duration::MAX)
-    }
-
-    /// [`Cache::wait_for_writer`], `most` at a time.
-    pub(super) fn wait_for_writer_at_most(&mut self, kind: Option<Kind>, most: Duration) -> Wait {
         let draining = self.draining;
         let Some(ssd) = &mut self.ssd else { return Wait::Idle };
         if ssd.with_writer(kind) == 0 {
@@ -208,11 +203,10 @@ impl Cache {
         }
         let done = ssd.from_writer.try_recv().ok().or_else(|| {
             let begun = Instant::now();
-            let left = match draining {
+            let most = match draining {
                 Some(end) => end.saturating_duration_since(begun),
                 None => ssd.pace.left(begun),
             };
-            let most = left.min(most);
             if most.is_zero() {
                 return None;
             }

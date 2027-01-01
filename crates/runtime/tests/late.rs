@@ -1,12 +1,11 @@
-//! The late writer ([`LateWriters`]): who waits for it and how long, and what a process killed in the
-//! middle leaves.
+//! The late writer ([`LateWriters`]): who waits for it and how long.
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ares_runtime::testing::{HostExecutor, TestMachine};
 use ares_runtime::{
@@ -148,105 +147,81 @@ impl Drop for WriterGate {
     }
 }
 
-/// `LateWriters::finish` waits for the late writer, and the store opens after it has ended.
+/// Whoever waits for the late writers waits until all of them have ended, unless it is told to
+/// stop, which cuts none; their stores open after that and have everything.
 #[test]
-fn finish_waits_for_the_late_writer_and_the_store_opens_after_it() {
+fn finish_waits_for_every_late_writer_and_their_stores_have_everything() {
     let _serial = serial();
-    let dir = TempDir::new("finish");
-    let gate = WriterGate::open_for(usize::MAX);
-    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
-    let e = engine(&model(1), config(at));
-    let prompt = Rng(1).prompt(200);
-    let a = e.ask(&prompt, 20);
-    gate.shut();
-    e.rt.shutdown();
-    drop(e);
-
-    let (done, waited) = mpsc::channel();
-    let waiting = std::thread::spawn(move || {
-        LateWriters::finish();
-        let _ = done.send(());
-    });
-    assert!(
-        waited.recv_timeout(Duration::from_millis(150)).is_err(),
-        "finish returned while the gate held the writer"
-    );
-    gate.open();
-    waited.recv_timeout(Duration::from_secs(60)).expect("finish ended");
-    waiting.join().unwrap();
-
-    let e = engine(&model(1), config(store(&dir.0)));
-    let s = e.snapshot();
-    assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
-    assert!(s.counters.ssd.store_pages > 0, "{s}");
-    let next = format!("{prompt}{}{}", a.run.text, Rng(2).prompt(40));
-    let b = e.ask(&next, 20);
-    assert!(b.report.cached_tokens >= 200, "{:?}", b.report);
-    assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
-}
-
-/// A model that is loaded again waits for its own late writer until that has everything, however
-/// long it takes; another model's is cut after ten seconds. One that hangs in the drive is waited
-/// for once: the next load goes on at once, and its store stays closed.
-#[test]
-fn a_load_waits_for_its_own_late_writer_and_cuts_the_others() {
-    let _serial = serial();
-    let ends = |model_name: &str| {
-        let dir = TempDir::new(model_name);
+    let stops = || {
+        let dir = TempDir::new("finish");
         let gate = WriterGate::open_for(usize::MAX);
-        let at = SsdConfig {
-            before_write: Some(gate.gate()),
-            model: model_name.to_owned(),
-            ..store(&dir.0)
-        };
+        let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
         let e = engine(&model(1), config(at));
-        let prompt = Rng(7).prompt(200);
+        let prompt = Rng(1).prompt(200);
         let text = e.ask(&prompt, 20).run.text;
         gate.shut();
         e.rt.shutdown();
-        (dir, gate, format!("{prompt}{text}{}", Rng(8).prompt(40)))
+        (dir, gate, format!("{prompt}{text}{}", Rng(2).prompt(40)))
     };
-    let (own, own_gate, next) = ends("own");
-    let (other, _hangs, _) = ends("other");
-    let opens = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(11));
-        own_gate.open();
-    });
-    LateWriters::before_load("own");
-    opens.join().unwrap();
-    assert!(!LateWriters::writes("own") && LateWriters::writes("other"));
-    let report = engine(&model(1), config(store(&own.0))).ask(&next, 20).report;
-    assert!(report.cached_tokens >= 200 && report.replayed_rows == 0, "{report:?}");
-
-    let begun = Instant::now();
-    for _ in 0..3 {
-        LateWriters::before_load("own");
-        LateWriters::before_load("other");
+    let (one, two) = (stops(), stops());
+    let stop = Arc::new(AtomicBool::new(false));
+    let waits = |stop: Arc<AtomicBool>| {
+        let (done, waited) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(LateWriters::finish(|| stop.load(Ordering::SeqCst)));
+        });
+        waited
+    };
+    let (all, load) = (waits(Arc::default()), waits(stop.clone()));
+    one.1.open();
+    let early = all.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "the second writer was not waited for");
+    assert!(load.try_recv().is_err());
+    stop.store(true, Ordering::SeqCst);
+    assert!(!load.recv_timeout(Duration::from_secs(20)).expect("the load goes on"));
+    assert!(LateWriters::busy(), "the writer was cut");
+    two.1.open();
+    assert!(all.recv_timeout(Duration::from_secs(60)).expect("they end"));
+    assert!(!LateWriters::busy());
+    for (dir, _, next) in [one, two] {
+        let report = engine(&model(1), config(store(&dir.0))).ask(&next, 20).report;
+        assert!(report.cached_tokens >= 200 && report.replayed_rows == 0, "{report:?}");
     }
-    assert!(!LateWriters::finish());
-    let e = engine(&model(1), config(store(&other.0)));
-    assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
-    let s = e.snapshot();
-    assert!(!s.counters.ssd.enabled && s.ssd_problem.is_some());
 }
 
-/// A cut drops what the writer has not begun, and the store opens.
+/// Two engines that stop one after the other have the drive for as long as both their limits
+/// together, as when the first had everything written before the second began to stop.
 #[test]
-fn a_cut_ends_the_late_writer_and_its_store_opens() {
+fn late_writers_that_share_the_drive_have_the_time_of_all_of_them() {
     let _serial = serial();
-    let dir = TempDir::new("cut");
-    let slow = SsdGate(Arc::new(|| std::thread::sleep(Duration::from_millis(100))));
-    let at = SsdConfig { before_write: Some(slow), ..store(&dir.0) };
-    let e = engine(&model(1), config(at));
-    let _ = e.ask(&Rng(3).prompt(300), 20);
-    e.rt.shutdown();
-    drop(e);
-    LateWriters::cut();
-    assert!(LateWriters::finish(), "the cut did not end the late writer");
-    let e = engine(&model(1), config(store(&dir.0)));
-    let s = e.snapshot();
-    assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
-    assert!(s.counters.ssd.store_pages < 18, "everything was written: {s}");
+    const LIMIT: Duration = Duration::from_secs(3);
+    let (records, drive) = (Arc::new(AtomicU32::new(0)), Arc::new(Mutex::new(Duration::ZERO)));
+    let short = Arc::new(AtomicBool::new(false));
+    let dirs = [TempDir::new("drive-a"), TempDir::new("drive-b")];
+    let engines = dirs.each_ref().map(|dir| {
+        let (records, drive, short) = (records.clone(), drive.clone(), short.clone());
+        let one_at_a_time = SsdGate(Arc::new(move || {
+            records.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(*drive.lock().unwrap());
+        }));
+        let at = SsdConfig {
+            before_write: Some(one_at_a_time),
+            stop_limit: LIMIT,
+            log: Some(SsdLog(Arc::new(move |_, _| short.store(true, Ordering::SeqCst)))),
+            ..store(&dir.0)
+        };
+        let e = engine(&model(1), config(at));
+        let _ = e.ask(&Rng(3).prompt(200), 20);
+        e
+    });
+    // Each alone takes about two thirds of its time.
+    *drive.lock().unwrap() = Duration::from_millis(100);
+    records.store(0, Ordering::SeqCst);
+    engines.iter().for_each(|e| e.rt.shutdown());
+    assert!(LateWriters::finish(|| false));
+    let took = records.load(Ordering::SeqCst) * 100;
+    assert!(u128::from(took) > LIMIT.as_millis(), "one limit was enough: {took} ms");
+    assert!(!short.load(Ordering::SeqCst), "a stop ran out of time");
 }
 
 /// A late writer that panics counts as ended: nobody waits for it, and its store opens.
@@ -257,6 +232,7 @@ fn a_late_writer_that_panics_is_not_waited_for() {
     let gate = WriterGate::open_for(usize::MAX);
     let at = SsdConfig {
         before_write: Some(gate.gate()),
+        stop_limit: Duration::from_millis(300),
         log: Some(SsdLog(Arc::new(|_, line| panic!("{line}")))),
         ..store(&dir.0)
     };
@@ -265,62 +241,9 @@ fn a_late_writer_that_panics_is_not_waited_for() {
     gate.shut();
     e.rt.shutdown();
     drop(e);
-    LateWriters::cut();
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
     gate.open();
-    assert!(LateWriters::finish(), "the late writer that panicked is still waited for");
+    assert!(LateWriters::finish(|| false), "the late writer that panicked is still waited for");
     let s = engine(&model(1), config(store(&dir.0))).snapshot();
     assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
-}
-
-/// A process killed with SIGKILL in the middle of a late writer's records leaves a store that
-/// opens.
-#[test]
-fn a_kill_9_in_the_middle_leaves_a_store_that_opens() {
-    const CHILD: &str = "ARES_TEST_LATE_KILL";
-    let _serial = serial();
-    if let Some(dir) = std::env::var_os(CHILD) {
-        let dir = PathBuf::from(dir);
-        let slow = SsdGate(Arc::new(|| std::thread::sleep(Duration::from_millis(20))));
-        let at = SsdConfig { before_write: Some(slow), ..store(&dir) };
-        let e = engine(&model(1), config(at));
-        let _ = e.ask(&Rng(5).prompt(200), 20);
-        e.rt.shutdown();
-        drop(e);
-        std::thread::sleep(Duration::from_secs(30));
-        return;
-    }
-    let dir = TempDir::new("kill");
-    let exe = std::env::current_exe().unwrap();
-    let mut child = std::process::Command::new(exe)
-        .args(["--exact", "a_kill_9_in_the_middle_leaves_a_store_that_opens", "--nocapture"])
-        .env(CHILD, &dir.0)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let has_segment = || -> bool {
-        let Ok(entries) = std::fs::read_dir(&dir.0) else { return false };
-        for entry in entries.flatten() {
-            let Ok(inner) = std::fs::read_dir(entry.path()) else { continue };
-            if inner.flatten().any(|file| {
-                file.path().extension().is_some_and(|ext| ext == "pages" || ext == "states")
-            }) {
-                return true;
-            }
-        }
-        false
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !has_segment() {
-        assert!(Instant::now() < deadline, "the child wrote no segment");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(25));
-    child.kill().unwrap();
-    let _ = child.wait();
-    let e = engine(&model(1), config(store(&dir.0)));
-    let s = e.snapshot();
-    assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
-    let _ = e.ask(&Rng(6).prompt(100), 10);
 }

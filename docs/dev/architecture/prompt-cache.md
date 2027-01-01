@@ -256,38 +256,32 @@ drive's rate for up to a minute.
   So a drive that is too slow for all of it costs a restart the replaced checkpoints first and the
   oldest conversations next. Until #482 every checkpoint went before the first page: at 70 MB/s
   about fifty of them took the two minutes, and the next start found nothing.
-- **The devices do not wait for the drive** (#29). `Cache::drain` only puts the plan into the
-  writer's queue. What lies in RAM costs nothing; a record of the devices needs a buffer of host
-  memory. It takes the first there is of: one that holds nothing, one of a page the drive has, a new
-  one within the allowance; one of a page at the end of the plan that the drive will not reach; the
-  next one the writer gives back. Checkpoints get more plain buffers than the three the plan of the
-  RAM counts while `--ram` and the machine's headroom leave room. When all of it is queued, the
-  devices, the tier of experts and the pool go, and a thread of its own (`ssd/late.rs`) waits for
-  the writer for the rest of the two minutes.
-  - So an unload is over at once where RAM has room for what only the devices hold. Where it has
-    not, the devices are held until the drive has made that room, two minutes at most, as they
-    always were until 0.1.1. The stop never gives up what the drive can still take.
-    Checkpoints are the larger part: they lie in RAM already, but in places that go with the
-    devices, and each is copied out through a buffer. The 27B (IQ2_XXS) with four prompts of 5,800
-    tokens, 2.1 GB to write at 19 MB/s: the RTX 4070 was free after 1 s at `--ram 4G` (109 s before)
-    and after 112 s at `--ram 2G` (114 s before).
-  - What the drive will not reach (`Stop::look`): whatever lies beyond the bytes it would take in the
-    rest of the time if it were twice as fast as in the fastest 5 s it has written so far, once there
-    are two such stretches. A drive that stands still has shown no rate: nothing is given up for it,
-    and the devices wait as they did until 0.1.1. A drive that gets faster than that later could have
-    taken more.
+- **The devices go before the drive has everything, where RAM has room** (#29). `Cache::drain` puts
+  the plan into the writer's queue, in its order. What lies in RAM costs nothing; a record of the
+  devices needs a buffer of host memory and waits for one, as long as the stop has for the drive.
+  Checkpoints get more plain buffers than the three the plan of the RAM counts while `--ram` (with a
+  page to spare) and the machine's headroom leave room. When all of it is queued, the devices, the
+  tier of experts and the pool go, and a thread of its own (`ssd/late.rs`) waits for the writer for
+  the rest of the time and closes the store.
+  - Where RAM has no room, the devices are held until the drive has made some, two minutes at most,
+    as they always were until 0.1.1. Nothing is given up for an earlier end: what is stored is what
+    0.1.1 stored. Checkpoints are the larger part: they lie in RAM already, but in places that go
+    with the devices, and each is copied out through a buffer.
+  - Measured: MEASURED
   - `what_a_stop_stored_before_it_still_stores` (`cache/tests.rs`) compares it with the stop of 0.1.1
-    on random caches, limits and drives.
-- **Who waits for a late writer** (`LateWriters`). Its buffers stay page-locked and keep the
-  devices' contexts open until they are written.
-  - The same model loaded again waits until everything is written. So does whoever opens its store.
-  - The load of another model waits ten seconds and then cuts it: the record under way ends and the
-    rest of the plan is dropped, its end first to go and the newest conversation the last. Until 0.1.1
-    the unload before that load took up to two minutes.
-  - The end of the process waits for all of them; one more signal cuts them.
-  - One that was cut has five seconds, and one whose time is over a minute, for its last record and
-    sync. After that nobody waits for it again. If its model is loaded while it hangs, the store is
-    still locked and that engine runs without the level on SSD, as the log and `/metrics` say.
+    on random caches, limits and drives, record by record.
+- **Who waits for a late writer** (`LateWriters`). Its buffers stay page-locked, count under `--ram`
+  and keep the devices' contexts open until they are written. Nothing cuts it.
+  - Every load waits until all of them have ended, before anything is planned (`load_until`), and
+    whoever opens its store. Once the server stops, the load ends instead.
+  - The end of the process waits for all of them (`Models::shutdown`), and so does a restart in
+    place, which gives all its unloads a minute.
+  - Together they have the time of all their stops: one that begins while others write ends two
+    minutes after their end, and they may use it too. So the drive has as long as when one engine had
+    stopped after the other.
+  - After that time a writer has a minute for its last record and sync. One that hangs for longer is
+    not waited for. If its model is loaded again, the store is still locked and that engine runs
+    without the level on SSD, as the log and `/metrics` say.
 - **Writes give way to prompts.** The writer holds checkpoints back while a prompt waits or is
   computed (`Cache::hold_writes`, set by the conductor before every pump) and writes pages only;
   a checkpoint that must leave its place and finds every buffer with the writer releases them, and

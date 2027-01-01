@@ -512,7 +512,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let gone = model.gone();
         let booking = Booking::of(&self.held, budget.page_locked());
         let loaded = Loaded::new(runtime, self.name, self.held, budget.takes(self.site));
-        Ok(loaded.with_cache(budget.ssd.as_ref()).waiting_for(gone).booking(booking))
+        Ok(loaded.waiting_for(gone).booking(booking))
     }
 }
 

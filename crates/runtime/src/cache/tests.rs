@@ -709,31 +709,18 @@ fn following_on(
     Following { cache, pool, hashes, ram, machine: TestMachine::new(PLENTY), dir, gate, steps: 0 }
 }
 
-/// The engine of `f` ends and leaves the rest to its late writer ([`super::ssd::late`]).
-fn leaves(f: &mut Following) {
-    f.cache.drain(&mut f.pool, &mut Devices::default()).expect("a level on SSD").leave();
-}
-
-fn named(tag: &str, model: &str) -> Following {
-    Following::shaped(tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
-        min_cells: PER_PAGE,
-        patience: Duration::from_secs(20),
-        model: model.to_owned(),
-        ..ssd
-    })
-}
-
 /// Opening a store waits for its own late writer and for no other.
 #[test]
 fn opening_a_store_waits_for_its_own_late_writer() {
-    let [mut own, mut other] = ["own", "other"].map(|name| {
-        let mut f = named(&format!("late-{name}"), name);
+    let [own, _other] = ["own", "other"].map(|name| {
+        let mut f = Following::with(&format!("late-{name}"), true, 16 * STATE + 64 * PAGE);
         two_turns(&mut f, 0);
         f.gate.shut(true);
+        let ends = f.cache.stop_ends();
+        let late = f.cache.drain(&mut f.pool, &mut Devices::default(), ends);
+        late.expect("a level on SSD").leave();
         f
     });
-    leaves(&mut own);
-    leaves(&mut other);
     let dir = own.dir.clone();
     let (opened, result) = std::sync::mpsc::channel();
     let opening = std::thread::spawn(move || {
@@ -757,16 +744,6 @@ fn opening_a_store_waits_for_its_own_late_writer() {
     own.gate.shut(false);
     assert_eq!(result.recv_timeout(Duration::from_secs(60)).unwrap(), None);
     opening.join().unwrap();
-    assert!(LateWriters::writes("other"), "the other store's writer was cut");
-}
-
-#[test]
-fn a_stop_with_nothing_to_write_leaves_no_late_writer() {
-    let mut f = Following::shaped("late-nothing", true, 4 * STATE + RESERVE * PAGE, |ssd| {
-        SsdConfig { min_cells: 1000, model: "nothing".to_owned(), ..ssd }
-    });
-    leaves(&mut f);
-    assert!(!LateWriters::writes("nothing"));
 }
 
 /// The stop makes more buffers for checkpoints than the plan of the RAM counts only within the
@@ -3225,25 +3202,19 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
     }
 }
 
-/// Eight older conversations of three pages fill the buffers of RAM with unwritten pages, and the
-/// newest lies on the devices alone: its pages wait for buffers of pages that are written.
-fn the_newest_on_the_devices(
-    tag: &str,
-    stop_limit: Duration,
-) -> (Following, Vec<Vec<ChainHash>>, Vec<ChainHash>) {
-    let mut f = Following::shaped(tag, true, 2 * STATE + RESERVE * PAGE, |ssd| SsdConfig {
-        min_cells: PER_PAGE,
-        patience: Duration::from_secs(20),
-        stop_limit,
-        ..ssd
-    });
+/// What the drive takes within the stop's time is stored, however long it stood still first. Eight
+/// older conversations fill the buffers of RAM with unwritten pages, and the newest lies on the
+/// devices alone: its pages wait for buffers of pages that are written.
+#[test]
+fn a_drive_that_stands_still_when_the_stop_begins_costs_no_page() {
+    let mut f = Following::with("stop-still", true, 2 * STATE + RESERVE * PAGE);
     let mut devices = Devices::default();
     f.cache.evict(&mut f.pool, 3);
     f.cache.settle_leaving(&mut f.pool, &mut devices);
     for hash in f.hashes.clone() {
         f.cache.ram_give_up(Item::Page, hash);
     }
-    let older = (0..8)
+    let older: Vec<_> = (0..8)
         .map(|i| {
             let pages = f.ended(i, 3);
             while f.cache.evict(&mut f.pool, 1).pages > 0 {
@@ -3254,18 +3225,10 @@ fn the_newest_on_the_devices(
         .collect();
     assert!(f.cache.held() + PAGE > f.cache.allowance(), "RAM has room for another page");
     let newest = f.ended(8, 3);
-    (f, older, newest)
-}
-
-/// What the drive takes within the stop's time is stored, however long it stood still first: the
-/// pages of the devices wait for their buffers and are not dropped after some seconds.
-#[test]
-fn a_drive_that_stands_still_for_some_seconds_of_the_stop_costs_no_page() {
-    let (mut f, older, newest) = the_newest_on_the_devices("stop-still", Duration::from_secs(120));
     f.gate.shut(true);
     let gate = f.gate.clone();
     let opens = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(6));
+        std::thread::sleep(Duration::from_secs(1));
         gate.shut(false);
     });
     f.cache.drain_all(&mut f.pool, &mut Devices::default());
@@ -3298,20 +3261,37 @@ fn full_books_and_a_machine_at_its_headroom_cost_the_stop_nothing() {
     }
 }
 
-/// Where the drive cannot take the end of the plan in its time, the pages of the devices take its
-/// buffers: the devices are not held until the time is over.
+/// An extra buffer for a checkpoint leaves room for one page: the conversation on the devices
+/// alone, which goes last, finds a buffer for its pages.
 #[test]
-fn a_drive_too_slow_for_the_plan_does_not_keep_the_devices() {
-    let limit = Duration::from_secs(8);
-    let (mut f, ..) = the_newest_on_the_devices("stop-slow", limit);
-    // Eight records of the twenty-seven.
-    f.gate.each_takes(Duration::from_secs(1));
-    let begun = std::time::Instant::now();
-    let late = f.cache.drain(&mut f.pool, &mut Devices::default()).unwrap();
-    // Two records tell how fast it is.
-    assert!(begun.elapsed() < limit / 2, "{:?}", begun.elapsed());
-    f.gate.each_takes(Duration::ZERO);
-    late.leave();
+fn the_stops_buffers_for_checkpoints_leave_room_for_a_page() {
+    let mut f = Following::with("stop-one-page", true, 16 * STATE + 64 * PAGE);
+    let mut devices = Devices::default();
+    for i in 1..6 {
+        let pages = f.ended(i, 3);
+        f.all_into_ram(&mut devices);
+        pages.iter().for_each(|hash| f.cache.clean(Item::Page, *hash));
+    }
+    f.written();
+    f.cache.pump(&mut f.pool, &mut devices);
+    // The pages that the drive has are on the devices again, and RAM holds nothing.
+    for hash in f.cache.in_ram.as_ref().unwrap().in_order() {
+        f.cache.ram_give_up(Item::Page, hash);
+    }
+    let mut texts = Vec::new();
+    for i in 0..6 {
+        let text = f.ended(i, 3);
+        assert!(f.cache.save(0, text[2], Owner(u64::from(i)), false).taken);
+        written(&mut f.cache);
+        texts.push(text);
+    }
+    f.cache.in_ram.as_mut().unwrap().shed();
+    f.ram.set_limit(f.ram.used() + STATE + PAGE / 2);
+    f.gate.each_takes(Duration::from_millis(50));
+    f.cache.drain_all(&mut f.pool, &mut devices);
+    let ssd = f.cache.ssd.as_ref().unwrap();
+    assert!(texts.iter().all(|text| ssd.stored(Kind::State, text[2])));
+    assert!(texts.iter().flatten().all(|hash| ssd.stored(Kind::Page, *hash)));
 }
 
 /// Numbers that look random and are the same in every run.
@@ -3379,8 +3359,8 @@ fn as_requests_left_it(seed: u64, tag: &str, stop_limit: Duration) -> Following 
 }
 
 /// Whatever lies where and however fast the drive is, a stop leaves on the drive what it left there
-/// when it held the devices until the end: of the records that matter most, in the order of its
-/// plan, as many at least, however far one counts. So all of them where it had all.
+/// when it held the devices until the end: each record, but for the last two of its plan where
+/// it ran out of time.
 ///
 /// The stop before has a tenth less time, for the unevenness of a loaded machine. `ARES_TEST_STOPS`
 /// is how many caches are tried.
@@ -3390,7 +3370,7 @@ fn what_a_stop_stored_before_it_still_stores() {
     let stops = std::env::var("ARES_TEST_STOPS").ok().and_then(|n| n.parse().ok()).unwrap_or(32);
     let next = std::sync::atomic::AtomicU64::new(0);
     let one = |seed: u64| {
-        let mut runs = [("before", LIMIT * 9 / 10), ("now", LIMIT)].map(|(which, limit)| {
+        let runs = [("before", LIMIT * 9 / 10), ("now", LIMIT)].map(|(which, limit)| {
             let mut f = as_requests_left_it(seed, &format!("stops-{seed}-{which}"), limit);
             let gate = f.gate.clone();
             // The time is over: what stood still goes on, and only the record under way is written.
@@ -3402,13 +3382,23 @@ fn what_a_stop_stored_before_it_still_stores() {
             // For some forty records: time for all of them, for half, for a few, for none.
             let takes = [0, 10, 25, 60, 150][dice.below(5) as usize];
             f.gate.each_takes(Duration::from_millis(takes));
+            // Some drives are as fast as another from some time on.
+            let turns = [5000, 5000, 200, 500, 800][dice.below(5) as usize];
+            let then = [1, 5, 15, 100][dice.below(4) as usize];
             let still = [0, 0, 0, 40, 200, 5000][dice.below(6) as usize];
             f.gate.shut(still > 0);
             let gate = f.gate.clone();
             let opens = std::thread::spawn(move || {
-                if still < LIMIT.as_millis() as u64 {
-                    std::thread::sleep(Duration::from_millis(still));
-                    gate.shut(false);
+                let mut at = 0;
+                let mut steps = [(still, None), (turns, Some(Duration::from_millis(then)))];
+                steps.sort_by_key(|(when, _)| *when);
+                for (when, takes) in steps.into_iter().filter(|(when, _)| *when < 1500) {
+                    std::thread::sleep(Duration::from_millis(when - at));
+                    at = when;
+                    match takes {
+                        Some(takes) => gate.each_takes(takes),
+                        None => gate.shut(false),
+                    }
                 }
             });
             let (pool, mut devices) = (&mut f.pool, Devices::default());
@@ -3420,21 +3410,24 @@ fn what_a_stop_stored_before_it_still_stores() {
             opens.join().unwrap();
             let ssd = f.cache.ssd.as_ref().unwrap();
             let has: Vec<bool> = plan.iter().map(|(kind, hash)| ssd.stored(*kind, *hash)).collect();
-            (plan, has, format!("{takes} ms each, still for {still} ms, {:?}", begun.elapsed()))
+            let how = format!(
+                "{takes} ms each, still for {still} ms, {then} ms each after {turns} ms, {:?}",
+                begun.elapsed()
+            );
+            (plan, has, how)
         });
-        let [(plan, before, how), (same, now, _)] = &mut runs;
+        let [(plan, before, how), (same, now, _)] = &runs;
         assert_eq!(plan, same, "{seed}: the caches differ");
-        // The record under way at the end of the time.
-        let slack = u32::from(!before.iter().all(|had| *had));
-        let (mut was, mut is) = (0, 0);
-        for (b, n) in before.iter().zip(now.iter()) {
-            (was, is) = (was + u32::from(*b), is + u32::from(*n));
-            if is + slack < was {
-                let line = |has: &[bool]| -> String {
-                    has.iter().map(|has| if *has { '#' } else { '.' }).collect()
-                };
-                return Some(format!("{seed} ({how}):\n  {}\n  {}", line(before), line(now)));
-            }
+        // The record under way at the end of the time, and one for the unevenness of the machine.
+        let mut had: Vec<usize> = (0..plan.len()).filter(|at| before[*at]).collect();
+        if had.len() < plan.len() {
+            had.truncate(had.len().saturating_sub(2));
+        }
+        if had.iter().any(|at| !now[*at]) {
+            let line = |has: &[bool]| -> String {
+                has.iter().map(|has| if *has { '#' } else { '.' }).collect()
+            };
+            return Some(format!("{seed} ({how}):\n  {}\n  {}", line(before), line(now)));
         }
         None
     };

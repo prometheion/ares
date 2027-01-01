@@ -11,9 +11,10 @@ impl Cache {
         pool: &mut PagePool,
         exec: &mut dyn Executor,
     ) -> Vec<(Kind, ChainHash)> {
-        let late = self.drain(pool, exec).expect("a level on SSD");
+        let limit = self.ssd.as_ref().expect("a level on SSD").stop_limit;
+        let late = self.drain(pool, exec, Instant::now() + limit).expect("a level on SSD");
         let plan = late.plan.clone();
-        self.ssd = Some(late.write(|| false));
+        self.ssd = Some(late.write(|ends| ends));
         plan
     }
 
@@ -51,14 +52,14 @@ impl Cache {
             match *record {
                 (Kind::Page, hash) => run.push(hash),
                 (Kind::State, hash) => {
-                    self.stop_pages_before(pool, exec, &std::mem::take(&mut run));
+                    self.stop_pages(pool, exec, &std::mem::take(&mut run));
                     if !self.stop_is_over() {
                         self.stop_state_before(pool, exec, hash, &left_behind);
                     }
                 }
             }
         }
-        self.stop_pages_before(pool, exec, &run);
+        self.stop_pages(pool, exec, &run);
         self.stop_writer_before(&states[..replaced]);
 
         let ssd = self.ssd.as_mut().expect("a level on SSD");
@@ -142,64 +143,5 @@ impl Cache {
             }
         }
         self.settle_leaving(pool, exec);
-    }
-
-    fn stop_pages_before(
-        &mut self,
-        pool: &mut PagePool,
-        exec: &mut dyn Executor,
-        names: &[ChainHash],
-    ) {
-        let (mut batch, mut notes) = (Vec::new(), Vec::new());
-        for hash in names.iter().copied() {
-            if self.stop_is_over() {
-                break;
-            }
-            if self.ssd.as_ref().is_none_or(|ssd| ssd.has_or_queued(Kind::Page, hash)) {
-                continue;
-            }
-            // The state of a tail may have found no buffer.
-            let stated = |ssd: &Ssd| ssd.has_or_queued(Kind::State, hash);
-            if self.is_tail(hash) && !self.ssd.as_ref().is_some_and(stated) {
-                continue;
-            }
-            if let Some(ram) = self.in_ram.as_ref().filter(|ram| ram.get(hash).is_some()) {
-                if ram.ready(hash) {
-                    self.carry_out(
-                        pool,
-                        exec,
-                        std::mem::take(&mut batch),
-                        std::mem::take(&mut notes),
-                    );
-                    self.clean(Item::Page, hash);
-                }
-                continue;
-            }
-            let index = &self.index;
-            let page = index.page(hash).map(|(page, ..)| page).or_else(|| index.tail_page(hash));
-            let (Some(page), Some((parent, depth))) = (page, self.follows_at_stop(hash)) else {
-                continue;
-            };
-            let Some(parts) = self.page_room(pool, exec, &mut batch, &mut notes, Some(0)) else {
-                if let Some(ram) = &mut self.in_ram {
-                    ram.counters.pages_dropped += 1;
-                }
-                continue;
-            };
-            self.ssd.as_mut().expect("checked above").queue(Kind::Page, hash);
-            batch.push(Transfer {
-                kind: TransferKind::PageOut,
-                object: page.0,
-                keep_form: false,
-                tail: false,
-                parts,
-                ok: false,
-            });
-            notes.push(Note::CardsOut { hash, parent, depth });
-            if batch.len() as u64 >= RESERVE {
-                self.carry_out(pool, exec, std::mem::take(&mut batch), std::mem::take(&mut notes));
-            }
-        }
-        self.carry_out(pool, exec, batch, notes);
     }
 }
