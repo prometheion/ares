@@ -3,8 +3,8 @@
 Where the seconds of agent runs go, which of them are waste, and what would bring the most turns a minute. 31 December 2026 and 1 January 2027, 652bbe8ae, on an RTX 4070 (PCIe 4.0
 x16) and an RTX 3060 (PCIe 3.0 x4), 12 GB each, 31 GiB of RAM, 16 cores, two NVMe drives. K and V in q8. Alone on the machine unless a line says "shared".
 
-- **The work:** `tools/agent-load.py`, 8 turns an agent (Flash-Next 4, Nano 3, eight agents 5), replies of 128 tokens in the mean, 2.3K new tokens a turn. "16K" is a cold prompt of 13.5K
-  to 14.4K tokens, "turn" 1.8K to 2.1K new tokens behind it.
+- **The work:** `tools/agent-load.py`, 8 turns an agent (Flash-Next 4, Nano 3, eight agents 5), replies of 128 tokens in the mean, 2.3K new tokens a turn. "16K" is a cold prompt of 12.5K
+  to 13.6K tokens, "turn" 1.8K to 2.1K new tokens behind it.
 - **The seconds** come from a line a step (a patch outside the repository: the step's rows and times, the store's counters). **The kernels' time** a prompt row and a round comes from `nsys`
   windows of the same work and is laid over the untraced runs.
 - **A bound** is the least time for the bytes a kernel must read or the products it must make at the card's measured rate: RTX 4070 479 GB/s, 58.6 TFLOPS in f16 with f32 sums, 117 with f16
@@ -12,7 +12,7 @@ x16) and an RTX 3060 (PCIe 3.0 x4), 12 GB each, 31 GiB of RAM, 16 cores, two NVM
 
 ## What each cell gives
 
-One run a number where there is one, each run's own number where there are more. Times to the first token in seconds, decode of 256 tokens behind a 16K prompt, agents in turns a minute.
+One run a number where there is one, each run's own number where there are more. A decode number is one sample of 256 tokens and noisy: the 35B's second one lay between 102 and 194 tokens/s over the runs. Times to the first token in seconds, decode of 256 tokens behind a 16K prompt, agents in turns a minute.
 
 | Cell | 16K cold | turn | decode, tok/s | 1 agent | 4 agents | first token of four, median |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -45,7 +45,7 @@ One run a number where there is one, each run's own number where there are more.
 
 - **Three models are held by the drive.** Either drive gives experts at 1.1 to 1.5 GB/s, and the engine takes what it gives (Q6 1.19, Nano 1.39 GB/s): what
   is wasted is not the rate but that every prompt reads the same experts again, one prompt after the other, while three agents wait (first token 23 to 63 s).
-- **The others are held by kernels**, two thirds of it in prompts. The host is no lever: 0.3 ms between two rounds, 0.03 s a turn.
+- **The others are held by kernels**, 56 to 71 % of it in prompts. The host is a small lever: drafts and the time between steps are 0.03 to 0.21 s a turn together.
 - On the 27B the numbers of the kernels are the RTX 3060's, which computes 93 % of a prompt step's time; the RTX 4070 computes 53 % of it.
 
 ## The kernels' stages
@@ -62,7 +62,7 @@ Seconds a turn of four agents, in brackets the bound.
 | Merges between the cards, waits in them included | | | 0.108 | 0.088 | | |
 | Norms, conversions, router, the rest | 0.034 | 0.020 | 0.017 | 0.003 | 0.074 | 0.125 |
 
-- **Dense prompts** run at 60 to 69 % of the f16 bound on tiles (`mmr_r64h`), Glimmer's int8 products in gangs at 34 to 45 % of int8's. **The small products do not fill the card**: the 35B's
+- **Dense prompts** of the 27B run at 60 to 70 % of the f16 bound on tiles (`mmr_r64h`), the 35B's dense products at 35 % in all, Glimmer's int8 products in gangs at 34 to 45 % of int8's. **The small products do not fill the card**: the 35B's
   router, indexer, K, V and shared expert reach 8 to 13 % of their bound, and alpha and beta of the 27B's recurrent layers (5120 x 48) take 70 ms a turn where 1 would do.
 - **`ares_er_down` on IQ3_S** reaches 27 to 30 % of the bound, its `gate_up` twin 54 to 68 %.
 - **Decode products** read at 82 to 92 % of the RTX 4070's bandwidth and 79 % of the 3060's. Decode experts are at 28 to 37 %: a round's experts have one or two rows each.
@@ -79,17 +79,19 @@ Ares is ahead with two agents and more (37.5 and 38.9 against 34.3 and 30.9 turn
 - **A turn behind 64K** (0.82 against 1.81 s): Ares's long pass pushed 800 experts out of both tiers, and the next turn waits 0.88 s for them. Strata's chunks of 4096 tokens borrow less of the cache at a time (by reading).
 - **Experts ahead of the router**: from 1536 or 3072 tokens a chunk on, every expert outside VRAM crosses the link in a fixed order through a ring, so copies run beside the attention (same file,
   `stream_all_min`; by reading). Ares tried it (#304) without a gain; here the link costs it 0.06 s a turn.
+- **How they were set.** Strata read its own pack of the same quant, with K and V in int8, its own MTP block and a context of 32K (98K for the single prompts); Ares had 131K. The 38.9 of Ares come from a second build
+  with the same defaults. Strata's two runs with four agents are 10 % apart, so a lead of that size says little.
 
 ## Found on the way, and what fell
 
 - **Reads for nothing.** 93 % of the reads "on a guess" (0.2 GB a turn) fetch an expert that VRAM holds: `GuessQueue::guess` looks only into the RAM tier. With every expert in VRAM (both cards) the
-  rounds still read 6.3 GB a minute. Without them, and with the n-gram rows read 128 at once instead of 32 and a cache of 128 MiB, one agent does 20.9 against 20.0 turns a minute and four 40.0
+  rounds still read 6.3 GB in 64 s. Without them, and with the n-gram rows read 128 at once instead of 32 and a cache of 128 MiB, one agent does 20.9 against 20.0 turns a minute and four 40.0
   against 38.9. A branch with the first two measured the same in A B A B: 39.9 and 40.5 against 38.5 and 38.7.
-- **The n-gram rows were the largest suspect and are not.** Under other lanes' builds the card stood still for half of the prompt steps, waiting for them. Alone they cost 0.155 s of a 1.60 s turn. But with
-  the wait gone (0.003 s) the rest of a prompt took 0.06 s longer: most of it lay beside other work. They matter for cold prompts and where the drive is busy: once, right after Flash-Next had
+- **The n-gram rows were the largest suspect and are not.** With builds running beside it the card stood still for half of the prompt steps, waiting for them. Alone they cost 0.155 s of a 1.60 s turn. But with
+  the wait gone (0.003 s) the rest of a prompt took 0.06 to 0.1 s longer: most of it lay beside other work. They matter for cold prompts and where the drive is busy: once, right after Flash-Next had
   read the same drive for eight minutes, one agent fell from 20.3 to 14.2 turns a minute.
 - **A larger cache for them is small**: 47 % of the rows are found in today's 16 MiB, 56 % in 128 MiB, no more in 4 GiB. btrfs keeps none of the table compressed.
-- **The generation floor**: 0 instead of 15 tokens/s gives the 35B IQ3 37.6 turns a minute, nothing. **The 35B Q6, held by the drive, does 7.6 instead of 6.9**, its first token comes after 6.4 s instead
+- **The generation floor**: 0 instead of 15 tokens/s gives the 35B IQ3 37.6 turns a minute, nothing. **The 35B Q6, held by the drive, does 7.6 instead of 6.9** (one run each, hours apart), its first token comes after 6.4 s instead
   of 22.9 in the median, and a reply stands still for up to 13.7 s: a round between two pieces of a pass costs the drive, and the replies then run together (5.0 rows a round instead of 2.0).
 - **27B by layers**: a 16K prompt 10.4 s (tensor split 11.0), decode 47 against 71 tokens/s, four agents 17.0 against 19.9: the tensor split stays.
 
@@ -99,8 +101,8 @@ The most a change could win for four agents, in turns a minute, worked out from 
 
 | What | Takes away | 35B IQ3 (37.5) | 35B Q6 (6.9) | Nano (3.07) | Flash-Next (2.57) | 27B (19.3) | Glimmer (16.4) | How sure |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| All waiting prompts in one pass | three of four prompts' waits for the drive | | 11.5 | 5.0 | 3.9 | | | high: a prototype did 4.1 against 2.5 on Nano (`--ram 8G`, shared) |
-| The experts' file on both drives | half of every wait for the drive | | 10.6 | 5.0 | 4.2 | | | high for the rate: both drives read at once give 2.74 GB/s, one 1.2 to 1.5 |
+| All waiting prompts in one pass | three of four prompts' waits for the drive | | 11.5 | 5.0 | 3.9 | | | that it helps: high, a prototype did 4.1 against 2.5 on Nano (`--ram 8G`, beside other work; branch `study/moe-ideas`). The numbers are bounds |
+| The experts' file on both drives | half of every wait for the drive | | 10.6 | 5.0 | 4.2 | | | high for the rate, the numbers are bounds: both drives read at once give 2.74 GB/s, one 1.2 to 1.5 |
 | Both | | | 15.3 | 7.2 | 5.8 | | | |
 | No rounds between the pieces of a pass that waits for the drive | the slots fetched twice, rounds of one or two rows | | 7.6 | | | | | measured by `--generation-floor 0`; replies stand still meanwhile |
 | The kernels of prompts at their bounds | | 47.9 | 7.1 | | | 24.5 | 21.2 | low: half of it is a good result |
@@ -122,11 +124,11 @@ The most a change could win for four agents, in turns a minute, worked out from 
   agents `--generation-floor 0` is worth a try (not run on Nano). With `--ram 12G` one request writes 12 to 15 tokens/s,
   begins to answer 2K new tokens after 11.5 s and a 16K prompt after 18 s; four agents finish 3.07 turns a minute and wait 61 s for a first token.
 - **Two of these the server does not choose by itself.** Left to itself it puts 36 layers on the RTX 4070 and 4 on the RTX 3060 (3234 expert slots; 26 and 14 layers hold 5099): its trial times steps
-  that miss nothing (`mixture/roles.rs`). That does 1.97 and 2.22 turns a minute with one and four agents, against 2.65 and 3.07 (both without a drafter). The MTP block costs more here than it brings (2.59 against 3.07 turns): its experts take slots, and a round has one row.
+  that miss nothing (`mixture/roles.rs`). That does 1.97 and 2.22 turns a minute with one and four agents, against 2.65 and 3.07 (both without a drafter). The MTP block costs more here than it brings (2.59 against 3.07 turns, one run each). Its experts take slots and a round has one row, but the two runs also began with different expert profiles, so the cause is not separated.
 - **What holds it back is the drive:** 15 of 19.5 s a turn wait for it. 6017 of the 14336 experts lie nowhere else, and a cold prompt of 2K needs most of
   them already: it takes as long as one of 13K (18 s).
   After the changes above: 5 turns a minute with one pass for all waiting prompts, 7 with both drives as well.
-- **What the machine would need:** RAM. The experts are 44 GiB, the cards hold 15 to 16. With 32 GiB more every expert has a place; then 4.5 s of a turn are left (13 turns a minute at most).
+- **What the machine would need:** RAM. The experts are 44 GiB, the cards hold 15 to 16. 21 GiB of them lie in no tier, so with 32 GiB more every expert has a place; then 4.5 s of a turn are left (13 turns a minute at most).
 - Strata cannot run this file here: its engine for it keeps every expert outside VRAM in RAM (`engine/src/nemochonk/nc_engine.cu`).
 
 ## TensorFold's ledger (45b68802)
@@ -142,7 +144,7 @@ The most a change could win for four agents, in turns a minute, worked out from 
 
 - **Not run**, for want of hours alone on the machine (five holds of 24 minutes): a second run of Q6, Nano, Flash-Next, the 27B, Glimmer, both cards and eight agents; Strata on Q6 and on Flash-Next (a trial
   beside other work: 2K in 40 s, 5 to 7 tokens/s, against 12 s and 16 to 18); Nano on the RTX 4070 alone (a trial: 2K in 21.4 s against 18.6 on both cards); `nsys` of Strata's rounds.
-- Nano without its block began with an expert profile learned at the load, with it with a trial's. The step lines were on in every run; analysis of my own took a core beside some runs of the first hold.
+- Nano without its block began with an expert profile learned at the load, with it with a trial's. The step lines were on in every run; an analysis took a core beside some runs of the first hold.
 - A cell with one number ran once. Two runs of the same 35B cell differ by 2 to 4 %, and by 30 % when the drive was slow.
 - The kernels' times of the 27B, Glimmer and the 35B's agents come from traces beside other work (load 4 to 15); a kernel's time does not feel that, its waits do, and they are not taken from there.
 - The bound of Glimmer's prompt attention is not worked out (its windows slide), and the kernels of Nano and Flash-Next were not laid over a turn: the drive hides them.
