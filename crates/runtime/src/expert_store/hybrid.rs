@@ -47,7 +47,7 @@ use super::cpu::{
 use super::mean::Mean;
 use super::{
     DeviceOp, ExpertStore, Phase, READ_MS_GUESS, SlotDevice, Source, StoreError, WAITED_CPU,
-    WAITED_FILE, Wanted, classify_miss,
+    WAITED_FILE, Wanted, classify_miss, guess_outside,
 };
 
 mod wide;
@@ -627,7 +627,14 @@ impl<D: SlotDevice> ExpertStore<D> {
                 // The token of a left row is likely the next step's first,
                 // which will route here again.
                 if from_file && self.config.read_left {
-                    self.guesses.guess(&mut self.ram.sets, layer, &[expert], self.step + 1);
+                    guess_outside(
+                        &mut self.guesses,
+                        &self.vram.sets,
+                        &mut self.ram.sets,
+                        layer,
+                        &[expert],
+                        self.step + 1,
+                    );
                 }
                 self.windows.leave(group.rows);
                 routed.left.push(g);
