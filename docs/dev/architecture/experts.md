@@ -296,7 +296,8 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
   the conductor hands the tree's nodes with their path chances to the model
   (`Model::draft_ahead`); the feed looks them up and queues the experts of the likeliest paths as
   guesses of the store (`ExpertStore::guess_experts`), which start reading as the step begins and
-  stay behind every demand read. The tokens on rejected branches are guesses too, so nothing is
+  stay behind every demand read. A guess skips what VRAM holds or is loading, at the moment it is
+  made and again when its turn comes (every path that guesses goes through one filter). The tokens on rejected branches are guesses too, so nothing is
   changed in what a step computes.
 
 - *The text is unchanged.* `qwen4exp_run --fingerprint` (the logits of a 600-token prompt, 24
