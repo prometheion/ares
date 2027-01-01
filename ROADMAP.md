@@ -11,69 +11,70 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 
 Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
-- After the first release (section 2): #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), text and images, which runs on `dev/0.2`, and after the profile #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware (in work by a contributor). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
+- #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), text and images, which runs on `dev/0.2`. After the new mixture pipeline #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware (in work by a contributor). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
 ## 1. The first release: 0.1
 
 0.1.0 is out: one server binary for Linux x86_64, which runs on CUDA where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL. Its fixes land on `main` and come as 0.1.1, 0.1.2 and so on ([releases](https://github.com/prometheion/ares/releases)).
 
 - **0.1.1** is out. It holds fixes alone.
-- **0.1.2** brings pictures in decisions (#82, done), #22 (DFlash2 on a mixture split by layers over two cards) and #29 (an unload that does not wait for the drive), both in review.
+- **0.1.2** is complete on `main` and is being released. It mends a fault that could compute an expert of a mixture from the wrong place in VRAM, frees the GPUs at a stop before the drive has the whole prompt cache, and brings pictures in decisions (#82) and DFlash2 on a mixture split by layers over two cards (#22).
 
 ## 2. After the first release: 0.2.0
 
 All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`). Work on that branch has begun.
 
-In this order: what is left of Mistral 5 Nano, then comes the profile of agent runs, beginning with prompts, then what it finds is built, and then DeepSeek-V4.1-Flash and Hy4.1-flash follow. Those two are support for more models and make nothing faster for the others, while every model gains from the profile, and a new one starts on what it leaves. Bugs and features run beside it the whole time.
+The profile of agent runs (#451) is done ([its page](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/experiments/profile-pc.md)). In short: a model that does not fit into RAM waits for the drive for most of a turn, because each waiting prompt reads the same experts again; the others are held by kernels, mostly those of prompts. What follows from it, in this order:
 
-### 1. Mistral 5 Nano
+### 1. Kernels
 
-#411 runs on `dev/0.2` through the server, on CUDA and Vulkan, on one card and split by layers, with images and its MTP block. Its prompts are read up to 2.7 times as fast as at first, and four agents finish twice as many turns.
+- **The experts of prompts in int8** on NVIDIA's cards, chosen by a measurement at load (#444), and **attention in prompts**, where neighbouring rows read their cells together. Both are built and in their last checks.
+- Then the dense products of prompts (the 27B, Muse Glimmer) in int8, if a bench with real weights bears it out, and steps of 9 to 64 rows, which many parallel replies need (#545).
+- FP4 for NVFP4 and MXFP4 files on RTX 50 cards (#444).
+- **K and V formats:** a default for each model, K and V apart, by measurement. FP8 and NVFP4 join for the models that were trained with them, the indexer's keys included, which halves what Mistral 5 Nano's take in VRAM.
 
-What is left:
-- a comparison with Basalt on the same RTX 5060 Ti;
-- its DFlash2 drafter, which needs an attention layer without rotation;
-- prompts in FP4 (#444, below).
+Somewhat more rounding is accepted where it buys speed, as long as the model predicts real text as well as before.
 
-### 2. The profile (#451)
+### 2. SSD streaming (#542)
 
-**Kernels (#545), all along.** Each kernel is set beside its card's peak and beside the engine that does the same work fastest, on RTX 30, 40 and 50 cards first; Turing and AMD through HIP follow with testers who have such cards. Where another engine is clearly faster and its licence allows it (Strata, Basalt, Radiance, Caldera), its kernel is taken over first and improved after. It stays if the results are right and a whole step gets faster. In this order: prompts of dense models, the stream mixers of prompts, the experts' rows, attention in long prompts, steps of several rows.
+- Experts that VRAM holds already are no longer read from the drive (done).
+- **Several drives at once:** `--model-copy` names directories on other drives, and experts are read from all of them by each drive's speed. With two drives Mistral 5 Nano finishes about 60 % more turns a minute here. Ares is to make the copies itself.
+- The goal stays: half of a mixture's experts on the drive, and hardly any slowdown.
 
-**Prompts first (#541).** Prompts of mixtures whose experts are not all in VRAM have had their first round (#636). Other engines read prompts of the same or a like mixture two to five times as fast as Ares on several cards (#610 and our own runs), and with several agents prompts are most of the time. Each stage of a prompt is set beside the fastest engine on the same card, and what is better there is taken over where the licence allows it. Several waiting prompts in one pass belongs to it (#540).
+### 3. The new mixture pipeline
 
-**Then the rest of an agent run.** One profile, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming: decode at long context, the prompt cache, and the short new part of each turn.
+One design for how experts move through drive, RAM and VRAM, how prompts and replies share the cards, and where each part of a model lies. Three rules lead it: a wait of one request (for the drive, the link, another card) is used for the work of the others; an expert is read once for all who need it and is not thrown out while somebody will need it soon; no request starves. It is built piece by piece, and each piece must be at least as fast and right as what it replaces:
 
-**It is an analysis first.** Each stage of a step gets its seconds, and its bound: the least time by what it must read and compute at the measured rate of the card, the link, the CPU and the drive. What lies above the bound is the waste, and the largest comes first. Dense models are taken apart by themselves. For mixtures Strata (Basalt on RTX 50 cards, Radiance and Caldera on AMD) shows beside it what can be done better: where it is faster in a stage, the question is what it does differently. What decides is the throughput of 2, 4 and 8 agents at once, where Ares is to be clearly ahead, even where the first of them waits longer for its first token; then the speed for the RAM held; the speed of one request alone comes third.
+1. Waiting prompts share one pass (#540, #541), and a context takes VRAM as it grows, not at load. Both are in work.
+2. Replies and prompts as small tasks that fill each other's waits, on one card, then on several unequal cards (#543), with one placement by each card's speed, memory and link in place of a split by layers or tensors.
+3. One queue for the drive, drafts chosen by where their experts lie (#544), several models on one set of cards, and leaving out experts as an option (#94).
 
-**It goes through six parts.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it (a larger cache of n-gram rows in RAM was: it saves reads and no time):
-1. #541, **prompts of mixtures**, the decode right after them (#424: half speed in the first 300 tokens after a 32K prompt), and K and V beyond VRAM;
-2. #540, **several requests at once**, steps and the host;
-3. #542, **SSD streaming and little RAM**. The goal: half of a mixture's experts on the drive, and hardly any slowdown. One rule for an expert that only the drive holds: read it, have the CPU compute it, stand in for it, or leave it out (**#94**, opt-in, as it changes the output). Leaving out is measured: on Qwen4-35B at Q6 with 8 GiB of RAM decode is twice as fast, with a smaller change of the answers than a 3-bit quant makes. Next are real tasks with it, and a better guess of the next experts;
-4. #543, **two and more cards**;
-5. #544, **drafting**;
-6. #545, **kernels, card classes and the CPU**: what the early round left, and the CPU's part.
+It is to be ready for models that run layers several times a token, and for integrated GPUs with unified memory (#207).
 
-Beside them: #161 (a turn asked again resumes at its prompt's end), #342 (prompts near a million tokens), and the experiments #43 and #445 where the profile speaks for them.
+What decides is the throughput of many agents at once, then the speed for the RAM held; one request alone comes third. Prompts near a million tokens (#342) and the findings of testers' cards (#610) are measured again on it.
 
-### 3. What it finds
+### 4. Mistral 5 Nano, the rest
 
-- Cheap changes with a clear gain are built at once.
-- **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. Three rules lead it: a wait of one request (for the drive, the link, another card) is used for the work of the others; an expert is read once for all who need it and is not thrown out while somebody will need it soon; and one placement decides for each part of the model where it lies and runs, by the card's speed, memory and link, in place of a split by layers or by tensors. It is built piece by piece. What it is for: the throughput of parallel requests, and the work done for the RAM held. New approaches are welcome even where they rewrite much of it, and the search for them runs beside the profile. Ideas are tested against recorded agent runs before they are built.
+#411: a comparison with Basalt on the same RTX 5060 Ti, and its DFlash2 drafter, which needs an attention layer without rotation.
 
-### 4. More models
+### 5. More models
 
-#320 DeepSeek-V4.1-Flash with its drafter DSpark: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Its description, its CPU reference and the host's part of its n-gram tables are on `dev/0.2`. Most of its experts lie on the drive, so it gains from what the profile brings there. Then #566 Hy4.1-flash, which shares nearly all of its parts with Mistral and DeepSeek.
+#320 DeepSeek-V4.1-Flash with its drafter DSpark: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Most of its experts lie on the drive, so it gains from the sections above. Then #566 Hy4.1-flash, which shares nearly all of its parts with Mistral and DeepSeek.
 
 ### Beside them: bugs and features
 
-These do not wait for the profile.
 - **Bugs:**
-  - the prompt cache: #29, #364, #638 (Flash-Next loses pages before the drive has them), #637 (memory the driver refuses to lock), and #552 (idle conversations of a dense Qwen4 keep their place in VRAM);
-  - drafting and determinism: #356, #574, #82, and what is left of #363.
-- **Features:** #360, #282, #328, #310, and what is left of #312 (the VRAM each model holds is live since #625).
-- **AMD through HIP/ROCm**: Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. It is on `dev/0.2` and computes right on the first card, an RX 9070 XT, where with several agents it finishes 1.5 to 1.6 times as many turns as Vulkan, so HIP is the default there; RDNA 3 and RDNA 2 have run on no card yet ([how to test it](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/hip-testing.md)). Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
-- **Vulkan** (#42) is then for what CUDA and HIP do not reach: integrated GPUs with unified memory (#207), Intel's GPUs, and older cards without fast 16-bit floats or matrix units. It no longer follows CUDA feature by feature. What it has for new NVIDIA and AMD cards alone goes in 0.2.0, except what RDNA 3 and RDNA 2 need until somebody has tried HIP on them. Integrated GPUs become a case of their own in the new mixture pipeline.
-- **Prompts of NVFP4 and MXFP4 files on tensor cores** (#444). Dense NVFP4 models read theirs in FP4 on RTX 50 cards, on `dev/0.2`. Next, each measured on Mistral 5 Nano too: FP4 for mixtures and MXFP4 on RTX 50, and int8 for RTX 30 and 40, which is measured: an RTX 3060 computes the experts of a wide step in 30 % less time. FP8 is no faster than int8 there and gets no kernel. int8 is then tried for experts in the other formats. The bar for the precision of a prompt is what Basalt accepts for its own FP4 prompts; decode stays as it is.
+  - the prompt cache: #364, #638 (Flash-Next loses pages before the drive has them), #637 (memory the driver refuses to lock), and #552 (idle conversations of a dense Qwen4 keep their place in VRAM);
+  - drafting and determinism: #356, #574, #82, and what is left of #363;
+  - #640 (decisions with Muse Glimmer), #424 (slow decode right after a long prompt).
+- **Features:** #650 (watts and energy a turn, in the metrics and the log), #360, #282, #328, #310, #161, and what is left of #312. Experiments where there is room: #43 and #445.
+- **AMD through HIP/ROCm**: it is the default on RDNA 4, where with several agents an RX 9070 XT finishes 1.5 to 1.6 times as many turns as through Vulkan. RDNA 3 and RDNA 2 have run on no card yet ([how to test it](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/hip-testing.md)); they stay on Vulkan until then.
+- **Vulkan** (#42) is for what CUDA and HIP do not reach: integrated GPUs, Intel's GPUs and older cards. What it had for new NVIDIA cards alone is gone from `dev/0.2`.
+
+### Before 0.2.0 is released
+
+- The new kernels run on an RTX 50, an RTX 20 and an AMD card, and the smaller Vulkan backend on an integrated GPU.
+- A comparison with vLLM and SGLang, which are made for parallel requests, on the same cards: turns a minute and energy a turn by the number of agents.
 
 ## Tests
 
