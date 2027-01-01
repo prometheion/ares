@@ -27,6 +27,8 @@ pub(super) const RELOAD_PATIENCE: Duration = Duration::from_secs(10);
 const LOAD_PATIENCE: Duration = Duration::from_secs(10);
 /// How long a cut waits for a writer held in a test gate before it takes the store away.
 const GATE_PATIENCE: Duration = Duration::from_secs(1);
+/// How long a wait after a cut gives the writer to end before its caller goes on.
+const CUT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// What the late writer changes while the engine has already gone: the level's counters and the
 /// day's bytes, kept where an engine that is still held (in a test) reads them.
@@ -150,6 +152,44 @@ impl LateWriter {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    /// Waits until `deadline` for the late writer to have ended: whether it did.
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+        true
+    }
+
+    /// Cuts the late writer and waits until `deadline` for it to have ended: whether it did.
+    fn cut_until(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.done {
+            state.cut = true;
+            self.changed.notify_all();
+        }
+        while !state.done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+        true
+    }
 }
 
 /// The late writers of the process, one per store directory.
@@ -166,11 +206,6 @@ impl LateWriters {
             while !state.done {
                 let now = Instant::now();
                 if now >= deadline {
-                    state.cut = true;
-                    entry.changed.notify_all();
-                    while !state.done {
-                        state = entry.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                    }
                     break;
                 }
                 let (next, timeout) = entry
@@ -179,13 +214,13 @@ impl LateWriters {
                     .unwrap_or_else(|e| e.into_inner());
                 state = next;
                 if timeout.timed_out() && !state.done {
-                    state.cut = true;
-                    entry.changed.notify_all();
-                    while !state.done {
-                        state = entry.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                    }
                     break;
                 }
+            }
+            let done = state.done;
+            drop(state);
+            if !done {
+                entry.cut_until(Instant::now() + CUT_PATIENCE);
             }
         }
         // Remove and join what ended, so that the store is let go before the caller opens it.
@@ -195,7 +230,11 @@ impl LateWriters {
     /// Waits for the late writers before another load allocates its tier or its pool, up to
     /// [`LOAD_PATIENCE`], then cuts what is left.
     pub fn before_allocating() {
-        let deadline = Instant::now() + LOAD_PATIENCE;
+        Self::before_allocating_within(LOAD_PATIENCE);
+    }
+
+    fn before_allocating_within(patience: Duration) {
+        let deadline = Instant::now() + patience;
         loop {
             let entries = active();
             if entries.is_empty() {
@@ -225,11 +264,12 @@ impl LateWriters {
                 }
             }
             if cut {
+                let after = Instant::now() + CUT_PATIENCE;
                 for entry in &entries {
                     entry.cut();
                 }
                 for entry in &entries {
-                    entry.wait();
+                    let _ = entry.wait_until(after);
                 }
                 return;
             }
@@ -255,20 +295,20 @@ impl LateWriters {
     }
 
     /// Cuts every late writer now: what its writer has not begun is dropped, the record under
-    /// way ends, its store is synced and let go.
+    /// way ends, its store is synced and let go. Waits after the cut are bounded.
     pub fn cut() {
-        loop {
-            let entries = active();
-            if entries.is_empty() {
-                return;
-            }
-            for entry in &entries {
-                entry.cut();
-            }
-            for entry in &entries {
-                entry.wait();
-            }
+        let entries = active();
+        if entries.is_empty() {
+            return;
         }
+        let deadline = Instant::now() + CUT_PATIENCE;
+        for entry in &entries {
+            entry.cut();
+        }
+        for entry in &entries {
+            let _ = entry.wait_until(deadline);
+        }
+        let _ = active();
     }
 }
 
@@ -470,4 +510,42 @@ fn run(mut task: LateTask, control: Arc<LateWriter>) {
     }
     drop(task);
     control.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stalled(dir: &Path) -> Arc<LateWriter> {
+        let control = Arc::new(LateWriter {
+            dir: dir.to_path_buf(),
+            root: dir.to_path_buf(),
+            state: Mutex::new(State { cut: false, done: false }),
+            changed: Condvar::new(),
+            thread: Mutex::new(None),
+        });
+        registry().push(control.clone());
+        control
+    }
+
+    /// A reload waits at most five seconds after cutting a writer whose drive hangs.
+    #[test]
+    fn a_wait_after_a_cut_gives_up_after_five_seconds() {
+        let dir = std::env::temp_dir().join(format!("ares-late-hung-{}", std::process::id()));
+        let control = stalled(&dir);
+        let (done, returned) = mpsc::channel();
+        let waited_for = dir.clone();
+        let waiter = thread::spawn(move || {
+            LateWriters::wait_for_store(&waited_for, Duration::from_millis(10));
+            let _ = done.send(());
+        });
+        if returned.recv_timeout(Duration::from_secs(8)).is_err() {
+            control.finish();
+            waiter.join().unwrap();
+            panic!("the reload's wait after the cut went on without a bound");
+        }
+        waiter.join().unwrap();
+        control.finish();
+        let _ = active();
+    }
 }

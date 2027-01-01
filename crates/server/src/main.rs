@@ -560,14 +560,18 @@ async fn run(
             tracing::warn!("the other models did not unload in time: restarting without them");
         }
         // The new image's exec would end a late writer's thread: the rest of the minute waits
-        // for them, then cuts what is left.
+        // for them, then cuts what is left, keeping the cut's five seconds inside the minute.
         let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
         let finisher = tokio::task::spawn_blocking(ares_runtime::LateWriters::finish);
         tokio::pin!(finisher);
-        if tokio::time::timeout(left, &mut finisher).await.is_err() {
+        let before_cut = left.saturating_sub(LATE_CUT_PATIENCE);
+        if tokio::time::timeout(before_cut, &mut finisher).await.is_err() {
             tracing::warn!("the late writers did not finish in time: cutting them");
-            let _ = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut).await;
-            let _ = (&mut finisher).await;
+            let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
+            let cutting = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut);
+            let _ = tokio::time::timeout(left, cutting).await;
+            let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
+            let _ = tokio::time::timeout(left, &mut finisher).await;
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         restart::restart_in_place(kept, &reason);
@@ -628,7 +632,7 @@ async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
                 "signal during the wait: cutting the prompt cache's late writers and exiting"
             );
             let _ = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut).await;
-            let _ = (&mut finisher).await;
+            let _ = tokio::time::timeout(LATE_CUT_PATIENCE, &mut finisher).await;
         }
     }
     tracing::info!("the prompt cache's late writers have finished");
@@ -637,6 +641,8 @@ async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
 /// How long a restart in place waits for the models that are not stuck to
 /// unload in order.
 const RESTART_UNLOADS: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a wait after a cut gives a late writer to end.
+const LATE_CUT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Ends the process at once: as a signal asked, while the engine's threads may
 /// still be inside the CUDA driver (a load uploads its weights, a step runs),
