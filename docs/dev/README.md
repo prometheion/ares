@@ -76,6 +76,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`qwen4-35b-vulkan.md`](experiments/qwen4-35b-vulkan.md) | Qwen4-35B-A3B through Vulkan on one card and two split by layers, against CUDA on the same cards |
 | [`vulkan-image-tower.md`](experiments/vulkan-image-tower.md) | the image tower on Vulkan (#450): its rows against the exact reference and CUDA's, the answers through the server, VRAM and time to encode an image |
 | [`merge-bits.md`](experiments/merge-bits.md) | the tensor split's merges in f32, f16, bf16, fp8 and int8: quality and speed |
+| [`profile-pc.md`](experiments/profile-pc.md) | the profile of agent runs on an RTX 4070 and an RTX 3060: where a turn's seconds go for six models, each stage against its bound, what Strata does differently, what would bring the most |
 | [`several-agents.md`](experiments/several-agents.md) | several agents on one mixture: which conversations stay in RAM beside the experts, how many checkpoint places are kept, idle conversations in VRAM |
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, expert slots giving VRAM back, plans and speed without a cap |
 | [`server.md`](experiments/server.md) | priorities of requests |
