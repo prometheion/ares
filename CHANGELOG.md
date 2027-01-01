@@ -17,7 +17,7 @@ the release's notes.
 
 ### Bug fixes
 
-- With `--cache`, a stop or an unload frees the GPUs before the drive has the whole prompt cache, where `--ram` has room for what only they hold; the next load still waits until it is written (#29)
+- With `--cache`, a stop or an unload frees the GPUs before the drive has the whole prompt cache, where `--ram` has room for what only they hold; the next load still waits until it is written (#651)
 - A mixture no longer computes an expert from the wrong place in VRAM after long prompts that follow each other at once, which gave wrong numbers or ended the model with "writing K and V reported status 0x1" (#648)
 - After a mixture gave VRAM back to other programs, the next short prompt no longer computes an expert from a slot it had not moved into yet (#648)
 - A prompt whose reading another request interrupted no longer takes part of that request's text for its own where the CPU computes experts (#648)
