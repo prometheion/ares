@@ -867,6 +867,7 @@ impl<B: MixtureGpu> Flow<B> {
             WorkerLag::LayersAwaitAsk
             | WorkerLag::AwaitAsk
             | WorkerLag::BetweenLooks
+            | WorkerLag::Copies
             | WorkerLag::Input(_) => false,
         } {
             self.check(started, "a test held the worker's thread back")?;
@@ -1487,6 +1488,9 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     {
                         self.part.read_input_late(late);
                     }
+                    if self.flow.worker_lag == Some(WorkerLag::Copies) && (i, m) == (0, 0) {
+                        self.part.hold_copies()?;
+                    }
                     self.part.pass_layer(&env, i, m, &mut micro.plan)?;
                     if first_layer && follows && m + 1 < micro_count {
                         let read = B::Event::new(self.part.device())?;
@@ -1513,7 +1517,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                         self.hold_layers_until_ask(step, asked)?;
                     }
                     let lag = self.flow.worker_lag;
-                    if matches!(lag, Some(WorkerLag::AwaitAsk | WorkerLag::BetweenLooks))
+                    let awaits = [WorkerLag::AwaitAsk, WorkerLag::BetweenLooks, WorkerLag::Copies];
+                    if lag.is_some_and(|lag| awaits.contains(&lag))
                         && self.flow.await_ask_armed.load(Ordering::Acquire)
                         && self.index == 0
                         && run.micro.len() > 1

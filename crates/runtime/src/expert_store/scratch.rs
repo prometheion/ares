@@ -354,7 +354,15 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.worth_stale[*layer] = true;
         }
         let Some(moves) = vacated.moves else { return Ok(false) };
-        // The experts that lay in the lent slots move on the device.
+        // The experts that lay in the lent slots move on the device, behind what the store wrote of
+        // them so far: a promotion's entry is written when its bytes have landed, and where the host
+        // finds many landed at once (a prompt right after a prompt) it is still on its way here. The
+        // move's entry went ahead of it on the other stream, and the older one won: until 2027-01-01
+        // the table then named a slot the loan had written over, and a step computed the expert from
+        // what lay there (the MTP block's made values that were not finite, and the engine ended).
+        if !moves.is_empty() {
+            self.devices[device].order_moves()?;
+        }
         let mut held: HashMap<usize, HashMap<u32, u32>> = HashMap::new();
         for Move { layer, number, from, to } in moves {
             let held = held.entry(layer).or_insert_with(|| {
