@@ -118,7 +118,8 @@ static __device__ __forceinline__ void ares_ert_bytes(const typename M::Raw (&ra
         // The scale keeps 11 bits, so that ARES_MM_MAGIC times it is exact (ares_ert_flush).
         const float d = __uint_as_float((__float_as_uint(top * (1.0f / 127.0f)) + 0xFFFu) & ~0xFFFu);
         const float inv = top > 0.0f ? 256.0f * ares_ert_rcp(d) : 0.0f;
-        dw[s] = d;
+        // The rounding carries the bits of a NaN over into a zero; this brings it back and changes no finite scale.
+        dw[s] = fmaf(top, 0.0f, d);
 #pragma unroll
         for (int run = 0; run < 2; run++) {
             const uint32_t m = __float_as_uint(fmaf(dec.sw[run], inv, ARES_MM_MAGIC)) - ARES_MM_MAGIC_BITS;
