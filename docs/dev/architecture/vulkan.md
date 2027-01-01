@@ -485,16 +485,17 @@ buffer is refused by name before the driver is asked (#257).
 No direct route between two cards works on this machine's driver: an exported allocation is
 imported by the other card without an error and carries no data. Worse, the import is memory the
 importer already holds for something else, so a probe that wrote through it corrupted that memory.
-**The owner writes and the importer reads** (`Shared::exported`). Sums go through host pages both
-cards import, at the speed of CUDA's host route. Direct routes are built and untested for lack of
-hardware.
+A route into another card's memory (`Route::Peer`, with the sum kernels and the push kernels that
+wrote into it) was built for a driver that might honour the import; it never ran on a card and was
+removed on 2027-01-01 (#42), with the tensor split's sum, which the server refuses on Vulkan. What
+a mesh has is the hand-over of a split by layers, through host pages both cards import, at the
+speed of CUDA's host route.
 
 A split by layers hands its rows over on the best route each pair of neighbours has; a mesh finds it
 by a real exchange when it is made, and the load log names it (`link 0 -> 1: rows go ...`):
 
 | Route | Needs | Which cards |
 | --- | --- | --- |
-| Straight into the other's memory (`Peer`) | memory exported by one driver and imported by the other | RADV between two AMD cards may have it; none here |
 | Host memory both reach (`Host`) | host pages both import, and semaphores one shares with the other (one driver) | two NVIDIA cards |
 | The host copies (`Staged`) | nothing | everything else: an AMD card beside any other (AMD's drivers take no host pages, #438), and cards of two vendors, whose drivers share no semaphore |
 
@@ -892,7 +893,7 @@ CUDA's arguments and is held to the same references.
 | Shared expert's gate | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA's pooled keys, block scores, picks handed to the attention plan | has |
 | N-gram rows | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows, gate, convolution and history | has, every type |
-| Two devices on every layer | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory | missing: needs a peer route ([the mesh](#two-devices-the-mesh)) |
+| Two devices on every layer | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory | missing: no route into a peer's memory ([the mesh](#two-devices-the-mesh)) |
 | MTP block | the families above | the draft block's layer | nothing beyond them |
 | Sampler and drafts | the chain, `draft_put`, `draft_rows` | the device-side draft chain | has |
 

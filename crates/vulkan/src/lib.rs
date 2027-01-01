@@ -85,19 +85,18 @@
 //! - Dropping a [`DeviceBuffer`], [`StagingBuffer`] or [`Function`] waits for
 //!   the whole device (the way `cuMemFree` does), after flushing every stream.
 //!
-//! Several devices: [`Mesh`] sums partial results across devices and [`Lane`]
-//! hands activations from one to the next, in the way of the CUDA layer's
-//! `Mesh` and `Lane`, over whichever route the drivers allow (see the `mesh`
-//! module's docs for what each route needs and what this machine's driver
-//! does). What the layers below provide: [`SharedTimeline`] (a timeline
+//! Several devices: [`Mesh`] is the devices of a layer split and the route between them,
+//! and [`Lane`] hands activations from one to the next, in the way of the CUDA layer's `Lane`,
+//! over whichever route the drivers allow (see the `mesh` module's docs for what each route
+//! needs and what this machine's driver does). There is no tensor split here: no sum of
+//! partial results across devices. What the layers below provide: [`SharedTimeline`] (a timeline
 //! semaphore several devices share, the one cross-device event Vulkan has),
 //! [`DeviceBuffer::import_host`] and [`HostPages`] (page-aligned host memory
 //! imported by several devices), [`DeviceBuffer::new_exportable`],
 //! [`DeviceBuffer::export`] and [`DeviceBuffer::import`] (video memory of one
-//! device used by another, where the driver honours it). There is still no
+//! device used by another, where the driver honours it). There is no
 //! `peer_access`, `enable_peer_access` or `Stream::copy_peer`: Vulkan has no
-//! peer copy between logical devices (device groups would, see
-//! [`device_groups`]; they are not built).
+//! peer copy between logical devices.
 
 mod attention;
 mod device;
@@ -182,7 +181,7 @@ pub use memory::{
     DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
     WeightPtr, host_bytes_outside_rss,
 };
-pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
+pub use mesh::{Lane, Mesh, Parcel, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use multiprocessors::Multiprocessors;
 pub use placement::{

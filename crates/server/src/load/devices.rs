@@ -1598,9 +1598,8 @@ pub(crate) fn describe(held: &Held) {
 /// the engine's own finds it.
 fn describe_vulkan_links(devices: &[ares_vulkan::Device]) -> Result<(), LoadError> {
     for pair in devices.windows(2) {
-        let mesh = ares_vulkan::Mesh::new(pair, 1).map_err(ares_gpu::Error::from)?;
+        let mesh = ares_vulkan::Mesh::new(pair).map_err(ares_gpu::Error::from)?;
         let how = match mesh.route() {
-            ares_vulkan::Route::Peer => "straight into the other's memory",
             ares_vulkan::Route::Host => "through host memory both devices reach",
             ares_vulkan::Route::Staged => {
                 "through a buffer of each device, between which the host copies"

@@ -1996,8 +1996,9 @@ fn not_built(mesh: &ares_vulkan::Mesh, what: &str) -> crate::Error {
 }
 
 impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
-    fn new(devices: &[ares_vulkan::Device], max_values: u32) -> Result<Self> {
-        Ok(ares_vulkan::Mesh::new(devices, max_values)?)
+    /// A mesh has no sums here, so no size for them.
+    fn new(devices: &[ares_vulkan::Device], _max_values: u32) -> Result<Self> {
+        Ok(ares_vulkan::Mesh::new(devices)?)
     }
 
     fn with_slots(self, _slots: u32, _slot_bytes: u64) -> Result<Self> {
@@ -2007,8 +2008,9 @@ impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
         ))
     }
 
-    fn device_bytes(&self, rank: usize) -> u64 {
-        ares_vulkan::Mesh::device_bytes(self, rank)
+    /// A mesh holds no device memory: a lane's ring is the lane's ([`crate::Lane::device_bytes`]).
+    fn device_bytes(&self, _rank: usize) -> u64 {
+        0
     }
 
     /// No kernel of a Vulkan mesh waits on the device for a peer's flag.
@@ -2033,16 +2035,8 @@ impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
         }
     }
 
-    unsafe fn sum_f32(&self, streams: &[&Stream], partials: &[DevicePtr], n: u32) -> Result<()> {
-        if partials.len() > ares_vulkan::MAX_DEVICES {
-            return Err(not_built(self, "a sum over more devices than a mesh holds"));
-        }
-        let mut at = [ares_vulkan::DevicePtr::from_raw(0); ares_vulkan::MAX_DEVICES];
-        for (to, from) in at.iter_mut().zip(partials) {
-            *to = vk(*from);
-        }
-        // SAFETY: the caller's guarantee is the one of the call it forwards to.
-        Ok(unsafe { ares_vulkan::Mesh::sum_f32(self, streams, &at[..partials.len()], n) }?)
+    unsafe fn sum_f32(&self, _streams: &[&Stream], _partials: &[DevicePtr], _n: u32) -> Result<()> {
+        Err(not_built(self, "the sum of a tensor split"))
     }
 
     fn push_bytes(&self) -> u64 {
