@@ -15,7 +15,9 @@ mod restart;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use ares_runtime::LateWriters;
 use ares_server::load::DeviceLoader;
 use ares_server::models::{AcquireError, Models, SystemClock};
 use ares_server::options;
@@ -490,7 +492,6 @@ async fn run(
                             Err(AcquireError::Failed { reason, .. }) if stop_after_load => {
                                 tell!("stopped before the model was loaded: {reason}");
                                 models.shutdown().await;
-                                wait_for_late_writers(signals.next()).await;
                                 return Ok(());
                             }
                             Err(AcquireError::Failed { reason, .. }) => return Err(reason),
@@ -529,8 +530,9 @@ async fn run(
                 }
             }
             if stop_after_load {
+                let mut given = signals.counted(1, 2, |_| (), || exit_now(1));
                 models.shutdown().await;
-                wait_for_late_writers(signals.next()).await;
+                wait_for_late_writers(&mut given).await;
                 return Ok(());
             }
             tracing::info!(%address, model = id.as_str(), "listening");
@@ -542,36 +544,29 @@ async fn run(
 
     let raise = move |to: u8| stage.send_modify(|now| *now = (*now).max(to));
     let raised = raise.clone();
+    let mut given = signals.counted(0, 3, raised, || exit_now(1));
     let asked = models.clone();
     tokio::spawn(async move {
         asked.restart_asked().await;
-        raised(2);
+        raise(2);
     });
     // The log says when the process's resident memory passes --ram, and of which kind (#343):
     // against the server's whole limit, not the room the models without a part share of it.
     tokio::spawn(ares_server::resident::watch(models.ram()));
-    let served = serve_with_signals(served, &mut signals, raise).await;
+    let served = served.await;
     if let Some(reason) = models.restarting() {
         // The other models are unloaded in order (their prompt caches are
         // written) while the driver answers, for a while at most; the stuck
         // one is left to the new image.
-        let begun = std::time::Instant::now();
-        if tokio::time::timeout(RESTART_UNLOADS, models.shutdown()).await.is_err() {
+        // What their late writers have not written then ends with this image.
+        let unloads = async {
+            models.shutdown().await;
+            finish_late_writers().await;
+        };
+        if tokio::time::timeout(RESTART_UNLOADS, unloads).await.is_err() {
             tracing::warn!("the other models did not unload in time: restarting without them");
-        }
-        // The new image's exec would end a late writer's thread: the rest of the minute waits
-        // for them, then cuts what is left, keeping the cut's five seconds inside the minute.
-        let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
-        let finisher = tokio::task::spawn_blocking(ares_runtime::LateWriters::finish);
-        tokio::pin!(finisher);
-        let before_cut = left.saturating_sub(LATE_CUT_PATIENCE);
-        if tokio::time::timeout(before_cut, &mut finisher).await.is_err() {
-            tracing::warn!("the late writers did not finish in time: cutting them");
-            let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
-            let cutting = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut);
-            let _ = tokio::time::timeout(left, cutting).await;
-            let left = RESTART_UNLOADS.saturating_sub(begun.elapsed());
-            let _ = tokio::time::timeout(left, &mut finisher).await;
+            LateWriters::cut();
+            finish_late_writers().await;
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         restart::restart_in_place(kept, &reason);
@@ -579,73 +574,43 @@ async fn run(
     // Every model is unloaded and the devices are released, whatever became
     // of the HTTP side.
     models.shutdown().await;
-    wait_for_late_writers(signals.next()).await;
+    wait_for_late_writers(&mut given).await;
     served.map_err(|e| format!("the server failed: {e}"))?;
     tell!("stopped");
     Ok(())
 }
 
-/// Serves until the server stops, stepping the stop stage up on each signal: the first lets
-/// running requests finish, the second ends them and the third exits at once.
-async fn serve_with_signals(
-    served: impl std::future::Future<Output = std::io::Result<()>>,
-    signals: &mut Signals,
-    raise: impl Fn(u8),
-) -> std::io::Result<()> {
-    tokio::pin!(served);
-    let mut seen = 0u8;
-    loop {
-        tokio::select! {
-            result = &mut served => return result,
-            () = signals.next() => {
-                seen = seen.saturating_add(1);
-                match seen {
-                    1 => raise(1),
-                    2 => raise(2),
-                    _ => {
-                        tracing::warn!("third signal: exiting without cleaning up");
-                        exit_now(1);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Waits for the late writers of the prompt cache's drives after the models are unloaded: the
-/// rest of their stop's two minutes. One more signal cuts them at once, then syncs and exits.
-async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
-    if !ares_runtime::LateWriters::busy() {
+/// Waits for what the prompt caches of the unloaded models still write: at most the rest of the
+/// two minutes a stop gives the drive, and its last sync. One more signal during the wait cuts it,
+/// whatever signals came before, and the next exits at once.
+async fn wait_for_late_writers(given: &mut Given) {
+    if !LateWriters::busy() {
         return;
     }
-    tracing::info!(
-        "waiting for the prompt cache's late writers (up to 120 s); one more signal ends it"
+    let begun = std::time::Instant::now();
+    tell!(
+        "the prompt cache is still being written, for two minutes at most: one more signal cuts it"
     );
-    let finisher = tokio::task::spawn_blocking(ares_runtime::LateWriters::finish);
-    tokio::pin!(finisher);
-    tokio::pin!(second);
     tokio::select! {
-        done = &mut finisher => {
-            if let Err(error) = done {
-                tracing::warn!("waiting for the late writers failed: {error}");
-            }
-        }
-        () = &mut second => {
-            tracing::warn!(
-                "signal during the wait: cutting the prompt cache's late writers and exiting"
-            );
-            let _ = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut).await;
-            let _ = tokio::time::timeout(LATE_CUT_PATIENCE, &mut finisher).await;
+        () = finish_late_writers() => {}
+        () = given.one_more() => {
+            tracing::warn!("the prompt cache is cut: what is not written is computed again");
+            LateWriters::cut();
+            finish_late_writers().await;
         }
     }
-    tracing::info!("the prompt cache's late writers have finished");
+    tracing::info!("waited {:.1} s for the prompt cache", begun.elapsed().as_secs_f64());
+}
+
+async fn finish_late_writers() {
+    if let Ok(false) = tokio::task::spawn_blocking(LateWriters::finish).await {
+        tracing::warn!("the prompt cache's drive hangs: going on without it");
+    }
 }
 
 /// How long a restart in place waits for the models that are not stuck to
 /// unload in order.
 const RESTART_UNLOADS: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long a wait after a cut gives a late writer to end.
-const LATE_CUT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Ends the process at once: as a signal asked, while the engine's threads may
 /// still be inside the CUDA driver (a load uploads its weights, a step runs),
@@ -665,7 +630,7 @@ fn exit_now(code: i32) -> ! {
 
 /// SIGINT and SIGTERM, one after the other: the first asks for an orderly
 /// stop, the second for a stop that does not wait for running requests, and
-/// the third ends the process.
+/// the third ends the process ([`Signals::counted`]).
 struct Signals {
     streams: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
 }
@@ -695,43 +660,191 @@ impl Signals {
             _ = interrupt.recv() => tell!("SIGINT received"),
         }
     }
+
+    /// From now on a task takes the signals, whatever the server waits for. After the `given` so
+    /// far each says to `raise` how many they are, and the one that makes them `last` ends the
+    /// process (`exit`).
+    fn counted(
+        mut self,
+        given: u32,
+        last: u32,
+        raise: impl Fn(u8) + Send + 'static,
+        exit: impl FnOnce() + Send + 'static,
+    ) -> Given {
+        let (count, counted) = watch::channel(given);
+        let last = Arc::new(AtomicU32::new(last));
+        let ends_at = last.clone();
+        tokio::spawn(async move {
+            loop {
+                self.next().await;
+                let given = *count.borrow() + 1;
+                if given >= ends_at.load(Ordering::SeqCst) {
+                    tracing::warn!("signal {given}: exiting without cleaning up");
+                    return exit();
+                }
+                raise(u8::try_from(given).unwrap_or(u8::MAX));
+                count.send_replace(given);
+            }
+        });
+        Given { counted, last }
+    }
+}
+
+/// The signals given so far, which a task counts ([`Signals::counted`]).
+struct Given {
+    counted: watch::Receiver<u32>,
+    last: Arc<AtomicU32>,
+}
+
+impl Given {
+    /// Completes with the next signal after this call; the one after that ends the process.
+    async fn one_more(&mut self) {
+        let before = *self.counted.borrow_and_update();
+        self.last.store(before + 2, Ordering::SeqCst);
+        if self.counted.wait_for(|given| *given > before).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::time::Duration;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Mutex;
 
-    #[test]
-    fn a_signal_given_before_the_late_wait_is_not_taken_for_the_signal_that_ends_it() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let mut signals = Signals::install();
-            if signals.streams.is_none() {
-                return;
+    use ares_api::{Engine, Event, EventSink, GenerateRequest, Prompt, RequestId, Sampling};
+    use ares_runtime::testing::HostExecutor;
+    use ares_runtime::{
+        Runtime, RuntimeConfig, Split, SsdConfig, SsdGate, SyntheticConfig, SyntheticModel,
+    };
+
+    use super::*;
+
+    /// Signals are the whole process's: one test at a time gives them.
+    static SIGNALS: Mutex<()> = Mutex::const_new(());
+
+    /// A third signal counts as `exited` and does not end the tests.
+    fn counted(exited: &Arc<AtomicBool>) -> Given {
+        let exited = exited.clone();
+        Signals::install().counted(0, 3, |_| (), move || exited.store(true, Ordering::SeqCst))
+    }
+
+    /// Gives the process `signal`, the next after `before` of them.
+    async fn give(given: &Given, signal: i32, before: u32) {
+        // SAFETY: a handler of this signal is installed (`Signals::install`).
+        unsafe { libc::raise(signal) };
+        let mut counted = given.counted.clone();
+        let arrives = counted.wait_for(|given| *given > before);
+        tokio::time::timeout(Duration::from_secs(20), arrives).await.unwrap().unwrap();
+    }
+
+    /// An engine with something to write ends, and its drive takes as many records as `open` says.
+    fn an_engine_whose_drive_stands_still(dir: &std::path::Path, open: &Arc<AtomicU32>) {
+        let (open, armed) = (open.clone(), Arc::new(AtomicBool::new(false)));
+        let stands = armed.clone();
+        let gate = move || {
+            let takes =
+                || open.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            while stands.load(Ordering::SeqCst) && takes().is_err() {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            let (stage, staged) = watch::channel(0u8);
-            let mut seen_stage = staged.clone();
-            let raise_stage = move |to: u8| stage.send_modify(|now| *now = (*now).max(to));
-            let served = async move {
-                let _ = seen_stage.wait_for(|now| *now >= 2).await;
-                Ok(())
-            };
-            // SAFETY: raise sends a signal to this process; the handlers are installed above.
-            unsafe {
-                libc::raise(libc::SIGTERM);
-                libc::raise(libc::SIGINT);
+        };
+        let mut spec = SyntheticConfig::small(Split::Single, 1);
+        spec.context_length = 2048;
+        spec.prefix_cache = Some(4096);
+        spec.durable = Some(1);
+        let model = Arc::new(SyntheticModel::new(spec).unwrap());
+        let config = RuntimeConfig {
+            pages: 256,
+            cells_per_page: 16,
+            max_slots: 8,
+            window_rows: 1,
+            warm_up: false,
+            cache_ram: 24 * 4096,
+            ssd: Some(SsdConfig {
+                min_cells: 48,
+                before_write: Some(SsdGate(Arc::new(gate))),
+                ..SsdConfig::new(dir, 1 << 30)
+            }),
+            ..RuntimeConfig::default()
+        };
+        let host = HostExecutor::new(model.clone(), model.config().max_rows, config.max_slots)
+            .with_pool(config.pages, config.cells_per_page);
+        let engine = Runtime::start(model, Box::new(host), config).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        let sink = EventSink::new(move |event| {
+            if matches!(event, Event::Done { .. } | Event::Error(_)) {
+                let _ = done.send(());
             }
-            serve_with_signals(served, &mut signals, raise_stage).await.unwrap();
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), signals.next()).await.is_err(),
-                "a signal given before the wait ended it"
-            );
-            // SAFETY: as above; a new signal for the wait after the stop has started.
-            unsafe { libc::raise(libc::SIGTERM) };
-            tokio::time::timeout(Duration::from_secs(5), signals.next())
-                .await
-                .expect("a new signal arrives");
+            true
         });
+        let request = GenerateRequest {
+            lora: None,
+            model: "synthetic".to_owned(),
+            prompt: Prompt::Text("a".repeat(200)),
+            sampling: Sampling::default(),
+            max_tokens: Some(20),
+            stop: Vec::new(),
+            draft: true,
+            cache: true,
+            structure: None,
+            priority: 0,
+            id: RequestId(1),
+        };
+        engine.submit(request, sink).unwrap();
+        ended.recv_timeout(Duration::from_secs(60)).unwrap();
+        armed.store(true, Ordering::SeqCst);
+        engine.shutdown();
+        assert!(LateWriters::busy(), "the drive has everything already");
+    }
+
+    /// The signals count while the models are unloaded, which nothing of the server polls: the
+    /// third ends the process at once.
+    #[tokio::test]
+    async fn the_third_signal_ends_the_process_while_the_models_are_unloaded() {
+        let _one = SIGNALS.lock().await;
+        let exited = Arc::new(AtomicBool::new(false));
+        let given = counted(&exited);
+        give(&given, libc::SIGTERM, 0).await;
+        give(&given, libc::SIGINT, 1).await;
+        // SAFETY: as in `give`.
+        unsafe { libc::raise(libc::SIGTERM) };
+        let begun = Instant::now();
+        while !exited.load(Ordering::SeqCst) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "the third signal was not taken");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The signals that led to the stop do not cut the prompt cache; the next one does.
+    #[tokio::test]
+    async fn only_a_signal_during_the_wait_cuts_the_late_writers() {
+        let _one = SIGNALS.lock().await;
+        let dir = std::env::temp_dir().join(format!("ares-late-signals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (open, exited) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let mut given = counted(&exited);
+        give(&given, libc::SIGTERM, 0).await;
+        give(&given, libc::SIGINT, 1).await;
+        let at = (dir.clone(), open.clone());
+        let ends = move || an_engine_whose_drive_stands_still(&at.0, &at.1);
+        tokio::task::spawn_blocking(ends).await.unwrap();
+        let counted = Given { counted: given.counted.clone(), last: given.last.clone() };
+        {
+            let wait = wait_for_late_writers(&mut given);
+            tokio::pin!(wait);
+            let early = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
+            assert!(early.is_err(), "the signals before the wait cut it");
+            give(&counted, libc::SIGTERM, 2).await;
+            let early = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
+            assert!(early.is_err(), "the record under way was not waited for");
+            // The drive takes that one and no other.
+            open.store(1, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(20), &mut wait).await.unwrap();
+        }
+        assert!(!exited.load(Ordering::SeqCst), "the signal that cuts the wait ended the process");
+        assert!(!LateWriters::busy());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
