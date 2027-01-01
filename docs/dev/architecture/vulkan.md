@@ -507,8 +507,8 @@ same care at shutdown.
 
 A device is opened with `VK_EXT_device_fault` where it lists the extension and its `deviceFault`
 feature (the vendor's binary dump, `deviceFaultVendorBinary`, is not asked for: nothing decodes
-it). Qualcomm's own driver crashed in `vkGetDeviceFaultInfoEXT` on an Adreno 840 (llama.cpp
-#30649); Ares is Linux only and does not ask it apart. The load log says per device whether it
+it). Qualcomm's own driver is left out: its `vkGetDeviceFaultInfoEXT` crashed on an Adreno 840
+(llama.cpp #30649, `gate::fault_reports_safe`). The load log says per device whether it
 reports faults. Enabling it changes no kernel and no submission: the GPU tests run unchanged with it on.
 
 The device asks the driver (the counts, then the description, the address faults and the vendor
