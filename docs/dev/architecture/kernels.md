@@ -574,7 +574,8 @@ loop over chunks of 128 values of K, on NVIDIA's cards, for the twelve types wit
 - **Form `Bytes`.** Signed bytes on `mma.m16n8k32`, i32 sums. A row has a scale for every 128 values, so
   have the hidden values. The weights get one as well: the codes of the chunk's blocks times their scales,
   less their minimums, become bytes of the largest value the chunk can hold, five instructions for four
-  codes of any type. 2 to 3 % from the exact layer. A NaN makes its chunk's scale NaN.
+  codes of any type. 2 to 3 % from the exact layer. A NaN in a damaged weight comes out as an
+  ordinary value, where f16 shows it.
 - **A plan for both stages.** A kernel for fewer pairs than the plan's tile takes the items in parts
   (`ares_ert_item`), so each stage runs the block it is fastest with.
 - **The choice** is measured at load (`ExpertRowKernels::measure`, some 20 ms a type and role): the most
