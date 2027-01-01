@@ -850,7 +850,10 @@ impl<B: MixtureGpu> Flow<B> {
                     && !self.pass_paused.load(Ordering::Acquire)
             }
             WorkerLag::Stuck(from) => layer >= from,
-            WorkerLag::LayersAwaitAsk | WorkerLag::BetweenLooks | WorkerLag::Input(_) => false,
+            WorkerLag::LayersAwaitAsk
+            | WorkerLag::BetweenLooks
+            | WorkerLag::Copies
+            | WorkerLag::Input(_) => false,
         } {
             self.check(started, "a test held the worker's thread back")?;
             self.pump()?;
@@ -1137,7 +1140,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
 
     /// For tests: holds the mixer of a pass after the first micro-batch of its first
     /// group at its first layer until the engine has been asked something
-    /// ([`WorkerLag::BetweenLooks`]).
+    /// ([`WorkerLag::BetweenLooks`], [`WorkerLag::Copies`]).
     fn hold_until_ask(&self, step: &StepContext<'_, B>, asked: u32) -> Result<(), ModelError> {
         self.flow.hold_while("a test held a pass back until a request came", || {
             step.asks.load(Ordering::Acquire) as u32 == asked
@@ -1360,6 +1363,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     {
                         self.part.read_input_late(late);
                     }
+                    if self.flow.worker_lag == Some(WorkerLag::Copies) && (i, m) == (0, 0) {
+                        self.part.hold_copies()?;
+                    }
                     self.part.pass_layer(&env, i, m, &mut micro.plan)?;
                     if first_layer && follows && m + 1 < micro_count {
                         let read = B::Event::new(self.part.device())?;
@@ -1385,7 +1391,10 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     {
                         self.hold_layers_until_ask(step, asked)?;
                     }
-                    if self.flow.worker_lag == Some(WorkerLag::BetweenLooks)
+                    let lag = self.flow.worker_lag;
+                    if (lag == Some(WorkerLag::BetweenLooks)
+                        || lag == Some(WorkerLag::Copies)
+                            && self.flow.await_ask_armed.load(Ordering::Acquire))
                         && !follows
                         && i == 0
                         && run.next == 1

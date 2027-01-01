@@ -72,6 +72,11 @@ pub enum WorkerLag {
     /// after it stands still until the engine has been asked something, so that it pauses before
     /// the second piece.
     BetweenLooks,
+    /// On the first part, after the first micro-batch of a pass's first group at its first layer, it
+    /// stands still until the engine has been asked something, then goes on to pause there; and the
+    /// copy of that micro-batch's mixed input to the host waits on its stream behind other copies, as it
+    /// does behind the experts that are uploaded.
+    Copies,
 }
 
 /// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the

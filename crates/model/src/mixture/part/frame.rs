@@ -902,7 +902,7 @@ impl Frame {
             wide_ids_bytes: wide_ahead
                 * (4 * u64::from(expert_shape.top_k) * u64::from(wide_rows)).next_multiple_of(64),
             wide_cpu_host: if opts.max_rows > MAX_BATCH {
-                wide::cpu_host_bytes(n, opts.wide_cpu_rows())
+                wide::cpu_host_bytes(n, (opts.wide_cpu_rows(), opts.cpu_rows_beside()))
             } else {
                 0
             },

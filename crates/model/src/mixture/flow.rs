@@ -194,6 +194,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) pass_choice: Mutex<Option<Choice>>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
+    /// For tests with [`WorkerLag::Copies`]: whether the hold is on
+    /// ([`Qwen4Exp::set_await_ask`](super::Qwen4Exp::set_await_ask)).
+    pub(super) await_ask_armed: AtomicBool,
     /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
     pub(super) layers_lag_at: AtomicBool,
     /// For tests with [`WorkerLag::BetweenLooks`]: the worker has reached its hold.
@@ -401,6 +404,7 @@ impl<B: MixtureGpu> Flow<B> {
             hand_over: HandOver::Measured,
             pass_choice: Mutex::new(None),
             worker_lag: None,
+            await_ask_armed: AtomicBool::new(true),
             layers_lag_at: AtomicBool::new(false),
             between_looks: AtomicBool::new(false),
             far: FarPools::default(),
