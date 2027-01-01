@@ -30,9 +30,11 @@ and 99 KiB of shared memory per block. It has paths of its own. These were run a
 reference on Ampere and Ada cards, but not on a Turing card, and none of them is tuned
 ([#26](https://github.com/prometheion/ares/issues/26)).
 
-Until someone runs the tests on one, a Turing card is safest on the Vulkan backend
-(`--backend vulkan`): a default build and the release binary have code for 7.5 and run a Turing
-card through CUDA. [dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one.
+A Turing card belongs on CUDA: a default build and the release binary have code for 7.5 and run
+it there. Vulkan is no safer: its kernels for NVIDIA's layouts were removed (#42), so on a Turing
+card it reads prompts and batched decode more slowly (16 rows of the 27B took 96.8 ms a pass
+against 33.6 with them, measured on an RTX 4070 and an RTX 3060, not on a Turing card).
+[dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on a Turing card.
 
 </details>
 
@@ -101,6 +103,12 @@ much as one that finished. The whole list of what to run, and what to send back,
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 | Flash-Next, Qwen4 35B-A3B and Mistral 5 Nano (run on one NVIDIA card) | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
+Vulkan is for the GPUs CUDA and HIP do not run: integrated, Intel, older and (without ROCm) AMD
+cards. A card that CUDA or HIP runs also works through `--backend vulkan`, with its own cost: an
+NVIDIA card reads prompts and batched decode more slowly (its layouts were removed, #42), and an
+RDNA 4 card finishes fewer turns with several agents, though one reply alone is written faster
+([above](#amd-cards-through-hip)).
+
 **Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
 235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
 load there without another GPU and answer right. On that device the 27B reads its weights at
@@ -127,10 +135,10 @@ one card ([below](#vram)).
 **Prompts** run on the device's cooperative matrices where it has them
 (`VK_KHR_cooperative_matrix`). Elsewhere they run on tiles in shared memory, which needs f16
 arithmetic (`shaderFloat16`): Intel's integrated GPUs, AMD before RDNA3, older NVIDIA cards. The
-matrices are used on drivers and architectures known to run them right; elsewhere the load first
-checks them against the host, and the line of products says what it found. Some drivers are never
-used for them (AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line
-of products says which.
+matrices are used only where the load's check against the host passes (every device with them is
+checked), and the line of products says what it found. Some drivers are never used for them
+(AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line of products says
+which.
 
 **Images.** The projector's tower runs on the Vulkan device as on CUDA. On an RTX 4070 an image
 of 1024 x 1024 pixels takes 162 ms to encode against CUDA's 141 ms, and one of 2048 x 2048

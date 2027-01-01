@@ -50,6 +50,37 @@ const FORMATS: [CacheFormat; 6] = [
     CacheFormat::Q4,
 ];
 
+/// Holds the sums of a Vulkan device's fast f16 products to one arithmetic until it is dropped.
+///
+/// The load times the tile kernels with f32 sums against f16 sums and takes f32 where the ratio
+/// is under 1.3 (`ares_vulkan::PrefillFamily::accumulation_ms`): a card whose ratio lies near
+/// that takes either from one load to the next, and the rounding of every fast product follows
+/// (the RTX 4070 on tiles measures 1.27 to 1.30). A test that holds a number of rows or picks to
+/// a limit runs with each of the two, each with a limit that fits it. A device that cannot sum
+/// in f16 keeps f32 sums, whatever is asked.
+struct PinnedSums;
+
+impl PinnedSums {
+    /// Pins the sums and loads the kernels once to say what they took: f32 sums must be taken.
+    fn pin(device: &ares_vulkan::Device, sums: ares_vulkan::Sums) -> Self {
+        ares_vulkan::pin_fast_sums(Some(sums));
+        let pinned = PinnedSums;
+        let kernels = ares_vulkan::Kernels::load(device).unwrap();
+        let (family, f32_sums) = (kernels.prefill_family(), kernels.tensor_cores_full_rate());
+        eprintln!(
+            "RES fast products pinned to {sums:?} sums: f32 sums taken {f32_sums} ({family:?})"
+        );
+        assert!(f32_sums || sums == ares_vulkan::Sums::F16, "the f32 sums were not taken");
+        pinned
+    }
+}
+
+impl Drop for PinnedSums {
+    fn drop(&mut self) {
+        ares_vulkan::pin_fast_sums(None);
+    }
+}
+
 /// A made-up model of an architecture, its file written.
 struct Model {
     label: String,
@@ -277,7 +308,18 @@ fn rows_past_the_dense_limit_read_the_cells_the_reference_picks() {
                 reads_the_picks(device, model, limit as usize, precision, most);
             }
             if let Some(device) = vulkan() {
-                reads_the_picks(device, model, limit as usize, precision, most);
+                if precision == Precision::Exact {
+                    reads_the_picks(device, model, limit as usize, precision, most);
+                    continue;
+                }
+                // The fast products with f32 sums and with f16 sums: the second rounds more, so
+                // more rows read the other of two cells that nearly tie (154 of 1728 against 61
+                // on an RTX 4070 on tiles).
+                for (sums, most) in [(ares_vulkan::Sums::F32, most), (ares_vulkan::Sums::F16, 0.12)]
+                {
+                    let _pinned = PinnedSums::pin(device, sums);
+                    reads_the_picks(device, model, limit as usize, precision, most);
+                }
             }
         }
     }
@@ -590,10 +632,16 @@ fn picks_of<D: TestDevice>(
 fn every_placement_picks_the_references_tokens() {
     for model in files() {
         if enabled() {
-            placements_match::<ares_cuda::Device>(&model, 200, 30);
+            placements_match::<ares_cuda::Device>(&model, 200, 30, 1.0);
         }
-        if vulkan_enabled() {
-            placements_match::<ares_vulkan::Device>(&model, 200, 30);
+        if let Some(device) = vulkan() {
+            // The f16 sums round more: a pick of the NVFP4 model is 0.139 of the RMS behind the
+            // best against 0.013 with f32 sums (an RTX 4070 on tiles), so they have a limit of
+            // their own, half as far again.
+            for (sums, slack) in [(ares_vulkan::Sums::F32, 1.0), (ares_vulkan::Sums::F16, 1.5)] {
+                let _pinned = PinnedSums::pin(device, sums);
+                placements_match::<ares_vulkan::Device>(&model, 200, 30, slack);
+            }
         }
     }
 }
@@ -609,10 +657,11 @@ fn every_placement_picks_the_references_tokens_at_a_real_models_widths() {
     let made = models_of(architecture.name).pop().expect("a dense Qwen4");
     let shape = (architecture.shape)(&Gguf::open(&path).unwrap()).unwrap();
     let model = Model { label: "T2".into(), path, shape, ..made };
-    placements_match::<ares_cuda::Device>(&model, 40, 12);
+    placements_match::<ares_cuda::Device>(&model, 40, 12, 1.0);
 }
 
-fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize) {
+/// `slack` widens the limit of the picks, for the arithmetic that rounds more.
+fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize, slack: f64) {
     let prompt = model.tokens(prompt, 13);
     for placed in placements::<D>() {
         for layouts in [Layouts::File, Layouts::Device] {
@@ -628,7 +677,8 @@ fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize)
                 digest(picks.iter().copied())
             );
             let grouped = placed.group != 0;
-            let within = if grouped { model.case.grouped_picks_within } else { PICKS_WITHIN };
+            let within =
+                slack * if grouped { model.case.grouped_picks_within } else { PICKS_WITHIN };
             assert!(worst < within, "{what}: a pick is {worst:.3} of the RMS behind the best");
         }
     }
@@ -774,8 +824,11 @@ fn k_and_v_in_ram_change_no_pick() {
         if enabled() {
             ram_changes_nothing::<ares_cuda::Device>(&model);
         }
-        if vulkan_enabled() {
-            ram_changes_nothing::<ares_vulkan::Device>(&model);
+        if let Some(device) = vulkan() {
+            for sums in [ares_vulkan::Sums::F32, ares_vulkan::Sums::F16] {
+                let _pinned = PinnedSums::pin(device, sums);
+                ram_changes_nothing::<ares_vulkan::Device>(&model);
+            }
         }
     }
 }

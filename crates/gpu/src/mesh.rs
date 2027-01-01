@@ -2,9 +2,9 @@
 //! partial results across devices, the slots a model's own merge reads its peers' parcels
 //! from, the pushed sums of a few rows, and the hand-over of a layer split.
 //!
-//! Vulkan has the sum and the hand-over (`ares_vulkan::Mesh`, `ares_vulkan::Lane`); the
+//! Vulkan has the hand-over only (`ares_vulkan::Mesh`, `ares_vulkan::Lane`); the sum, the
 //! slots of a mesh and the pushed sums are not built there, and a mesh refuses them by name
-//! ([`Mesh::with_slots`]) or has none ([`Mesh::push`]).
+//! ([`Mesh::sum_f32`], [`Mesh::with_slots`]) or has none ([`Mesh::push`]).
 
 use std::time::Duration;
 

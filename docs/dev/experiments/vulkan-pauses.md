@@ -33,7 +33,7 @@ Which kernels they are changes from stretch to stretch. While the card works, a 
 (`[vkrt] Analysis`) uses up to a whole core, and at times another (`[vkps] Update`) wakes; the driver's
 library names a "vkpgoContext" beside them (profile-guided optimization).
 
-**Without a model.** `vk_steady_bench` runs the tile kernels of a few weight types back to back and
+**Without a model.** `vk_steady_bench` (removed on 2027-01-01 with the NVIDIA-only Vulkan paths, #42) ran the tile kernels of a few weight types back to back and
 nothing else. Every pipeline that stays busy becomes slow once, 4, 10, 15 or 20 s after the start or later, for
 1.2 to 1.5 s, and is up to 2.5 % faster afterwards for as long as the process lives (512 rows by a
 matrix of 17408 x 5120, ms a launch):

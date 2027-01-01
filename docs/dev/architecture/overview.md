@@ -40,12 +40,12 @@ every change"). What they mean for the design:
 | Nothing tuned to one machine | A kernel, block shape or row-count boundary may depend on the device's class (its compute capability on CUDA, what it reports on Vulkan) or on a measurement at load (the tensor cores' rate with `f32` against `f16` accumulation, memory bandwidth, the link). Never on a device name, a vendor string, an ordinal, or a constant measured on the development machine. A class nobody ran is not built ([Devices](devices.md)). |
 | GGUF in, no VRAM wasted | Weights stay in VRAM at their quantized size: rearranged for the kernels at load where that helps, never expanded. K and V are quantized and paged from one pool. Nothing is preallocated per request. |
 | Every GGUF weight type | Each of the 28 types that hold weights (float, legacy and K quants, i-quants, ternary and 1-bit, 4-bit float) has its kernels on both backends ([Kernels](kernels.md)). |
-| CUDA and Vulkan | Both device layers are held to the same tests. Everything above them is written once, over `ares-gpu`. Each kernel family exists on both as far as Vulkan allows, computing on the quantized data. |
+| CUDA, HIP and Vulkan | The device layers are held to the same tests for each kernel family they have. Everything above them is written once, over `ares-gpu`. Vulkan has what the GPUs CUDA and HIP do not reach need, and is not kept level with CUDA. Every family computes on the quantized data. |
 | No CPU inference | The CPU computes in one place only: the experts of a mixture that are not on a GPU ([Weights](weights.md)). |
 | No opt-in for improvements | An optimisation without a downside has no switch. Options exist for real trades: quality for memory (expert pruning, the K/V format), generation speed for prompt speed. |
 | Server only, Linux only | One binary; its only other modes are `ares setup` and `--self-check`. Linux gives direct I/O, `io_uring` and huge pages without a portability layer. |
 | No engine is the model | llama.cpp, vLLM, SGLang, Strata and the others are references, each for what it does best. |
-| Complete before release | No release before Ares has what the llama.cpp fork it replaces and the other engines have, within these rules, on CUDA and on Vulkan: block drafters with draft trees, image input, the decision endpoint, the prompt cache on SSD. [feature-checklist.md](../studies/feature-checklist.md) lists who has what. A date is no reason to leave a row out. |
+| Complete before release | No release before Ares has what the llama.cpp fork it replaces and the other engines have, within these rules, on CUDA, and on HIP for RDNA 4 (Vulkan is checked for right output on every device it runs): block drafters with draft trees, image input, the decision endpoint, the prompt cache on SSD. [feature-checklist.md](../studies/feature-checklist.md) lists who has what. A date is no reason to leave a row out. |
 
 Rust, with kernels in CUDA C++ and GLSL.
 
@@ -594,7 +594,7 @@ What comes next, and in which order, is in the roadmap (`ROADMAP.md` on the bran
 | Rule | What it means |
 | --- | --- |
 | Output | Greedy output need not repeat bit for bit from run to run. A different token at a near tie is fine; a wrong token is not ([AGENTS.md](../../../AGENTS.md)). |
-| GPU classes | CUDA builds and opens only the tested classes: Ampere (8.6), Ada (8.9), Blackwell (12.0); see [Devices](devices.md). Turing has paths of its own in a build that names it (#26). Every other GPU goes through the Vulkan backend. |
+| GPU classes | CUDA builds and opens only the tested classes: Ampere (8.6), Ada (8.9), Blackwell (12.0); see [Devices](devices.md). Turing has paths of its own in a build that names it (#26). Every other GPU goes through the Vulkan backend (integrated and Intel GPUs, older cards, AMD cards HIP does not reach). |
 | K and V beyond VRAM | A property of QSA, which reads a bounded number of cells a row ([Pipelines](pipelines.md)). A model with dense attention keeps the context its devices hold. |
 | Code from other engines | Taken and adapted, not rebuilt from their docs; MIT, BSD or Apache-2.0 only ([AGENTS.md](../../../AGENTS.md)). |
 

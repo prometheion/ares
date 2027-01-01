@@ -1,16 +1,14 @@
 //! The load's check of the cooperative matrices against the host, on the cards there are.
 //!
-//! On a driver the engine trusts (NVIDIA's on the RTX 30 and 40 cards) the check does not run.
-//! This binary asks for it with `ares_vulkan::check_cooperative_matrices`, as the server's
-//! `ARES_TEST_VULKAN_CHECK_MATRICES=1` does, so that the check runs on the cards there are, and
-//! it has a binary of its own because the switch is per process:
+//! The load checks the matrices of every device that has them and is not known to compute them
+//! right (every one the gate does not turn off), the RTX cards among them:
 //!
 //! ```sh
 //! ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test matrices -- --test-threads=1 --nocapture
 //! ```
 //!
 //! The check's `worst` is printed for every path of every device. On an NVIDIA device it must
-//! be at most a quarter of the limit (the calibration of the limits: they are no looser than
+//! be at most half the limit (the calibration of the limits: they are no looser than
 //! that on the cards the kernels were written on).
 
 use ares_core::GgmlType;
@@ -65,7 +63,6 @@ fn the_check_runs_on_the_cards_and_they_pass_it() {
         eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
         return;
     }
-    ares_vulkan::check_cooperative_matrices().expect("before anything else of the crate");
     let ordinals = test_devices().expect("the Vulkan loader");
     leave_at_exit();
     let reports = ares_vulkan::device_reports().expect("the reports");
@@ -91,7 +88,6 @@ fn the_check_runs_on_the_cards_and_they_pass_it() {
                 assert_eq!(family.matrix_check, MatrixCheck::NotChecked);
                 continue;
             }
-            MatrixGate::Trusted(why) => panic!("{name}: trusted ({why}) despite the switch"),
             MatrixGate::Checked(why) => eprintln!("{name}: {why}"),
         }
         let MatrixCheck::Checked { f16, int8, tiles, error } = family.matrix_check.clone() else {
