@@ -1988,7 +1988,7 @@ mod tests {
         let after = s.drive_stats(t + 9 * MS);
         for (before, after) in before.iter().zip(&after) {
             let chunks = (after.demand_chunks - before.demand_chunks) as u32;
-            assert_eq!(after.busy - before.busy, if chunks > 0 { 5 * MS } else { 0 * MS });
+            assert_eq!(after.busy - before.busy, if chunks > 0 { 5 * MS } else { Duration::ZERO });
             assert_eq!(after.demand_time - before.demand_time, chunks * 5 * MS);
         }
     }
