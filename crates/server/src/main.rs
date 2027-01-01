@@ -542,24 +542,15 @@ async fn run(
 
     let raise = move |to: u8| stage.send_modify(|now| *now = (*now).max(to));
     let raised = raise.clone();
-    tokio::spawn(async move {
-        signals.next().await;
-        raised(1);
-        signals.next().await;
-        raised(2);
-        signals.next().await;
-        tracing::warn!("third signal: exiting without cleaning up");
-        exit_now(1);
-    });
     let asked = models.clone();
     tokio::spawn(async move {
         asked.restart_asked().await;
-        raise(2);
+        raised(2);
     });
     // The log says when the process's resident memory passes --ram, and of which kind (#343):
     // against the server's whole limit, not the room the models without a part share of it.
     tokio::spawn(ares_server::resident::watch(models.ram()));
-    let served = served.await;
+    let served = serve_with_signals(served, &mut signals, raise).await;
     if let Some(reason) = models.restarting() {
         // The other models are unloaded in order (their prompt caches are
         // written) while the driver answers, for a while at most; the stuck
@@ -584,16 +575,45 @@ async fn run(
     // Every model is unloaded and the devices are released, whatever became
     // of the HTTP side.
     models.shutdown().await;
-    wait_for_late_writers(at(2)).await;
+    wait_for_late_writers(signals.next()).await;
     served.map_err(|e| format!("the server failed: {e}"))?;
     tell!("stopped");
     Ok(())
 }
 
+/// Serves until the server stops, stepping the stop stage up on each signal: the first lets
+/// running requests finish, the second ends them and the third exits at once.
+async fn serve_with_signals(
+    served: impl std::future::Future<Output = std::io::Result<()>>,
+    signals: &mut Signals,
+    raise: impl Fn(u8),
+) -> std::io::Result<()> {
+    tokio::pin!(served);
+    let mut seen = 0u8;
+    loop {
+        tokio::select! {
+            result = &mut served => return result,
+            () = signals.next() => {
+                seen = seen.saturating_add(1);
+                match seen {
+                    1 => raise(1),
+                    2 => raise(2),
+                    _ => {
+                        tracing::warn!("third signal: exiting without cleaning up");
+                        exit_now(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Waits for the late writers of the prompt cache's drives after the models are unloaded: the
-/// rest of their stop's two minutes. The second signal cuts them at once, then syncs and exits.
+/// rest of their stop's two minutes. One more signal cuts them at once, then syncs and exits.
 async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
-    tracing::info!("waiting for the prompt cache's late writers (up to 120 s)");
+    tracing::info!(
+        "waiting for the prompt cache's late writers (up to 120 s); one more signal ends it"
+    );
     let finisher = tokio::task::spawn_blocking(ares_runtime::LateWriters::finish);
     tokio::pin!(finisher);
     tokio::pin!(second);
@@ -604,7 +624,9 @@ async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
             }
         }
         () = &mut second => {
-            tracing::warn!("second signal: cutting the prompt cache's late writers and exiting");
+            tracing::warn!(
+                "signal during the wait: cutting the prompt cache's late writers and exiting"
+            );
             let _ = tokio::task::spawn_blocking(ares_runtime::LateWriters::cut).await;
             let _ = (&mut finisher).await;
         }
@@ -663,5 +685,44 @@ impl Signals {
             _ = terminate.recv() => tell!("SIGTERM received"),
             _ = interrupt.recv() => tell!("SIGINT received"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_signal_given_before_the_late_wait_is_not_taken_for_the_signal_that_ends_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut signals = Signals::install();
+            if signals.streams.is_none() {
+                return;
+            }
+            let (stage, staged) = watch::channel(0u8);
+            let mut seen_stage = staged.clone();
+            let raise_stage = move |to: u8| stage.send_modify(|now| *now = (*now).max(to));
+            let served = async move {
+                let _ = seen_stage.wait_for(|now| *now >= 2).await;
+                Ok(())
+            };
+            // SAFETY: raise sends a signal to this process; the handlers are installed above.
+            unsafe {
+                libc::raise(libc::SIGTERM);
+                libc::raise(libc::SIGINT);
+            }
+            serve_with_signals(served, &mut signals, raise_stage).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), signals.next()).await.is_err(),
+                "a signal given before the wait ended it"
+            );
+            // SAFETY: as above; a new signal for the wait after the stop has started.
+            unsafe { libc::raise(libc::SIGTERM) };
+            tokio::time::timeout(Duration::from_secs(5), signals.next())
+                .await
+                .expect("a new signal arrives");
+        });
     }
 }
