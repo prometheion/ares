@@ -23,9 +23,9 @@
 // ErQ20 below is written for this kernel (the type of the model the kernels were made
 // for); expertrows_mm.cuh makes one of any item decoder of the dense tile kernels.
 //
-// The experts' outputs are added to the rows with `red.add` of weight * value into the row
+// The experts' outputs are added to the rows with atomic adds of weight * value into the row
 // of `sum` (`atomic` 1), in fixed point: 64-bit integers in units of a row's own size
-// (ares_er_sum_shift). Integers add up to the same bits in any order, so the sum of a row's
+// (ares_er_sum_shift), each in two words (ares_er_sum_low). Integers add up to the same bits in any order, so the sum of a row's
 // picks does not depend on the schedule, on which round of a layer (`mixture/misses.rs`)
 // computed which expert, or on when the CPU's sums came (ares_er_sum_add); the row's sum is
 // rounded to f32 once and added to the layer's output at the end of the layer
@@ -67,6 +67,31 @@ static __device__ __forceinline__ unsigned long long ares_er_fixed(float v) {
     }
 #endif
     return static_cast<unsigned long long>(__float2ll_rn(v));
+}
+
+// A value of a row's sum is 64 bits in two words: a row of `sum` has the low words of its `n_embd`
+// values, then the high ones. What is added is nearly always below 2^31, so a high word is read and
+// written for few of the sums. The two words are the 64 bits a whole add gives, in any order of the adds,
+// and a layer of many rows moves half the bytes: the sums of 8192 rows of 2048 values are 134 MB, which
+// no L2 cache holds (docs/dev/experiments/expert-int8.md).
+//
+// Adds the low word of `v` to value `i` of row `row`. Returns what its high word gets, for
+// ares_er_sum_high: a kernel starts all its low words before it waits for the first.
+static __device__ __forceinline__ int ares_er_sum_low(unsigned long long* sum, uint32_t n_embd, uint32_t row, uint32_t i,
+                                                      unsigned long long v) {
+    const int low = static_cast<int>(v);
+    const int high = static_cast<int>((v - static_cast<unsigned long long>(static_cast<long long>(low))) >> 32);
+    const int old = atomicAdd(reinterpret_cast<int*>(sum + static_cast<size_t>(row) * n_embd) + i, low);
+    const int now = static_cast<int>(static_cast<uint32_t>(old) + static_cast<uint32_t>(low));
+    // A low word that wrapped carries.
+    return high + (((old ^ now) & (low ^ now)) < 0 ? (low < 0 ? -1 : 1) : 0);
+}
+
+static __device__ __forceinline__ void ares_er_sum_high(unsigned long long* sum, uint32_t n_embd, uint32_t row, uint32_t i,
+                                                        int high) {
+    if (high != 0) {
+        atomicAdd(reinterpret_cast<int*>(sum + static_cast<size_t>(row) * n_embd) + n_embd + i, high);
+    }
 }
 
 // Q2_0: 64 values in 18 bytes: f16 d, 16 bytes of 2-bit codes, value j in byte j / 4 at
@@ -254,24 +279,30 @@ static __device__ __forceinline__ void ares_er_down(
     }
     ares_er_cp_wait<0>();
 
+    int high[2 * NB][2];
 #pragma unroll
-    for (int nb = 0; nb < NB; nb++) {
-        if (nb < static_cast<int>(nb_act)) {
+    for (int i = 0; i < 2 * NB; i++) {
+        const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
+        if (col < count) {
 #pragma unroll
-            for (int e = 0; e < 2; e++) {
-                const uint32_t col = nb * 8 + 2 * t + e;
-                if (col < count) {
-                    const float w = weight_sm[col];
-                    const float va = acc[nb][e] * w, vb = acc[nb][2 + e] * w;
-                    if (atomic != 0) {
-                        unsigned long long* dst = sum + static_cast<size_t>(rows_sm[col]) * n_embd + row0 + g;
-                        atomicAdd(dst, ares_er_fixed(va));
-                        atomicAdd(dst + 8, ares_er_fixed(vb));
-                    } else {
-                        float* dst = scratch + static_cast<size_t>(item.first + col) * n_embd + row0 + g;
-                        dst[0] = va;
-                        dst[8] = vb;
-                    }
+            for (int k = 0; k < 2; k++) {
+                const float v = acc[i >> 1][2 * k + (i & 1)] * weight_sm[col];
+                if (atomic != 0) {
+                    high[i][k] = ares_er_sum_low(sum, n_embd, rows_sm[col], row0 + g + 8 * k, ares_er_fixed(v));
+                } else {
+                    scratch[static_cast<size_t>(item.first + col) * n_embd + row0 + g + 8 * k] = v;
+                }
+            }
+        }
+    }
+    if (atomic != 0) {
+#pragma unroll
+        for (int i = 0; i < 2 * NB; i++) {
+            const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
+            if (col < count) {
+#pragma unroll
+                for (int k = 0; k < 2; k++) {
+                    ares_er_sum_high(sum, n_embd, rows_sm[col], row0 + g + 8 * k, high[i][k]);
                 }
             }
         }
