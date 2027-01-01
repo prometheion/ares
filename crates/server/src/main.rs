@@ -615,6 +615,9 @@ async fn serve_with_signals(
 /// Waits for the late writers of the prompt cache's drives after the models are unloaded: the
 /// rest of their stop's two minutes. One more signal cuts them at once, then syncs and exits.
 async fn wait_for_late_writers(second: impl std::future::Future<Output = ()>) {
+    if !ares_runtime::LateWriters::busy() {
+        return;
+    }
     tracing::info!(
         "waiting for the prompt cache's late writers (up to 120 s); one more signal ends it"
     );

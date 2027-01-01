@@ -281,6 +281,11 @@ impl LateWriters {
         active().iter().any(|entry| entry.root == cache)
     }
 
+    /// Whether a late writer is still at work in the process.
+    pub fn busy() -> bool {
+        !active().is_empty()
+    }
+
     /// Waits for every late writer in the process to end: each cuts itself at its own limit.
     pub fn finish() {
         loop {

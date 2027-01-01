@@ -216,6 +216,12 @@ impl Cache {
         ssd.jobs.clear();
         ssd.shared.queue.close();
         ssd.stop_readers();
+        let work =
+            ssd.writing > 0 || plan.iter().any(|&(kind, hash)| !ssd.has_or_queued(kind, hash));
+        if !work {
+            // Nothing to write: the threads end with the engine's cache, with no late writer.
+            return None;
+        }
         // The queue, the writer, the buffers and the store go to the late writer.
         let store_dir = ssd.shared.root.join(ssd.shared.fingerprint.hex());
         let (_, dummy_writer) = mpsc::channel();

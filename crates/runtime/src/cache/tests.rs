@@ -706,6 +706,13 @@ fn three_conversations_in_ram(f: &mut Following) {
 }
 
 #[test]
+fn an_empty_plan_starts_no_late_writer() {
+    let mut f = Following::with_least("empty-plan", true, 4 * STATE + RESERVE * PAGE, 1000);
+    let mut devices = Devices::default();
+    assert!(f.cache.collect(&mut f.pool, &mut devices).is_none(), "an empty plan started a writer");
+}
+
+#[test]
 fn the_collect_state_buffers_keep_the_machines_headroom() {
     let mut f =
         Following::shaped("state-headroom", true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
