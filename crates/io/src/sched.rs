@@ -66,11 +66,21 @@ struct CopyRef {
     dropped: bool,
 }
 
+/// `bytes` in MiB.
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 20) as f64
+}
+
 /// How long a measurement of a drive counts whole. From then on the drive counts as twice as
 /// fast with every further one of these: one slow moment does not keep a drive out for good and
 /// a change of it is noticed, a drive a little slower than the others is tried again soon and
 /// one that is far slower seldom, and drives that rested together keep their proportions.
 const MEASUREMENT_LIFE: Duration = Duration::from_secs(1);
+
+/// The least bytes a chunk that is alone at a drive counts as. A shorter one takes the drive's
+/// access time more than its bytes' share: by its own bytes the last piece of a prefetch, a few
+/// KiB that take as long as many, said of a drive that it was dozens of times slower than it is.
+const SHORTEST: usize = 256 << 10;
 
 /// A time per MiB, in nanoseconds, averaged over the chunks that were
 /// measured (each new one takes an eighth of the weight), and when the last
@@ -176,29 +186,33 @@ impl Drive {
             && (class == Class::Demand || self.in_flight_prefetch < prefetch)
     }
 
-    /// The pace of the drive alone and under load, as measured lately. One that is missing is
+    /// How long the drive takes for a chunk of `len` bytes that is alone there, in nanoseconds,
+    /// and for each MiB while several such are there, as measured lately. One that is missing is
     /// taken from the other: without a measurement under load nothing says that the drive serves
     /// several at once any faster, and it never serves them slower than one after the other.
-    fn paces(&self, now: Instant) -> Option<(f64, f64)> {
-        match (self.alone.estimate(now), self.shared.pace.estimate(now)) {
-            (Some(alone), Some(shared)) => Some((alone, shared.min(alone))),
-            (Some(one), None) | (None, Some(one)) => Some((one, one)),
+    fn paces(&self, len: usize, now: Instant) -> Option<(f64, f64)> {
+        let alone = self.alone.estimate(now).map(|pace| pace * mib(len.max(SHORTEST) as u64));
+        match (alone, self.shared.pace.estimate(now)) {
+            (Some(alone), shared) => {
+                let in_turn = alone / mib(len as u64);
+                Some((alone, shared.map_or(in_turn, |shared| shared.min(in_turn))))
+            }
+            (None, Some(shared)) => Some((shared * mib(len as u64), shared)),
             (None, None) => None,
         }
     }
 
     /// The nanoseconds until a chunk of `len` bytes started now is expected to be there. A drive
     /// that was never measured is tried at once while nothing is at it, and then goes by
-    /// `guess`, the pace of the fastest drive that was, until its first chunk is back.
+    /// `guess`, what the fastest drive that was takes for it alone, until its first chunk is
+    /// back.
     fn expected(&self, len: usize, guess: f64, now: Instant) -> f64 {
-        let (alone, shared) = match self.paces(now) {
+        let (alone, shared) = match self.paces(len, now) {
             Some(paces) => paces,
             None if self.in_flight == 0 => return 0.0,
-            None => (guess, guess),
+            None => (guess, guess / mib(len as u64)),
         };
-        let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
-        let len = len as u64;
-        let paced = (alone * mib(len)).max(shared * mib(self.bytes_in_flight + len));
+        let paced = alone.max(shared * mib(self.bytes_in_flight + len as u64));
         let silent = match self.heard {
             Some(heard) if self.in_flight > 0 => now.saturating_duration_since(heard),
             _ => Duration::ZERO,
@@ -250,7 +264,7 @@ impl Drive {
             return;
         }
         if alone {
-            let ns_per_mib = took.as_nanos() * (1 << 20) / delivered as u128;
+            let ns_per_mib = took.as_nanos() * (1 << 20) / delivered.max(SHORTEST) as u128;
             self.alone.record(u64::try_from(ns_per_mib).unwrap_or(u64::MAX), now);
         } else if !last || after.is_zero() {
             // The last one of a burst was there by itself at the end, which says nothing of
@@ -628,7 +642,7 @@ impl Sched {
             live.map(|copy| (&self.drives[usize::from(copy.drive)], copy))
         };
         let fastest = live()
-            .filter_map(|(drive, _)| drive.paces(now))
+            .filter_map(|(drive, _)| drive.paces(len, now))
             .map(|(alone, _)| alone)
             .min_by(f64::total_cmp)
             .unwrap_or(0.0);
@@ -645,10 +659,11 @@ impl Sched {
         let (expected, _, other) = soonest(true)?;
         let (bytes, per_ns) =
             live().fold((self.queued_bytes[class as usize], 0.0), |(bytes, per_ns), (drive, _)| {
-                let pace = drive.paces(now).map_or(fastest, |(_, shared)| shared);
+                let pace =
+                    drive.paces(len, now).map_or(fastest / mib(len as u64), |(_, shared)| shared);
                 (bytes + drive.bytes_in_flight, per_ns + 1.0 / pace.max(1.0))
             });
-        let all_done = bytes as f64 / (1u64 << 20) as f64 / per_ns;
+        let all_done = mib(bytes) / per_ns;
         (expected <= all_done).then_some(*other)
     }
 
@@ -1531,15 +1546,15 @@ mod tests {
     fn a_drive_is_measured_alone_and_under_load() {
         let mut s = mirrored_and_one_on_each();
         let t0 = Instant::now();
-        // One chunk alone at drive 0 takes 1 ms: 2048 ms per MiB for 512 bytes.
+        // One chunk alone at drive 0 takes 1 ms: 4 ms per MiB, as one of 256 KiB.
         measure(&mut s, 1, 1, t0, MS);
         let stats = s.drive_stats(Instant::now());
-        assert_eq!((stats[0].alone_ns_per_mib, stats[0].shared_ns_per_mib), (2_048_000_000, 0));
+        assert_eq!((stats[0].alone_ns_per_mib, stats[0].shared_ns_per_mib), (4_000_000, 0));
         assert_eq!((stats[1].alone_ns_per_mib, stats[1].shared_ns_per_mib), (0, 0));
         // Three at once are back after 6 ms: 2 ms for each.
         measure(&mut s, 1, 3, t0 + 10 * MS, 6 * MS);
         let stats = s.drive_stats(Instant::now());
-        assert_eq!(stats[0].alone_ns_per_mib, 2_048_000_000, "unchanged");
+        assert_eq!(stats[0].alone_ns_per_mib, 4_000_000, "unchanged");
         assert_eq!(stats[0].shared_ns_per_mib, 2 * 2_048_000_000);
         assert_eq!((stats[0].chunks, stats[0].bytes), (4, 4 * 512));
     }
@@ -1657,7 +1672,7 @@ mod tests {
         // Then it is tried, measured again (1 ms: it is as fast as the other now), and used.
         assert_eq!(lone(&mut s, 4, t0 + 2900 * MS), 1);
         let stats = s.drive_stats(t0);
-        assert_eq!(stats[1].alone_ns_per_mib, 2_048_000_000, "replaced, not averaged in");
+        assert_eq!(stats[1].alone_ns_per_mib, 4_000_000, "replaced, not averaged in");
     }
 
     #[test]
@@ -1706,6 +1721,24 @@ mod tests {
         }
         let drives: Vec<u16> = start_all(&mut s, t1).iter().map(|p| p.drive).collect();
         assert_eq!(drives, [0, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_short_chunk_does_not_make_a_drive_look_slow() {
+        let mut s = mirrored_and_one_on_each();
+        let t0 = Instant::now();
+        // Drive 0 is known by a chunk of 1 MiB in 1 ms, drive 1 by one of 4 KiB in 0.2 ms.
+        for (file, len, us) in [(1, 1 << 20, 1000), (2, 4096, 200)] {
+            s.submit(demand(file, file as u16, len), t0).unwrap();
+            let p = s.take_chunk(t0).unwrap();
+            s.chunk_done(&p, ChunkResult::Bytes(p.len), t0 + Duration::from_micros(us));
+        }
+        for key in 10..26 {
+            s.submit(demand(key, 0, 1 << 20), t0 + MS).unwrap();
+        }
+        let started = start_all(&mut s, t0 + MS);
+        let second = started.iter().filter(|p| p.drive == 1).count();
+        assert!((6..=10).contains(&second), "drive 1 got {second} of 16");
     }
 
     /// Reads `n` reads of `len` bytes of file 0, all submitted at once, from made-up drives
@@ -1889,8 +1922,8 @@ mod tests {
         }
         let after = s.drive_stats(t + 9 * MS);
         for (before, after) in before.iter().zip(&after) {
-            assert_eq!(after.busy - before.busy, 5 * MS);
             let chunks = (after.demand_chunks - before.demand_chunks) as u32;
+            assert_eq!(after.busy - before.busy, if chunks > 0 { 5 * MS } else { 0 * MS });
             assert_eq!(after.demand_time - before.demand_time, chunks * 5 * MS);
         }
     }

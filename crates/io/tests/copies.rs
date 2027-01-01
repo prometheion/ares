@@ -368,3 +368,36 @@ fn two_drives_both_carry_the_reads_of_a_mirrored_file() {
         assert!(s.bytes > 0 && s.shared_ns_per_mib > 0, "{} delivered nothing", drive.name);
     }
 }
+
+/// Guesses are cut into chunks, the last of them a few KiB: among reads of whole experts they must
+/// not make either drive look slow for good, which left a model's second drive idle once.
+#[test]
+fn two_drives_go_on_sharing_demand_reads_among_guesses() {
+    let Some(second) = std::env::var_os("ARES_TEST_SECOND_DRIVE") else {
+        report("skipped: set ARES_TEST_SECOND_DRIVE=<directory on another drive> to run");
+        return;
+    };
+    let here = scratch("two-drives-guesses");
+    let there = TestDir::new(Path::new(&second), "second drive", "two-drives-guesses");
+    let data = pattern(64 << 20, 37);
+    let paths = [here.file("mirrored.bin", &data), there.file("mirrored.bin", &data)];
+    let reader = Reader::open_copies(&[&paths], Config::default()).unwrap();
+    let len = (1 << 20) + 28 * 1024;
+    let places = (data.len() / (1 << 20) - 2) as u64;
+    for round in 0..40u64 {
+        let keys: Vec<u64> = (0..24).map(|k| round * 100 + k).collect();
+        for key in &keys {
+            let class = if key % 100 < 4 { Class::Prefetch } else { Class::Demand };
+            let offset = (key * 7919 % places) << 20;
+            reader.submit(read(&reader, *key, class, offset, len)).unwrap();
+        }
+        assert!(finish(&reader, &keys).iter().all(|done| done.result.is_ok()));
+    }
+    let stats = reader.drive_stats();
+    let all: u64 = stats.iter().map(|s| s.bytes).sum();
+    for (drive, s) in reader.drives().iter().zip(&stats) {
+        let share = 100 * s.bytes / all;
+        report(&format!("  {}: {share} % of {} MiB", drive.name, all >> 20));
+        assert!(share >= 10, "{} was left out: {stats:?}", drive.name);
+    }
+}
