@@ -201,7 +201,10 @@ impl Drive {
 
     /// How long the drive takes for a chunk of `len` bytes that is alone there, in nanoseconds,
     /// and for each MiB while several such are there, as measured lately; less where the last
-    /// measurement of any kind is old ([`MEASUREMENT_LIFE`]). `None` for a drive nobody measured.
+    /// measurement of any kind is old ([`MEASUREMENT_LIFE`]) and nothing is at the drive: old
+    /// numbers win it one chunk, and until that is back they count whole. Otherwise the first
+    /// chunk back from a fast drive would end its discount alone, and the rest of a burst would go
+    /// to a slow one. `None` for a drive nobody measured.
     ///
     /// One that is missing is taken from the other: without a measurement under load nothing
     /// says that the drive serves several at once any faster. And it never serves them slower
@@ -220,7 +223,7 @@ impl Drive {
         let measured = [self.alone.at, self.alone_short.at, self.shared.pace.at];
         let age = now.saturating_duration_since(measured.into_iter().flatten().max()?);
         let old = (age.as_secs_f64() / MEASUREMENT_LIFE.as_secs_f64() - 1.0).max(0.0);
-        let less = (-old).exp2();
+        let less = if self.in_flight > 0 { 1.0 } else { (-old).exp2() };
         Some((alone * less, shared * less))
     }
 
@@ -821,15 +824,21 @@ impl Sched {
                 offset: chunk.offset,
                 why,
             });
-            // A drive that no copy is read from any more has no pace: what adds the drives'
-            // throughputs up leaves it out.
-            if !self.copies.iter().flatten().any(|c| c.drive == chunk.drive && !c.dropped) {
-                let drive = &mut self.drives[usize::from(chunk.drive)];
-                (drive.alone, drive.alone_short) = (Pace::default(), Pace::default());
-                drive.shared = Throughput::default();
-            }
         }
         !cancelled
+    }
+
+    /// A drive that no copy is read from any more has no pace: what adds the drives' throughputs
+    /// up leaves it out. Asked after every chunk once a copy was dropped, as chunks that were at
+    /// the drive by then still come back with data.
+    fn forget_unused(&mut self, drive: u16) {
+        if !self.dropped.is_empty()
+            && !self.copies.iter().flatten().any(|c| c.drive == drive && !c.dropped)
+        {
+            let drive = &mut self.drives[usize::from(drive)];
+            (drive.alone, drive.alone_short) = (Pace::default(), Pace::default());
+            drive.shared = Throughput::default();
+        }
     }
 
     /// A chunk came back.
@@ -841,7 +850,9 @@ impl Sched {
         };
         self.drives[usize::from(chunk.drive)].came_back(chunk, delivered, now);
         let idx = chunk.req;
-        if self.read_elsewhere(chunk, result) {
+        let elsewhere = self.read_elsewhere(chunk, result);
+        self.forget_unused(chunk.drive);
+        if elsewhere {
             self.again.push_back(Again { req: idx, rel: chunk.rel, len: chunk.len });
             return;
         }
@@ -1711,6 +1722,27 @@ mod tests {
     }
 
     #[test]
+    fn after_a_pause_a_slow_drive_gets_one_chunk_to_be_tried_and_no_more() {
+        let mib_s = [3000.0, 180.0];
+        let mut s = sched_of(vec![file_on("model.bin", &[0, 1])], 32, 4);
+        let mut at = Instant::now();
+        for _ in 0..20 {
+            at += run_on(&mut s, &mib_s, 64, 1 << 19, at) + MS;
+        }
+        // A chunk takes the slow drive 2.8 ms and the fast one 0.17; the discount for age ends
+        // for the fast drive when its first chunk is back.
+        for pause in [5, 20, 60] {
+            at += Duration::from_secs(pause);
+            for reads in [8, 64, 8, 64] {
+                let took = run_on(&mut s, &mib_s, reads, 1 << 19, at);
+                let fast = Duration::from_secs_f64(reads as f64 * 0.5 / mib_s[0]);
+                assert!(took < fast + 6 * MS, "{reads} reads after {pause} s: {took:?}");
+                at += took + MS;
+            }
+        }
+    }
+
+    #[test]
     fn a_drive_that_falls_silent_gets_no_more_while_another_answers() {
         let mut s = mirrored_and_one_on_each();
         let t0 = Instant::now();
@@ -1893,6 +1925,24 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(s.dropped().len(), 2);
+    }
+
+    #[test]
+    fn a_dropped_drive_has_no_pace_though_its_other_chunks_still_come_back() {
+        let mut s = sched_of(vec![file_on("model.bin", &[0, 1])], 4, 4);
+        let t0 = Instant::now();
+        for key in 0..6 {
+            s.submit(demand(key, 0, 512), t0).unwrap();
+        }
+        let started = start_all(&mut s, t0);
+        let mut first = started.iter().filter(|p| p.drive == 0);
+        s.chunk_done(first.next().unwrap(), ChunkResult::Errno(libc::EIO), t0 + MS);
+        for (n, p) in first.enumerate() {
+            s.chunk_done(p, ChunkResult::Bytes(p.len), t0 + (n as u32 + 2) * MS);
+        }
+        let stats = s.drive_stats(t0 + 9 * MS)[0];
+        assert!(stats.bytes > 0, "they brought their bytes");
+        assert_eq!((stats.alone_ns_per_mib, stats.shared_ns_per_mib), (0, 0));
     }
 
     #[test]
