@@ -540,9 +540,13 @@ Without and with the copy, in turn, two rounds (the second the other way round, 
 Each drive is at its rate while it is asked (1.2 and 1.0 to 1.2 GB/s), and the steps still wait for both of them most of
 the time. The replies are the same in both (all 20).
 
-**Without a copy nothing changes.** The 35B (IQ3_XXS, the RTX 4070 alone, `--ram 8G`, no drafter), `dev/0.2` and this change,
-A B B A: the first prompt of 15 232 tokens 5.78 and 5.82 s before, 5.61 and 5.76 s after, the next three 4.42 to 4.54 and
-4.40 to 4.47 s; in an earlier A B B A four agents 33.6 and 34.0 turns a minute before, 34.8 and 35.0 after.
+**Without a copy** the reader measures the drive anew all the same: it took the time of a MiB under load 4 to 45 times too
+long (3000 to 45 000 us on drives of 870 to 950) and now reads 700 to 1200. Two policies go by it: how the prompt cache is weighed
+against the experts in RAM, and how far reads go ahead of their router. The 35B (IQ3_XXS, the RTX 4070 alone,
+`--ram 8G`, no drafter), which hardly reads the drive, is level, `dev/0.2` against this change, A B B A: the first prompt of
+15 232 tokens 5.78 and 5.82 s before, 5.61 and 5.76 s after, the next three 4.42 to 4.54 and 4.40 to 4.47 s; in an earlier
+A B B A four agents 33.6 and 34.0 turns a minute before, 34.8 and 35.0 after.
+@@NANO@@
 
 **What the first tries taught about measuring a drive.** The reader sends a read to the drive that will have it first, by
 what it measured of each. Two builds left the second drive with 0.3 and 3 % of the bytes. A chunk of 4 to 28 KiB (an
