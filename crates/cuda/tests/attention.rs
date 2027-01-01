@@ -1970,18 +1970,20 @@ fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
         let stream = Stream::new(device, 0).unwrap();
         let mut rng = Rng(0x0707_1e5e);
         let long = [1500, 900];
+        // Takes a tile whatever its rows share.
+        let every = 1u32 << 16;
         for (format, d, g, rows, single, pieces, share, cells, far) in [
-            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, 256u32, long, false),
-            (KvFormat::Q8, 256, 12, [33, 2], false, 1, 256, long, false),
-            (KvFormat::Q8, 256, 16, [20, 9], true, 4, 256, long, false),
-            (KvFormat::Q8, 128, 6, [40, 5], false, 1, 256, long, false),
-            (KvFormat::F16, 256, 8, [17, 30], false, 3, 256, long, false),
-            (KvFormat::F16, 128, 4, [18, 3], true, 1, 256, long, false),
+            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, every, long, false),
+            (KvFormat::Q8, 256, 12, [33, 2], false, 1, every, long, false),
+            (KvFormat::Q8, 256, 16, [20, 9], true, 4, every, long, false),
+            (KvFormat::Q8, 128, 6, [40, 5], false, 1, every, long, false),
+            (KvFormat::F16, 256, 8, [17, 30], false, 3, every, long, false),
+            (KvFormat::F16, 128, 4, [18, 3], true, 1, every, long, false),
             (KvFormat::Q8, 256, 8, [37, 16], false, 2, 0, long, true),
-            (KvFormat::Q8, 128, 4, [20, 9], false, 8, 256, [60, 40], false),
-            (KvFormat::F16, 256, 8, [17, 30], false, 8, 256, [60, 41], false),
-            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 256, long, true),
-            (KvFormat::F16, 128, 8, [33, 18], false, 1, 256, [1501, 899], true),
+            (KvFormat::Q8, 128, 4, [20, 9], false, 8, every, [60, 40], false),
+            (KvFormat::F16, 256, 8, [17, 30], false, 8, every, [60, 41], false),
+            (KvFormat::Q8, 256, 8, [37, 16], false, 2, every, long, true),
+            (KvFormat::F16, 128, 8, [33, 18], false, 1, every, [1501, 899], true),
             (KvFormat::Q8, 256, 8, [64, 32], false, 1, 128, [1502, 903], false),
         ] {
             let geo = CacheGeometry { q_per_kv: g, ..test_geometry(format, format, d) };

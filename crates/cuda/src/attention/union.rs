@@ -34,9 +34,10 @@ const ITEM_COST: f32 = 0.06;
 const MAX_PIECES: u32 = 8;
 
 /// [`UnionKernels::most`]: half. With rows of 8 query heads over `q8` both ways take as long at 57 % on
-/// an RTX 4070 and 52 % on an RTX 3060, later with fewer heads, 128 values or `f16`. More heads were
-/// not timed. A rule and no measurement at load, so this choice adds no variation of its own to
-/// the bits of a prompt from load to load.
+/// an RTX 4070 and 52 % on an RTX 3060, later with fewer heads, 128 values or `f16`. With 12 heads,
+/// whose rows alone run on the tensor cores, tiles are 3 to 4 times as fast at 4K to 64K cells. A
+/// rule and no measurement at load, so this choice adds no variation of its own to the bits of a
+/// prompt from load to load.
 const MOST: u32 = 128;
 
 /// The most rows of a tile whose rows have `geo`'s query heads.
