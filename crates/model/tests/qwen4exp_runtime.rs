@@ -3689,9 +3689,10 @@ fn a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses() {
 /// The CPU computes the misses of a prompt read layer by layer from the prompt's own rows when other
 /// requests cut in between its micro-batches: one of few rows, whose steps write the scratch that the
 /// copy of the micro-batch before reads, which waits for the link here; and one of more rows, whose
-/// step leaves its own rows for the CPU. The most likely tokens behind the prompt are as likely as
-/// without them. (Without the wait, or the second place for the rows, 0.17 to 0.5 apart in the
-/// logarithm, and nothing said so.)
+/// step leaves its own rows for the CPU. The part compares what it gives the CPU with what the device
+/// had, byte for byte ([`WorkerLag::Copies`]), and the engine fails where they differ. (Without the
+/// wait, or the second place for the rows, the log-probabilities behind the prompt were 0.17 to 0.5
+/// apart, and nothing said so.)
 #[test]
 fn the_cpu_reads_the_rows_of_a_paused_pass_whatever_runs_between_its_pieces() {
     if !enabled() {
@@ -3699,8 +3700,7 @@ fn the_cpu_reads_the_rows_of_a_paused_pass_whatever_runs_between_its_pieces() {
     }
     let (warm_up, long) = (prompt(400, 9), prompt(400, 5));
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
-    // What the model says behind the long prompt, and the pauses and the CPU's experts of its pass.
-    let answer = |short: Option<usize>| {
+    for rows in [6, 30] {
         let (runtime, model) = start_serving_with_lag(
             &path,
             Placement::One,
@@ -3714,36 +3714,24 @@ fn the_cpu_reads_the_rows_of_a_paused_pass_whatever_runs_between_its_pieces() {
         );
         model.set_await_ask(false);
         let _ = ask(&runtime, 1, &warm_up, 4);
-        model.set_await_ask(short.is_some());
-        let before = model.passes().expect("the parts are open");
-        let long_rx = submit_sampled(&runtime, 2, &long, 1, probed(), false);
-        if let Some(rows) = short {
-            let waited = std::time::Instant::now();
-            while model.passes().expect("the parts are open") == before {
-                assert!(waited.elapsed() < Duration::from_secs(60), "the pass never began");
-                std::thread::sleep(Duration::from_micros(50));
-            }
-            let _ = ask(&runtime, 3, &prompt(rows, 8), 4);
+        model.set_await_ask(true);
+        let (passes, on_cpu) = (model.passes().unwrap(), model.wide_stats().unwrap().cpu_experts);
+        let long_rx = submit(&runtime, 2, &long, 1);
+        let waited = std::time::Instant::now();
+        while model.passes().unwrap() == passes {
+            assert!(waited.elapsed() < Duration::from_secs(60), "the pass never began");
+            std::thread::sleep(Duration::from_micros(50));
         }
-        let (_, probs) = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let short_rx = submit(&runtime, 3, &prompt(rows, 8), 4);
+        for (what, rx) in [("the short request", short_rx), ("the long prompt", long_rx)] {
+            let answer = rx.recv_timeout(Duration::from_secs(300)).unwrap();
+            assert!(answer.is_ok(), "beside {rows} rows, {what}: {answer:?}");
+        }
         let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
-        let on_cpu = model.wide_stats().expect("the parts are open").cpu_experts;
+        let on_cpu = model.wide_stats().unwrap().cpu_experts - on_cpu;
         runtime.shutdown();
-        assert!(on_cpu > 0, "the CPU computed nothing");
-        assert_eq!(paused > 0, short.is_some(), "{paused} steps paused");
-        probs[0].alternatives.iter().map(|a| (a.token, a.logprob)).collect::<Vec<_>>()
-    };
-    // The CPU's 8-bit rows tip a near tie of this model in some runs: what it says alone is one of a few.
-    let alone: Vec<_> = (0..4).map(|_| answer(None)).collect();
-    for rows in [6, 30] {
-        let got = answer(Some(rows));
-        let apart = |alone: &Vec<(u32, f32)>| {
-            let of = |token| got.iter().find(|(t, _)| *t == token).map(|(_, p)| *p);
-            alone.iter().filter_map(|(t, p)| Some((of(*t)? - p).abs())).fold(0.0, f32::max)
-        };
-        let least = alone.iter().map(apart).fold(f32::INFINITY, f32::min);
-        eprintln!("PAUSED ROWS {rows}: {least} apart; {got:?}, alone {alone:?}");
-        assert!(least < 0.12, "a request of {rows} rows moved what the prompt says by {least}");
+        eprintln!("PAUSED ROWS {rows}: {paused} steps paused, {on_cpu} experts on the CPU");
+        assert!(paused > 0 && on_cpu > 0, "{paused} steps paused, {on_cpu} experts on the CPU");
     }
 }
 

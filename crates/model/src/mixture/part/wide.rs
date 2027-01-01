@@ -166,6 +166,10 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     /// each was copied since the host last wrote it.
     act_pending: bool,
     act_base: usize,
+    /// For a test ([`Part::hold_copies`]): those rows as the step's stream left them, of the pass and of
+    /// a step beside it, in the layout of the copy, on the device: a second copy to the host would wait
+    /// behind the ones the test holds back.
+    act_checked: Option<[B::DeviceBuffer; 2]>,
     sums_half: usize,
     sums_pending: [bool; 2],
 }
@@ -292,6 +296,7 @@ impl<B: MixtureGpu> State<B> {
             sums_copied: [B::Event::new(device)?, B::Event::new(device)?],
             act_pending: false,
             act_base: 0,
+            act_checked: None,
             sums_half: 0,
             sums_pending: [false; 2],
             kernels: rows,
@@ -877,7 +882,7 @@ impl<B: MixtureGpu> Part<B> {
         // A micro-batch of a pass copies its rows where they are among the running group's,
         // whose experts the CPU takes part in when the whole pass has few enough rows.
         let (first, all, pass_rows) = self.pass_rows().unwrap_or((0, rows, rows));
-        let base = self.cpu_act_base();
+        let (base, in_pass) = (self.cpu_act_base(), self.pass_rows().is_some());
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         wide.act_pending = false;
         let bytes = ares_runtime::expert_store::cpu::act_bytes(n, all as usize);
@@ -885,12 +890,22 @@ impl<B: MixtureGpu> Part<B> {
             return Ok(());
         }
         wide.act_base = base;
-        wide.act_ready.record(stream)?;
-        self.side.wait_event(&wide.act_ready)?;
         // The codes of the rows, then their scales, each in the layout of all the rows
         // (`ares_runtime::expert_store::cpu::act_bytes`).
         let codes = rows as usize * n;
         let codes_all = all as usize * n;
+        if let Some(checked) = &wide.act_checked {
+            let to = checked[usize::from(!in_pass)].ptr();
+            let scales = codes_all.next_multiple_of(16) + first as usize * n / 32 * 8;
+            // SAFETY: the buffer is as long as the page-locked one, and takes the same ranges.
+            unsafe {
+                stream.copy(to.offset(first as u64 * n as u64), m, codes)?;
+                let from = m.offset(codes.next_multiple_of(16) as u64);
+                stream.copy(to.offset(scales as u64), from, codes / 32 * 8)?;
+            }
+        }
+        wide.act_ready.record(stream)?;
+        self.side.wait_event(&wide.act_ready)?;
         // SAFETY: the buffer holds the codes and scales of the rows from `base` on (checked); the
         // host reads them only between `act_copied` and the next layer's copy, which is enqueued
         // after the host is done with this layer.
@@ -947,9 +962,15 @@ impl<B: MixtureGpu> Part<B> {
 
     /// For a test ([`WorkerLag::Copies`](crate::mixture::WorkerLag::Copies)): what goes to the host on
     /// the side stream next waits behind 256 MiB of copies nobody reads, into the memory of the CPU's
-    /// sums, which has none to hold before the copy of the rows they are computed from.
-    pub(in crate::mixture) fn hold_copies(&self) -> Result<(), ModelError> {
-        let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
+    /// sums, which has none to hold before the copy of the rows they are computed from. From now on
+    /// [`Part::cpu_act`] fails where the CPU would read other rows than the device had.
+    pub(in crate::mixture) fn hold_copies(&mut self) -> Result<(), ModelError> {
+        let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
+        if wide.act_checked.is_none() {
+            let bytes = wide.host_act.len() as u64;
+            let buffer = || B::DeviceBuffer::new(&self.device, bytes);
+            wide.act_checked = Some([buffer()?, buffer()?]);
+        }
         let len = wide.host_sums.len().min(self.scratch.len() as usize);
         for _ in 0..(256usize << 20).div_ceil(len) {
             // SAFETY: both hold `len` bytes; the host writes its sums behind the copies.
@@ -981,9 +1002,20 @@ impl<B: MixtureGpu> Part<B> {
         let bytes = ares_runtime::expert_store::cpu::act_bytes(self.width as usize, rows as usize);
         // SAFETY: the copy has run, nothing writes the buffer before the next layer is
         // enqueued, and it holds `bytes` from there on (`copy_cpu_act`).
-        Ok(Some(unsafe {
-            std::slice::from_raw_parts(wide.host_act.as_ptr().add(wide.act_base), bytes)
-        }))
+        let act =
+            unsafe { std::slice::from_raw_parts(wide.host_act.as_ptr().add(wide.act_base), bytes) };
+        if let Some(checked) = &wide.act_checked {
+            let (from, helper) = (checked[usize::from(!self.in_pass())].ptr(), &wide.helpers[0]);
+            let mut had = vec![0u8; bytes];
+            helper.wait_event(&wide.act_ready)?;
+            // SAFETY: the buffer holds the rows, and `had` is not read before the copy has run.
+            unsafe { helper.copy_to_host(had.as_mut_ptr(), from, bytes)? };
+            helper.synchronize()?;
+            if had != act {
+                return Err(invalid("the CPU was given rows that are not the layer's"));
+            }
+        }
+        Ok(Some(act))
     }
 
     /// Adds `sums`, what the CPU computed for the rows from `first` on of the wide step (a
