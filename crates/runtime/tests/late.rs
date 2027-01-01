@@ -185,6 +185,51 @@ fn finish_waits_for_the_late_writer_and_the_store_opens_after_it() {
     assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
 }
 
+/// A model that is loaded again waits for its own late writer until that has everything, however
+/// long it takes; another model's is cut after ten seconds. One that hangs in the drive is waited
+/// for once: the next load goes on at once, and its store stays closed.
+#[test]
+fn a_load_waits_for_its_own_late_writer_and_cuts_the_others() {
+    let _serial = serial();
+    let ends = |model_name: &str| {
+        let dir = TempDir::new(model_name);
+        let gate = WriterGate::open_for(usize::MAX);
+        let at = SsdConfig {
+            before_write: Some(gate.gate()),
+            model: model_name.to_owned(),
+            ..store(&dir.0)
+        };
+        let e = engine(&model(1), config(at));
+        let prompt = Rng(7).prompt(200);
+        let text = e.ask(&prompt, 20).run.text;
+        gate.shut();
+        e.rt.shutdown();
+        (dir, gate, format!("{prompt}{text}{}", Rng(8).prompt(40)))
+    };
+    let (own, own_gate, next) = ends("own");
+    let (other, _hangs, _) = ends("other");
+    let opens = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(11));
+        own_gate.open();
+    });
+    LateWriters::before_load("own");
+    opens.join().unwrap();
+    assert!(!LateWriters::writes("own") && LateWriters::writes("other"));
+    let report = engine(&model(1), config(store(&own.0))).ask(&next, 20).report;
+    assert!(report.cached_tokens >= 200 && report.replayed_rows == 0, "{report:?}");
+
+    let begun = Instant::now();
+    for _ in 0..3 {
+        LateWriters::before_load("own");
+        LateWriters::before_load("other");
+    }
+    assert!(!LateWriters::finish());
+    let e = engine(&model(1), config(store(&other.0)));
+    assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+    let s = e.snapshot();
+    assert!(!s.counters.ssd.enabled && s.ssd_problem.is_some());
+}
+
 /// A cut drops what the writer has not begun, and the store opens.
 #[test]
 fn a_cut_ends_the_late_writer_and_its_store_opens() {

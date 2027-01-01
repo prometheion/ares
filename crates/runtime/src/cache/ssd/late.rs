@@ -165,8 +165,10 @@ impl LateWriter {
     /// ask for it.
     fn cut(&self) {
         let mut state = self.state();
-        (state.cut, state.ends) = (true, Instant::now() + CUT_PATIENCE);
-        self.changed.notify_all();
+        if !state.cut {
+            (state.cut, state.ends) = (true, state.ends.min(Instant::now() + CUT_PATIENCE));
+            self.changed.notify_all();
+        }
     }
 
     /// Waits for it until `limit`, and never longer than it has itself: whether it has ended.
