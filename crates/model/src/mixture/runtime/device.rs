@@ -524,8 +524,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         if self.copies_only {
             return Ok(());
         }
+        // A step that only drafts runs none of the model's rows: the buffer still holds the
+        // fused rows of the model step before, not this step's.
         if let Some(watch) = &self.fused_watch
             && let Some(drafter) = self.part.dflash()
+            && !self.only_drafts
             && self.last_rows > 0
         {
             let (buffer, at) = drafter.fused_rows();
