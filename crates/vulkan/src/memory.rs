@@ -523,16 +523,13 @@ impl DeviceBuffer {
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut allocation_size = requirements.size;
         let mut import_host = None;
-        match &source {
-            Source::ImportHost { ptr, len, .. } => {
-                allocation_size = (*len as u64).max(requirements.size);
-                import_host = Some(
-                    vk::ImportMemoryHostPointerInfoEXT::default()
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-                        .host_pointer(ptr.cast()),
-                );
-            }
-            _ => {}
+        if let Source::ImportHost { ptr, len, .. } = &source {
+            allocation_size = (*len as u64).max(requirements.size);
+            import_host = Some(
+                vk::ImportMemoryHostPointerInfoEXT::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                    .host_pointer(ptr.cast()),
+            );
         }
         let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(allocation_size)
