@@ -522,7 +522,7 @@ impl Machine {
         let members: Vec<Arc<Shared>> = {
             let mut state = self.state();
             state.cap = cap;
-            state.members.iter().filter_map(Weak::upgrade).filter(|m| !m.is_retired()).collect()
+            state.members.iter().filter_map(Weak::upgrade).collect()
         };
         for member in members.iter().filter(|m| m.shares()) {
             member.cap_limit(cap);
@@ -548,13 +548,11 @@ impl Machine {
         let (look, members, noted) = {
             let mut state = self.state();
             state.available = Some(available);
-            let members: Vec<Arc<Shared>> = (state.members.iter())
-                .filter_map(Weak::upgrade)
-                .filter(|member| !member.is_retired())
-                .collect();
-            state.members.retain(|member| {
-                member.strong_count() > 0 && member.upgrade().is_some_and(|m| !m.is_retired())
-            });
+            let members: Vec<Arc<Shared>> =
+                state.members.iter().filter_map(Weak::upgrade).collect();
+            state.members.retain(|member| member.strong_count() > 0);
+            // An engine that has gone wants nothing and gives nothing back.
+            let members: Vec<_> = members.into_iter().filter(|m| !m.is_retired()).collect();
             let wants: Vec<super::Wants> = members.iter().map(|m| m.wants()).collect();
             let locked: u64 = wants.iter().map(|w| w.locked).sum();
             let held: u64 = wants.iter().map(|w| w.experts_held + w.cache_held).sum();

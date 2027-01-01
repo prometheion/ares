@@ -29,8 +29,8 @@ mod ssd_ram;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_runtime::testing::{HostExecutor, Problems};
@@ -38,9 +38,6 @@ use ares_runtime::{
     RequestReport, Runtime, RuntimeConfig, Snapshot, Split, SsdConfig, SsdCounters,
     SyntheticConfig, SyntheticModel, SyntheticWait,
 };
-
-/// Serializes tests that use the process-wide late-writer registry or hold its writers at a gate.
-pub static LATE_TESTS: Mutex<()> = Mutex::new(());
 use common::*;
 
 /// Cells per page, and the bytes one checkpoint takes in the model that

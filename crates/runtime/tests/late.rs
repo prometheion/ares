@@ -1,5 +1,5 @@
-//! The late writer at the process's end: `finish` waits, `cut` ends it, and a process killed
-//! in the middle leaves a store that opens.
+//! The late writer ([`LateWriters`]): who waits for it and how long, and what a process killed in the
+//! middle leaves.
 
 mod common;
 
@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use ares_runtime::testing::HostExecutor;
+use ares_runtime::testing::{HostExecutor, TestMachine};
 use ares_runtime::{
-    LateWriters, RequestReport, Runtime, RuntimeConfig, Snapshot, Split, SsdConfig, SsdGate,
-    SyntheticConfig, SyntheticModel,
+    LateWriters, PinnedRam, RequestReport, Runtime, RuntimeConfig, Snapshot, Split, SsdConfig,
+    SsdGate, SyntheticConfig, SyntheticModel,
 };
 use common::*;
 
@@ -85,7 +85,8 @@ struct Rig {
 
 fn engine(model: &Arc<SyntheticModel>, config: RuntimeConfig) -> Rig {
     let host = HostExecutor::new(model.clone(), model.config().max_rows, config.max_slots)
-        .with_pool(config.pages, config.cells_per_page);
+        .with_pool(config.pages, config.cells_per_page)
+        .with_ram(PinnedRam::following(1 << 20, TestMachine::new(64 << 30).machine()));
     Rig { rt: Runtime::start(model.clone(), Box::new(host), config).unwrap() }
 }
 
@@ -184,94 +185,23 @@ fn finish_waits_for_the_late_writer_and_the_store_opens_after_it() {
     assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
 }
 
-/// A reload cuts a late writer whose drive never opens after the limit, opens its store, and has
-/// the newest conversation whole.
+/// A cut drops what the writer has not begun, and the store opens.
 #[test]
-fn a_reload_cuts_a_late_writer_that_never_opens_and_opens_the_store() {
-    let _serial = serial();
-    let dir = TempDir::new("reload-cut");
-    // Enough records for the newest of three conversations (about 23) and not all three (about 69).
-    let gate = WriterGate::open_for(40);
-    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
-    let e = engine(&model(1), config(at));
-    let mut texts: Vec<String> = (0..3).map(|i| Rng(320 + i).prompt(200)).collect();
-    let mut answers = Vec::new();
-    for text in &texts {
-        answers.push(e.ask(text, 20).run.text);
-    }
-    for (text, answer) in texts.iter_mut().zip(&answers) {
-        *text += answer;
-        *text += &Rng(330).prompt(40);
-    }
-    e.rt.shutdown();
-    drop(e);
-    let newest = texts[2].clone();
-    let (done, result) = mpsc::channel();
-    let loading = std::thread::spawn(move || {
-        let e = engine(&model(1), config(store(&dir.0)));
-        let s = e.snapshot();
-        let answer = e.ask(&newest, 20);
-        let _ = done.send((s.counters.ssd.enabled, s.ssd_problem, answer.report));
-    });
-    let (enabled, problem, report) =
-        result.recv_timeout(Duration::from_secs(60)).expect("the reload after the cut");
-    loading.join().unwrap();
-    assert!(enabled, "{problem:?}");
-    assert!(report.cached_tokens >= 200, "{report:?}");
-    assert_eq!(report.replayed_rows, 0, "{report:?}");
-}
-
-/// Another load waits for the late writers of the process before it starts its engine.
-#[test]
-fn another_load_waits_for_the_late_writer_before_it_allocates() {
-    let _serial = serial();
-    let first_dir = TempDir::new("another-first");
-    let second_dir = TempDir::new("another-second");
-    let first_model = model(1);
-    let gate = WriterGate::open_for(0);
-    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&first_dir.0) };
-    let e = engine(&first_model, config(at));
-    let first = Rng(341).prompt(200);
-    let _ = e.ask(&first, 20);
-    e.rt.shutdown();
-    drop(e);
-
-    let (done, started) = mpsc::channel();
-    let second = store(&second_dir.0);
-    let other = model(2);
-    let loading = std::thread::spawn(move || {
-        let e = engine(&other, config(second));
-        let _ = done.send(());
-        drop(e);
-    });
-    assert!(
-        started.recv_timeout(Duration::from_millis(150)).is_err(),
-        "another engine allocated before the late writer let go"
-    );
-    gate.open();
-    started.recv_timeout(Duration::from_secs(60)).expect("the second engine started");
-    loading.join().unwrap();
-}
-
-/// `LateWriters::cut` ends a late writer whose gate never opens and lets its store go.
-#[test]
-fn cut_ends_the_late_writer_and_syncs_the_store() {
+fn a_cut_ends_the_late_writer_and_its_store_opens() {
     let _serial = serial();
     let dir = TempDir::new("cut");
-    let gate = WriterGate::open_for(usize::MAX);
-    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&dir.0) };
+    let slow = SsdGate(Arc::new(|| std::thread::sleep(Duration::from_millis(100))));
+    let at = SsdConfig { before_write: Some(slow), ..store(&dir.0) };
     let e = engine(&model(1), config(at));
-    let prompt = Rng(3).prompt(200);
-    let _ = e.ask(&prompt, 20);
-    gate.shut();
+    let _ = e.ask(&Rng(3).prompt(300), 20);
     e.rt.shutdown();
     drop(e);
     LateWriters::cut();
-    assert!(!LateWriters::busy(), "cut returned before the late writer ended");
+    assert!(LateWriters::finish(), "the cut did not end the late writer");
     let e = engine(&model(1), config(store(&dir.0)));
     let s = e.snapshot();
     assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
-    let _ = e.ask(&Rng(4).prompt(100), 10);
+    assert!(s.counters.ssd.store_pages < 18, "everything was written: {s}");
 }
 
 /// A process killed with SIGKILL in the middle of a late writer's records leaves a store that

@@ -448,8 +448,7 @@ pub(crate) struct Shared {
     seat: Mutex<Option<Arc<PoolSeat>>>,
     /// The engine shares the cap of [`Machine::set_cap`] with the others that share it.
     shares: AtomicBool,
-    /// The engine has gone and only late buffers keep these books: the machine does not count
-    /// its wants or what it holds, as another load plans the late buffers' RAM as free.
+    /// The engine has gone, and the books last as long as what its late writer holds.
     retired: AtomicBool,
 }
 
@@ -667,13 +666,18 @@ impl PinnedRam {
         self.shared.books()
     }
 
+    /// The limit is `limit` from now on, for a test of full books.
+    #[cfg(test)]
+    pub(crate) fn set_limit(&self, limit: u64) {
+        self.books().limit = limit;
+    }
+
     /// The most the engine may lock.
     pub fn limit(&self) -> u64 {
         self.books().limit
     }
 
-    /// The engine has gone: only late buffers keep these books. The machine no longer counts
-    /// them in another load's plan, as the late writer lets them go before that load allocates.
+    /// The engine has gone: the machine's memory is divided without it from now on.
     pub(crate) fn retire(&self) {
         self.shared.retired.store(true, Ordering::Release);
     }
@@ -1223,14 +1227,9 @@ impl PinnedRam {
         self.shared.who_holds()
     }
 
-    /// What the machine following these books has available for more memory, less the headroom
-    /// it keeps; `None` when it does not say. Books without a watch use the machine of the
-    /// process.
-    pub(crate) fn available_after_headroom(&self) -> Option<u64> {
-        let machine = match &self.shared.machine {
-            Some(machine) => machine.clone(),
-            None => Machine::system(),
-        };
+    /// What the machine has available past its headroom; `None` when it does not say.
+    pub(crate) fn spare_of_the_machine(&self) -> Option<u64> {
+        let machine = self.shared.machine.as_ref()?;
         Some(machine.available()?.saturating_sub(machine.headroom()))
     }
 

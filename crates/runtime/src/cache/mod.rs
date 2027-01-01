@@ -33,7 +33,7 @@
 //! and it is worth writing ([`ssd`]), and is dropped otherwise. Nothing is
 //! written while RAM holds it, except the coldest of it when RAM is full, so
 //! that there is always room for [`RESERVE`] pages; at the end of an engine
-//! everything worth writing is written ([`Cache::collect`]).
+//! everything worth writing is written ([`Cache::drain`]).
 //!
 //! # The allowance
 //!
@@ -437,11 +437,11 @@ pub(crate) struct Cache {
     follows: spared::Follows,
     /// The next owner of a run brought back from RAM.
     next_import: u64,
-    /// The engine ends ([`Cache::collect`]): until when what is due on the drive
+    /// The engine ends ([`Cache::drain`]): until when what is due on the drive
     /// waits for the writer.
     draining: Option<Instant>,
     /// Checkpoints whose page left RAM while the engine ends and that still wait
-    /// in their places for their turn ([`Cache::collect`]).
+    /// in their places for their turn ([`Cache::drain`]).
     stop_states: HashMap<ChainHash, StateOut>,
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
@@ -688,8 +688,7 @@ impl Cache {
         self
     }
 
-    /// The engine has gone: only late buffers keep its books, so another load's plan no longer
-    /// counts them.
+    /// The engine has gone: only what its late writer still holds is in its books.
     pub(crate) fn retire(&self) {
         if let Some(books) = &self.books {
             books.retire();
@@ -1320,7 +1319,7 @@ impl Cache {
     }
 
     /// Whether saves wait for the next record and a level on SSD would write
-    /// what they save as the engine ends ([`Cache::collect`]). Without a level
+    /// what they save as the engine ends ([`Cache::drain`]). Without a level
     /// on SSD the places go with the engine, and a save is worth nothing then.
     pub(crate) fn has_saves_for_the_drive(&self) -> bool {
         self.ssd.is_some() && !self.saves.is_empty()

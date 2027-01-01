@@ -61,7 +61,7 @@ pub(super) struct Held {
     /// Written to the drive when it goes, unless the drive has it: its text
     /// is worth writing ([`Cache::text_worth`]).
     pub worth: bool,
-    /// Written when the engine stops ([`Cache::collect`]): it lies deep enough
+    /// Written when the engine stops ([`Cache::drain`]): it lies deep enough
     /// and no later request had left it behind when it left the devices.
     pub at_stop: bool,
     /// The drive has it.

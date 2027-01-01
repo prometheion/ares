@@ -434,12 +434,14 @@ struct Gate {
     changed: std::sync::Condvar,
     /// How often the writer came to it.
     came: std::sync::atomic::AtomicUsize,
+    /// How long each record takes, in microseconds.
+    takes: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Gate {
     fn default() -> Self {
-        let (changed, came) = Default::default();
-        Self { open_for: std::sync::Mutex::new(usize::MAX), changed, came }
+        let (changed, came, takes) = Default::default();
+        Self { open_for: std::sync::Mutex::new(usize::MAX), changed, came, takes }
     }
 }
 
@@ -460,6 +462,13 @@ impl Gate {
         let open = self.open_for.lock().unwrap_or_else(|e| e.into_inner());
         let mut open = self.changed.wait_while(open, |open| *open == 0).unwrap();
         *open = if *open == usize::MAX { *open } else { *open - 1 };
+        drop(open);
+        let takes = self.takes.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_micros(takes));
+    }
+
+    fn each_takes(&self, takes: Duration) {
+        self.takes.store(takes.as_micros() as u64, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Waits until the writer came for the `n`th time: that record cannot be taken back any
@@ -655,26 +664,29 @@ impl Following {
     }
 }
 
-/// A cache like [`Following::shaped`] whose books follow `machine` with `limit` and `floor`
-/// places, for tests that control the machine and the limit themselves. The `machine` field is
+fn folder(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ares-cache-following-{tag}-{}", std::process::id()))
+}
+
+/// A cache like [`Following::shaped`] whose checkpoints take `state` bytes and whose books follow
+/// `machine` with `limit` and `floor` places, for tests that control the machine and the limit themselves. The `machine` field is
 /// only for tests of the shared watch.
 fn following_on(
-    tag: &str,
+    dir: std::path::PathBuf,
     machine: &Arc<crate::ram::Machine>,
     limit: u64,
     budget: u64,
     floor: u32,
+    state: u64,
     shape: impl FnOnce(SsdConfig) -> SsdConfig,
 ) -> Following {
-    let dir =
-        std::env::temp_dir().join(format!("ares-cache-following-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let gate = Arc::new(Gate::default());
     let ram = PinnedRam::following(limit, machine);
     let durable = Durable {
         fingerprint: b"cache tests".to_vec(),
         page_bytes: vec![64],
-        state_bytes: vec![STATE],
+        state_bytes: vec![state],
         settle_cells: 0,
     };
     let config = RuntimeConfig {
@@ -687,7 +699,7 @@ fn following_on(
         }),
         ..RuntimeConfig::default()
     };
-    let spec = PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
+    let spec = PrefixCache { checkpoint_bytes: vec![state], tails_per_slot: None, chunk_bytes: 0 };
     let mut cache = Cache::new("m", &spec, Some(&durable), &config);
     cache.floor = floor;
     let mut cache = cache.with_ram(Some(ram.clone()));
@@ -697,51 +709,34 @@ fn following_on(
     Following { cache, pool, hashes, ram, machine: TestMachine::new(PLENTY), dir, gate, steps: 0 }
 }
 
-fn three_conversations_in_ram(f: &mut Following) {
-    let mut devices = Devices::default();
-    for i in 0..3 {
-        two_turns(f, i);
-    }
-    f.all_into_ram(&mut devices);
+/// The engine of `f` ends and leaves the rest to its late writer ([`super::ssd::late`]).
+fn leaves(f: &mut Following) {
+    f.cache.drain(&mut f.pool, &mut Devices::default()).expect("a level on SSD").leave();
 }
 
-/// A late writer of `tag` held at its gate after a stop, with its store directory and the cache.
-fn held_late_writer(tag: &str) -> (Following, Arc<super::ssd::late::LateWriter>) {
-    let mut f = Following::shaped(tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
+fn named(tag: &str, model: &str) -> Following {
+    Following::shaped(tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
         min_cells: PER_PAGE,
         patience: Duration::from_secs(20),
-        stop_limit: Duration::from_secs(60),
+        model: model.to_owned(),
         ..ssd
-    });
-    let mut devices = Devices::default();
-    two_turns(&mut f, 0);
-    f.gate.shut(true);
-    let late = f.cache.collect(&mut f.pool, &mut devices).expect("a late writer");
-    (f, late)
+    })
 }
 
-/// Opening a store waits for the late writer of its own store directory only: another store's
-/// writer held at its gate is not waited for and not cut.
+/// Opening a store waits for its own late writer and for no other.
 #[test]
-fn opening_a_store_waits_only_for_its_own_late_writer() {
-    let _late = super::ssd::LATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut first, late_first) = held_late_writer("per-store-first");
-    let (other, late_other) = held_late_writer("per-store-other");
-    assert!(LateWriters::holds(&first.dir));
-    assert!(LateWriters::holds(&other.dir));
-    // The engine has gone, as after Runtime::shutdown; only the late writer keeps the store.
-    let dummy = Cache::new(
-        "dummy",
-        &PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 },
-        None,
-        &RuntimeConfig { cells_per_page: PER_PAGE, ..RuntimeConfig::default() },
-    );
-    drop(std::mem::replace(&mut first.cache, dummy));
-    let dir = first.dir.clone();
-    let (done, result) = std::sync::mpsc::channel();
+fn opening_a_store_waits_for_its_own_late_writer() {
+    let [mut own, mut other] = ["own", "other"].map(|name| {
+        let mut f = named(&format!("late-{name}"), name);
+        two_turns(&mut f, 0);
+        f.gate.shut(true);
+        f
+    });
+    leaves(&mut own);
+    leaves(&mut other);
+    let dir = own.dir.clone();
+    let (opened, result) = std::sync::mpsc::channel();
     let opening = std::thread::spawn(move || {
-        let machine = TestMachine::new(PLENTY);
-        let ram = PinnedRam::following(1 << 30, machine.machine());
         let durable = Durable {
             fingerprint: b"cache tests".to_vec(),
             page_bytes: vec![64],
@@ -750,119 +745,74 @@ fn opening_a_store_waits_only_for_its_own_late_writer() {
         };
         let config = RuntimeConfig {
             cells_per_page: PER_PAGE,
-            cache_ram: 16 * STATE + 64 * PAGE,
-            ssd: Some(SsdConfig { min_cells: PER_PAGE, ..SsdConfig::new(&dir, 1 << 30) }),
+            ssd: Some(SsdConfig::new(&dir, 1 << 30)),
             ..RuntimeConfig::default()
         };
         let spec =
             PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
-        let cache = Cache::new("m", &spec, Some(&durable), &config).with_ram(Some(ram));
-        let _ = done.send((cache.ssd.is_some(), cache.ssd_problem.clone()));
+        opened.send(Cache::new("m", &spec, Some(&durable), &config).ssd_problem).unwrap();
     });
-    assert!(
-        result.recv_timeout(Duration::from_millis(150)).is_err(),
-        "the reload did not wait for its own late writer"
-    );
-    first.gate.shut(false);
-    let (enabled, problem) =
-        result.recv_timeout(Duration::from_secs(60)).expect("the reload finished");
+    let soon = result.recv_timeout(Duration::from_millis(150));
+    assert!(soon.is_err(), "the store was opened while its late writer had it");
+    own.gate.shut(false);
+    assert_eq!(result.recv_timeout(Duration::from_secs(60)).unwrap(), None);
     opening.join().unwrap();
-    assert!(enabled, "{problem:?}");
-    assert!(LateWriters::holds(&other.dir), "opening one store cut another store's late writer");
-    other.gate.shut(false);
-    late_first.wait();
-    late_other.wait();
+    assert!(LateWriters::writes("other"), "the other store's writer was cut");
 }
 
 #[test]
-fn an_empty_plan_starts_no_late_writer() {
-    let mut f = Following::with_least("empty-plan", true, 4 * STATE + RESERVE * PAGE, 1000);
-    let mut devices = Devices::default();
-    assert!(f.cache.collect(&mut f.pool, &mut devices).is_none(), "an empty plan started a writer");
+fn a_stop_with_nothing_to_write_leaves_no_late_writer() {
+    let mut f = Following::shaped("late-nothing", true, 4 * STATE + RESERVE * PAGE, |ssd| {
+        SsdConfig { min_cells: 1000, model: "nothing".to_owned(), ..ssd }
+    });
+    leaves(&mut f);
+    assert!(!LateWriters::writes("nothing"));
 }
 
+/// The stop makes more buffers for checkpoints than the plan of the RAM counts only within the
+/// engine's limit and above the headroom of the machine, and none when the machine does not say
+/// what it has.
 #[test]
-fn the_collect_state_buffers_keep_the_machines_headroom() {
-    let mut f =
-        Following::shaped("state-headroom", true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
-            min_cells: PER_PAGE,
-            patience: Duration::from_secs(20),
-            stop_limit: Duration::from_secs(1),
-            ..ssd
-        });
-    three_conversations_in_ram(&mut f);
-    let headroom = f.machine.machine().headroom();
-    f.machine.has(headroom + 2 * STATE);
-    f.gate.shut(true);
-    let mut devices = Devices::default();
-    let late = f.cache.collect(&mut f.pool, &mut devices).expect("the drive");
-    f.gate.shut(false);
-    late.wait();
-    let made = f.cache.ssd_counters().transit_bytes / STATE;
-    assert!(made <= 2, "made {made} state buffers into the machine's headroom");
-}
-
-#[test]
-fn the_collect_state_buffers_without_a_memory_reading_are_only_three() {
-    let rule = crate::ram::Rule {
-        period: Duration::ZERO,
-        reserve: 0,
-        speed: 0,
-        latency: Duration::ZERO,
-        piece: 1,
-        ..crate::ram::Rule::default()
-    };
-    let machine =
+fn the_stop_makes_more_buffers_only_where_there_is_room() {
+    // The headroom stays what it is, however fast memory goes.
+    let rule = crate::ram::Rule { most: 0, ..crate::ram::Rule::default() };
+    let silent =
         Arc::new(crate::ram::Machine::new(rule, || -> Option<u64> { None }, || Duration::ZERO));
-    let mut f =
-        following_on("state-no-reading", &machine, 1 << 30, 16 * STATE + 64 * PAGE, 6, |ssd| {
-            SsdConfig {
-                min_cells: PER_PAGE,
-                patience: Duration::from_secs(20),
-                stop_limit: Duration::from_secs(1),
-                ..ssd
-            }
+    for (room, most) in [("plenty", 6), ("machine", 5), ("limit", 4), ("silent", 3)] {
+        let shape = |ssd| SsdConfig { min_cells: PER_PAGE, ..ssd };
+        let machine = TestMachine::with_rule(PLENTY, rule);
+        let follows = if room == "silent" { &silent } else { machine.machine() };
+        let budget = 16 * STATE + 64 * PAGE;
+        let mut f = following_on(
+            folder(&format!("more-{room}")),
+            follows,
+            1 << 30,
+            budget,
+            6,
+            STATE,
+            shape,
+        );
+        for i in 0..3 {
+            two_turns(&mut f, i);
+        }
+        f.all_into_ram(&mut Devices::default());
+        match room {
+            "machine" => machine.has(machine.machine().headroom() + 2 * STATE + PAGE),
+            "limit" => f.ram.set_limit(f.ram.used() + STATE + PAGE),
+            _ => {}
+        }
+        f.gate.shut(true);
+        let gate = f.gate.clone();
+        let opens = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.shut(false);
         });
-    three_conversations_in_ram(&mut f);
-    f.gate.shut(true);
-    let mut devices = Devices::default();
-    let late = f.cache.collect(&mut f.pool, &mut devices).expect("the drive");
-    f.gate.shut(false);
-    late.wait();
-    let made = f.cache.ssd_counters().transit_bytes / STATE;
-    assert!(made <= 3, "made {made} state buffers with no memory reading");
-}
-
-#[test]
-fn the_collect_state_buffers_stay_within_the_ram_limit() {
-    let shape = |ssd| SsdConfig {
-        min_cells: PER_PAGE,
-        patience: Duration::from_secs(20),
-        stop_limit: Duration::from_secs(1),
-        ..ssd
-    };
-    let budget = 16 * STATE + 64 * PAGE;
-    let probe_machine = TestMachine::new(PLENTY);
-    let mut probe =
-        following_on("state-ram-limit", probe_machine.machine(), 1 << 30, budget, 2, shape);
-    let mut devices = Devices::default();
-    two_turns(&mut probe, 0);
-    probe.all_into_ram(&mut devices);
-    let used = probe.ram.used();
-    drop(probe);
-    let machine = TestMachine::new(PLENTY);
-    let mut f = following_on("state-ram-limit", machine.machine(), used + STATE, budget, 2, shape);
-    let mut devices = Devices::default();
-    two_turns(&mut f, 0);
-    f.all_into_ram(&mut devices);
-    assert_eq!(f.ram.used(), used, "the same pages are booked");
-    f.gate.shut(true);
-    let mut devices = Devices::default();
-    let late = f.cache.collect(&mut f.pool, &mut devices).expect("the drive");
-    f.gate.shut(false);
-    late.wait();
-    let made = f.cache.ssd_counters().transit_bytes / STATE;
-    assert!(made <= 1, "made {made} state buffers beyond what --ram left");
+        f.cache.drain_all(&mut f.pool, &mut Devices::default());
+        opens.join().unwrap();
+        let counters = f.cache.ssd_counters();
+        assert_eq!(counters.transit_bytes / STATE, most, "{room}");
+        assert_eq!(counters.store_states, 6, "{room}");
+    }
 }
 
 impl Drop for Following {
@@ -930,7 +880,7 @@ impl Executor for Devices {
                     let from = u32::from_le_bytes(part.mem[..4].try_into().unwrap());
                     self.came.push((transfer.object, from));
                 }
-                TransferKind::StateOut => (part.len, part.tag) = (STATE as usize, 2),
+                TransferKind::StateOut => (part.len, part.tag) = (part.mem.len(), 2),
                 TransferKind::StateIn | TransferKind::PageMove { .. } => {}
             }
             transfer.ok = true;
@@ -1053,7 +1003,7 @@ fn the_stop_writes_no_checkpoint_that_later_requests_left_behind() {
     assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
     assert!(f.cache.save(1, f.hashes[2], Owner(2), false).taken);
     written(&mut f.cache);
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     assert_eq!(of(&devices.asked, TransferKind::StateOut).len(), 1, "{:?}", devices.asked);
     let ssd = f.cache.ssd.as_ref().unwrap();
     assert!(ssd.stored(Kind::State, f.hashes[2]));
@@ -1073,7 +1023,7 @@ fn the_stop_writes_of_ram_only_the_checkpoints_it_wrote_before_90() {
     f.all_into_ram(&mut devices);
     assert_eq!(f.cache.in_ram.as_ref().unwrap().checkpoints(), 2);
     devices.asked.clear();
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     assert_eq!(of(&devices.asked, TransferKind::StateOut).len(), 1, "{:?}", devices.asked);
     let ssd = f.cache.ssd.as_ref().unwrap();
     assert!(ssd.stored(Kind::State, f.hashes[2]));
@@ -1094,7 +1044,7 @@ fn the_stop_writes_of_ram_only_the_checkpoints_it_wrote_before_90() {
     let held = f.cache.in_ram.as_ref().unwrap().get(f.hashes[1]).and_then(|e| e.checkpoint);
     assert!(held.is_some_and(|held| held.worth && !held.at_stop), "{held:?}");
     devices.asked.clear();
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     assert!(of(&devices.asked, TransferKind::StateOut).is_empty(), "{:?}", devices.asked);
 }
 
@@ -2661,7 +2611,7 @@ fn stop_order(f: &mut Following, devices: &mut Devices) -> Vec<ChainHash> {
             .into_iter()
             .filter_map(|hash| Some((ram.get(hash)?.checkpoint?.place, hash))),
     );
-    f.cache.drain(&mut f.pool, devices);
+    f.cache.drain_all(&mut f.pool, devices);
     let out = of(&devices.asked, TransferKind::StateOut);
     out.iter().map(|out| names.iter().find(|(place, _)| place == out).unwrap().1).collect()
 }
@@ -2732,7 +2682,7 @@ fn checkpoints_written_ahead_never_wait_for_a_drive_that_stands_still() {
         f.pumped(&mut devices);
     }
     assert!(f.written().states_written >= 7, "all but what RAM has room for");
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     let counters = f.cache.ssd_counters();
     assert_eq!((counters.states_written, counters.states_skipped), (8, 0), "{counters:?}");
     let ssd = f.cache.ssd.as_ref().unwrap();
@@ -2815,7 +2765,7 @@ fn a_drive_that_is_behind_gets_the_start_of_a_text_and_not_holes_in_it() {
     assert!(start >= RESERVE as usize - 5, "{held:?}");
     assert!(held.len() - start <= 1, "{held:?}");
     f.gate.shut(false);
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     let ssd = f.cache.ssd.as_ref().unwrap();
     assert!(pages[..start].iter().all(|hash| ssd.stored(Kind::Page, *hash)));
 }
@@ -2845,7 +2795,7 @@ fn a_prompt_takes_what_waits_for_a_drive_that_stands_still_back_from_it() {
     assert_eq!((counters.waited_ns, counters.pending), (0, 1), "{counters:?}");
     // They are not on the drive, and nobody believes they are: the stop writes them.
     f.gate.shut(false);
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     let ssd = f.cache.ssd.as_ref().unwrap();
     assert!(hashes.iter().all(|hash| ssd.stored(Kind::Page, *hash)));
     assert!(ssd.stored(Kind::State, hashes[2]));
@@ -2903,7 +2853,7 @@ fn an_end_that_the_next_turn_did_not_keep_is_spared_and_the_last_anchor_is_not()
         f.cache.settle_leaving(&mut f.pool, &mut devices);
     }
     assert_eq!(spared(&mut f), [true, true, false, false], "in RAM");
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     assert_eq!(spared(&mut f), [true, true, false, false], "on the drive");
 }
 
@@ -3081,7 +3031,7 @@ fn a_checkpoint_whose_buffer_a_prompt_took_is_written_when_the_drive_goes_on() {
     assert_eq!((counters.states_skipped, counters.states_behind), (0, 0), "it has its place");
     f.gate.shut(false);
     f.written();
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     assert!(ends.iter().all(|end| stored(&f, *end)), "{:?}", f.cache.ssd_counters());
 }
 
@@ -3108,7 +3058,7 @@ fn a_checkpoint_a_prompt_took_back_from_the_writer_reaches_the_drive_all_the_sam
         assert!(probe.found.computing.is_some());
         assert_eq!(f.cache.ssd_counters().pending, 0, "the writer does not have it");
         if then == Then::Ends {
-            f.cache.drain(&mut f.pool, &mut devices);
+            f.cache.drain_all(&mut f.pool, &mut devices);
         } else {
             devices.fail_next = then == Then::Fails;
             f.pumped(&mut devices);
@@ -3142,7 +3092,7 @@ fn what_a_text_that_lost_its_end_leaves_on_the_drive_can_be_resumed() {
         f.pumped(&mut devices);
     }
     f.gate.shut(false);
-    f.cache.drain(&mut f.pool, &mut devices);
+    f.cache.drain_all(&mut f.pool, &mut devices);
     let ssd = f.cache.ssd.as_ref().unwrap();
     let start = pages.iter().take_while(|hash| ssd.stored(Kind::Page, **hash)).count();
     assert!((10..40).contains(&start), "{start}");
@@ -3259,7 +3209,7 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
         }
         // Three pages and a checkpoint for each of two conversations, and a page more.
         f.gate.open_for(9);
-        f.cache.drain(&mut f.pool, &mut devices);
+        f.cache.drain_all(&mut f.pool, &mut devices);
         let ssd = f.cache.ssd.as_ref().unwrap();
         let whole: Vec<bool> = (turns.iter())
             .map(|(text, _)| {
@@ -3275,73 +3225,235 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
     }
 }
 
-/// Eight older conversations of three pages fill the page buffers of RAM with unwritten pages; a
-/// ninth, newest conversation lies on the device. The collect's time runs out on a held drive;
-/// after it every record that lay in host RAM still goes to the late writer, whole from the start
-/// of its text, as an unheld `drain` with time enough writes it. Only the newest conversation's
-/// pages, which lie on the device alone and find no buffer, are dropped.
-#[test]
-fn after_the_collect_limit_the_ram_records_later_in_the_plan_are_queued() {
-    fn nine(tag: &str, log: Option<SsdLog>) -> (Following, Vec<Vec<ChainHash>>, Vec<ChainHash>) {
-        let mut f = Following::shaped(tag, true, 2 * STATE + RESERVE * PAGE, |ssd| SsdConfig {
-            min_cells: PER_PAGE,
-            patience: Duration::from_secs(20),
-            stop_limit: Duration::from_secs(60),
-            log,
-            ..ssd
-        });
-        let mut devices = Devices::default();
-        // Let go of the text `Following::shaped` published.
-        f.cache.evict(&mut f.pool, 3);
-        f.cache.settle_leaving(&mut f.pool, &mut devices);
-        for hash in f.hashes.clone() {
-            f.cache.ram_give_up(Item::Page, hash);
-        }
-        let mut older = Vec::new();
-        for i in 0..8 {
+/// Eight older conversations of three pages fill the buffers of RAM with unwritten pages, and the
+/// newest lies on the devices alone: its pages wait for buffers of pages that are written.
+fn the_newest_on_the_devices(
+    tag: &str,
+    stop_limit: Duration,
+) -> (Following, Vec<Vec<ChainHash>>, Vec<ChainHash>) {
+    let mut f = Following::shaped(tag, true, 2 * STATE + RESERVE * PAGE, |ssd| SsdConfig {
+        min_cells: PER_PAGE,
+        patience: Duration::from_secs(20),
+        stop_limit,
+        ..ssd
+    });
+    let mut devices = Devices::default();
+    f.cache.evict(&mut f.pool, 3);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    for hash in f.hashes.clone() {
+        f.cache.ram_give_up(Item::Page, hash);
+    }
+    let older = (0..8)
+        .map(|i| {
             let pages = f.ended(i, 3);
             while f.cache.evict(&mut f.pool, 1).pages > 0 {
                 f.cache.settle_leaving(&mut f.pool, &mut devices);
             }
-            older.push(pages);
-        }
-        assert!(f.cache.held() + PAGE > f.cache.allowance(), "RAM has room for another page");
-        let newest = f.ended(8, 3);
-        (f, older, newest)
-    }
+            pages
+        })
+        .collect();
+    assert!(f.cache.held() + PAGE > f.cache.allowance(), "RAM has room for another page");
+    let newest = f.ended(8, 3);
+    (f, older, newest)
+}
 
-    let (mut reference, older, newest) = nine("collect-rest-reference", None);
-    let mut reference_devices = Devices::default();
-    reference.cache.drain(&mut reference.pool, &mut reference_devices);
-    let reference_ssd = reference.cache.ssd.as_ref().unwrap();
-    for pages in older.iter().chain([&newest]) {
-        for &hash in pages {
-            assert!(reference_ssd.stored(Kind::Page, hash), "the reference drain stores it");
-        }
-    }
+/// What the drive takes within the stop's time is stored, however long it stood still first: the
+/// pages of the devices wait for their buffers and are not dropped after some seconds.
+#[test]
+fn a_drive_that_stands_still_for_some_seconds_of_the_stop_costs_no_page() {
+    let (mut f, older, newest) = the_newest_on_the_devices("stop-still", Duration::from_secs(120));
+    f.gate.shut(true);
+    let gate = f.gate.clone();
+    let opens = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        gate.shut(false);
+    });
+    f.cache.drain_all(&mut f.pool, &mut Devices::default());
+    opens.join().unwrap();
+    let ssd = f.cache.ssd.as_ref().unwrap();
+    let missing = |text: &[ChainHash]| text.iter().filter(|h| !ssd.stored(Kind::Page, **h)).count();
+    assert_eq!(missing(&newest), 0, "pages of the newest conversation");
+    assert_eq!(older.iter().map(|text| missing(text)).sum::<usize>(), 0, "pages of the older ones");
+}
 
-    let told: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let sink = told.clone();
-    let log = SsdLog(Arc::new(move |_, line| sink.lock().unwrap().push(line)));
-    let (mut tested, _, _) = nine("collect-rest-tested", Some(log));
+/// A checkpoint on its way to the drive lies in ordinary memory beside the books, and the plan of
+/// the RAM has room for the base buffers: books that are full and a machine at its headroom cost
+/// the stop no checkpoint and no page.
+#[test]
+fn full_books_and_a_machine_at_its_headroom_cost_the_stop_nothing() {
+    for full in ["headroom", "limit"] {
+        let tag = format!("stop-full-{full}");
+        let mut f = Following::with(&tag, true, 16 * STATE + 64 * PAGE);
+        let mut devices = Devices::default();
+        let texts: Vec<_> = (0..3).map(|i| two_turns(&mut f, i).0).collect();
+        f.all_into_ram(&mut devices);
+        match full {
+            "headroom" => f.machine.has(f.machine.machine().headroom() + STATE / 2),
+            _ => f.ram.set_limit(f.ram.used()),
+        }
+        f.cache.drain_all(&mut f.pool, &mut devices);
+        let ssd = f.cache.ssd.as_ref().unwrap();
+        assert!(texts.iter().all(|text| ssd.stored(Kind::State, text[2])), "{full}");
+        assert!(texts.iter().flatten().all(|hash| ssd.stored(Kind::Page, *hash)), "{full}");
+    }
+}
+
+/// Where the drive cannot take the end of the plan in its time, the pages of the devices take its
+/// buffers: the devices are not held until the time is over.
+#[test]
+fn a_drive_too_slow_for_the_plan_does_not_keep_the_devices() {
+    let limit = Duration::from_secs(8);
+    let (mut f, ..) = the_newest_on_the_devices("stop-slow", limit);
+    // Eight records of the twenty-seven.
+    f.gate.each_takes(Duration::from_secs(1));
+    let begun = std::time::Instant::now();
+    let late = f.cache.drain(&mut f.pool, &mut Devices::default()).unwrap();
+    // Two records tell how fast it is.
+    assert!(begun.elapsed() < limit / 2, "{:?}", begun.elapsed());
+    f.gate.each_takes(Duration::ZERO);
+    late.leave();
+}
+
+/// Numbers that look random and are the same in every run.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// A cache as some requests left it, by `seed`: conversations whole or in part on the devices, in
+/// RAM and on the drive, with room in RAM for all of them or for few.
+fn as_requests_left_it(seed: u64, tag: &str, stop_limit: Duration) -> Following {
+    let mut dice = Dice(seed);
+    let pages = RESERVE + [0, 0, 4, 40][dice.below(4) as usize];
+    let budget = (4 + dice.below(12)) * PAGE + pages * PAGE;
+    let machine = TestMachine::new(PLENTY);
+    // A checkpoint is a page long here: every record takes the drive as long as its bytes.
+    // The drive is the test's alone where it can be: memory.
+    let memory = std::path::Path::new("/dev/shm");
+    let dir = match memory.is_dir() {
+        true => memory.join(folder(tag).file_name().unwrap()),
+        false => folder(tag),
+    };
+    let mut f = following_on(dir, machine.machine(), 1 << 30, budget, 2, PAGE, |ssd| SsdConfig {
+        min_cells: PER_PAGE,
+        patience: Duration::from_secs(20),
+        stop_limit,
+        ..ssd
+    });
+    f.machine = machine;
     let mut devices = Devices::default();
-    tested.gate.shut(true);
-    let late = tested.cache.collect(&mut tested.pool, &mut devices).expect("the drive");
-    tested.gate.shut(false);
-    late.wait();
-    let ssd = tested.cache.ssd.as_ref().unwrap();
-    for pages in &older {
-        for &hash in pages {
-            assert!(ssd.stored(Kind::Page, hash), "a page of RAM left behind after the limit");
+    for i in 0..4 + dice.below(7) as u32 {
+        let text = f.ended(i, 1 + dice.below(6) as usize);
+        if dice.below(4) > 0
+            && f.cache.save(0, *text.last().unwrap(), Owner(u64::from(i)), false).taken
+        {
+            f.cache.settle_leaving(&mut f.pool, &mut devices);
+            written(&mut f.cache);
         }
+        if dice.below(3) > 0 {
+            f.cache.evict(&mut f.pool, dice.below(8) as u32);
+            f.cache.settle_leaving(&mut f.pool, &mut devices);
+        }
+        if dice.below(4) == 0 {
+            for hash in text {
+                f.cache.clean(Item::Page, hash);
+            }
+        }
+        if dice.below(3) == 0 {
+            f.pumped(&mut devices);
+            f.trimmed(&mut devices);
+        }
+        f.written();
     }
-    assert!(newest.iter().all(|&hash| !ssd.stored(Kind::Page, hash)));
-    let told = told.lock().unwrap();
-    assert!(
-        told.iter().any(|line| line
-            .contains("left 3 records at the end of its plan out of the 5 s a collect gives it")),
-        "{told:?}"
-    );
+    let little = [0, PAGE, 3 * PAGE][dice.below(3) as usize];
+    match dice.below(4) {
+        0 => f.ram.set_limit(f.ram.used() + little),
+        1 => f.machine.has(f.machine.machine().headroom() + little),
+        _ => {}
+    }
+    f
+}
+
+/// Whatever lies where and however fast the drive is, a stop leaves on the drive what it left there
+/// when it held the devices until the end: of the records that matter most, in the order of its
+/// plan, as many at least, however far one counts. So all of them where it had all.
+///
+/// The stop before has a tenth less time, for the unevenness of a loaded machine. `ARES_TEST_STOPS`
+/// is how many caches are tried.
+#[test]
+fn what_a_stop_stored_before_it_still_stores() {
+    const LIMIT: Duration = Duration::from_millis(1500);
+    let stops = std::env::var("ARES_TEST_STOPS").ok().and_then(|n| n.parse().ok()).unwrap_or(32);
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let one = |seed: u64| {
+        let mut runs = [("before", LIMIT * 9 / 10), ("now", LIMIT)].map(|(which, limit)| {
+            let mut f = as_requests_left_it(seed, &format!("stops-{seed}-{which}"), limit);
+            let gate = f.gate.clone();
+            // The time is over: what stood still goes on, and only the record under way is written.
+            f.cache.ssd.as_mut().unwrap().log = Some(SsdLog(Arc::new(move |_, _| {
+                gate.each_takes(Duration::ZERO);
+                gate.shut(false);
+            })));
+            let mut dice = Dice(seed ^ 0x5eed);
+            // For some forty records: time for all of them, for half, for a few, for none.
+            let takes = [0, 10, 25, 60, 150][dice.below(5) as usize];
+            f.gate.each_takes(Duration::from_millis(takes));
+            let still = [0, 0, 0, 40, 200, 5000][dice.below(6) as usize];
+            f.gate.shut(still > 0);
+            let gate = f.gate.clone();
+            let opens = std::thread::spawn(move || {
+                if still < LIMIT.as_millis() as u64 {
+                    std::thread::sleep(Duration::from_millis(still));
+                    gate.shut(false);
+                }
+            });
+            let (pool, mut devices) = (&mut f.pool, Devices::default());
+            let begun = std::time::Instant::now();
+            let plan = match which {
+                "before" => f.cache.drain_before(pool, &mut devices),
+                _ => f.cache.drain_told(pool, &mut devices),
+            };
+            opens.join().unwrap();
+            let ssd = f.cache.ssd.as_ref().unwrap();
+            let has: Vec<bool> = plan.iter().map(|(kind, hash)| ssd.stored(*kind, *hash)).collect();
+            (plan, has, format!("{takes} ms each, still for {still} ms, {:?}", begun.elapsed()))
+        });
+        let [(plan, before, how), (same, now, _)] = &mut runs;
+        assert_eq!(plan, same, "{seed}: the caches differ");
+        // The record under way at the end of the time.
+        let slack = u32::from(!before.iter().all(|had| *had));
+        let (mut was, mut is) = (0, 0);
+        for (b, n) in before.iter().zip(now.iter()) {
+            (was, is) = (was + u32::from(*b), is + u32::from(*n));
+            if is + slack < was {
+                let line = |has: &[bool]| -> String {
+                    has.iter().map(|has| if *has { '#' } else { '.' }).collect()
+                };
+                return Some(format!("{seed} ({how}):\n  {}\n  {}", line(before), line(now)));
+            }
+        }
+        None
+    };
+    // What the machine held up once it does not hold up again.
+    let twice = |seed: u64| one(seed).and_then(|_| one(seed));
+    let worse: Vec<String> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let seeds = std::iter::repeat_with(|| {
+                        next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    });
+                    seeds.take_while(|seed| *seed < stops).filter_map(twice).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+    });
+    assert!(worse.is_empty(), "{} of {stops} stops kept less:\n{}", worse.len(), worse.join("\n"));
 }
 
 #[test]

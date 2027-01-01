@@ -145,7 +145,6 @@ impl Runtime {
                 model.devices()
             )));
         }
-        crate::LateWriters::before_allocating();
         let mut card = model.card();
         // The bound of one request, which the model's context is told as: what a client reads of
         // it (`/v1/models`, `/props`) is the room a request has.
@@ -293,7 +292,6 @@ impl Runtime {
     where
         D::Gpu: Backend,
     {
-        crate::LateWriters::before_allocating();
         let executor =
             GpuExecutor::<D::Gpu>::start_following(model.clone(), devices, gpu, machine)?;
         Self::start(model, Box::new(executor), config)

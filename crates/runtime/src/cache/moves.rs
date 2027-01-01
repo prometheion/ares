@@ -2,7 +2,7 @@
 //! devices, the room RAM keeps, the trim to the allowance, a run that comes
 //! back from RAM, and the batches of transfers with what they came to.
 
-use super::ssd::{Parked, Wait};
+use super::ssd::{Parked, Ssd, Wait};
 use super::*;
 
 impl Cache {
@@ -249,7 +249,9 @@ impl Cache {
         let (bytes, page) = (ram.bytes(), ram.page_bytes());
         let room = self.held() + page <= self.allowance() || bytes + page <= self.page_floor;
         let unbooked = self.books.as_ref().map_or(u64::MAX, PinnedRam::unbooked);
-        if room && unbooked >= page + self.pending_locks() {
+        // The stop's buffers of checkpoints are ordinary memory within the limit.
+        let more = self.ssd.as_ref().map_or(0, Ssd::more_state_bytes);
+        if room && unbooked >= page + self.pending_locks() + more {
             return self.in_ram.as_mut()?.make().ok();
         }
         None
@@ -282,7 +284,7 @@ impl Cache {
                 continue;
             }
             if self.draining.is_some() || !self.ssd.as_mut()?.behind() {
-                // The stop has an order of its own ([`Cache::collect`]).
+                // The stop has an order of its own ([`Cache::drain`]).
                 if self.draining.is_none() {
                     self.clean_ahead();
                 }

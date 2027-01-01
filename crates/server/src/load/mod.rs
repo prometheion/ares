@@ -51,7 +51,7 @@ mod ram;
 mod start;
 mod vram;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -271,8 +271,8 @@ pub struct Loaded {
     /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
     /// the model is gone (`host_heap::Booking`).
     booking: Option<host_heap::Booking>,
-    /// The directory of its prompt cache's store, when its load had one.
-    cache: Option<PathBuf>,
+    /// What its late writer is called, when it has a prompt cache on SSD ([`late_name`]).
+    late: Option<String>,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -349,7 +349,7 @@ impl Loaded {
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
             booking: None,
-            cache: None,
+            late: None,
         }
     }
 
@@ -361,9 +361,9 @@ impl Loaded {
         self
     }
 
-    /// The model with the directory of its prompt cache's store, when its load had one.
-    pub(crate) fn with_cache(mut self, cache: Option<PathBuf>) -> Self {
-        self.cache = cache;
+    /// The model has the prompt cache `ssd` on SSD, when it has one.
+    pub(crate) fn with_cache(mut self, ssd: Option<&ares_runtime::SsdConfig>) -> Self {
+        self.late = ssd.map(|ssd| ssd.model.clone());
         self
     }
 
@@ -411,8 +411,9 @@ impl Loaded {
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, gone, booking, cache, .. } = self;
-        let late_writer = cache.as_ref().is_some_and(|dir| LateWriters::holds(dir));
+        let Self { mut runtime, held, name, free_loaded, gone, booking, late, .. } = self;
+        // Its page-locked buffers keep the devices' contexts open until they are written.
+        let late_writer = late.is_some_and(|model| LateWriters::writes(&model));
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -479,7 +480,8 @@ impl Loaded {
                         Bytes(release.taken),
                         Bytes(after.free),
                         match late_writer {
-                            true => ", a late writer still holds the device's context",
+                            true =>
+                                "; the prompt cache is still being written, which keeps its context",
                             false => "",
                         },
                     );
@@ -863,9 +865,12 @@ fn load_until(
     stop: &Arc<AtomicBool>,
 ) -> Result<Loaded, LoadError> {
     let begun = Instant::now();
-    // Before the model is opened or its host RAM planned: the late buffers' RAM is free then.
-    LateWriters::before_allocating();
     let options = &crate::names::resolve(options)?;
+    // Before anything is planned: what the last model's prompt cache still holds is free then.
+    if LateWriters::busy() {
+        tracing::info!("the prompt cache of the model before is still being written: waiting");
+        LateWriters::before_load(&late_name(options));
+    }
     let gguf = open(options)?;
     debug_assert!(!gguf.is_hollow(), "a model opened from its file");
     crate::progress::total(gguf.file_size());
@@ -891,6 +896,12 @@ fn load_until(
         .find(|model| model.name == architecture)
         .ok_or(LoadError::Architecture(architecture))?;
     (model.load)(gguf, options, site, stop, begun)
+}
+
+/// What the late writer of the model of `options` is called ([`LateWriters`]): a reload knows its
+/// own by the model's file.
+fn late_name(options: &LoadOptions) -> String {
+    options.model.display().to_string()
 }
 
 /// The end of the load of `loaded` for people: what drafts, and whether a `stop` came meanwhile.
