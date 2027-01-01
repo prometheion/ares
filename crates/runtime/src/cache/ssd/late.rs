@@ -228,7 +228,7 @@ impl LateWriters {
     }
 
     /// Waits for the late writers before another load allocates its tier or its pool, up to
-    /// [`LOAD_PATIENCE`], then cuts what is left.
+    /// ten seconds, then cuts what is left.
     pub fn before_allocating() {
         Self::before_allocating_within(LOAD_PATIENCE);
     }
