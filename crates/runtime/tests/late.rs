@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ares_runtime::testing::{HostExecutor, TestMachine};
 use ares_runtime::{
     LateWriters, PinnedRam, RequestReport, Runtime, RuntimeConfig, Snapshot, Split, SsdConfig,
-    SsdGate, SyntheticConfig, SyntheticModel,
+    SsdGate, SsdLog, SyntheticConfig, SyntheticModel,
 };
 use common::*;
 
@@ -247,6 +247,30 @@ fn a_cut_ends_the_late_writer_and_its_store_opens() {
     let s = e.snapshot();
     assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
     assert!(s.counters.ssd.store_pages < 18, "everything was written: {s}");
+}
+
+/// A late writer that panics counts as ended: nobody waits for it, and its store opens.
+#[test]
+fn a_late_writer_that_panics_is_not_waited_for() {
+    let _serial = serial();
+    let dir = TempDir::new("panic");
+    let gate = WriterGate::open_for(usize::MAX);
+    let at = SsdConfig {
+        before_write: Some(gate.gate()),
+        log: Some(SsdLog(Arc::new(|_, line| panic!("{line}")))),
+        ..store(&dir.0)
+    };
+    let e = engine(&model(1), config(at));
+    let _ = e.ask(&Rng(9).prompt(200), 20);
+    gate.shut();
+    e.rt.shutdown();
+    drop(e);
+    LateWriters::cut();
+    std::thread::sleep(Duration::from_millis(300));
+    gate.open();
+    assert!(LateWriters::finish(), "the late writer that panicked is still waited for");
+    let s = engine(&model(1), config(store(&dir.0))).snapshot();
+    assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
 }
 
 /// A process killed with SIGKILL in the middle of a late writer's records leaves a store that

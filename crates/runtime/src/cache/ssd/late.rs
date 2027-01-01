@@ -58,9 +58,9 @@ impl Late {
         let thread = std::thread::Builder::new().name("ares-cache-late".into());
         // Without a thread the level is dropped, which closes it once its queue is written.
         let _ = thread.spawn(move || {
-            drop(self.write(|| writer.is_cut()));
-            writer.state().done = true;
-            writer.changed.notify_all();
+            // Last, after the level: its store is free for the next load then, whatever ended this.
+            let _done = Done(&writer);
+            self.write(|| writer.is_cut());
         });
     }
 
@@ -145,6 +145,15 @@ struct LateWriter {
     dir: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
+}
+
+struct Done<'a>(&'a LateWriter);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.state().done = true;
+        self.0.changed.notify_all();
+    }
 }
 
 impl LateWriter {
