@@ -92,6 +92,21 @@ reading, in turn twice, the undisturbed one of each, load average 5 to 12), mill
 The experts cost in proportion to the experts picked now, near what reading them takes. What is left of the jump
 past eight rows is the dense products (4.2 ms at 8 rows, 10.9 at 16).
 
+## Whole prompts and agents
+
+The server with dev/0.2 at df15c5c5 and with this change, RTX 4070 alone, `--kv q8 --ram 12G --parallel 4`, MTP drafts,
+in turn, nothing else on the card and no builds (load average 4 to 8, left from before):
+
+| 35B IQ3_XXS | Before | After |
+| --- | --- | --- |
+| First token of a cold prompt of 14 400 tokens, s | 5.47, 5.28, 5.23 | 4.90, 4.72, 4.84 (-9.5 %) |
+| First token of 1800 new tokens behind it, s | 0.83, 0.84, 0.86 | 0.79, 0.82, 0.82 (-4 %) |
+| Four agents, turns a minute | 38.5, 36.7, 38.3 | 39.5, 39.4, 40.3 (+5 %) |
+| A step by the load's own measurement, ms at 16 / 64 / 256 rows | 29.0 / 47.8 / 94.0 | 27.8 / 45.0 / 86.4 |
+
+Q6_K does not fit this card's memory and waits for the drive: a cold prompt 11.2 s before, 10.7 and 10.7 after; four
+agents 6.35 turns a minute before, 7.40 and 6.44 after, which is no result.
+
 ## What held the kernels
 
 By taking parts away (IQ3_S, bytes with the first kernels' loads, 2048 rows, tiles of 64, gate and up):
