@@ -246,8 +246,6 @@ pub(crate) struct Inner {
     /// The compiler statistics of pipelines, when asked for (`ARES_VK_PIPELINE_STATS`) or needed
     /// to choose a width (`Physical::narrow_widths`).
     pub(crate) pipeline_stats: Option<ash::khr::pipeline_executable_properties::Device>,
-    /// File descriptors of memory (`VK_KHR_external_memory_fd`), when the device has them.
-    pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     /// Imports of host pages (`VK_EXT_external_memory_host`).
     pub(crate) host_memory: Option<ash::ext::external_memory_host::Device>,
     /// File descriptors of semaphores (`VK_KHR_external_semaphore_fd`).
@@ -445,8 +443,6 @@ impl Device {
         let queue = unsafe { raw.get_device_queue(physical.queue_family, 0) };
         let pipeline_stats = pipeline_stats
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance.raw, &raw));
-        let memory_fd = listed(ash::khr::external_memory_fd::NAME)
-            .then(|| ash::khr::external_memory_fd::Device::new(&instance.raw, &raw));
         let host_memory = listed(ash::ext::external_memory_host::NAME)
             .then(|| ash::ext::external_memory_host::Device::new(&instance.raw, &raw));
         let semaphore_fd = listed(ash::khr::external_semaphore_fd::NAME)
@@ -467,7 +463,6 @@ impl Device {
             allocated: AtomicU64::new(0),
             large: Mutex::new(()),
             pipeline_stats,
-            memory_fd,
             host_memory,
             semaphore_fd,
             fault,

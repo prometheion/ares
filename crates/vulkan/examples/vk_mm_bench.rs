@@ -1,4 +1,4 @@
-//! Times the tensor-core prefill kernels (`Kernels::matmul`, `Kernels::product_with`) on
+//! Times the tensor-core prefill kernels (`Kernels::matmul`) on
 //! each Vulkan device, the way `crates/cuda/examples/prefill_bench.rs` times CUDA's: a
 //! 17408 x 5120 matrix (the FFN of Qwen3.8-27B) times `rows` activation rows by each path,
 //! 10 launches in a row between two events, over copies of the matrix that together are
@@ -10,18 +10,14 @@
 //!
 //! ```sh
 //! cargo run --release -p ares-vulkan --example vk_mm_bench -- \
-//!     [--rows 64,256,1024] [--types q4_K,q8_0|all] [--paths int8,f16,flush,re-f16,re-flush,decode] \
-//!     [--device N]
+//!     [--rows 64,256,1024] [--types q4_K,q8_0|all] [--paths int8,f16,flush,decode] [--device N]
 //! ```
-//!
-//! `re-f16` and `re-flush` run on the device layout (the kernels `r64f` and `r64h`, for the
-//! types that have one; `vk_layout_bench` times the whole family), the others on the file's.
 
 use std::time::Instant;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    Device, DeviceBuffer, Event, Kernels, Layout, MAX_BATCH, PrefillPath, Result, Stream, devices,
+    Device, DeviceBuffer, Event, Kernels, MAX_BATCH, PrefillPath, Result, Stream, devices,
 };
 
 const N_IN: u32 = 5120;
@@ -41,8 +37,7 @@ fn all_types() -> Vec<GgmlType> {
 fn main() -> Result<()> {
     let mut rows: Vec<u32> = vec![64, 256, 1024];
     let mut types: Vec<GgmlType> = vec![GgmlType::Q4_K];
-    let mut paths: Vec<String> =
-        ["int8", "f16", "flush", "re-f16", "re-flush", "decode"].map(String::from).to_vec();
+    let mut paths: Vec<String> = ["int8", "f16", "flush", "decode"].map(String::from).to_vec();
     let mut only: Option<u32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -78,12 +73,11 @@ fn main() -> Result<()> {
         let loading = Instant::now();
         let kernels = Kernels::load(&device)?;
         println!(
-            "Vulkan{} {} (Kernels::load {:.0} ms; f16 accumulation at full rate: {}; operand in registers: {})",
+            "Vulkan{} {} (Kernels::load {:.0} ms; f16 accumulation at full rate: {})",
             info.ordinal,
             info.name,
             loading.elapsed().as_secs_f64() * 1e3,
-            kernels.tensor_cores_full_rate(),
-            kernels.cooperative_operand_in_registers()
+            kernels.tensor_cores_full_rate()
         );
         let stream = Stream::new(&device)?;
         let (start, end) = (Event::timed(&device)?, Event::timed(&device)?);
@@ -108,30 +102,6 @@ fn main() -> Result<()> {
                     Ok(buffer)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let re_bytes = Kernels::layout_bytes(ty, Layout::Device, N_OUT, N_IN);
-            let rearranged = match re_bytes {
-                Some(bytes) if kernels.has_layout_kernels() => Some(
-                    weights
-                        .iter()
-                        .map(|src| {
-                            let dst = DeviceBuffer::new(&device, bytes)?;
-                            // SAFETY: whole matrices of the sizes above on this device.
-                            unsafe {
-                                kernels.rearrange(
-                                    &stream,
-                                    ty,
-                                    src.ptr(),
-                                    dst.ptr(),
-                                    N_OUT,
-                                    N_IN,
-                                )?;
-                            }
-                            Ok(dst)
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                ),
-                _ => None,
-            };
             stream.synchronize()?;
             for &n_rows in &rows {
                 let x = DeviceBuffer::new(&device, u64::from(n_rows) * u64::from(N_IN) * 4)?;
@@ -145,22 +115,15 @@ fn main() -> Result<()> {
                 x.write(0, &values)?;
                 let y = DeviceBuffer::new(&device, u64::from(n_rows) * u64::from(N_OUT) * 4)?;
                 for path in &paths {
-                    let (file_path, rearranged_form) = match path.as_str() {
-                        "int8" => (Some(PrefillPath::Int8), false),
-                        "f16" => (Some(PrefillPath::F16), false),
-                        "flush" => (Some(PrefillPath::F16Flush), false),
-                        "re-f16" => (Some(PrefillPath::F16), true),
-                        "re-flush" => (Some(PrefillPath::F16Flush), true),
-                        "decode" => (None, false),
+                    let file_path = match path.as_str() {
+                        "int8" => Some(PrefillPath::Int8),
+                        "f16" => Some(PrefillPath::F16),
+                        "flush" => Some(PrefillPath::F16Flush),
+                        "decode" => None,
                         other => panic!("unknown path {other}"),
                     };
                     if let Some(p) = file_path {
-                        let supported = if rearranged_form {
-                            rearranged.is_some() && kernels.has_prefill_path(p)
-                        } else {
-                            kernels.has_matmul(ty, p)
-                        };
-                        if !supported {
+                        if !kernels.has_matmul(ty, p) {
                             continue;
                         }
                     } else if !Kernels::has_fast_matvec(ty) {
@@ -205,17 +168,6 @@ fn main() -> Result<()> {
                                     }
                                     Ok(())
                                 }
-                                Some(p) if rearranged_form => kernels.product_with(
-                                    &stream,
-                                    ty,
-                                    if p == PrefillPath::F16 { "r64f" } else { "r64h" },
-                                    rearranged.as_ref().unwrap()[i % copies].ptr(),
-                                    act.ptr(),
-                                    y.ptr(),
-                                    N_IN,
-                                    N_OUT,
-                                    n_rows,
-                                ),
                                 Some(p) => kernels.matmul(
                                     &stream,
                                     ty,

@@ -7,6 +7,10 @@ the text refer to the architecture page as it was then. The mixture models' kern
 CUDA's: [`vulkan-mixture-kernels.md`](vulkan-mixture-kernels.md); where a step goes:
 [`vulkan-step.md`](vulkan-step.md).
 
+The device layouts, the mesh's peer route and sums, and the NVIDIA-only paths of these records were
+removed on 2027-01-01 (#42, [`studies/vulkan-cut.md`](../studies/vulkan-cut.md)); their numbers stay
+as history.
+
 ## Batches and submissions (#134, #255)
 
 On the RTX 4070 the device's wait for the host inside a decode
