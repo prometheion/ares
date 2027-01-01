@@ -89,6 +89,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`nvfp4.md`](experiments/nvfp4.md) | NVFP4 files with scales against llama.cpp beside ordinary quants, speed on files without scales, what the made-up models' limits rest on, FP4 products on Blackwell |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
+| [`expert-int8.md`](experiments/expert-int8.md) | the many-row expert kernels in bytes and in f16 for every common type on an RTX 4070 and 3060: times, KL, why a layer of 4096 rows took more than twice one of 2048, what fell |
 | [`expert-kinds.md`](experiments/expert-kinds.md) | what other kinds of router and expert cost the kernels' registers, Mistral 5 Nano's router and hidden values |
 | [`recurrent-kinds.md`](experiments/recurrent-kinds.md) | the delta product and the streams of Mistral 5 Nano: accuracy, registers, VRAM, time per kernel, and that Qwen's models did not move |
 | [`mistral-5-nano.md`](experiments/mistral-5-nano.md) | Mistral 5 Nano in the server: its tokens against llama.cpp's, what a load books, the first speeds on an RTX 5060 Ti and on an RTX 4070 with an RTX 3060, where a decode step's time goes |
