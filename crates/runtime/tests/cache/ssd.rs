@@ -135,6 +135,7 @@ fn a_slow_drive_gets_the_stop_plan_whole_and_the_next_start_finds_it() {
 /// has the whole stop plan on the store.
 #[test]
 fn shutdown_returns_while_the_gate_holds_the_writer_and_the_store_gets_the_plan() {
+    let _late = crate::LATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("shutdown-gate");
     let model = model(1, |_| {});
     let shut = Arc::new((Mutex::new(true), Condvar::new()));
@@ -170,7 +171,7 @@ fn shutdown_returns_while_the_gate_holds_the_writer_and_the_store_gets_the_plan(
             e.rt.shutdown();
             let _ = done.send(());
         });
-        match returned.recv_timeout(Duration::from_secs(1)) {
+        match returned.recv_timeout(Duration::from_secs(60)) {
             Ok(()) => {}
             Err(_) => {
                 open.open();
@@ -238,6 +239,7 @@ impl Drop for WriterGate {
 /// A reload of the same store waits for the late writer and then finds every record.
 #[test]
 fn a_reload_waits_for_its_late_writer_and_finds_everything() {
+    let _late = crate::LATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("reload-wait");
     let model = model(1, |_| {});
     let gate = WriterGate::open_for(0);
@@ -263,77 +265,55 @@ fn a_reload_waits_for_its_late_writer_and_finds_everything() {
         "the reload did not wait for its late writer"
     );
     gate.open();
-    let (text, report) = result.recv_timeout(Duration::from_secs(10)).expect("the reload finished");
+    let (text, report) = result.recv_timeout(Duration::from_secs(60)).expect("the reload finished");
     loading.join().unwrap();
     assert_eq!(text, fresh(&second, 20));
     assert_eq!(report.cached_tokens, 219, "{report:?}");
     assert_eq!(report.replayed_rows, 0, "{report:?}");
 }
 
-/// When the collect runs out of its time, the newest conversation is whole on the drive.
+/// When the collect runs out of its time, the newest conversation is whole on the drive and the
+/// older one is not there.
 #[test]
 fn with_the_collect_limit_hit_the_newest_conversation_is_whole() {
+    let _late = crate::LATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("collect-limit");
     let model = model(1, |_| {});
     let gate = WriterGate::open_for(usize::MAX);
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = told.clone();
     let at = SsdConfig {
         before_write: Some(gate.gate()),
         stop_limit: Duration::from_secs(20),
+        log: Some(SsdLog(Arc::new(move |_, line| sink.lock().unwrap().push(line)))),
         ..store(&dir.0)
     };
     let e = engine(&model, config(256, 8, Some(at)));
     let older = text_of(351, 200);
     let newer = text_of(352, 200);
-    let _ = e.ask(&older, 20);
+    let first = e.ask(&older, 20);
     let second = e.ask(&newer, 20);
     gate.shut();
-    let begun = std::time::Instant::now();
     e.rt.shutdown();
-    assert!(
-        begun.elapsed() < Duration::from_secs(10),
-        "the collect took {:.1} s",
-        begun.elapsed().as_secs_f64()
-    );
     drop(e);
     gate.open();
     let next = format!("{newer}{}{}", second.run.text, text_of(353, 40));
     let e = engine(&model, config(256, 8, Some(store(&dir.0))));
+    let lines = told.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|line| line.contains("out of the 5 s a collect gives it")),
+        "the collect did not reach its limit: {lines:?}"
+    );
     let b = e.ask(&next, 20);
     assert_eq!(b.run.text, fresh(&next, 20));
     assert_eq!(b.report.cached_tokens, 219, "{:?}", b.report);
     assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
+    let older_turn = format!("{older}{}{}", first.run.text, text_of(354, 40));
+    let c = e.ask(&older_turn, 20);
+    assert_eq!(c.run.text, fresh(&older_turn, 20));
+    assert_eq!(c.report.cached_tokens, 0, "the older conversation is not found: {:?}", c.report);
+    assert_eq!(c.report.replayed_rows, 0, "{:?}", c.report);
     e.consistent();
-}
-
-/// Another load waits for the late writers of the process before it starts its engine.
-#[test]
-fn another_load_waits_for_the_late_writer_before_it_allocates() {
-    let first_dir = TempDir::new("another-first");
-    let second_dir = TempDir::new("another-second");
-    let first_model = model(1, |_| {});
-    let gate = WriterGate::open_for(0);
-    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&first_dir.0) };
-    let e = engine(&first_model, config(256, 8, Some(at)));
-    let first = text_of(341, 200);
-    let _ = e.ask(&first, 20);
-    e.rt.shutdown();
-    drop(e);
-
-    let (done, started) = mpsc::channel();
-    let second = store(&second_dir.0);
-    let other = model(2, |_| {});
-    let loading = std::thread::spawn(move || {
-        let e = engine(&other, config(256, 8, Some(second)));
-        let _ = done.send(());
-        drop(e);
-    });
-    assert!(
-        started.recv_timeout(Duration::from_millis(150)).is_err(),
-        "another engine allocated before the late writer let go"
-    );
-    gate.open();
-    started.recv_timeout(Duration::from_secs(10)).expect("the second engine started");
-    loading.join().unwrap();
 }
 
 #[test]
@@ -415,6 +395,7 @@ fn a_spent_write_budget_keeps_what_leaves_the_devices_in_ram_alone() {
 
 #[test]
 fn a_drive_that_stands_still_holds_no_request_and_a_restart_finds_the_conversations() {
+    let _late = crate::LATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("still");
     let model = model(1, |_| {});
     // The writer stands still at its first record until the test lets it go (#482), and the

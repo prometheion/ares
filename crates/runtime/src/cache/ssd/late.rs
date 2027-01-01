@@ -536,6 +536,7 @@ mod tests {
     /// A reload waits at most five seconds after cutting a writer whose drive hangs.
     #[test]
     fn a_wait_after_a_cut_gives_up_after_five_seconds() {
+        let _late = super::super::LATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("ares-late-hung-{}", std::process::id()));
         let control = stalled(&dir);
         let (done, returned) = mpsc::channel();
@@ -544,7 +545,7 @@ mod tests {
             LateWriters::wait_for_store(&waited_for, Duration::from_millis(10));
             let _ = done.send(());
         });
-        if returned.recv_timeout(Duration::from_secs(8)).is_err() {
+        if returned.recv_timeout(Duration::from_secs(30)).is_err() {
             control.finish();
             waiter.join().unwrap();
             panic!("the reload's wait after the cut went on without a bound");

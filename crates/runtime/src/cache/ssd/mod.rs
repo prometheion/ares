@@ -104,7 +104,7 @@ use crate::exec::{Executor, HostBytes, Transfer, TransferKind, TransitPart};
 use crate::model::Durable;
 
 mod day;
-mod late;
+pub(crate) mod late;
 mod pace;
 mod pump;
 mod queue;
@@ -1554,6 +1554,9 @@ impl Drop for Ssd {
         self.close();
     }
 }
+
+#[cfg(test)]
+pub(crate) static LATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

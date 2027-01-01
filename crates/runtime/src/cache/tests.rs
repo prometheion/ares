@@ -705,6 +705,75 @@ fn three_conversations_in_ram(f: &mut Following) {
     f.all_into_ram(&mut devices);
 }
 
+/// A late writer of `tag` held at its gate after a stop, with its store directory and the cache.
+fn held_late_writer(tag: &str) -> (Following, Arc<super::ssd::late::LateWriter>) {
+    let mut f = Following::shaped(tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
+        min_cells: PER_PAGE,
+        patience: Duration::from_secs(20),
+        stop_limit: Duration::from_secs(60),
+        ..ssd
+    });
+    let mut devices = Devices::default();
+    two_turns(&mut f, 0);
+    f.gate.shut(true);
+    let late = f.cache.collect(&mut f.pool, &mut devices).expect("a late writer");
+    (f, late)
+}
+
+/// Opening a store waits for the late writer of its own store directory only: another store's
+/// writer held at its gate is not waited for and not cut.
+#[test]
+fn opening_a_store_waits_only_for_its_own_late_writer() {
+    let _late = super::ssd::LATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut first, late_first) = held_late_writer("per-store-first");
+    let (other, late_other) = held_late_writer("per-store-other");
+    assert!(LateWriters::holds(&first.dir));
+    assert!(LateWriters::holds(&other.dir));
+    // The engine has gone, as after Runtime::shutdown; only the late writer keeps the store.
+    let dummy = Cache::new(
+        "dummy",
+        &PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 },
+        None,
+        &RuntimeConfig { cells_per_page: PER_PAGE, ..RuntimeConfig::default() },
+    );
+    drop(std::mem::replace(&mut first.cache, dummy));
+    let dir = first.dir.clone();
+    let (done, result) = std::sync::mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        let machine = TestMachine::new(PLENTY);
+        let ram = PinnedRam::following(1 << 30, machine.machine());
+        let durable = Durable {
+            fingerprint: b"cache tests".to_vec(),
+            page_bytes: vec![64],
+            state_bytes: vec![STATE],
+            settle_cells: 0,
+        };
+        let config = RuntimeConfig {
+            cells_per_page: PER_PAGE,
+            cache_ram: 16 * STATE + 64 * PAGE,
+            ssd: Some(SsdConfig { min_cells: PER_PAGE, ..SsdConfig::new(&dir, 1 << 30) }),
+            ..RuntimeConfig::default()
+        };
+        let spec =
+            PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
+        let cache = Cache::new("m", &spec, Some(&durable), &config).with_ram(Some(ram));
+        let _ = done.send((cache.ssd.is_some(), cache.ssd_problem.clone()));
+    });
+    assert!(
+        result.recv_timeout(Duration::from_millis(150)).is_err(),
+        "the reload did not wait for its own late writer"
+    );
+    first.gate.shut(false);
+    let (enabled, problem) =
+        result.recv_timeout(Duration::from_secs(60)).expect("the reload finished");
+    opening.join().unwrap();
+    assert!(enabled, "{problem:?}");
+    assert!(LateWriters::holds(&other.dir), "opening one store cut another store's late writer");
+    other.gate.shut(false);
+    late_first.wait();
+    late_other.wait();
+}
+
 #[test]
 fn an_empty_plan_starts_no_late_writer() {
     let mut f = Following::with_least("empty-plan", true, 4 * STATE + RESERVE * PAGE, 1000);

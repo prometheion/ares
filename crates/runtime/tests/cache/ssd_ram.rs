@@ -107,6 +107,7 @@ fn saves(record: &RecordView<'_>) -> bool {
 /// Another engine's RAM plan is the same whether or not a late writer still holds buffers.
 #[test]
 fn another_engines_ram_plan_counts_the_late_buffers_as_free() {
+    let _late = crate::LATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let rule = Rule {
         period: Duration::ZERO,
         reserve: 0,

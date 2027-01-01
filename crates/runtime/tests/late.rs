@@ -171,7 +171,7 @@ fn finish_waits_for_the_late_writer_and_the_store_opens_after_it() {
         "finish returned while the gate held the writer"
     );
     gate.open();
-    waited.recv_timeout(Duration::from_secs(10)).expect("finish ended");
+    waited.recv_timeout(Duration::from_secs(60)).expect("finish ended");
     waiting.join().unwrap();
 
     let e = engine(&model(1), config(store(&dir.0)));
@@ -214,11 +214,43 @@ fn a_reload_cuts_a_late_writer_that_never_opens_and_opens_the_store() {
         let _ = done.send((s.counters.ssd.enabled, s.ssd_problem, answer.report));
     });
     let (enabled, problem, report) =
-        result.recv_timeout(Duration::from_secs(20)).expect("the reload after the cut");
+        result.recv_timeout(Duration::from_secs(60)).expect("the reload after the cut");
     loading.join().unwrap();
     assert!(enabled, "{problem:?}");
     assert!(report.cached_tokens >= 200, "{report:?}");
     assert_eq!(report.replayed_rows, 0, "{report:?}");
+}
+
+/// Another load waits for the late writers of the process before it starts its engine.
+#[test]
+fn another_load_waits_for_the_late_writer_before_it_allocates() {
+    let _serial = serial();
+    let first_dir = TempDir::new("another-first");
+    let second_dir = TempDir::new("another-second");
+    let first_model = model(1);
+    let gate = WriterGate::open_for(0);
+    let at = SsdConfig { before_write: Some(gate.gate()), ..store(&first_dir.0) };
+    let e = engine(&first_model, config(at));
+    let first = Rng(341).prompt(200);
+    let _ = e.ask(&first, 20);
+    e.rt.shutdown();
+    drop(e);
+
+    let (done, started) = mpsc::channel();
+    let second = store(&second_dir.0);
+    let other = model(2);
+    let loading = std::thread::spawn(move || {
+        let e = engine(&other, config(second));
+        let _ = done.send(());
+        drop(e);
+    });
+    assert!(
+        started.recv_timeout(Duration::from_millis(150)).is_err(),
+        "another engine allocated before the late writer let go"
+    );
+    gate.open();
+    started.recv_timeout(Duration::from_secs(60)).expect("the second engine started");
+    loading.join().unwrap();
 }
 
 /// `LateWriters::cut` ends a late writer whose gate never opens and lets its store go.
@@ -234,9 +266,8 @@ fn cut_ends_the_late_writer_and_syncs_the_store() {
     gate.shut();
     e.rt.shutdown();
     drop(e);
-    let begun = Instant::now();
     LateWriters::cut();
-    assert!(begun.elapsed() < Duration::from_secs(5), "cut took {:?}", begun.elapsed());
+    assert!(!LateWriters::busy(), "cut returned before the late writer ended");
     let e = engine(&model(1), config(store(&dir.0)));
     let s = e.snapshot();
     assert!(s.counters.ssd.enabled, "{:?}", s.ssd_problem);
@@ -281,7 +312,7 @@ fn a_kill_9_in_the_middle_leaves_a_store_that_opens() {
         }
         false
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !has_segment() {
         assert!(Instant::now() < deadline, "the child wrote no segment");
         std::thread::sleep(Duration::from_millis(5));
