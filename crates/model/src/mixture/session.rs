@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 use ares_core::Ledger;
 use ares_gguf::Gguf;
 use ares_gpu::{DevicePtr, IndexerShape, KeyFormat, MAX_BATCH, RouteRecord, Segment, StepRecord};
-use ares_io::Reader;
 use ares_runtime::PinnedRam;
 use ares_runtime::expert_store::{
     ExpertProfile, ExpertStore, FillStats, HostRegion, Slots, StorePlan, StoreStats,
@@ -405,7 +404,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         // layers, the store sees every layer once per device: the experts of
         // the layer that the device owns.
         let (layout, map) = Layout::new(gguf, c, w, &placement, None)?;
-        let reader = Reader::open_gguf(gguf, ares_io::Config::default())?;
+        let reader = super::feed::reader(gguf, None, &model.copies)?;
         let vram: Vec<u64> = placement
             .devices
             .iter()
@@ -539,7 +538,8 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         }
         let io_cpus = feed.store.io_cpus().to_vec();
         let (widest, slots) = (model.part.max_rows, model.part.max_slots);
-        let ngram = NgramFeed::open(gguf, c, model.row_cache, widest, slots, &io_cpus)?;
+        let ngram =
+            NgramFeed::open((gguf, &model.copies), c, model.row_cache, widest, slots, &io_cpus)?;
         let used = c.experts().used as u32;
         let own = model.part.own_rows();
         let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram);

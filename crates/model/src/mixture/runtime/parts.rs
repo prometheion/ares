@@ -476,7 +476,8 @@ impl<B: MixtureGpu> Mixture<B> {
         super::super::feed::one_tier_reachable(&hosts)?;
         let (c, layout) = (&self.shape, &self.layout);
         let vram = layout.slot_vram(&self.placement, &build.room);
-        let reader = super::super::feed::reader(&self.gguf, self.mtp.as_deref())?;
+        let reader =
+            super::super::feed::reader(&self.gguf, self.mtp.as_deref(), &self.opts.copies)?;
         let head = self
             .mtp
             .as_ref()
@@ -693,8 +694,14 @@ impl<B: MixtureGpu> Mixture<B> {
         let o = &self.opts.part;
         let io_cpus = feed.store.io_cpus().to_vec();
         let widest = self.opts.pass_rows.max(o.max_rows);
-        let ngram =
-            NgramFeed::open(&self.gguf, c, self.opts.row_cache, widest, o.max_slots, &io_cpus)?;
+        let ngram = NgramFeed::open(
+            (&self.gguf, &self.opts.copies),
+            c,
+            self.opts.row_cache,
+            widest,
+            o.max_slots,
+            &io_cpus,
+        )?;
         let used = c.experts().used as u32;
         let mut flow = Flow {
             lent: build.lent_pieces.clone(),

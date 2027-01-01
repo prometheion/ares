@@ -846,6 +846,10 @@ impl Engine for Runtime {
         vram_held(&self.vram_booked, &self.model.vram_beside_booked())
     }
 
+    fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
+        self.model.drive_reads()
+    }
+
     fn stats(&self) -> Option<EngineStats> {
         let snapshot = self.snapshot_quick()?;
         let c = &snapshot.counters;

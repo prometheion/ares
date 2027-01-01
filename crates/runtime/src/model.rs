@@ -821,6 +821,12 @@ pub trait Model: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// What each drive gave the model since the engine started, for a model that reads from
+    /// its files while it runs; empty for any other.
+    fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
+        Vec::new()
+    }
+
     /// What the copies in VRAM of the far blocks of K and V did since the engine started, for
     /// a model that keeps such copies; `None` for any other.
     fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChatFormat, DecisionRequest, DecisionSink, EngineError, EngineStats, EventSink,
+    ChatFormat, DecisionRequest, DecisionSink, DriveReads, EngineError, EngineStats, EventSink,
     GenerateRequest, Prompt, RequestId,
 };
 
@@ -187,6 +187,12 @@ pub trait Engine: Send + Sync + 'static {
     /// What the driver takes for itself is not in it. Empty for an engine that keeps no such
     /// books. Never waits for a step.
     fn vram_held(&self) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
+
+    /// What each drive has given the model while it ran, for a model that reads from its files
+    /// then; empty for any other.
+    fn drive_reads(&self) -> Vec<DriveReads> {
         Vec::new()
     }
 

@@ -214,6 +214,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.vram_beside_booked()
     }
 
+    fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
+        self.inner.drive_reads()
+    }
+
     fn far_pages(&self) -> Option<FarPages> {
         self.inner.far_pages()
     }

@@ -11,12 +11,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ares_api::DriveReads;
 use ares_core::{GgmlType, Ledger};
 use ares_gguf::Gguf;
 use ares_gpu::{
     ExpertShape, InRamPrice, MAX_BATCH, PredictedList, RouteGroup, RouteRecord, WeightRange,
 };
-use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
+use ares_io::{ExpertMap, ExpertSpan, FileId, ModelCopies, Reader};
 use ares_runtime::expert_store::cpu::ExpertFactors;
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
 use ares_runtime::expert_store::{
@@ -81,30 +82,56 @@ pub(super) fn one_tier_reachable(hosts: &[ares_gpu::HostDevice]) -> Result<(), E
     }
 }
 
-/// The reader of the model's parts and, behind them, of the parts of the
-/// file of its MTP block.
-pub(super) fn reader(gguf: &Gguf, mtp: Option<&Gguf>) -> Result<Reader, Error> {
-    let config = ares_io::Config::default();
-    let Some(mtp) = mtp else {
-        return Ok(Reader::open_gguf(gguf, config)?);
-    };
-    let paths: Vec<&std::path::Path> = (0..gguf.n_parts())
-        .map(|part| gguf.path(part as u16))
-        .chain((0..mtp.n_parts()).map(|part| mtp.path(part as u16)))
+/// The reader of the model's parts, with their `copies` on other drives, and, behind them, of
+/// the parts of the file of its MTP block.
+pub(super) fn reader(
+    gguf: &Gguf,
+    mtp: Option<&Gguf>,
+    copies: &ModelCopies,
+) -> Result<Reader, Error> {
+    let block: Vec<&std::path::Path> = mtp
+        .into_iter()
+        .flat_map(|mtp| (0..mtp.n_parts()).map(|part| mtp.path(part as u16)))
         .collect();
-    Ok(Reader::open(&paths, config)?)
+    Ok(Reader::open_gguf_copies(gguf, copies, &block, ares_io::Config::default())?)
+}
+
+/// What each drive of `reader` gave it so far, as `reads` names what it reads.
+pub(super) fn drive_reads(reader: &Reader, reads: &str) -> Vec<DriveReads> {
+    let dropped = reader.dropped_copies();
+    let ns = |time: std::time::Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    let drives = reader.drives().iter().zip(reader.drive_stats()).enumerate();
+    drives
+        .map(|(at, (drive, stats))| DriveReads {
+            drive: drive.name.clone(),
+            reads: reads.to_owned(),
+            bytes: stats.bytes,
+            chunks: stats.chunks,
+            busy_ns: ns(stats.busy),
+            demand_chunks: stats.demand_chunks,
+            demand_ns: ns(stats.demand_time),
+            files_dropped: dropped.iter().filter(|d| usize::from(d.drive.0) == at).count() as u64,
+        })
+        .collect()
 }
 
 /// The block the reader of the model's parts and of its MTP block's file reads in
-/// ([`Reader::block_of`]: the largest of the files'), as [`reader`] would open them. A file of a
-/// header alone ([`Gguf::is_hollow`]: a model weighed before it is fetched) adds none.
-pub(super) fn read_block(gguf: &Gguf, mtp: Option<&Gguf>) -> Result<u64, Error> {
+/// ([`Reader::block_of`]: the largest of the files'), the `copies` of the model's included, as
+/// [`reader`] would open them. A file of a header alone ([`Gguf::is_hollow`]: a model weighed before it is fetched) adds none.
+pub(super) fn read_block(
+    gguf: &Gguf,
+    mtp: Option<&Gguf>,
+    copies: &ModelCopies,
+) -> Result<u64, Error> {
     let config = ares_io::Config::default();
     let mut block = 1;
     for file in [Some(gguf), mtp].into_iter().flatten().filter(|file| !file.is_hollow()) {
         for part in 0..file.n_parts() {
             block = block.max(Reader::block_of(file.path(part as u16), &config)?);
         }
+    }
+    for copy in (0..gguf.n_parts()).flat_map(|part| copies.of_part(part)) {
+        block = block.max(Reader::block_of(copy, &config)?);
     }
     Ok(block)
 }
@@ -1803,7 +1830,7 @@ mod tests {
             .unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let reader = Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
-        let block = read_block(&gguf, None).unwrap();
+        let block = read_block(&gguf, None, &ModelCopies::default()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let (architecture, c) = describe(&gguf).unwrap();
         let w = (architecture.tensors)(&gguf).unwrap();
@@ -1857,7 +1884,7 @@ mod tests {
         std::fs::write(&path, synthetic.bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let reader = Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
-        let block = read_block(&gguf, None).unwrap();
+        let block = read_block(&gguf, None, &ModelCopies::default()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(block, reader_block(&reader));
 

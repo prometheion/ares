@@ -236,6 +236,9 @@ impl Model for Wrapped {
     fn vram_beside_booked(&self) -> Vec<(u32, i64)> {
         self.inner.vram_beside_booked()
     }
+    fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
+        self.inner.drive_reads()
+    }
     fn saves_inside_steps(&self) -> u32 {
         self.inner.saves_inside_steps()
     }

@@ -191,6 +191,10 @@ pub struct ModelOptions {
     pub roles_dir: Option<std::path::PathBuf>,
     /// How a pass read by layers is handed from one device to the next.
     pub hand_over: HandOver,
+    /// The copies of the model's files on other drives: what is read while the model runs (its
+    /// experts and the rows of its n-gram table) comes from all of them. The file of an MTP
+    /// block has none.
+    pub copies: ares_io::ModelCopies,
     /// For tests: the worker's thread comes late to the layers of a pass.
     pub worker_lag: Option<WorkerLag>,
 }
@@ -215,6 +219,7 @@ impl Default for ModelOptions {
             pass_rows: 0,
             roles_dir: None,
             hand_over: HandOver::Measured,
+            copies: ares_io::ModelCopies::default(),
             worker_lag: None,
         }
     }

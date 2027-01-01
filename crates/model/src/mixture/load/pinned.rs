@@ -346,7 +346,8 @@ fn placements<C: PlanConfig>(
         ));
         // The block a drive is read in counts there, which a header alone has none of.
         if file.model.is_hollow() {
-            let want = tier_want(&file.model, file.mtp(), &placement, &room).unwrap();
+            let want =
+                tier_want(&file.model, file.mtp(), &Default::default(), &placement, &room).unwrap();
             lines.push(format!("{at}: {want:?}"));
         }
         for d in 0..placement.n_devices() {
