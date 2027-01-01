@@ -1368,3 +1368,59 @@ visible cells into pieces (per tile, per page of 16 or 64, exact cells apart fro
 tiles, halves) merged in four orders, pieces far below the others and empty
 pieces, and a naive `f32` kernel (whole and in pieces) within the documented
 tolerances.
+
+## 15. Float formats at the same bytes: FP8 and NVFP4
+
+Added 2027-01-01. Would K and V be better off in the floats that newer cards multiply as they lie, E4M3
+(class 8.9 on) and NVFP4 (12.0)? Measured as above on the Qwen3.5-0.8B, all six attention layers, every
+fourth query (`--set floats`, captured again with a newer llama.cpp). FP8 has an f16 scale for 32 values, as `q8`
+has. NVFP4 has a UE4M3 scale for 16 values, the one with the least squared error of 17. "Less the mean"
+takes off the mean of a tile of 128 cells, as `q7` to `q4` do; "rotated" is behind the rotation of the
+engine's formats.
+
+Output error of attention and KL of its weights, no cell exact:
+
+| Bits a value | Format | K alone | V alone | Both | KL of the weights |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8.5 | `q8` | 0.0025 | 0.0023 | 0.0036 | 5.1e-5 |
+| 8.625 | `q8` less the mean | 0.0020 | 0.0018 | 0.0028 | 2.5e-5 |
+| 8.5 | FP8 | 0.0129 | 0.0093 | 0.0171 | 1.2e-3 |
+| 8.5 | FP8, rotated | 0.0153 | 0.0114 | 0.0204 | 1.3e-3 |
+| 8.625 | FP8 less the mean | 0.0100 | 0.0071 | 0.0130 | 5.3e-4 |
+| 5.625 | `q5` | 0.0150 | 0.0131 | 0.0210 | 1.4e-3 |
+| 4.625 | `q4` | 0.0292 | 0.0262 | 0.0412 | 5.5e-3 |
+| 4.625 | NVFP4 less the mean, rotated | 0.0338 | 0.0293 | 0.0469 | 6.5e-3 |
+| 4.625 | NVFP4 less the mean | 0.0384 | 0.0287 | 0.0508 | 7.0e-3 |
+| 4.5 | NVFP4 | 0.0453 | 0.0380 | 0.0632 | 1.4e-2 |
+
+With the exact cells of `q4`'s policy: `q4` 0.0074, NVFP4 less the mean 0.0076 rotated and 0.0079 not,
+NVFP4 as it is 0.0112.
+
+- **FP8 is about as exact as `q5`.** E4M3 keeps 4 bits of a value's mantissa whatever its size. K and V
+  have no wide spread within a group that would need its exponents, least of all after the rotation, so
+  `q8` puts all 8 bits where they count: a fifth of the error at the same bytes. So it is in every layer,
+  and for the code, the English and the German alike.
+- **NVFP4 is less exact than `q4` in every form**: 2.7 % (rotated, less the mean) to 51 % more error with the exact cells,
+  14 to 53 % without.
+- **A mean per tile would help `q8` too**, by 22 % of the error and half of the weights' KL. `q8` is written
+  straight into its entry when a cell arrives. With a mean a tile has to wait in f16 until it is full, and
+  the kernels add a term per tile. At an error of 0.0036 that has not been asked for.
+- **K and V want the same family** here: the built formats are the most exact on both sides.
+
+*What reading them costs without the instruction* (counted from the operations, not timed): the same as
+today. An E4M3 byte or an E2M1 nibble shifted into the exponent and mantissa of an f16 is its value times a
+power of two, exact for subnormals as well, which goes into the group's scale: a shuffle, a mask, a shift
+and a multiplication for two values, where `q8` takes a shuffle, a subtraction and a multiplication. So no
+class needs the instruction to read them, and none gains by them.
+
+*Products of `q8` as it lies.* The prompt kernels do it for K from class 7.5 on, without decoding to f16.
+For V it does not pay: each group of 32 values has its own scale, so the weights would have to be scaled,
+rounded and split into two bytes once a group and cell, 4096 of them for 16 query vectors and 32 cells,
+where decoding the V of those cells is shared by 128 vectors.
+
+*DeepSeek-V4.1-Flash* stores its compressed latent in E2M1 with a scale for 16 values, `max / 6` in E4M3.
+That is NVFP4, and since the model rounds to it itself, storing it so loses nothing. A reader of NVFP4
+would serve it on every class; it would not be a better format for the other models.
+
+Not done: a second model, contexts past 3.7K cells, the KL of a model's logits. For the formats the engine
+has, `tools/kv-formats.py` measures that, per model, K and V apart, for each kind of text and depth.

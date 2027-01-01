@@ -70,9 +70,40 @@ pub enum Fam {
     /// The row codec (`encode_row`/`decode_row`, no mean): the same arrays as
     /// `Engine`, named separately for the comparison under the tile policy.
     Rows,
+    /// Every cell in f16: the other side alone is under test.
+    Exact,
+    /// FP8 (E4M3) with an f16 scale for 32 values; after the group rotation or not.
+    Fp8 { rotate: bool },
+    /// NVFP4: E2M1 with a UE4M3 scale for 16 values; after the group rotation or not.
+    Nvfp4 { rotate: bool },
+    /// The same and `q8` less the mean of each tile of 128 cells.
+    Fp8Mean { rotate: bool },
+    Nvfp4Mean { rotate: bool },
+    Q8Mean,
 }
 
 impl Fam {
+    /// The one width a format of a fixed width has.
+    fn fixed(self) -> Option<u32> {
+        match self {
+            Fam::Fp8 { .. } | Fam::Fp8Mean { .. } | Fam::Q8Mean => Some(8),
+            Fam::Nvfp4 { .. } | Fam::Nvfp4Mean { .. } => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Bits a value with scales and means, as the floats' comparison prints them.
+    fn stored_bits(self, bits: u32) -> f64 {
+        match self {
+            Fam::Exact => 16.0,
+            Fam::Fp8 { .. } => 8.5,
+            Fam::Nvfp4 { .. } => 4.5,
+            Fam::Nvfp4Mean { .. } => 4.625,
+            Fam::Fp8Mean { .. } | Fam::Q8Mean => 8.625,
+            _ => f64::from(bits) + if bits == 8 { 0.5 } else { 0.625 },
+        }
+    }
+
     fn name(self) -> String {
         match self {
             Fam::Absmax => "absmax",
@@ -96,6 +127,16 @@ impl Fam {
             Fam::Built => "built",
             Fam::Rows => "rows",
             Fam::Head => "head",
+            Fam::Exact => "f16",
+            Fam::Fp8 { rotate: false } => "fp8",
+            Fam::Fp8 { rotate: true } => "fp8(rot)",
+            Fam::Nvfp4 { rotate: false } => "nvfp4",
+            Fam::Nvfp4 { rotate: true } => "nvfp4(rot)",
+            Fam::Fp8Mean { rotate: false } => "fp8+tile-mean",
+            Fam::Fp8Mean { rotate: true } => "fp8(rot)+tile-mean",
+            Fam::Nvfp4Mean { rotate: false } => "nvfp4+tile-mean",
+            Fam::Nvfp4Mean { rotate: true } => "nvfp4(rot)+tile-mean",
+            Fam::Q8Mean => "q8+tile-mean",
         }
         .to_string()
     }
@@ -233,6 +274,34 @@ fn specs_head() -> Vec<Spec> {
     v
 }
 
+/// Formats of 8 and of 4 to 5 bits at equal bytes, K and V apart (the other side in f16) and both:
+/// the built ones, FP8 and NVFP4 as they are and less the mean of a tile, after the rotation and
+/// not. With nothing exact, and the narrow ones under the policy of the built `q4` as well.
+fn specs_floats() -> Vec<Spec> {
+    let mut v = Vec::new();
+    let both = |f: fn(bool) -> Fam| [f(false), f(true)];
+    let mut eight = vec![Fam::Built, Fam::Q8Mean];
+    eight.extend(both(|rotate| Fam::Fp8 { rotate }));
+    eight.extend(both(|rotate| Fam::Fp8Mean { rotate }));
+    let mut four = vec![Fam::Built];
+    four.extend(both(|rotate| Fam::Nvfp4 { rotate }));
+    four.extend(both(|rotate| Fam::Nvfp4Mean { rotate }));
+    for (bits, fams, masks) in [
+        (8, eight, &[MaskKind::None][..]),
+        (5, vec![Fam::Built], &[MaskKind::None, MaskKind::TilePolicy][..]),
+        (4, four, &[MaskKind::None, MaskKind::TilePolicy][..]),
+    ] {
+        for fam in fams {
+            for &mask in masks {
+                for (kfam, vfam) in [(fam, Fam::Exact), (Fam::Exact, fam), (fam, fam)] {
+                    v.push(Spec { kfam, vfam, kb: bits, vb: bits, mask });
+                }
+            }
+        }
+    }
+    v
+}
+
 fn specs_tilemean() -> Vec<Spec> {
     let mut v = Vec::new();
     for (kb, vb) in PAIRS {
@@ -363,7 +432,16 @@ fn build_arrays(
         .collect();
         for bits in [8u32, 6, 5, 4] {
             for &fam in fams {
+                if fam.fixed().is_some_and(|only| only != bits) {
+                    continue;
+                }
                 let y = match fam {
+                    Fam::Exact => codecs::exact_engine(x),
+                    Fam::Fp8 { rotate } => codecs::fp8(x, hd, rotate),
+                    Fam::Nvfp4 { rotate } => codecs::nvfp4(x, hd, rotate),
+                    Fam::Fp8Mean { rotate } => codecs::less_tile_mean(x, hd, |y| codecs::fp8(y, hd, rotate)),
+                    Fam::Nvfp4Mean { rotate } => codecs::less_tile_mean(x, hd, |y| codecs::nvfp4(y, hd, rotate)),
+                    Fam::Q8Mean => codecs::less_tile_mean(x, hd, |y| codecs::engine(y, hd, 8)),
                     Fam::Absmax => codecs::absmax(x, hd, bits, true),
                     Fam::AbsmaxNoRot => codecs::absmax(x, hd, bits, false),
                     Fam::Engine => codecs::engine(x, hd, bits),
@@ -548,6 +626,7 @@ fn cmd_run(args: &[String]) {
         Some("tilemean") => specs_tilemean(),
         Some("built") => specs_built(),
         Some("head") => specs_head(),
+        Some("floats") => specs_floats(),
         _ => specs(),
     };
     if let Some(masks) = arg(args, "--masks") {
@@ -706,6 +785,10 @@ fn cmd_run(args: &[String]) {
             }
             let _ = writeln!(report, "E\t{}\tK{}V{}\t{:.2}\t{:.2}", kind.name(), kb, vb, exact / ts.len() as f64, cells / ts.len() as f64);
         }
+    }
+    for spec in &specs {
+        let (k, v) = (spec.kfam.stored_bits(spec.kb), spec.vfam.stored_bits(spec.vb));
+        let _ = writeln!(report, "B\t{}\t{k}\t{v}", spec.name());
     }
     std::fs::write(out_path, report).unwrap();
 }
