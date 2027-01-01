@@ -868,7 +868,10 @@ fn load_until(
     let options = &crate::names::resolve(options)?;
     // Before anything is planned: what the last model's prompt cache still holds is free then.
     if LateWriters::busy() {
-        tracing::info!("the prompt cache of the model before is still being written: waiting");
+        crate::tell!(
+            "waiting for the prompt cache of the model before: until it is written if this is the \
+             same model, ten seconds if it is another"
+        );
         LateWriters::before_load(&late_name(options));
     }
     let gguf = open(options)?;
