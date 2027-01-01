@@ -2,8 +2,9 @@
 
 `ares-vulkan` gives the same surface as `ares-cuda` (devices, buffers, ordered work, events,
 kernels) on Vulkan 1.2 or newer. Its kernels are GLSL compute shaders (`crates/vulkan/shaders/`)
-held to the same references and tests as CUDA's. It is the backend for every GPU that the CUDA
-build does not run ([overview.md, "Scope"](overview.md#scope)).
+held to the same references and tests as CUDA's. It is the backend for the GPUs CUDA and HIP do not
+run ([overview.md, "Scope"](overview.md#scope)). It follows CUDA no further than those GPUs need
+(owner, 2027-01-01).
 
 - The server takes Vulkan devices with `--backend vulkan`, or where the CUDA driver reports no
   device of a class the build runs, and where the driver is older than the build needs
@@ -116,17 +117,10 @@ its place that is up to 2.5 % faster (#533;
 
 - **Whom it meets.** Only NVIDIA cards that run through Vulkan: AMD's and Intel's drivers are
   others, and the NVIDIA classes the CUDA build runs go through CUDA, whose kernels keep their speed.
-- **When.** Once for each pipeline that runs much, from about 4 s of work on, so in the first
-  minutes after a load. When the driver begins varies from start to start.
-- **How to tell.** A line of `--step-profile 1` has a few kernels at about four times their usual
-  time and the others as ever, at full clocks; the process has a thread `[vkrt] Analysis` that is
-  busy while the card is. `vk_steady_bench` (`crates/vulkan/examples`) shows it without a model.
-- **What does not stop it.** `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`, capturing the
-  compiler's statistics, a pipeline cache of one's own, pipelines from binaries
-  (`VK_KHR_pipeline_binary`), `VK_NV_device_diagnostics_config`. The driver documents no switch.
-- **What does.** Shader objects (`VK_EXT_shader_object`) are not profiled: with every kernel made
-  as one, 18 of 18 prompts were within 1.1 %. That would be a second way to make and bind every
-  kernel, for one driver, so it is not built.
+- **The rest** (when it begins, how to tell it in a `--step-profile 1` line, what does not stop it,
+  and that shader objects would) is in the record, which also names the bench that showed it
+  without a model, `vk_steady_bench`, removed on 2027-01-01 with the NVIDIA cards that CUDA runs
+  (#42).
 
 Anything measured on a device can meet such a moment, on any vendor's (another program's work, a
 clock on its way up). So what is measured at load is measured in passes, not in rounds one after
