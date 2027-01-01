@@ -10,10 +10,18 @@ the release's notes.
 
 ### Features
 
+### Performance
+
+### Bug fixes
+
+### Other
+
+## 0.1.2 - 2027-01-01
+
+### Features
+
 - Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
 - A mixture split by layers drafts with its named DFlash2 drafter on the last device, alone and beside its MTP block (#646)
-
-### Performance
 
 ### Bug fixes
 
@@ -21,8 +29,6 @@ the release's notes.
 - A mixture no longer computes an expert from the wrong place in VRAM after long prompts that follow each other at once, which gave wrong numbers or ended the model with "writing K and V reported status 0x1" (#648)
 - After a mixture gave VRAM back to other programs, the next short prompt no longer computes an expert from a slot it had not moved into yet (#648)
 - A prompt whose reading another request interrupted no longer takes part of that request's text for its own where the CPU computes experts (#648)
-
-### Other
 
 ## 0.1.1 - 2026-12-31
 
