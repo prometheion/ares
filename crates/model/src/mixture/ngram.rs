@@ -38,22 +38,39 @@ pub(super) fn most_bytes(ngram: Option<&Lookup>, cache: usize, tokens: u32) -> u
 }
 
 /// The depth at which the drive is asked for rows the steps wait for: 128 blocks of 4 KiB at
-/// once, half a MiB of device time. A drive that serves random 4 KiB reads at 32 deep gives
-/// 89K of them a second and at 128 deep 212K (measured on the development machine's QLC
-/// drive, 2026-12-31): a prompt step of 2000 tokens reads 32 000 rows, 0.36 s at 32 and
-/// 0.15 s at 128. Experts come through a reader of their own, so a read of an expert that
-/// arrives while rows are at the drive waits for at most these half MiB.
+/// once. A drive that serves random 4 KiB reads at 32 deep gives 89K of them a second and at
+/// 128 deep 212K (measured on the development machine's NVMe drives, direct reads, 2026-12-31;
+/// not on other kinds of drive): a prompt step of 2000 tokens reads 32 000 rows, 0.36 s at 32
+/// and 0.15 s at 128. Experts come through a reader of their own, so a read of an expert that
+/// arrives while rows are at the drive waits for the blocks at the drive: half a MiB of
+/// scattered rows. Rows that touch are read together, up to 256 KiB a read, and the reader's
+/// window of buffers ([`ares_io::READ_WINDOW`], 16 MiB) is the bound then.
 pub(super) const ROW_DEPTH: usize = 128;
 
-/// How the table's reader is set up. Rows that a step waits for (demand reads) go ROW_DEPTH
-/// deep. The rows of prompts that wait are read as guesses, behind the reads a step waits for,
-/// and keep the default depth of demand reads: nothing waits for them, so they do not take
-/// the drive from the experts a running step needs. The default depth of guesses is for
-/// chunks of 512 KiB; these are blocks of 4 KiB, of which the drive takes as many at once as of
-/// any others (at 4 the 32 768 rows of a turn of 2K tokens came later than without, #196).
+/// How the table's reader is set up: the rows that a step waits for (demand reads) go
+/// [`ROW_DEPTH`] deep, the rows of prompts that wait keep the default depth of demand reads.
+/// Those are read as guesses, behind the reads a step waits for: nothing waits for them, so
+/// they do not take the drive from the experts a running step needs. The default depth of
+/// guesses is for chunks of 512 KiB; these are blocks of 4 KiB, of which the drive takes as
+/// many at once as of any others (at 4 the 32 768 rows of a turn of 2K tokens came later than
+/// without, #196).
 pub(super) fn rows_config() -> ares_io::Config {
     let config = ares_io::Config::default();
     ares_io::Config { prefetch_depth: config.queue_depth, queue_depth: ROW_DEPTH, ..config }
+}
+
+/// The reader of the table's file: [`rows_config`] where the file is read with direct I/O (what
+/// the depth was measured with). A file that is read through the page cache (tmpfs, a
+/// filesystem without direct reads) keeps the default depth: its reads do not go to a drive in
+/// blocks, and a reader that falls back to buffers of its own for memory the kernel will not
+/// read into holds one of 1 MiB for every slot of its depth.
+pub(super) fn open_rows_reader(gguf: &Gguf) -> Result<Reader, ares_io::Error> {
+    let reader = Reader::open_gguf(gguf, rows_config())?;
+    if reader.files().iter().all(|file| file.mode == ares_io::IoMode::Direct) {
+        return Ok(reader);
+    }
+    drop(reader);
+    Reader::open_gguf(gguf, ares_io::Config::default())
 }
 
 /// The most prompts whose rows are read while they wait for their turn.
@@ -163,7 +180,7 @@ impl NgramFeed {
                 let info = gguf
                     .tensor(Lookup::TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
-                let reader = Reader::open_gguf(gguf, rows_config())?;
+                let reader = open_rows_reader(gguf)?;
                 reader.run_on(io_cpus)?;
                 let table = RowTable::for_reader(&reader, info)?;
                 let row_reader = RowReader::new(&reader, table, cache);
@@ -855,8 +872,14 @@ mod tests {
         // Every third row: no two share a read. The I/O thread is held while the reads are
         // queued, so that what it starts when it is let go shows the depth it may go to.
         let ids: Vec<u64> = (0..ROWS / 3).map(|i| 3 * i).collect();
-        for (class, most) in [(Class::Demand, ROW_DEPTH), (Class::Prefetch, default.queue_depth)] {
-            let reader = Reader::open_gguf(&gguf, rows_config()).unwrap();
+        for class in [Class::Demand, Class::Prefetch] {
+            let reader = open_rows_reader(&gguf).unwrap();
+            // Direct reads go deep; a file read through the page cache (tmpfs) keeps the default.
+            let direct = reader.files().iter().all(|f| f.mode == ares_io::IoMode::Direct);
+            let most = match (class, direct) {
+                (Class::Demand, true) => ROW_DEPTH,
+                _ => default.queue_depth,
+            };
             let rows = RowTable::for_reader(&reader, gguf.tensor("table.weight").unwrap()).unwrap();
             let mut rows = RowReader::new(&reader, rows, 0);
             let mut gather = RowGather::new();
@@ -870,9 +893,10 @@ mod tests {
             gather.result().unwrap();
             let peak = reader.stats().peak_in_flight;
             match class {
-                Class::Demand => assert!(peak > 3 * default.queue_depth && peak <= most, "{peak}"),
-                Class::Prefetch => assert!(peak > 8 && peak <= most, "{peak}"),
+                Class::Demand if direct => assert!(peak > 3 * default.queue_depth, "{peak}"),
+                _ => assert!(peak > 8, "{peak}"),
             }
+            assert!(peak <= most, "{peak} at once, at most {most}");
         }
         let _ = std::fs::remove_file(&path);
     }

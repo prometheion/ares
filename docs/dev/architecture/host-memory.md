@@ -502,12 +502,16 @@ rows. Before #343 every read of a gather went to the reader at once, each with a
 for a row of 136 bytes, and the pool kept them: 2 GiB a pass of 32 768 rows, up to three gathers
 at once with the reads ahead (#335), none of it in the books.
 
-The reader of the table is a reader of its own, so that the store does not take its completions,
-and it asks the drive 128 blocks at once for the rows a step waits for (`ngram::ROW_DEPTH`; the
-store's reader has 32 chunks at once, for experts of 1 to 2.5 MiB). The drive gave 89K reads of
-4 KiB a second at 32 deep and 212K at 128. The rows of prompts that wait keep 32: nothing waits
-for them, and they must not delay an expert that a running step needs. The buffers stay within
-`READ_WINDOW`, for a block is 4 KiB.
+The reader of the table is a reader of its own, so that the store does not take its completions.
+Where the file is read with direct I/O it asks the drive 128 blocks at once for the rows a step
+waits for (`ngram::ROW_DEPTH`; the store's reader has 32 chunks at once, for experts of 1 to
+2.5 MiB). The NVMe drive of the development machine gave 89K reads of 4 KiB a second at 32 deep
+and 212K at 128; other kinds of drive were not measured. A file read through the page cache
+keeps 32 (a reader that must bounce reads holds 1 MiB for each slot of its depth). The rows of
+prompts that wait keep 32 too: nothing waits for them, and they must not delay an expert that a
+running step needs. An expert read that arrives while rows are at the drive waits for half a
+MiB of scattered blocks, more where rows touch and are read together (up to 256 KiB a read); the
+buffers stay within `READ_WINDOW` (16 MiB) in any case.
 
 **What `top` shows** (#343). The process's resident memory is more than the books: anonymous
 memory beside them (the driver's, the server's: a few hundred MiB) and the pages of the files
