@@ -1217,6 +1217,9 @@ impl Conductor {
             let _ = cache.collect(&mut self.pool, &mut *self.exec);
         }
         self.exec.shutdown();
+        if let Some(cache) = &self.cache {
+            cache.retire();
+        }
     }
 
     /// Whether a prompt waits or is computed.

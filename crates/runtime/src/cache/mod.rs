@@ -688,6 +688,14 @@ impl Cache {
         self
     }
 
+    /// The engine has gone: only late buffers keep its books, so another load's plan no longer
+    /// counts them.
+    pub(crate) fn retire(&self) {
+        if let Some(books) = &self.books {
+            books.retire();
+        }
+    }
+
     /// What the books let the prompt cache hold now, places and pages.
     fn allowance(&self) -> u64 {
         let least = self.place_floor + self.page_floor;

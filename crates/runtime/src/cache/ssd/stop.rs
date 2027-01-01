@@ -255,9 +255,6 @@ impl Cache {
                 stats,
             },
         );
-        if let Some(books) = &self.books {
-            books.retire();
-        }
         Some(late)
     }
 

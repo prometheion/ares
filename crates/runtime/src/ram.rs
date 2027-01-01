@@ -678,6 +678,11 @@ impl PinnedRam {
         self.shared.retired.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_retired(&self) -> bool {
+        self.shared.is_retired()
+    }
+
     /// The engine shares its machine's cap ([`Machine::set_cap`]) with the other engines that
     /// share it: the models of a server that name no `ram` of their own share the server's
     /// limit. From now on it locks at most the cap, and the cap holds what its elastic users
