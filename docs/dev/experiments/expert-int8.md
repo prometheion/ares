@@ -113,7 +113,8 @@ in turn, nothing else on the card and no builds (load average 4 to 8, left from 
 
 ## What it costs, and where it ran
 
-- **VRAM:** the kernels' code, for the types a part has, once for the model and once for its MTP block.
+- **VRAM:** the kernels' code, for the types a part has, once for the model and once for its MTP block. 8 MiB a part with
+  all twelve types, 4 with those of the 35B IQ3_XXS, 2 with Q5_K, Q6_K and Q8_0 (`expert_rows`; given out 2 MiB at a time).
   The server of the runs above loaded all twelve types and took 16 MiB more than before. For a moment at load the
   probe takes 8 slots and some MiB.
 - **Load time:** 35B IQ3_XXS 18.1, 18.6, 44.6 s before and 16.6, 18.1, 17.1 after, Q6_K 28.1, 27.6, 27.1 and 49.7, 27.1,
