@@ -106,17 +106,21 @@ extern "C" __global__ void __launch_bounds__(UNION_THREADS) ares_attn_union(
         total += sums[w];
     }
     const uint32_t chunks = (total + UNION_BLOCKS - 1) / UNION_BLOCKS;
-    const bool take = chunks <= room && (uint64_t)chunks * (PROMPT_CHUNK_CELLS * 256) <= (uint64_t)cells * most;
+    const bool take = chunks != 0 && chunks <= room && (uint64_t)chunks * (PROMPT_CHUNK_CELLS * 256) <= (uint64_t)cells * most;
     for (uint32_t i = tid; i < first.n_rows * own_pieces * H; i += UNION_THREADS) {
         own[i].flags = take ? own[i].flags | ITEM_SKIP : own[i].flags & ~ITEM_SKIP;
     }
+    // An empty piece writes no partial state, so a union of fewer chunks than pieces has as many
+    // pieces as chunks, and its rows that many states.
+    const uint32_t filled = min(pieces, chunks);
     if ((first.flags & ITEM_FINAL) == 0) {
-        for (uint32_t r = tid; r < first.n_rows; r += UNION_THREADS) rows[first.row0 + r].n_slots = take ? pieces : own_pieces;
+        for (uint32_t r = tid; r < first.n_rows; r += UNION_THREADS) rows[first.row0 + r].n_slots = take ? filled : own_pieces;
     }
     const uint32_t base = tile * room * UNION_RECORD;
     for (uint32_t i = tid; i < pieces * H; i += UNION_THREADS) {
         const uint32_t p = i / H;
-        const uint32_t c0 = take ? chunks * p / pieces : 0u, c1 = take ? chunks * (p + 1) / pieces : 0u;
+        const bool full = take && p < filled;
+        const uint32_t c0 = full ? chunks * p / filled : 0u, c1 = full ? chunks * (p + 1) / filled : 0u;
         mine[i].ranges_off = base + c0 * UNION_RECORD;
         mine[i].n_ranges = c1 - c0;
         mine[i].total = (c1 - c0) * PROMPT_CHUNK_CELLS;

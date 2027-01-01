@@ -1925,7 +1925,8 @@ fn a_device_measures_up_to_which_share_rows_read_together() {
 /// The rows of a prompt that read the cells they picked together (`Plan::read_together`) against
 /// the reference, each over its own cells: tiles that are full and not, rows of two sequences, query
 /// heads that fill a tile of the product and that do not, blocks picked whole and in part, one
-/// piece and several, and a tile whose rows share too little and keep their own items.
+/// piece and several, more pieces than the cells of a short sequence fill, and a tile whose rows
+/// share too little and keep their own items.
 #[test]
 fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
     let Some(devices) = gpus() else { return };
@@ -1936,18 +1937,21 @@ fn rows_of_a_prompt_that_read_their_cells_together_equal_the_reference() {
         }
         let stream = Stream::new(device, 0).unwrap();
         let mut rng = Rng(0x0707_1e5e);
-        for (format, d, g, rows, single, pieces, share) in [
-            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, 256u32),
-            (KvFormat::Q8, 256, 12, [33, 2], false, 1, 256),
-            (KvFormat::Q8, 256, 16, [20, 9], true, 4, 256),
-            (KvFormat::Q8, 128, 6, [40, 5], false, 1, 256),
-            (KvFormat::F16, 256, 8, [17, 30], false, 3, 256),
-            (KvFormat::F16, 128, 4, [18, 3], true, 1, 256),
-            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 0),
+        let long = [1500, 900];
+        for (format, d, g, rows, single, pieces, share, cells) in [
+            (KvFormat::Q8, 256usize, 8u32, [37usize, 16], false, 2u64, 256u32, [1500, 900]),
+            (KvFormat::Q8, 256, 12, [33, 2], false, 1, 256, long),
+            (KvFormat::Q8, 256, 16, [20, 9], true, 4, 256, long),
+            (KvFormat::Q8, 128, 6, [40, 5], false, 1, 256, long),
+            (KvFormat::F16, 256, 8, [17, 30], false, 3, 256, long),
+            (KvFormat::F16, 128, 4, [18, 3], true, 1, 256, long),
+            (KvFormat::Q8, 256, 8, [37, 16], false, 2, 0, long),
+            (KvFormat::Q8, 128, 4, [20, 9], false, 8, 256, [60, 40]),
+            (KvFormat::F16, 256, 8, [17, 30], false, 8, 256, [60, 40]),
         ] {
             let geo = CacheGeometry { q_per_kv: g, ..test_geometry(format, format, d) };
             let case = |hist, rows| Case { k: format, v: format, d, hist, rows };
-            let built = [(1500, rows[0]), (900, rows[1])]
+            let built = [(cells[0], rows[0]), (cells[1], rows[1])]
                 .map(|(h, n)| build(&kernels, &stream, &case(h, n), &geo, &mut rng));
             let n = rows[0] + rows[1];
             let q_total = (geo.kv_total * g) as usize;
