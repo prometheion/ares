@@ -599,6 +599,8 @@ fn device_hidden(layer: &Layer<'_>, n_rows: u32, run: &Run, pos: usize) -> Vec<f
 }
 
 struct Deviation {
+    /// The slope of the output over the exact one, 1 for errors without a bias.
+    slope: f64,
     /// rms error of the output relative to the rms of the exact output.
     out: f64,
     /// The same for the hidden values.
@@ -657,13 +659,23 @@ fn check_layer_against(
         let got = device_hidden(layer, n_rows, &run, pos);
         hidden_pairs.extend(got.into_iter().zip(exact.hidden[pair].iter().copied()));
     }
-    let dev = Deviation { out, hidden: relative_rms(hidden_pairs.into_iter()) };
+    let (mut cross, mut norm) = (0.0f64, 0.0f64);
+    for (got, want) in run.out.iter().zip(&exact.out) {
+        cross += f64::from(*got) * want;
+        norm += want * want;
+    }
+    let dev = Deviation {
+        slope: cross / norm.max(1e-30),
+        out,
+        hidden: relative_rms(hidden_pairs.into_iter()),
+    };
     eprintln!(
-        "{} on {}: {n_rows} rows, tile {tile}: hidden {:.2e}, output {:.2e} rms",
+        "{} on {}: {n_rows} rows, tile {tile}: hidden {:.2e}, output {:.2e} rms, slope {:.4}",
         layer.name,
         device.info().name,
         dev.hidden,
-        dev.out
+        dev.out,
+        dev.slope
     );
     dev
 }
@@ -819,6 +831,48 @@ fn experts_in_both_forms_match_the_reference() {
     }
 }
 
+/// A damaged expert shows in every form: a scale that is no number in its gate in all outputs of the
+/// rows that picked it, one in its down in the output value of that row of weights. A byte cannot hold a NaN, so
+/// there the scale of its 128 values does.
+#[test]
+fn a_weight_that_is_no_number_shows_in_every_form() {
+    let Some(gpus) = gpus() else { return };
+    for form in [None, Some(RowsForm::Halves), Some(RowsForm::Bytes)] {
+        for down in [false, true] {
+            let whole = synthetic_layer_of(GgmlType::Q8_0, GgmlType::Q8_0, 24, 4, 77);
+            let (shape, expert) = (whole.shape, whole.expert);
+            // The scale of the third block of row 9 of expert 5's gate or down.
+            let row = |n: u32| 34 * (n as usize / 32);
+            let at = 9 * row(if down { shape.n_ff } else { shape.n_embd }) + 2 * 34;
+            let damaged = Box::new(move |e: u32| {
+                let mut matrices = expert(e);
+                if e == 5 {
+                    let matrix = &mut matrices[if down { 2 } else { 0 }];
+                    matrix[at..at + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+                }
+                matrices
+            });
+            let layer = Layer { name: whole.name, shape, expert: damaged, form };
+            let mut rng = Rng(0xbad);
+            let n_rows = 20u32;
+            let x = activations(&mut rng, n_rows, shape.n_embd);
+            // Each row picks expert 5 once, among others.
+            let picks = picks(&Pattern::OneExpertTakesEveryRow, &shape, n_rows, &mut rng);
+            for device in gpus {
+                let run = run(device, &layer, &x, &picks, n_rows, 32, &|_| true);
+                for out in run.out.chunks(shape.n_embd as usize) {
+                    let shows = |v: &f32| !v.is_finite() || v.abs() > 1e6;
+                    let what = format!("{form:?}, {}", if down { "down" } else { "gate" });
+                    assert!(shows(&out[9]), "{what}: {}", out[9]);
+                    if down {
+                        assert_eq!(out.iter().filter(|v| shows(v)).count(), 1, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The measurement at load: both roles of a shape are timed at every tile, a form of rows is chosen from
 /// them, and bytes never for a plan of few pairs an expert.
 #[test]
@@ -830,7 +884,7 @@ fn the_kernels_of_a_shape_are_measured() {
         let rows = ExpertRowKernels::load(device).unwrap();
         assert_eq!(rows.rows_choice(&shape, 64), None);
         let started = std::time::Instant::now();
-        rows.measure(&[shape]).unwrap();
+        assert_eq!(rows.measure(&[shape]).unwrap(), []);
         let took = started.elapsed().as_secs_f64() * 1e3;
         for tile in ROWS_TILES {
             let choice = rows.rows_choice(&shape, tile).expect("measured");
@@ -841,6 +895,51 @@ fn the_kernels_of_a_shape_are_measured() {
             assert!(!bytes || tile >= 32);
         }
         eprintln!("{}: measured in {took:.0} ms", device.info().name);
+    }
+}
+
+/// What the kernels written once take of VRAM: nothing for the types a part does not have. Printed for the
+/// shapes of two files of Qwen4-35B-A3B and for every type with a reader.
+#[test]
+fn only_the_kernels_of_measured_types_take_memory() {
+    use GgmlType::*;
+    let Some(gpus) = gpus() else { return };
+    let q6 = vec![(Q5_K, Q6_K), (Q6_K, Q6_K), (Q8_0, Q8_0)];
+    let iq3 = vec![
+        (IQ2_XXS, IQ3_S),
+        (IQ1_M, IQ2_XXS),
+        (IQ2_XXS, IQ2_XS),
+        (IQ2_S, IQ2_S),
+        (IQ3_S, IQ3_XXS),
+        (IQ3_XXS, IQ3_S),
+        (Q4_K, Q4_K),
+    ];
+    let all: Vec<_> = READ.into_iter().map(|ty| (ty, ty)).collect();
+    for device in gpus {
+        let free = || device.room().unwrap() as i64;
+        let taken: Vec<i64> = [&q6, &iq3, &all]
+            .into_iter()
+            .map(|pairs| {
+                let before = free();
+                let rows = ExpertRowKernels::load(device).unwrap();
+                let loaded = free();
+                let shapes: Vec<ExpertShape> = pairs
+                    .iter()
+                    .map(|(gate, down)| ExpertShape { n_ff: 512, ..wide_shape(*gate, *down) })
+                    .collect();
+                assert_eq!(rows.measure(&shapes).unwrap(), []);
+                let measured = free();
+                eprintln!(
+                    "VRAM {}: {} shapes: {:.1} MiB with the modules, {:.1} more measured",
+                    device.info().name,
+                    shapes.len(),
+                    (before - loaded) as f64 / 1048576.0,
+                    (loaded - measured) as f64 / 1048576.0
+                );
+                loaded - measured
+            })
+            .collect();
+        assert!(taken[0] < taken[2], "three shapes take what all types do: {taken:?}");
     }
 }
 
@@ -885,6 +984,17 @@ fn check_layer_of_types(
             let most = if tight { 1.2e-2 } else { bound(layer.form) };
             assert!(dev.hidden <= most, "{}: hidden values off by {}", layer.name, dev.hidden);
             assert!(dev.out <= most, "{}: output off by {}", layer.name, dev.out);
+            // The rounding to bytes has no bias: a scale that is a hundredth off hides in the bound above and
+            // shows here. One row alone has too few products for either.
+            if layer.form == Some(RowsForm::Bytes) && n_rows > 1 {
+                let (slope, out) = (dev.slope, dev.out);
+                assert!(
+                    (slope - 1.0).abs() <= 1e-2,
+                    "{}: {n_rows} rows: slope {slope}",
+                    layer.name
+                );
+                assert!(out <= 2.2e-2, "{}: {n_rows} rows: output off by {out}", layer.name);
+            }
             worst = (worst.0.max(dev.hidden), worst.1.max(dev.out));
         }
     }
@@ -992,7 +1102,13 @@ fn experts_of_the_blocks_of_real_tensors_match_the_reference() {
 #[test]
 fn missing_experts_are_reported_and_not_read() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_S, 40, 4, 7);
+    for form in [None, Some(RowsForm::Halves), Some(RowsForm::Bytes)] {
+        missing_experts_in(gpus, form);
+    }
+}
+
+fn missing_experts_in(gpus: &[Device], form: Option<RowsForm>) {
+    let layer = Layer { form, ..synthetic_layer(GgmlType::IQ2_S, 40, 4, 7) };
     let shape = &layer.shape;
     let mut rng = Rng(77);
     // Every third expert has no address.
@@ -1004,8 +1120,12 @@ fn missing_experts_are_reported_and_not_read() {
         assert!(missing_pairs > 0);
         for device in gpus {
             let dev = check_layer(device, &layer, &x, &picks, n_rows, tile, &present);
-            assert!(dev.out <= 2e-3, "the output of the present experts is off by {}", dev.out);
-            assert!(dev.hidden <= 2e-3);
+            assert!(
+                dev.out <= bound(form),
+                "the output of the present experts is off by {}",
+                dev.out
+            );
+            assert!(dev.hidden <= bound(form));
             let run = run(device, &layer, &x, &picks, n_rows, tile, &present);
             let plan = RowsPlan::parse(&run.plan, shape, n_rows, tile).unwrap();
             assert_eq!(plan.missing_pairs(), missing_pairs);
