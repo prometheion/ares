@@ -991,13 +991,10 @@ impl<B: MixtureGpu> Part<B> {
         if !f.attention.iter().any(Option::is_some) {
             return Ok((f, None));
         }
-        let mut kernels = B::AttentionKernels::load(device)?;
+        let kernels = B::AttentionKernels::load(device)?;
         // Refused here where the device's kernels cannot attend for the geometry (Turing at a
         // head size of 256 and more than 16 query heads a KV head), not at the first step.
         kernels.check(&f.geo)?;
-        if opts.max_rows > MAX_BATCH {
-            kernels.measure_together(&f.geo)?;
-        }
         let config = B::plan_config(&kernels, f.plan_config);
         Ok((Frame::new_for(c, opts, shape, mp, &[], config)?, Some(kernels)))
     }
@@ -1341,14 +1338,6 @@ impl<B: MixtureGpu> Part<B> {
     /// f16 (`Kernels::tensor_cores_full_rate`).
     pub fn tensor_cores_full_rate(&self) -> bool {
         self.kernels.tensor_cores_full_rate()
-    }
-
-    /// The share of its rows' cells up to which a tile of a prompt's rows reads the cells they
-    /// picked together ([`ares_gpu::AttentionKernels::measure_together`]); none without an
-    /// attention layer, wide steps or the kernels.
-    pub fn reads_together(&self) -> Option<f32> {
-        let share = self.attention.as_ref()?.union_share()?;
-        (self.opts.max_rows > MAX_BATCH).then_some(share as f32 / 256.0)
     }
 
     /// The path of the tile kernels each quantized dense type takes in wide steps,

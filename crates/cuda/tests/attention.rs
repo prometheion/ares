@@ -1902,26 +1902,6 @@ fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
     }
 }
 
-/// The load's measurement leaves a share at which tiles of much the same picks are read together,
-/// for every format and width the kernels take.
-#[test]
-fn a_device_measures_up_to_which_share_rows_read_together() {
-    let Some(devices) = gpus() else { return };
-    for device in devices {
-        let kernels = AttentionKernels::load(device).unwrap();
-        for (format, d, g) in
-            [(KvFormat::Q8, 256, 8), (KvFormat::Q8, 128, 12), (KvFormat::F16, 256, 8)]
-        {
-            let geo = CacheGeometry { q_per_kv: g, ..test_geometry(format, format, d) };
-            let mut kernels = kernels.clone();
-            kernels.measure_together(&geo).unwrap();
-            let share = kernels.union_share();
-            eprintln!("{}: {format:?} {d} x {g}: {share:?} of 256", device.info().name);
-            assert!(share.is_none_or(|share| share > 256 / 16), "{share:?}");
-        }
-    }
-}
-
 /// The rows of a prompt that read the cells they picked together (`Plan::read_together`) against
 /// the reference, each over its own cells: tiles that are full and not, rows of two sequences, query
 /// heads that fill a tile of the product and that do not, blocks picked whole and in part, one

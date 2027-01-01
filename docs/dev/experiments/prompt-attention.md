@@ -37,9 +37,9 @@ one row (a text of code, prose and tool output, the mean of 10 layers):
 ## What was built
 
 Tiles of up to 16 rows (128 query vectors) over the union of their blocks, on the prompt kernel with
-integer scores. Two things are Ares's own: a warp computes only the blocks its two rows picked, which it
-gathers out of the shared tile with the address `ldmatrix` takes from every lane; and the device decides
-for each tile, by a share measured at load, whether the union pays.
+integer scores. Ares's own: a warp computes only the blocks its two rows picked, which it gathers out of
+the shared tile with the address `ldmatrix` takes from every lane. The device decides for each tile: the
+union is taken where it has at most half the cells its rows read alone.
 
 A layer of 512 rows, `picked_attention_bench` with picks that overlap as the recorded ones do (RTX 4070,
 shared, fastest of several rounds):
@@ -68,9 +68,9 @@ RTX 4070, before and after in turn.
 | Cold prompt of 58K, s (the same, 2 rounds of 1) | 23.6 | 20.3 | -14 % |
 | Four agents, turns a minute (exclusive, 5 rounds of 32 turns, every pair better) | 38.64 | 39.33 | +1.8 % |
 
-The server's runs have both parts of this page. The prompts ran before the measured share was mended (29 % of
-the rows' cells, now 56), the agents after. The 58K prompts scatter: in another run the build of
-before took 20.2 to 20.7 s, so their gain is not certain.
+The server's runs have both parts of this page. The prompts ran with tiles
+up to 29 % of the rows' cells, the agents with 56, the rule is 50 now. The 58K prompts scatter: in another
+run the build of before took 20.2 to 20.7 s, so their gain is not certain.
 
 Accuracy, logits of 128 rows behind prompts of 4K and 16K in code, German, prose and tool output:
 
@@ -91,6 +91,8 @@ answers a small rounding with other picks of experts, which is likely most of th
 - *Rows put together by likeness* in place of their order: 15 % fewer blocks at most, for a sort on the
   device. Some 1 % of a prompt's kernel time; not built.
 - *`q8` cells loaded in words of 8 bytes*: 1.5 % slower (866 for 853 us).
+- *The share measured at load*: 57 and 52 % on the two cards, a little other each time, and with it the
+  bits of a prompt after every load. Half is the rule.
 - *FP8 or NVFP4 cells* to save the decode: less exact than `q8` at the same size
   ([kv-real-data.md, section 15](../studies/kv-real-data.md)).
 

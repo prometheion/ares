@@ -1379,14 +1379,6 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         Ok(unsafe { ares_cuda::AttentionKernels::attend(self, stream, geo, plan, buffers, scale) }?)
     }
 
-    fn measure_together(&mut self, geo: &CacheGeometry) -> Result<()> {
-        Ok(ares_cuda::AttentionKernels::measure_together(self, geo)?)
-    }
-
-    fn union_share(&self) -> Option<u32> {
-        ares_cuda::AttentionKernels::union_share(self)
-    }
-
     unsafe fn attend_together(
         &self,
         stream: &ares_cuda::Stream,
