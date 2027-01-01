@@ -477,9 +477,12 @@ imported by the other card without an error and carries no data. Worse, the impo
 importer already holds for something else, so a probe that wrote through it corrupted that memory.
 A route into another card's memory (`Route::Peer`, with the sum kernels and the push kernels that
 wrote into it) was built for a driver that might honour the import; it never ran on a card and was
-removed on 2027-01-01 (#42), with the tensor split's sum, which the server refuses on Vulkan. What
-a mesh has is the hand-over of a split by layers, through host pages both cards import, at the
-speed of CUDA's host route.
+removed on 2027-01-01 (#42), with the tensor split's sum, which the server refuses on Vulkan. It
+was tried first, and on two AMD cards (RADV, which imports across cards) it might have worked; it
+never ran on one, and the owner accepted the loss: two AMD cards on RADV now take the staged route,
+slower than a direct one, as AMD's cards run through HIP. What a mesh has is the hand-over of a
+split by layers, through host pages both cards import (two NVIDIA cards), at the speed of CUDA's
+host route.
 
 A split by layers hands its rows over on the best route each pair of neighbours has; a mesh finds it
 by a real exchange when it is made, and the load log names it (`link 0 -> 1: rows go ...`):

@@ -28,10 +28,13 @@ docs), against the 4 250 the plan expected: the mesh and the layout tests were l
 - **`Mesh::verify`.** The plan feared a redesign. It is a check of about 70 lines: a parcel of 4096 floats
   goes over a `Lane` both ways between neighbours, three times, and the bytes are compared. It replaces
   the sums that proved a route. A mesh no longer allocates the per-device inbox for the sums.
-- **The peer route** never worked on the test cards: memory exported as `OPAQUE_FD` or `DMA_BUF` by one
-  card is imported by the other without data (`mesh.rs` keeps these findings in its docs). The exportable
-  memory API in `memory.rs` (`ShareKind`, `SharedMemory`, `new_exportable`, `export`, `import`) and
-  `describe_sharing` in `instance.rs` have no caller now; they stay.
+- **The peer route** never worked on the test cards (two NVIDIA cards): memory exported as `OPAQUE_FD` or
+  `DMA_BUF` by one card is imported by the other without data (`mesh.rs` keeps these findings in its docs).
+  It never ran on an AMD pair either, where RADV imports across cards and the old mesh tried it first, for
+  a split by layers and for `--draft-device`. Two RDNA 2 or 3 cards on RADV now get `Staged`: accepted
+  (owner, 2027-01-01), as AMD runs through HIP. The exportable memory API (`ShareKind`, `SharedMemory`,
+  `new_exportable`, `export`, `import`) went with it; `describe_sharing` in `instance.rs` stays (host-page
+  and timeline facts).
 - **The layouts** were the one NVIDIA-only block: kernels that build the operand of an `mma m16n8k16` in
   registers. What stays of `layout.rs` is `kernels/product.rs`: the product for the file's layout,
   `matrix_bytes`, the activation forms. `tests/layout.rs` became `tests/product.rs`: one test of the
