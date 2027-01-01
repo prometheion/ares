@@ -267,6 +267,10 @@ drive's rate for up to a minute.
   - So an unload is over at once where RAM has room for what only the devices hold. Where it has
     not, the devices are held until the drive has made that room, two minutes at most, as they
     always were until 0.1.1. The stop never gives up what the drive can still take.
+    Checkpoints are the larger part: they lie in RAM already, but in places that go with the
+    devices, and each is copied out through a buffer. The 27B (IQ2_XXS) with four prompts of 5,800
+    tokens, 2.1 GB to write at 19 MB/s: the RTX 4070 was free after 1 s at `--ram 4G` (109 s before)
+    and after 112 s at `--ram 2G` (114 s before).
   - What the drive will not reach (`Stop::look`): whatever lies beyond the bytes it would take in the
     rest of the time if it were twice as fast as in the fastest 5 s it has written so far, once there
     are two such stretches. A drive that stands still has shown no rate: nothing is given up for it,
