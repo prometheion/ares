@@ -337,6 +337,66 @@ impl Rig {
     }
 }
 
+/// The picks that the token table names for the drafted tokens are guessed into RAM, and an
+/// expert that VRAM holds is not read for it: on the 35B IQ3 7607 of 8202 such reads brought
+/// an expert VRAM had, 9 GB in 65 s, from the drive the table's rows come from.
+#[test]
+fn a_guess_does_not_read_what_vram_holds() {
+    // Two RAM slots a layer against four in VRAM: some expert VRAM holds has no copy in RAM.
+    let mut rig = rig(4, 2, recent_first);
+    rig.step(&[&[1, 2][..], &[3, 4][..], &[5, 6][..]]);
+    rig.step(&[&[1, 2][..], &[7, 8][..], &[5, 6][..]]);
+    rig.settle();
+    rig.store.take_stats();
+    let held: Vec<u32> =
+        (0..EXPERTS).filter(|e| rig.store.in_vram(1, *e) && !rig.store.in_ram(1, *e)).collect();
+    assert!(!held.is_empty(), "an expert in VRAM alone");
+    let absent = cold(&rig, 1, 1);
+
+    rig.store.begin_step().unwrap();
+    let mut guessed = held.clone();
+    guessed.extend(&absent);
+    rig.store.guess_experts(1, &guessed);
+    // Given a couple of seconds for the read of the expert no tier held; then a few rounds more
+    // in which reads that should not happen would show.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rig.store.in_ram(1, absent[0]) && Instant::now() < deadline {
+        rig.store.poll().unwrap();
+        rig.store.device_mut(0).run(usize::MAX);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    rig.settle_guesses(|_| true);
+    assert!(rig.store.in_ram(1, absent[0]), "the guess of the expert no tier held was not read");
+    for expert in &held {
+        assert!(!rig.store.in_ram(1, *expert), "expert {expert} is in VRAM and was read to RAM");
+    }
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let stats = rig.store.take_stats();
+    assert_eq!(stats.guess_reads, 1, "only the expert no tier held is read: {stats:?}");
+}
+
+/// A guess for an expert whose demand read is on its way into RAM waits for the lane that read
+/// holds. When it gets to the front, VRAM has taken the expert (its upload has begun): the guess
+/// leaves the list then. It neither reads the expert again nor keeps the store from settling.
+#[test]
+fn a_guess_whose_expert_vram_took_meanwhile_leaves_the_list() {
+    let mut rig = rig(4, 8, |config| {
+        recent_first(config);
+        config.read_lanes = 1;
+    });
+    let named = cold(&rig, 1, 1)[0];
+    rig.store.begin_step().unwrap();
+    assert_eq!(rig.store.routed(1, &[named]).unwrap(), 1);
+    rig.store.guess_experts(1, &[named]);
+    rig.settle();
+    rig.assert_usable(1, named);
+    assert!(rig.store.is_settled(), "the guess is still on the list: {:?}", rig.store);
+    rig.store.end_step().unwrap();
+    rig.settle();
+    assert_eq!(rig.store.take_stats().guess_reads, 0);
+}
+
 #[test]
 fn reads_ahead_start_where_predictions_have_been_picked_more_often_than_not() {
     let mut rig = rig(4, 8, recent_first);

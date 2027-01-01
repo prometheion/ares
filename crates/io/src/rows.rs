@@ -441,9 +441,11 @@ impl RowGather {
 }
 
 /// The bytes of read buffers a [`RowReader`] keeps at the reader at once, over all its
-/// gathers (beside one read for each gather that has none there). The reader hands a drive at
-/// most `Config::queue_depth` (32) chunks at once, and a merged read is at most 256 KiB; this is
-/// twice that, so the drive does not run dry between two polls of the caller. Before (#343) a
+/// gathers (beside one read for each gather that has none there). A merged read is at most
+/// 256 KiB and the reader's default hands a drive at most `Config::queue_depth` (32) chunks at
+/// once; this is twice that, so the drive does not run dry between two polls of the caller. A
+/// reader with a deeper queue (the n-gram table's, 128 blocks of 4 KiB) stays within it as
+/// well: the window bounds the buffers, not the depth. Before (#343) a
 /// gather submitted every read at once: a pass of 32 768 tokens of the 35B asks for 524 288
 /// rows, each its own read of a block, and held a buffer of 4 KiB for every one until it came
 /// back, 2 GiB outside `--ram` that the pool then kept for good.
