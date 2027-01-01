@@ -3572,6 +3572,33 @@ fn entries_stay_true_when_the_copies_out_of_slots_run_late() {
     }
 }
 
+/// A step right after the tier gave memory back: the host names the new slots of the experts that
+/// moved to a step of many rows, whose kernels take the addresses from it. What the step waits for
+/// covers the moves, on a device that runs the copies out of slots last.
+#[test]
+fn a_step_waits_for_the_experts_that_moved_when_memory_went_back() {
+    let piece = 2 * SLOT_BYTES;
+    let mut rig = rig_vram_lagging(8, 16, piece, |_| {});
+    for step in 0..4 {
+        let picks: Vec<Vec<u32>> = (0..LAYERS)
+            .map(|l| (0..8).map(|e| (e * 2 + step + l as u32) % EXPERTS).collect())
+            .collect();
+        let picks: Vec<&[u32]> = picks.iter().map(Vec::as_slice).collect();
+        rig.step(&picks);
+    }
+    let moves = rig.store.stats().scratch_moves;
+    rig.store.set_vram_target(0, 24 * SLOT_BYTES - piece);
+    assert_eq!(rig.store.shrink_vram(0, Duration::from_secs(1)).unwrap(), 1);
+    assert!(rig.store.stats().scratch_moves > moves, "nothing moved");
+    rig.store.device_mut(0).fence();
+    for (layer, expert) in (0..LAYERS).flat_map(|l| (0..EXPERTS).map(move |e| (l, e))) {
+        if let Some(slot) = rig.store.vram_slot(layer, expert) {
+            assert_eq!(rig.store.device(0).entry(layer, expert), slot as i32);
+            rig.assert_usable(layer, expert);
+        }
+    }
+}
+
 /// A slot across the edge of two pieces needs both: it goes with the first of them.
 #[test]
 fn a_slot_across_two_pieces_goes_with_either() {

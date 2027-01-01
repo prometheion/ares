@@ -104,7 +104,8 @@ pub trait SlotDevice {
     /// the copies out of slots enqueued so far, the moves among them: a move
     /// writes its expert's entry on the stream of copies out of slots, and a
     /// later entry of the same expert (its eviction, a new upload) must not
-    /// overtake it on the other stream.
+    /// overtake it on the other stream. The next step waits for the moves
+    /// ([`Slots::fence`]).
     fn order(&mut self) -> Result<(), StoreError> {
         Ok(())
     }
@@ -650,8 +651,9 @@ impl<B: SlotMemory> Slots<B> {
     /// has removed every table entry whose removal was enqueued so far. A
     /// step's stream calls it before its first expert kernel: what the store
     /// evicted between the steps is then gone from the tables before a
-    /// router can find it. Copies that were enqueued after the last removal
-    /// are not waited for.
+    /// router can find it. The same for the moves of experts between slots, which
+    /// [`SlotDevice::order`] follows: the host gives a step of many rows the addresses of the new
+    /// slots. Copies that were enqueued after the last removal or move are not waited for.
     pub fn fence(&mut self, stream: &B::Stream) -> Result<(), StoreError> {
         if self.removed {
             stream.wait_event(&self.fence)?;
@@ -942,6 +944,10 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
         // What the stream waits for, the step waits for with it.
         self.sent[0] = true;
         self.spare.push(event);
+        // What `fence` waits for: the moves, whose entries the kernels of a step read, and whose slots the
+        // host names to a step of many rows as soon as they are enqueued.
+        self.fence.record(&self.stream)?;
+        self.removed = true;
         Ok(())
     }
 
