@@ -15,7 +15,7 @@ load; it picks `mm_h`), the mesh's routes `Host` and `Staged` and the lanes of a
 
 | Package | What | Lines |
 | --- | --- | --- |
-| 1 Gate | The NVIDIA architecture classes and driver rows, `MatrixGate::Trusted`, `check_cooperative_matrices`, `ARES_TEST_VULKAN_CHECK_MATRICES`, the Intel Windows-driver row, the Qualcomm fault-report row. Every device with matrices is checked at load against the host; NVIDIA's proprietary driver and NVK fall to "not known", so they are checked. | 13 files, +84 -250 |
+| 1 Gate | The NVIDIA architecture classes and driver rows, `MatrixGate::Trusted`, `check_cooperative_matrices`, `ARES_TEST_VULKAN_CHECK_MATRICES`, the Intel Windows-driver row. The Qualcomm fault-report row stays (its driver crashed on an Adreno 840). Every device with matrices is checked at load against the host; NVIDIA's proprietary driver and NVK fall to "not known", so they are checked. | 13 files, +84 -250 |
 | 2 Mesh | `Route::Peer`, the sum kernels (`mesh_sum`, `mesh_push`, `mesh_poll_test`), `device_groups`, `vk_mesh_probe`, the sums of `tests/mesh.rs` and of `vk_link_bench`. The Vulkan `Mesh::sum_f32` answers "not built"; the server refuses a tensor split on Vulkan already. | 12 files, +208 -2263 (`mesh.rs` 1405 to 627) |
 | 3 Layouts | `Layout`, `LayoutTable`, the rearrangement, the layout probes and table, the `mml_*` shaders (84 modules, 1 119 lines) and `coop_layout_check*`, `vk_layout_bench`, the layout arms of `vk_mm_bench`, the layout hooks of `Kernels` and `Prefill`; in `ares-gpu` the answers `File` and `false`. | 22 files, +581 -3249 |
 | 4 Benches | `vk_steady_bench`, the `VK_NV_cooperative_matrix` half of `vk_coop_probe`; the page keeps the first paragraph and "Whom it meets" of NVIDIA's profiling of pipelines. | 4 files, +12 -280 |

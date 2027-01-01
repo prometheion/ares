@@ -768,8 +768,11 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let int16 = features.features.shader_int16 == vk::TRUE;
         storage_16bit = v11.storage_buffer16_bit_access == vk::TRUE;
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
-        // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes it.
-        device_fault = has_fault && fault_features.device_fault == vk::TRUE;
+        // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes
+        // it. Qualcomm's own driver is left out (`gate::fault_reports_safe`).
+        device_fault = has_fault
+            && fault_features.device_fault == vk::TRUE
+            && gate::fault_reports_safe(&facts);
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         full_subgroups = size_features.compute_full_subgroups == vk::TRUE;

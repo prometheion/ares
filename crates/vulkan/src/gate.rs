@@ -185,6 +185,12 @@ pub(crate) fn integer_dot_broken(facts: &DeviceFacts) -> Option<&'static str> {
     )
 }
 
+/// Whether the device's fault reports may be read: not on Qualcomm's own driver, whose
+/// `vkGetDeviceFaultInfoEXT` crashed on an Adreno 840 (llama.cpp #30649).
+pub(crate) fn fault_reports_safe(facts: &DeviceFacts) -> bool {
+    facts.driver != vk::DriverId::QUALCOMM_PROPRIETARY
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +387,15 @@ mod tests {
         assert_eq!(MatrixGate::Absent.to_string(), "no cooperative matrices");
         assert_eq!(MatrixGate::Checked("checked".into()).to_string(), "checked");
         assert_eq!(MatrixGate::Off("no".into()).to_string(), "off: no");
+    }
+
+    /// A device's fault reports are read on every driver but Qualcomm's own.
+    #[test]
+    fn fault_reports_are_not_read_on_qualcomms_own_driver() {
+        assert!(!fault_reports_safe(&adreno(true)));
+        assert!(fault_reports_safe(&nvidia(vk::DriverId::NVIDIA_PROPRIETARY)));
+        assert!(fault_reports_safe(&rdna(vk::DriverId::MESA_RADV, 16, false, true)));
+        assert!(fault_reports_safe(&bare(QUALCOMM, vk::DriverId::MESA_TURNIP)));
     }
 
     /// Turnip computes the packed dot product wrong on Adreno 6xx (the device id's top byte).
