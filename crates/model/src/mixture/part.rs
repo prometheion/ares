@@ -966,6 +966,16 @@ impl<B: MixtureGpu> Part<B> {
         }
     }
 
+    /// Which many-row kernels run the experts of each shape, at a plan of each tile of
+    /// [`ares_gpu::ROWS_TILES`]: what the wide steps' state measured, for the shapes it did.
+    pub fn expert_rows_choices(&self) -> Vec<(ExpertShape, Vec<ares_gpu::RowsChoice>)> {
+        let Some(wide) = &self.wide_state else { return Vec::new() };
+        let of = |shape: &ExpertShape| -> Option<Vec<ares_gpu::RowsChoice>> {
+            ares_gpu::ROWS_TILES.iter().map(|tile| wide.kernels.rows_choice(shape, *tile)).collect()
+        };
+        self.expert_shapes().into_iter().filter_map(|s| of(&s).map(|c| (s, c))).collect()
+    }
+
     /// What `Part::measure_experts` chose, per shape.
     pub fn expert_choices(&self) -> Vec<(ExpertShape, ExpertChoice)> {
         self.expert_shapes().into_iter().map(|s| (s, self.experts.choice(&s))).collect()

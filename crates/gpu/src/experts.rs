@@ -13,7 +13,7 @@
 
 use crate::{
     DevicePtr, ExpertChoice, ExpertSample, ExpertShape, ExpertTable, Gpu, InRamPrice, PlannedRows,
-    Prune, PruneLayer, Result,
+    Prune, PruneLayer, Result, RowsChoice, RowsForm, RowsSection,
 };
 
 /// The router and the decode kernels of the experts on a device, with
@@ -180,6 +180,28 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
     /// Makes the kernels of the experts of `shapes` now where the backend makes a kernel at its
     /// first launch, so that no prompt pays for it.
     fn prepare(&self, shapes: &[ExpertShape]) -> Result<()>;
+    /// Measures which of their kernels run experts of `shapes` on the device, where a backend has several
+    /// that differ in their arithmetic (`ares_cuda::ExpertRowKernels::measure`). Without it the most exact run.
+    fn measure(&self, shapes: &[ExpertShape]) -> Result<()>;
+    /// The form of the rows that a call for experts of `shape` reads whose plan has items of up to `tile`
+    /// pairs.
+    fn rows_form(&self, shape: &ExpertShape, tile: u32) -> RowsForm;
+    /// What was measured for experts of `shape` at items of `tile` pairs.
+    fn rows_choice(&self, shape: &ExpertShape, tile: u32) -> Option<RowsChoice>;
+    /// Where the parts of `n_rows` rows of `form` lie, each at the same place for every row: the values,
+    /// the scales of a row's chunks where the form has them, the row's factor.
+    fn rows_sections(shape: &ExpertShape, form: RowsForm, n_rows: u32) -> [RowsSection; 3];
+    /// Makes `n_rows` rows of `form` at `rows` of the f32 `values`.
+    unsafe fn prepare_rows(
+        &self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        form: RowsForm,
+        n_rows: u32,
+        values: DevicePtr,
+        rows: DevicePtr,
+    ) -> Result<()>;
     /// The tile (pairs of an item, one of `ares_cuda::ROWS_TILES`) the kernels take for
     /// `n_rows` rows of `shape`.
     fn tile_for(shape: &ExpertShape, n_rows: u32) -> u32;

@@ -9,7 +9,7 @@
 use ares_core::units::Bytes;
 use ares_cuda::{
     ExpertChoice, ExpertShape, Fp4Times, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS,
-    ReadChoice,
+    ReadChoice, RowsChoice,
 };
 use ares_gpu::{
     GangChoice, LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels,
@@ -355,6 +355,32 @@ pub(crate) fn experts_line(choices: &[(ExpertShape, ExpertChoice)]) -> Option<St
         format!(
             "experts' decode kernels measured (us a layer at 1, 2, 4 and 8 rows): {}",
             probed.join("; ")
+        )
+    })
+}
+
+/// The log's line of the experts' many-row kernels of one device, without its number: per shape the
+/// arithmetic that plans of each tile take, and the probe's times of the three; `None` where
+/// nothing was measured.
+pub(crate) fn expert_rows_line(choices: &[(ExpertShape, Vec<RowsChoice>)]) -> Option<String> {
+    const NAMES: [&str; 3] = ["f16 with f32 sums", "f16", "bytes"];
+    let shapes: Vec<String> = choices
+        .iter()
+        .map(|(shape, tiles)| {
+            let taken = join(tiles.iter().map(|c| NAMES[c.chosen.min(2)].to_owned()), ", ");
+            let times = join(
+                tiles.iter().map(|c| join(c.us.iter().map(|us| format!("{us:.0}")), " / ")),
+                ", ",
+            );
+            format!("{} / {}: {taken} ({times})", shape.gate_ty.name(), shape.down_ty.name())
+        })
+        .collect();
+    (!shapes.is_empty()).then(|| {
+        format!(
+            "experts' many-row kernels measured at items of 8, 16, 32 and 64 rows (us of the probe's \
+             layer: {}): {}",
+            NAMES.join(" / "),
+            shapes.join("; ")
         )
     })
 }
@@ -798,5 +824,29 @@ mod tests {
              failed): the first kernels"
         );
         assert_eq!(experts_line(&choices[1..2]), None);
+    }
+
+    #[test]
+    fn the_many_row_line_names_the_arithmetic_of_each_tile() {
+        let shape = ExpertShape {
+            n_embd: 2048,
+            n_ff: 512,
+            n_experts: 256,
+            top_k: 8,
+            gate_ty: GgmlType::IQ3_S,
+            down_ty: GgmlType::Q6_K,
+            form: ares_cuda::ExpertForm::PLAIN,
+        };
+        let tiles = vec![
+            RowsChoice { us: [100.0, 80.4, 90.0], chosen: 1 },
+            RowsChoice { us: [300.0, 200.0, 150.0], chosen: 2 },
+        ];
+        assert_eq!(
+            expert_rows_line(&[(shape, tiles)]).unwrap(),
+            "experts' many-row kernels measured at items of 8, 16, 32 and 64 rows (us of the probe's \
+             layer: f16 with f32 sums / f16 / bytes): iq3_s / q6_K: f16, bytes (100 / 80 / 90, \
+             300 / 200 / 150)"
+        );
+        assert_eq!(expert_rows_line(&[]), None);
     }
 }

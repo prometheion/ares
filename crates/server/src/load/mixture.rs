@@ -53,7 +53,9 @@ use super::devices::{
 use super::files::{chat_options, drafter_files, lora_set, open_projector, read_vocabulary};
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
-use super::products::{dflash_layouts_line, experts_line, mixer_reads_line, products_line};
+use super::products::{
+    dflash_layouts_line, expert_rows_line, experts_line, mixer_reads_line, products_line,
+};
 use super::ram::{Budget, Rest};
 use super::split;
 use super::start::Engine;
@@ -2460,6 +2462,9 @@ fn log_taken<B: MixtureGpu>(
         if let Some(line) = experts_line(&report.experts) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
+        if let Some(line) = expert_rows_line(&report.expert_rows) {
+            tracing::info!("device {}: {line}", h.device.ordinal());
+        }
         if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
@@ -2872,6 +2877,7 @@ mod tests {
             full_rate: false,
             paths: Vec::new(),
             experts: Vec::new(),
+            expert_rows: Vec::new(),
             mixer_reads: Vec::new(),
             dflash: None,
             ledger: Vec::new(),

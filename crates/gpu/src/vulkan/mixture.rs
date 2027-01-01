@@ -434,6 +434,56 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
         Ok(ares_vulkan::ExpertRowKernels::prepare(self, &shapes)?)
     }
 
+    /// Nothing: [`crate::ExpertRowKernels::prepare`] measured what there is to choose, and the kernels
+    /// make bytes of the f16 rows themselves.
+    fn measure(&self, _: &[ExpertShape]) -> Result<()> {
+        Ok(())
+    }
+
+    fn rows_form(&self, _: &ExpertShape, _: u32) -> crate::RowsForm {
+        crate::RowsForm::Halves
+    }
+
+    fn rows_choice(&self, _: &ExpertShape, _: u32) -> Option<crate::RowsChoice> {
+        None
+    }
+
+    fn rows_sections(
+        shape: &ExpertShape,
+        _: crate::RowsForm,
+        n_rows: u32,
+    ) -> [crate::RowsSection; 3] {
+        let (bytes, at) = <ares_vulkan::Kernels as crate::Kernels<Vulkan>>::f16_activation_sections(
+            shape.n_embd,
+            n_rows,
+        );
+        [(0, bytes), (0, 0), (at, 4)].map(|(at, bytes)| crate::RowsSection { at, bytes })
+    }
+
+    unsafe fn prepare_rows(
+        &self,
+        kernels: &ares_vulkan::Kernels,
+        stream: &Stream,
+        shape: &ExpertShape,
+        _: crate::RowsForm,
+        n_rows: u32,
+        values: DevicePtr,
+        rows: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantees are those of the function called.
+        unsafe {
+            crate::Kernels::<Vulkan>::prepare_prefill_activations(
+                kernels,
+                stream,
+                crate::PrefillPath::F16,
+                values,
+                rows,
+                shape.n_embd,
+                n_rows,
+            )
+        }
+    }
+
     fn tile_for(shape: &ExpertShape, n_rows: u32) -> u32 {
         ares_vulkan::ExpertRowKernels::tile_for(&vk_expert_shape(shape), n_rows)
     }

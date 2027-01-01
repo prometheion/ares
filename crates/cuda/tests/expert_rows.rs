@@ -26,7 +26,7 @@
 use ares_core::GgmlType;
 use ares_cuda::{
     Activation, BiasOn, Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels,
-    PrefillPath, ROWS_TILES, RouterForm, RowsPlan, Score, Stream,
+    PrefillPath, ROWS_TILES, RouterForm, RowsForm, RowsPlan, Score, Stream,
 };
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
 use common::{Rng, bytes_f32, f32_bytes, gpus};
@@ -44,6 +44,8 @@ struct Layer<'a> {
     shape: ExpertShape,
     /// Expert -> (gate, up, down) in the file's bytes.
     expert: Box<dyn Fn(u32) -> [Vec<u8>; 3] + 'a>,
+    /// The form of rows the kernels written once run it in; `None`: the first kernels.
+    form: Option<RowsForm>,
 }
 
 fn synthetic_layer(gate_ty: GgmlType, n_experts: u32, top_k: u32, seed: u64) -> Layer<'static> {
@@ -110,7 +112,7 @@ fn layer_of(
             ]
         })
         .collect();
-    Layer { name, shape, expert: Box::new(move |e| experts[e as usize].clone()) }
+    Layer { name, shape, expert: Box::new(move |e| experts[e as usize].clone()), form: None }
 }
 
 /// The picks of the rows: `n_rows * top_k` expert ids and as many weights.
@@ -441,7 +443,11 @@ fn run_rounds(
 ) -> Run {
     let present = |e: u32| rounds.iter().any(|r| r(e));
     let shape = &layer.shape;
-    let rows = ExpertRowKernels::load(device).unwrap();
+    let mut rows = ExpertRowKernels::load(device).unwrap();
+    if let Some(form) = layer.form {
+        rows = rows.forced(form);
+        assert_eq!(rows.rows_form(shape, tile), form, "{}", layer.name);
+    }
     let kernels = Kernels::load(device).unwrap();
     let stream = Stream::new(device, 0).unwrap();
     let n = shape.n_embd as usize;
@@ -514,16 +520,8 @@ fn run_rounds(
     // SAFETY: every buffer was sized for this shape, number of rows and tile; the
     // tables name slots of the pool that hold the experts.
     unsafe {
-        kernels
-            .prepare_prefill_activations(
-                &stream,
-                PrefillPath::F16,
-                x_buf.ptr(),
-                act.ptr(),
-                shape.n_embd,
-                n_rows,
-            )
-            .unwrap();
+        let form = rows.rows_form(shape, tile);
+        rows.prepare_rows(&kernels, &stream, shape, form, n_rows, x_buf.ptr(), act.ptr()).unwrap();
         rows.plan_rows(&stream, shape, n_rows, tile, record_buf.ptr(), plan.ptr(), 1).unwrap();
         stream.fill(sum.ptr(), 0, sum.len() as usize).unwrap();
         for at in 0..=rounds.len() {
@@ -563,25 +561,41 @@ fn run_rounds(
 
 /// The hidden values of the pair at sorted position `pos` as the device left them, in
 /// the order of the matrix rows.
-fn device_hidden(shape: &ExpertShape, n_rows: u32, run: &Run, pos: usize) -> Vec<f64> {
+fn device_hidden(layer: &Layer<'_>, n_rows: u32, run: &Run, pos: usize) -> Vec<f64> {
+    let shape = &layer.shape;
     let (ff, pairs) = (shape.n_ff as usize, (n_rows * shape.top_k) as usize);
-    let scales_at = (2 * ff * pairs).next_multiple_of(16);
-    let value = |i: usize| -> f64 {
-        let at = 2 * (pos * ff + i);
+    let half = |at: usize| -> f64 {
         f64::from(ares_quant::f16_to_f32(u16::from_le_bytes([run.hidden[at], run.hidden[at + 1]])))
     };
-    let scale = |tile: usize| -> f64 {
-        let at = scales_at + 4 * (tile * pairs + pos);
-        f64::from(f32::from_le_bytes(run.hidden[at..at + 4].try_into().unwrap()))
-    };
-    // Within each 16 values the device stores row r and row r + 8 side by side.
-    (0..ff)
-        .map(|j| {
-            let (group, r) = (j / 16, j % 16);
-            let at = group * 16 + 2 * (r % 8) + r / 8;
-            value(at) * scale(j / 64)
-        })
-        .collect()
+    let float =
+        |at: usize| f64::from(f32::from_le_bytes(run.hidden[at..at + 4].try_into().unwrap()));
+    match layer.form {
+        // Within each 16 values the first kernels store row r and row r + 8 side by side, and the
+        // scales of 64 values lie by blocks.
+        None => (0..ff)
+            .map(|j| {
+                let (group, r) = (j / 16, j % 16);
+                let at = group * 16 + 2 * (r % 8) + r / 8;
+                half(2 * (pos * ff + at)) * float(2 * ff * pairs + 4 * (j / 64 * pairs + pos))
+            })
+            .collect(),
+        // The kernels written once: in order, the scales of 128 values by pairs.
+        Some(form) => {
+            let pitch = match form {
+                RowsForm::Bytes => (ff.div_ceil(64) | 1) * 64,
+                RowsForm::Halves => 2 * ff + ff / 512 * 16,
+            };
+            (0..ff)
+                .map(|j| {
+                    let value = match form {
+                        RowsForm::Bytes => f64::from(run.hidden[pos * pitch + j] as i8),
+                        RowsForm::Halves => half(pos * pitch + 2 * j),
+                    };
+                    value * float(pitch * pairs + 4 * (pos * (ff / 128) + j / 128))
+                })
+                .collect()
+        }
+    }
 }
 
 struct Deviation {
@@ -640,7 +654,7 @@ fn check_layer_against(
             continue;
         }
         let pos = plan.position(pair as u32).unwrap() as usize;
-        let got = device_hidden(shape, n_rows, &run, pos);
+        let got = device_hidden(layer, n_rows, &run, pos);
         hidden_pairs.extend(got.into_iter().zip(exact.hidden[pair].iter().copied()));
     }
     let dev = Deviation { out, hidden: relative_rms(hidden_pairs.into_iter()) };
@@ -736,6 +750,90 @@ fn experts_of_every_activation_match_the_reference() {
     }
 }
 
+/// The types the kernels written once have a reader for (`kernels/expertrows_read.cuh`).
+const READ: [GgmlType; 12] = [
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::Q8_0,
+    GgmlType::IQ4_XS,
+    GgmlType::IQ3_S,
+    GgmlType::IQ3_XXS,
+    GgmlType::IQ2_S,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ2_XXS,
+    GgmlType::Q2_0,
+    GgmlType::IQ1_M,
+];
+
+/// How far the kernels of a form may be from the exact layer, rms of the whole: f16 values hold what the
+/// first kernels do; bytes of the rows, the weights and the hidden values lose about a hundredth each.
+fn bound(form: Option<RowsForm>) -> f64 {
+    if form == Some(RowsForm::Bytes) { 3.5e-2 } else { 2e-3 }
+}
+
+/// The same for one row, whose own values can round worse than the whole's: 3.7e-2 was the furthest of 200.
+fn bound_of_a_row(form: Option<RowsForm>) -> f64 {
+    if form == Some(RowsForm::Bytes) { 5e-2 } else { 2e-3 }
+}
+
+/// Every type in both forms of the kernels written once, as gate and up and as down, with a gate and
+/// without, on every tile: at the widths of the made-up layers and of a real one, whose rows of weights begin
+/// at every offset from 16 bytes their type allows.
+#[test]
+fn experts_in_both_forms_match_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    let steps = [
+        (1u32, 8u32, Pattern::Random),
+        (9, 16, Pattern::OneExpertTakesEveryRow),
+        (30, 32, Pattern::EveryRowDifferent),
+        (70, 64, Pattern::Skewed),
+    ];
+    let ungated = Activation::SquaredRelu { bound: 16.0 };
+    for form in [RowsForm::Halves, RowsForm::Bytes] {
+        for (i, ty) in READ.into_iter().enumerate() {
+            let seed = 300 + i as u64;
+            for (gate_ty, down_ty) in [(ty, GgmlType::Q2_0), (GgmlType::Q8_0, ty)] {
+                for activation in [Activation::PLAIN, ungated] {
+                    let layer = synthetic_layer_in(gate_ty, down_ty, activation, 24, 4, seed);
+                    let layer = Layer { form: Some(form), ..layer };
+                    check_layer_of_types(gpus, &layer, seed, &steps);
+                }
+                let shape = wide_shape(gate_ty, down_ty);
+                let name = format!("{gate_ty} and {down_ty}, {} x {}", shape.n_embd, shape.n_ff);
+                let layer = layer_of(name, shape, seed, &mut random_blocks_of_one_size);
+                let layer = Layer { form: Some(form), ..layer };
+                check_layer_of_types(gpus, &layer, seed, &wide_steps());
+            }
+        }
+    }
+}
+
+/// The measurement at load: both roles of a shape are timed at every tile, a form of rows is chosen from
+/// them, and bytes never for a plan of few pairs an expert.
+#[test]
+fn the_kernels_of_a_shape_are_measured() {
+    let Some(gpus) = gpus() else { return };
+    let shape = wide_shape(GgmlType::IQ3_S, GgmlType::Q6_K);
+    let shape = ExpertShape { n_ff: 512, ..shape };
+    for device in gpus {
+        let rows = ExpertRowKernels::load(device).unwrap();
+        assert_eq!(rows.rows_choice(&shape, 64), None);
+        let started = std::time::Instant::now();
+        rows.measure(&[shape]).unwrap();
+        let took = started.elapsed().as_secs_f64() * 1e3;
+        for tile in ROWS_TILES {
+            let choice = rows.rows_choice(&shape, tile).expect("measured");
+            eprintln!("{}: tile {tile}: {choice:?}", device.info().name);
+            assert!(choice.us.iter().all(|us| us.is_finite() && *us > 0.0));
+            let bytes = rows.rows_form(&shape, tile) == RowsForm::Bytes;
+            assert_eq!(bytes, choice.chosen == 2);
+            assert!(!bytes || tile >= 32);
+        }
+        eprintln!("{}: measured in {took:.0} ms", device.info().name);
+    }
+}
+
 /// Runs `layer` with each of `steps` (rows, tile, picks) on every device and holds the
 /// hidden values and the output to the bound of the types the kernels were written for.
 fn check_layer_of_types(
@@ -750,7 +848,15 @@ fn check_layer_of_types(
     let mut worst = (0.0f64, 0.0f64);
     for (n_rows, tile, pattern) in steps {
         let (n_rows, tile) = (*n_rows, *tile);
-        let x = activations(&mut rng, n_rows, n);
+        let mut x = activations(&mut rng, n_rows, n);
+        if layer.form == Some(RowsForm::Bytes) {
+            // Rows that are bytes without a rest, so that what is off is the weights' rounding and the
+            // hidden values', and a fault in either shows.
+            for chunk in x.chunks_mut(128) {
+                chunk.iter_mut().for_each(|v| *v = (below(&mut rng, 255) as f32 - 127.0) / 64.0);
+                chunk[below(&mut rng, 128) as usize] = -127.0 / 64.0;
+            }
+        }
         let picks = picks(pattern, &layer.shape, n_rows, &mut rng);
         let exact = exact(layer, &x, &picks, n_rows, &|_| true);
         for device in gpus {
@@ -766,9 +872,9 @@ fn check_layer_of_types(
             // rounding of the activations to f16 turns some near zero, and weighs more.
             let activation = layer.shape.form.activation;
             let tight = matches!(activation, Activation::SwiGlu { clamp: Some(c) } if c < 1.0);
-            let bound = if tight { 1.2e-2 } else { 2e-3 };
-            assert!(dev.hidden <= bound, "{}: hidden values off by {}", layer.name, dev.hidden);
-            assert!(dev.out <= bound, "{}: output off by {}", layer.name, dev.out);
+            let most = if tight { 1.2e-2 } else { bound(layer.form) };
+            assert!(dev.hidden <= most, "{}: hidden values off by {}", layer.name, dev.hidden);
+            assert!(dev.out <= most, "{}: output off by {}", layer.name, dev.out);
             worst = (worst.0.max(dev.hidden), worst.1.max(dev.out));
         }
     }
@@ -906,8 +1012,16 @@ fn missing_experts_are_reported_and_not_read() {
 #[test]
 fn a_row_gets_the_same_hidden_values_alone_and_in_a_batch() {
     let Some(gpus) = gpus() else { return };
-    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS, GgmlType::IQ1_M] {
-        let layer = synthetic_layer(gate_ty, 40, 4, 21);
+    for (gate_ty, form) in [
+        (GgmlType::IQ2_S, None),
+        (GgmlType::IQ2_XXS, None),
+        (GgmlType::IQ1_M, None),
+        (GgmlType::IQ2_S, Some(RowsForm::Halves)),
+        (GgmlType::Q4_K, Some(RowsForm::Halves)),
+        (GgmlType::IQ2_S, Some(RowsForm::Bytes)),
+        (GgmlType::Q4_K, Some(RowsForm::Bytes)),
+    ] {
+        let layer = Layer { form, ..synthetic_layer(gate_ty, 40, 4, 21) };
         let shape = &layer.shape;
         let n = shape.n_embd as usize;
         let mut rng = Rng(99);
@@ -921,7 +1035,7 @@ fn a_row_gets_the_same_hidden_values_alone_and_in_a_batch() {
             let hidden: Vec<Vec<f64>> = (row * k..(row + 1) * k)
                 .map(|pair| {
                     let pos = plan.position(pair as u32).unwrap() as usize;
-                    device_hidden(shape, rows, run, pos)
+                    device_hidden(&layer, rows, run, pos)
                 })
                 .collect();
             assert_eq!(picks.ids.len(), rows as usize * k);
@@ -968,7 +1082,13 @@ fn a_row_gets_the_same_hidden_values_alone_and_in_a_batch() {
 #[test]
 fn rows_of_any_magnitude_keep_their_precision() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_XXS, 40, 4, 5);
+    for form in [None, Some(RowsForm::Halves), Some(RowsForm::Bytes)] {
+        rows_of_any_magnitude_in(gpus, form);
+    }
+}
+
+fn rows_of_any_magnitude_in(gpus: &[Device], form: Option<RowsForm>) {
+    let layer = Layer { form, ..synthetic_layer(GgmlType::IQ2_XXS, 40, 4, 5) };
     let shape = &layer.shape;
     let n = shape.n_embd as usize;
     let mut rng = Rng(3);
@@ -988,7 +1108,7 @@ fn rows_of_any_magnitude_keep_their_precision() {
                     .zip(&exact.out[row * n..(row + 1) * n])
                     .map(|(g, e)| (f64::from(*g), *e)),
             );
-            assert!(dev <= 2e-3, "row {row}: off by {dev}");
+            assert!(dev <= bound_of_a_row(form), "{form:?}: row {row}: off by {dev}");
         }
     }
 }
@@ -1001,8 +1121,13 @@ fn rows_of_any_magnitude_keep_their_precision() {
 #[test]
 fn a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds() {
     let Some(gpus) = gpus() else { return };
-    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ1_M] {
-        let layer = synthetic_layer(gate_ty, 40, 8, 61);
+    for (gate_ty, form) in [
+        (GgmlType::IQ2_S, None),
+        (GgmlType::IQ1_M, None),
+        (GgmlType::IQ2_S, Some(RowsForm::Halves)),
+        (GgmlType::IQ1_M, Some(RowsForm::Bytes)),
+    ] {
+        let layer = Layer { form, ..synthetic_layer(gate_ty, 40, 8, 61) };
         let shape = &layer.shape;
         let n = shape.n_embd as usize;
         let mut rng = Rng(0x5eed);
@@ -1055,7 +1180,7 @@ fn a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds() {
                         .zip(&exact.out[row * n..(row + 1) * n])
                         .map(|(g, e)| (f64::from(*g), *e)),
                 );
-                assert!(dev <= 2e-3, "{gate_ty}: row {row}: off by {dev}");
+                assert!(dev <= bound_of_a_row(form), "{gate_ty}: row {row}: off by {dev}");
             }
         }
     }
@@ -1151,6 +1276,7 @@ fn experts_on_real_tensors() {
                     gguf.data(down)[e * down_bytes..(e + 1) * down_bytes].to_vec(),
                 ]
             }),
+            form: None,
         };
         for (n_rows, tile) in [(1u32, 8u32), (5, 16), (12, 8)] {
             let x = activations(&mut rng, n_rows, shape.n_embd);
