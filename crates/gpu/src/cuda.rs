@@ -2912,6 +2912,44 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         Ok(())
     }
 
+    fn measure(&self, shapes: &[crate::ExpertShape]) -> Result<Vec<crate::ExpertShape>> {
+        Ok(ares_cuda::ExpertRowKernels::measure(self, shapes)?)
+    }
+
+    fn rows_form(&self, shape: &crate::ExpertShape, tile: u32) -> crate::RowsForm {
+        ares_cuda::ExpertRowKernels::rows_form(self, shape, tile)
+    }
+
+    fn rows_choice(&self, shape: &crate::ExpertShape, tile: u32) -> Option<crate::RowsChoice> {
+        ares_cuda::ExpertRowKernels::rows_choice(self, shape, tile)
+    }
+
+    fn rows_sections(
+        shape: &crate::ExpertShape,
+        form: crate::RowsForm,
+        n_rows: u32,
+    ) -> [crate::RowsSection; 3] {
+        ares_cuda::ExpertRowKernels::rows_sections(shape, form, n_rows)
+    }
+
+    unsafe fn prepare_rows(
+        &self,
+        kernels: &ares_cuda::Kernels,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        form: crate::RowsForm,
+        n_rows: u32,
+        values: DevicePtr,
+        rows: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::prepare_rows`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::prepare_rows(
+                self, kernels, stream, shape, form, n_rows, values, rows,
+            )
+        }?)
+    }
+
     fn tile_for(shape: &crate::ExpertShape, n_rows: u32) -> u32 {
         ares_cuda::ExpertRowKernels::tile_for(shape, n_rows)
     }

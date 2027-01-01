@@ -377,11 +377,16 @@ static __device__ __forceinline__ void ares_er_down_amd(
                 const float w = weight_sm[col];
                 const uint32_t at = row0 + 4 * half;
                 if (atomic != 0) {
-                    unsigned long long* dst = sum + static_cast<size_t>(rows_sm[col]) * n_embd + at;
+                    int high[4][2];
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
-                        atomicAdd(dst + i, ares_er_fixed(v0[i] * w));
-                        atomicAdd(dst + 8 + i, ares_er_fixed(v1[i] * w));
+                        high[i][0] = ares_er_sum_low(sum, n_embd, rows_sm[col], at + i, ares_er_fixed(v0[i] * w));
+                        high[i][1] = ares_er_sum_low(sum, n_embd, rows_sm[col], at + 8 + i, ares_er_fixed(v1[i] * w));
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        ares_er_sum_high(sum, n_embd, rows_sm[col], at + i, high[i][0]);
+                        ares_er_sum_high(sum, n_embd, rows_sm[col], at + 8 + i, high[i][1]);
                     }
                 } else {
                     float* dst = scratch + static_cast<size_t>(item.first + col) * n_embd + at;

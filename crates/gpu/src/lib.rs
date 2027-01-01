@@ -79,8 +79,8 @@ pub use ares_cuda::{
 pub use ares_cuda::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertSample, ExpertShape, FarExpert,
     HostShare, InRamPrice, NearEntry, PlannedRows, PredictedList, Prune, PruneLayer, PruneRule,
-    PruneWeights, ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout,
-    hidden_position,
+    PruneWeights, ROWS_TILES, RouteGroup, RouteRecord, RowsChoice, RowsForm, RowsItem, RowsPlan,
+    RowsPlanLayout, RowsSection, hidden_position,
 };
 pub use ares_cuda::{GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk, GangChoice, Gangs, Lent};
 pub use ares_cuda::{

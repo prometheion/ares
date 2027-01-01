@@ -95,8 +95,8 @@ pub use escape::Escape;
 pub use experts::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample,
     ExpertShape, FarExpert, HostShare, InRamPrice, NearEntry, PlannedRows, PredictedList, Prune,
-    PruneLayer, PruneRule, PruneWeights, ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan,
-    RowsPlanLayout, hidden_position,
+    PruneLayer, PruneRule, PruneWeights, ROWS_TILES, RouteGroup, RouteRecord, RowsChoice, RowsForm,
+    RowsItem, RowsPlan, RowsPlanLayout, RowsSection, hidden_position,
 };
 pub use graph::{Graph, GraphExec};
 pub use hip::Gfx;

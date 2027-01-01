@@ -485,7 +485,8 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
         let held = Kernels::<B>::planned_hidden_bytes(&shape, rows, n_pairs);
         let hidden = s.zeros(held);
         let (at, items) = (s.at(at), items.len() as u32);
-        let plan = ares_gpu::PlannedRows { at, pairs: n_pairs, items, tile, held };
+        let form = ares_gpu::RowsForm::Halves;
+        let plan = ares_gpu::PlannedRows { at, pairs: n_pairs, items, tile, held, form };
         let (table, act, hidden) = (s.at(table).into(), s.at(act), s.at(hidden));
         // SAFETY: as below; it is refused before anything is launched.
         let short = unsafe {

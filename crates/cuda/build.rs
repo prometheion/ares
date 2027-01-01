@@ -105,6 +105,10 @@ const MODULES: &[&str] = &[
     "expertrows_i",
     "expertrows_l",
     "expertrows_f",
+    "expertrows_t1",
+    "expertrows_t2",
+    "expertrows_t3",
+    "expertrows_t4",
     "q4",
     "q4_reads",
     "q4_read_one",
@@ -119,6 +123,10 @@ const MODULES: &[&str] = &[
     "lora",
     FP4,
 ];
+
+/// The modules that AMD's cards have no form of: their images are empty there.
+const NVIDIA_ONLY: &[&str] =
+    &[FP4, "expertrows_t1", "expertrows_t2", "expertrows_t3", "expertrows_t4"];
 
 /// The module of the FP4 products, whose instruction only the machine code of [`FP4_CODE`] can
 /// hold: it is built for that alone, and is empty in a build without the class.
@@ -341,8 +349,8 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) -> 
         })
     };
     for module in MODULES {
-        if *module == FP4 {
-            fs::write(out_dir.join("fp4.hipfb"), []).map_err(|e| e.to_string())?;
+        if NVIDIA_ONLY.contains(module) {
+            fs::write(out_dir.join(format!("{module}.hipfb")), []).map_err(|e| e.to_string())?;
             continue;
         }
         if running.len() == jobs {

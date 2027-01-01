@@ -2920,6 +2920,8 @@ fn the_tier_with_pieces_of_memory_of_their_own_gives_pieces_back_and_takes_them_
 fn the_tier_gives_pieces_back(mut rig: Rig, held: impl Fn() -> Option<u64>) {
     assert_eq!(ram_slots(&rig), [8; LAYERS]);
     let agree = |rig: &Rig, more: u64, what: &str| {
+        // Memory that is given up goes once no job runs in the process, another test's included.
+        ares_cuda::gate::settle();
         if let Some(bytes) = held() {
             assert_eq!(bytes, rig.store.ram_bytes().0 + more, "{what}");
         }
