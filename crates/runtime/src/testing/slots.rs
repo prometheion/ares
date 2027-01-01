@@ -84,6 +84,8 @@ pub struct HostSlots {
     ahead: bool,
     down: VecDeque<(u64, HostOp)>,
     done_down: u64,
+    /// What a step waits for ([`HostSlots::fence`]): the last removal, or wait for the moves.
+    fence: u64,
     /// The tables of experts in RAM as the device has them ([`HostSlots::reading_in_ram`]), and
     /// as the host wrote them for the next flush.
     far: Option<Vec<Vec<FarExpert>>>,
@@ -124,6 +126,7 @@ impl HostSlots {
             ahead: false,
             down: VecDeque::new(),
             done_down: 0,
+            fence: 0,
             far: None,
             far_mirror: Vec::new(),
             far_dirty: Vec::new(),
@@ -302,6 +305,12 @@ impl HostSlots {
         ran
     }
 
+    /// Runs what the stream of a step waits for before its first kernel, as
+    /// [`Slots::fence`](crate::expert_store::Slots::fence) has it wait, and no more.
+    pub fn fence(&mut self) {
+        while self.done < self.fence && self.run(1) > 0 {}
+    }
+
     /// The table entry of an expert as the device has it now.
     pub fn entry(&self, layer: usize, expert: u32) -> i32 {
         self.tables[layer][expert as usize]
@@ -411,6 +420,9 @@ impl SlotDevice for HostSlots {
 
     fn set_entry(&mut self, layer: usize, expert: u32, slot: i32) -> Result<(), StoreError> {
         self.push(HostOp::Entry { layer, expert, slot });
+        if slot < 0 {
+            self.fence = self.enqueued;
+        }
         Ok(())
     }
 
@@ -483,6 +495,7 @@ impl SlotDevice for HostSlots {
         if let Some((id, _)) = self.down.back() {
             let id = *id;
             self.push(HostOp::Barrier(id));
+            self.fence = self.enqueued;
         }
         Ok(())
     }
