@@ -219,6 +219,50 @@ fn a_copy_under_any_name_serves_a_model_of_one_file_only() {
 }
 
 #[test]
+fn the_file_of_another_table_does_not_count_as_a_file_of_the_model() {
+    let (dir, mirror) = (scratch("gguf-table"), scratch("gguf-table-mirror"));
+    let model = write_model(&dir, false);
+    let values: Vec<f32> = (0..4096).map(|i| i as f32).collect();
+    let table = GgufBuilder::new().tensor_f32("b.weight", &[64, 64], &values).build();
+    let table = dir.file("table.gguf", &table);
+    let gguf = Gguf::open_replacing(&model, &table, &["b.weight"]).unwrap();
+    assert_eq!(gguf.n_parts(), 2);
+    let (backup, tables) = (mirror.path.join("backup.gguf"), mirror.path.join("table.gguf"));
+    std::fs::copy(&model, &backup).unwrap();
+    std::fs::copy(&table, &tables).unwrap();
+    let copies = ModelCopies::find(&gguf, &[&backup]).unwrap();
+    assert_eq!(copies.of_part(0), std::slice::from_ref(&backup));
+    assert!(copies.of_part(1).is_empty());
+    // The table's own copy is found by its name.
+    let both = ModelCopies::find(&gguf, &[&backup, &tables]).unwrap();
+    assert_eq!((both.of_part(0), both.of_part(1)), (&[backup][..], &[tables][..]));
+}
+
+#[test]
+fn a_copy_of_the_full_size_with_a_missing_stretch_is_refused() {
+    let (dir, mirror) = (scratch("gguf-gap"), scratch("gguf-gap-mirror"));
+    let values: Vec<f32> = (0..8 << 20).map(|i| i as f32 + 1.0).collect();
+    let model = GgufBuilder::new()
+        .str("general.architecture", "test")
+        .tensor_f32("a.weight", &[1024, 8192], &values)
+        .build();
+    let path = dir.file("model.gguf", &model);
+    let gguf = Gguf::open(&path).unwrap();
+    // 100 KiB of 32 MiB, between two of the 16 large samples.
+    let mut gap = model.clone();
+    let from = gap.len() / 15 * 3 + (700 << 10);
+    gap[from..from + (100 << 10)].fill(0);
+    let copy = mirror.file("model.gguf", &gap);
+    match ModelCopies::find(&gguf, &[&copy]) {
+        Err(Error::CopyDiffers { other, offset, .. }) => {
+            assert_eq!(other, copy);
+            assert!((from..from + (100 << 10)).contains(&(offset as usize)), "{offset}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
 fn a_place_may_hold_some_of_the_files_and_every_file_may_have_several_copies() {
     let (dir, one, two) = (scratch("gguf-some"), scratch("gguf-one"), scratch("gguf-two"));
     let model = write_model(&dir, true);
@@ -382,7 +426,7 @@ fn two_drives_go_on_sharing_reads_of_every_length() {
     let data = pattern(256 << 20, 37);
     let paths = [here.file("mirrored.bin", &data), there.file("mirrored.bin", &data)];
     let reader = Reader::open_copies(&[&paths], Config::default()).unwrap();
-    let mut before = vec![0; 2];
+    let mut before = reader.drive_stats();
     for (burst, guesses, rounds) in [(24, 4, 40), (300, 0, 8), (40, 0, 40), (300, 20, 8)] {
         for round in 0..rounds {
             let keys: Vec<u64> = (0..burst).collect();
@@ -394,15 +438,22 @@ fn two_drives_go_on_sharing_reads_of_every_length() {
             }
             assert!(finish(&reader, &keys).iter().all(|done| done.result.is_ok()));
         }
-        let stats = reader.drive_stats();
-        let bytes: Vec<u64> = stats.iter().zip(&before).map(|(s, b)| s.bytes - b).collect();
-        before = stats.iter().map(|s| s.bytes).collect();
-        let all: u64 = bytes.iter().sum();
-        report(&format!("  {burst} at once, {guesses} guesses: {} MiB", all >> 20));
-        for (drive, bytes) in reader.drives().iter().zip(&bytes) {
-            let share = 100 * bytes / all;
-            report(&format!("    {}: {share} %", drive.name));
-            assert!(share >= 10, "{} was left out: {stats:?}", drive.name);
+        // What a drive gave while it was asked says what it can take on, whatever else runs on
+        // the machine: each has to get a good part of that share of the reads.
+        let now = reader.drive_stats();
+        let of = |n: usize| {
+            let (now, before) = (now[n], before[n]);
+            let bytes = (now.bytes - before.bytes) as f64;
+            (bytes, bytes / (now.busy - before.busy).as_secs_f64().max(1e-9))
+        };
+        let (all, rates) = (of(0).0 + of(1).0, of(0).1 + of(1).1);
+        report(&format!("  {burst} at once, {guesses} guesses: {:.0} MiB", all / 1048576.0));
+        for (n, drive) in reader.drives().iter().enumerate() {
+            let (share, fair) = (of(n).0 / all, of(n).1 / rates);
+            let (got, could) = (100.0 * share, 100.0 * fair);
+            report(&format!("    {}: {got:.0} %, by its rate {could:.0} %", drive.name));
+            assert!(share > fair / 3.0, "{} was left out: {now:?}", drive.name);
         }
+        before = now;
     }
 }
