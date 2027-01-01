@@ -46,7 +46,7 @@ enum HostOp {
     },
     /// Records of the tables of experts in RAM: (layer, expert, record).
     Far(Vec<(usize, u32, FarExpert)>),
-    /// Of the uploads: wait until the copies out of slots have run up to this one.
+    /// Of one stream: wait until the other has run up to this one.
     Barrier(u64),
 }
 
@@ -80,8 +80,12 @@ pub struct HostSlots {
     /// only when the uploads have nothing left or wait for it, as a device's
     /// two streams may; what has run of it.
     lag: bool,
+    /// With [`HostSlots::overtaking`]: that stream runs first, wherever it does not wait.
+    ahead: bool,
     down: VecDeque<(u64, HostOp)>,
     done_down: u64,
+    /// What a step waits for ([`HostSlots::fence`]): the last removal, or wait for the moves.
+    fence: u64,
     /// The tables of experts in RAM as the device has them ([`HostSlots::reading_in_ram`]), and
     /// as the host wrote them for the next flush.
     far: Option<Vec<Vec<FarExpert>>>,
@@ -119,8 +123,10 @@ impl HostSlots {
             enqueued: 0,
             done: 0,
             lag: false,
+            ahead: false,
             down: VecDeque::new(),
             done_down: 0,
+            fence: 0,
             far: None,
             far_mirror: Vec::new(),
             far_dirty: Vec::new(),
@@ -169,6 +175,15 @@ impl HostSlots {
     pub fn lagging(mut self) -> Self {
         self.lag = true;
         self
+    }
+
+    /// From now on the copies out of slots are on a stream of their own that runs ahead of the
+    /// uploads and table entries, wherever nothing orders the two: the other order a device's two
+    /// streams may take. Nothing may wait when it is called.
+    pub fn overtaking(&mut self) {
+        assert_eq!(self.waiting(), 0, "the device has work of one stream");
+        (self.lag, self.ahead) = (true, true);
+        self.done_down = self.done;
     }
 
     /// The same, with the memory of every pool in pieces of `piece` bytes
@@ -222,17 +237,20 @@ impl HostSlots {
     pub fn run(&mut self, n: usize) -> usize {
         let mut ran = 0;
         while ran < n {
-            // The uploads first, as far as no barrier holds them; then the
-            // copies out of slots.
-            let held = matches!(self.queue.front(), Some((_, HostOp::Barrier(id))) if self.done_down < *id);
-            let (from_down, (id, op)) = match (held, self.queue.front().is_some()) {
-                (false, true) => (false, self.queue.pop_front().expect("an op")),
-                _ => match self.down.pop_front() {
-                    Some(op) => (true, op),
-                    None => match self.queue.pop_front() {
-                        Some(op) => (false, op),
-                        None => break,
-                    },
+            // The uploads first, as far as no barrier holds them, then the copies out of slots; or
+            // the other way round.
+            let ready = |queue: &VecDeque<(u64, HostOp)>, other: u64| match queue.front() {
+                Some((_, HostOp::Barrier(id))) => *id <= other,
+                front => front.is_some(),
+            };
+            let (up, down) = (ready(&self.queue, self.done_down), ready(&self.down, self.done));
+            let from_down = if self.ahead { down || !up } else { !up };
+            let first = if from_down { self.down.pop_front() } else { self.queue.pop_front() };
+            let (from_down, (id, op)) = match first {
+                Some(op) => (from_down, op),
+                None => match self.queue.pop_front() {
+                    Some(op) => (false, op),
+                    None => break,
                 },
             };
             match &op {
@@ -285,6 +303,12 @@ impl HostSlots {
             ran += 1;
         }
         ran
+    }
+
+    /// Runs what the stream of a step waits for before its first kernel, as
+    /// [`Slots::fence`](crate::expert_store::Slots::fence) has it wait, and no more.
+    pub fn fence(&mut self) {
+        while self.done < self.fence && self.run(1) > 0 {}
     }
 
     /// The table entry of an expert as the device has it now.
@@ -396,6 +420,9 @@ impl SlotDevice for HostSlots {
 
     fn set_entry(&mut self, layer: usize, expert: u32, slot: i32) -> Result<(), StoreError> {
         self.push(HostOp::Entry { layer, expert, slot });
+        if slot < 0 {
+            self.fence = self.enqueued;
+        }
         Ok(())
     }
 
@@ -468,6 +495,15 @@ impl SlotDevice for HostSlots {
         if let Some((id, _)) = self.down.back() {
             let id = *id;
             self.push(HostOp::Barrier(id));
+            self.fence = self.enqueued;
+        }
+        Ok(())
+    }
+
+    fn order_moves(&mut self) -> Result<(), StoreError> {
+        if let Some((id, _)) = self.queue.back().filter(|_| self.lag) {
+            let id = *id;
+            self.push_down(HostOp::Barrier(id));
         }
         Ok(())
     }
