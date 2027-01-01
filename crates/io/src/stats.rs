@@ -87,7 +87,8 @@ pub struct DriveStats {
     /// MiB, in nanoseconds; 0 until one has been measured.
     pub alone_ns_per_mib: u64,
     /// The nanoseconds the drive has lately needed for a MiB while several
-    /// chunks were there: the inverse of its throughput under load. 0 until it has been measured. The reader weighs the drives
+    /// chunks were there: the inverse of its throughput under load (a chunk
+    /// counts as 32 KiB at least). 0 until it has been measured. The reader weighs the drives
     /// by these two numbers when a file has copies on several.
     pub shared_ns_per_mib: u64,
 }

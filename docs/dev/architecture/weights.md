@@ -200,12 +200,14 @@ of the experts and of the n-gram table spread their reads over them.
 
 - Every drive has its own queue depth. A chunk goes to the drive expected to have it first: the
   bytes at the drive and the chunk's own, at the pace the drive has shown lately.
-- A drive is described by two measured numbers: the time per MiB of a chunk alone there, and the
-  time per MiB between the chunks that come back while several are there. A lone read goes to the
-  drive with the shorter access time; a burst is shared by throughput. A measurement counts whole
-  for a second; then the drive counts as twice as fast with every second, so a slower drive is
-  tried again after a while, a far slower one seldom. A drive that is silent for longer than its
-  pace says is late by at least that and gets no more while another answers.
+- A drive is described by what was measured of it: the time of a chunk that had it to itself
+  (chunks below 256 KiB apart, which take the access time and not their share), and the time
+  between the chunks that come back over their bytes while several are there. A lone read goes to
+  the drive with the shorter access time; a burst is shared by throughput.
+- The numbers of a drive count whole until a second after the last of them; then the drive counts
+  as twice as fast with every second, so a slower drive is tried again after a while, a far slower
+  one seldom. A drive that is silent for longer than its pace says is late by at least that and
+  gets no more while another answers.
 - Where the best drive is at its depth, another takes the chunk only if it has it before all
   drives together are done with what waits: a slow drive does not hold up the end of a burst.
 - Demand goes before prefetches on every drive, as with one.

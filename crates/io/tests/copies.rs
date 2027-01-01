@@ -369,35 +369,40 @@ fn two_drives_both_carry_the_reads_of_a_mirrored_file() {
     }
 }
 
-/// Guesses are cut into chunks, the last of them a few KiB: among reads of whole experts they must
-/// not make either drive look slow for good, which left a model's second drive idle once.
+/// Reads of every length, as an expert's matrices and the last pieces of guesses are: the short
+/// ones must not make either drive look slow for good, which left a model's second drive idle.
 #[test]
-fn two_drives_go_on_sharing_demand_reads_among_guesses() {
+fn two_drives_go_on_sharing_reads_of_every_length() {
     let Some(second) = std::env::var_os("ARES_TEST_SECOND_DRIVE") else {
         report("skipped: set ARES_TEST_SECOND_DRIVE=<directory on another drive> to run");
         return;
     };
-    let here = scratch("two-drives-guesses");
-    let there = TestDir::new(Path::new(&second), "second drive", "two-drives-guesses");
-    let data = pattern(64 << 20, 37);
+    let here = scratch("two-drives-lengths");
+    let there = TestDir::new(Path::new(&second), "second drive", "two-drives-lengths");
+    let data = pattern(256 << 20, 37);
     let paths = [here.file("mirrored.bin", &data), there.file("mirrored.bin", &data)];
     let reader = Reader::open_copies(&[&paths], Config::default()).unwrap();
-    let len = (1 << 20) + 28 * 1024;
-    let places = (data.len() / (1 << 20) - 2) as u64;
-    for round in 0..40u64 {
-        let keys: Vec<u64> = (0..24).map(|k| round * 100 + k).collect();
-        for key in &keys {
-            let class = if key % 100 < 4 { Class::Prefetch } else { Class::Demand };
-            let offset = (key * 7919 % places) << 20;
-            reader.submit(read(&reader, *key, class, offset, len)).unwrap();
+    let mut before = vec![0; 2];
+    for (burst, guesses, rounds) in [(24, 4, 40), (300, 0, 8), (40, 0, 40), (300, 20, 8)] {
+        for round in 0..rounds {
+            let keys: Vec<u64> = (0..burst).collect();
+            for key in &keys {
+                let class = if *key < guesses { Class::Prefetch } else { Class::Demand };
+                let len = [4000, 1_600_000, 1_070_000][(key % 3) as usize];
+                let offset = ((key + round * burst) * 7919 % 250) << 20;
+                reader.submit(read(&reader, *key, class, offset, len)).unwrap();
+            }
+            assert!(finish(&reader, &keys).iter().all(|done| done.result.is_ok()));
         }
-        assert!(finish(&reader, &keys).iter().all(|done| done.result.is_ok()));
-    }
-    let stats = reader.drive_stats();
-    let all: u64 = stats.iter().map(|s| s.bytes).sum();
-    for (drive, s) in reader.drives().iter().zip(&stats) {
-        let share = 100 * s.bytes / all;
-        report(&format!("  {}: {share} % of {} MiB", drive.name, all >> 20));
-        assert!(share >= 10, "{} was left out: {stats:?}", drive.name);
+        let stats = reader.drive_stats();
+        let bytes: Vec<u64> = stats.iter().zip(&before).map(|(s, b)| s.bytes - b).collect();
+        before = stats.iter().map(|s| s.bytes).collect();
+        let all: u64 = bytes.iter().sum();
+        report(&format!("  {burst} at once, {guesses} guesses: {} MiB", all >> 20));
+        for (drive, bytes) in reader.drives().iter().zip(&bytes) {
+            let share = 100 * bytes / all;
+            report(&format!("    {}: {share} %", drive.name));
+            assert!(share >= 10, "{} was left out: {stats:?}", drive.name);
+        }
     }
 }

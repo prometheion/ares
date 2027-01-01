@@ -71,16 +71,24 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 20) as f64
 }
 
+/// The bytes a chunk of `len` counts as among those at a drive: at least what the drive could
+/// have given in the time a small read costs it. Two reads of 4 KiB that a busy drive answers
+/// late say little of its throughput.
+fn counted(len: usize) -> u64 {
+    len.max(32 << 10) as u64
+}
+
 /// How long a measurement of a drive counts whole. From then on the drive counts as twice as
 /// fast with every further one of these: one slow moment does not keep a drive out for good and
 /// a change of it is noticed, a drive a little slower than the others is tried again soon and
 /// one that is far slower seldom, and drives that rested together keep their proportions.
 const MEASUREMENT_LIFE: Duration = Duration::from_secs(1);
 
-/// The least bytes a chunk that is alone at a drive counts as. A shorter one takes the drive's
-/// access time more than its bytes' share: by its own bytes the last piece of a prefetch, a few
-/// KiB that take as long as many, said of a drive that it was dozens of times slower than it is.
-const SHORTEST: usize = 256 << 10;
+/// A chunk below this is short: alone at a drive it takes the drive's access time and the host's
+/// work for a batch of reads, not its bytes' share. Such chunks are measured apart. Counted by
+/// their bytes, the last piece of a prefetch or a matrix of a few KiB said of a drive that it was
+/// dozens of times slower than it is, and the drive was left out.
+const SHORT: usize = 256 << 10;
 
 /// A time per MiB, in nanoseconds, averaged over the chunks that were
 /// measured (each new one takes an eighth of the weight), and when the last
@@ -92,12 +100,14 @@ struct Pace {
 }
 
 impl Pace {
-    /// The pace to go by now, in nanoseconds per MiB, if it was ever measured: the
-    /// measurement, less where it is old ([`MEASUREMENT_LIFE`]).
-    fn estimate(&self, now: Instant) -> Option<f64> {
-        let age = now.saturating_duration_since(self.at?).as_secs_f64();
-        let old = (age / MEASUREMENT_LIFE.as_secs_f64() - 1.0).max(0.0);
-        Some(self.ns_per_mib as f64 * (-old).exp2())
+    /// The pace as it was last measured, in nanoseconds per MiB, if it ever was.
+    fn last(&self) -> Option<f64> {
+        self.at.map(|_| self.ns_per_mib as f64)
+    }
+
+    /// The pace as it was last measured, or that of `other` where this one never was.
+    fn get_or(&self, other: Pace) -> u64 {
+        if self.at.is_some() { self.ns_per_mib } else { other.ns_per_mib }
     }
 
     /// The pace, if it was measured and the measurement still counts whole.
@@ -127,7 +137,7 @@ struct Throughput {
 
 impl Throughput {
     /// `bytes` came back `after` the chunk before.
-    fn record(&mut self, after: Duration, bytes: usize, now: Instant) {
+    fn record(&mut self, after: Duration, bytes: u64, now: Instant) {
         if self.pace.get(now).is_none() {
             (self.ns, self.bytes) = (0.0, 0.0);
         } else if !after.is_zero() {
@@ -154,7 +164,7 @@ struct Drive {
     in_flight: usize,
     in_flight_prefetch: usize,
     peak_in_flight: usize,
-    /// The bytes of the chunks at the drive.
+    /// The bytes of the chunks at the drive, as they count ([`counted`]).
     bytes_in_flight: u64,
     chunks: u64,
     bytes: u64,
@@ -164,11 +174,14 @@ struct Drive {
     /// When a chunk last came back or went to the idle drive: a drive that is silent for
     /// longer than its pace says is late by at least that.
     heard: Option<Instant>,
+    /// Whether two chunks were at the drive at once since it was last idle.
+    crowded: bool,
     /// The chunks of demand reads that came back, and the time they were at the drive, summed.
     demand_chunks: u64,
     demand_time: Duration,
-    /// Measured by chunks that had the drive to themselves.
+    /// Measured by chunks that had the drive to themselves; the short ones count as [`SHORT`].
     alone: Pace,
+    alone_short: Pace,
     /// Measured while several chunks were at the drive.
     shared: Throughput,
 }
@@ -187,19 +200,28 @@ impl Drive {
     }
 
     /// How long the drive takes for a chunk of `len` bytes that is alone there, in nanoseconds,
-    /// and for each MiB while several such are there, as measured lately. One that is missing is
-    /// taken from the other: without a measurement under load nothing says that the drive serves
-    /// several at once any faster, and it never serves them slower than one after the other.
+    /// and for each MiB while several such are there, as measured lately; less where the last
+    /// measurement of any kind is old ([`MEASUREMENT_LIFE`]). `None` for a drive nobody measured.
+    ///
+    /// One that is missing is taken from the other: without a measurement under load nothing
+    /// says that the drive serves several at once any faster. And it never serves them slower
+    /// than one after the other.
     fn paces(&self, len: usize, now: Instant) -> Option<(f64, f64)> {
-        let alone = self.alone.estimate(now).map(|pace| pace * mib(len.max(SHORTEST) as u64));
-        match (alone, self.shared.pace.estimate(now)) {
-            (Some(alone), shared) => {
-                let in_turn = alone / mib(len as u64);
-                Some((alone, shared.map_or(in_turn, |shared| shared.min(in_turn))))
-            }
-            (None, Some(shared)) => Some((shared * mib(len as u64), shared)),
-            (None, None) => None,
-        }
+        let (long, short) = (self.alone.last(), self.alone_short.last());
+        let (own, other) = if len < SHORT { (short, long) } else { (long, short) };
+        let time = |pace: f64| pace * mib(len.max(SHORT) as u64);
+        let in_turn = own.map(|pace| time(pace) / mib(counted(len)));
+        let (alone, shared) = match (own.or(other).map(time), self.shared.pace.last()) {
+            (Some(alone), Some(shared)) => (alone, in_turn.map_or(shared, |most| shared.min(most))),
+            (Some(alone), None) => (alone, alone / mib(counted(len))),
+            (None, Some(shared)) => (shared * mib(counted(len)), shared),
+            (None, None) => return None,
+        };
+        let measured = [self.alone.at, self.alone_short.at, self.shared.pace.at];
+        let age = now.saturating_duration_since(measured.into_iter().flatten().max()?);
+        let old = (age.as_secs_f64() / MEASUREMENT_LIFE.as_secs_f64() - 1.0).max(0.0);
+        let less = (-old).exp2();
+        Some((alone * less, shared * less))
     }
 
     /// The nanoseconds until a chunk of `len` bytes started now is expected to be there. A drive
@@ -210,9 +232,9 @@ impl Drive {
         let (alone, shared) = match self.paces(len, now) {
             Some(paces) => paces,
             None if self.in_flight == 0 => return 0.0,
-            None => (guess, guess / mib(len as u64)),
+            None => (guess, guess / mib(counted(len))),
         };
-        let paced = alone.max(shared * mib(self.bytes_in_flight + len as u64));
+        let paced = alone.max(shared * mib(self.bytes_in_flight + counted(len)));
         let silent = match self.heard {
             Some(heard) if self.in_flight > 0 => now.saturating_duration_since(heard),
             _ => Duration::ZERO,
@@ -220,30 +242,29 @@ impl Drive {
         paced.max(silent.as_nanos() as f64)
     }
 
-    /// A chunk of `len` bytes goes to the drive; returns the bytes it meets there, its own
-    /// included.
-    fn started(&mut self, class: Class, len: usize, now: Instant) -> u64 {
+    /// A chunk of `len` bytes goes to the drive.
+    fn started(&mut self, class: Class, len: usize, now: Instant) {
         if self.in_flight == 0 {
             self.busy_since = Some(now);
             self.heard = Some(now);
         }
+        self.crowded = self.in_flight > 0;
         self.in_flight += 1;
-        self.bytes_in_flight += len as u64;
+        self.bytes_in_flight += counted(len);
         self.peak_in_flight = self.peak_in_flight.max(self.in_flight);
         if class == Class::Prefetch {
             self.in_flight_prefetch += 1;
         }
-        self.bytes_in_flight
     }
 
     fn came_back(&mut self, chunk: &Picked, delivered: usize, now: Instant) {
-        // Whether the chunk had the drive to itself when it started and when it ended, and how
-        // long after the one before it came back.
-        let own = chunk.len as u64;
-        let (alone, last) = (chunk.load == own && self.bytes_in_flight == own, self.in_flight == 1);
+        // Whether the chunk had the drive to itself all the time (one that came first and went
+        // last of many did not), whether it is the last there, and how long after the one
+        // before it came back.
+        let (alone, last) = (!self.crowded, self.in_flight == 1);
         let after = self.heard.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
         self.in_flight -= 1;
-        self.bytes_in_flight -= chunk.len as u64;
+        self.bytes_in_flight -= counted(chunk.len);
         if chunk.class == Class::Prefetch {
             self.in_flight_prefetch -= 1;
         }
@@ -264,12 +285,13 @@ impl Drive {
             return;
         }
         if alone {
-            let ns_per_mib = took.as_nanos() * (1 << 20) / delivered.max(SHORTEST) as u128;
-            self.alone.record(u64::try_from(ns_per_mib).unwrap_or(u64::MAX), now);
+            let ns_per_mib = took.as_nanos() * (1 << 20) / delivered.max(SHORT) as u128;
+            let alone = if chunk.len < SHORT { &mut self.alone_short } else { &mut self.alone };
+            alone.record(u64::try_from(ns_per_mib).unwrap_or(u64::MAX), now);
         } else if !last || after.is_zero() {
             // The last one of a burst was there by itself at the end, which says nothing of
             // the drive under load.
-            self.shared.record(after, delivered, now);
+            self.shared.record(after, counted(delivered), now);
         }
     }
 }
@@ -324,10 +346,8 @@ pub(crate) struct Picked {
     pub copy: u16,
     pub fd: u16,
     pub drive: u16,
-    /// When it went to the drive, and the bytes that were there then, its own
-    /// included: what the drive is measured by when it comes back.
+    /// When it went to the drive: what the drive is measured by when it comes back.
     pub started: Instant,
-    pub load: u64,
     pub offset: u64,
     pub ptr: *mut u8,
     /// Bytes of the chunk that earlier submissions of it brought: a read that
@@ -660,7 +680,7 @@ impl Sched {
         let (bytes, per_ns) =
             live().fold((self.queued_bytes[class as usize], 0.0), |(bytes, per_ns), (drive, _)| {
                 let pace =
-                    drive.paces(len, now).map_or(fastest / mib(len as u64), |(_, shared)| shared);
+                    drive.paces(len, now).map_or(fastest / mib(counted(len)), |(_, shared)| shared);
                 (bytes + drive.bytes_in_flight, per_ns + 1.0 / pace.max(1.0))
             });
         let all_done = mib(bytes) / per_ns;
@@ -748,7 +768,7 @@ impl Sched {
         let ptr = unsafe { buffer.as_mut_ptr().add(rel) };
         self.in_flight += 1;
         self.peak_in_flight = self.peak_in_flight.max(self.in_flight);
-        let load = self.drives[usize::from(copy.drive)].started(class, len, now);
+        self.drives[usize::from(copy.drive)].started(class, len, now);
         if let Some(trace) = &mut self.trace {
             trace.push((key, chunk_index));
         }
@@ -762,7 +782,6 @@ impl Sched {
             fd: copy.fd,
             drive: copy.drive,
             started: now,
-            load,
             offset,
             ptr,
             done: 0,
@@ -806,7 +825,8 @@ impl Sched {
             // throughputs up leaves it out.
             if !self.copies.iter().flatten().any(|c| c.drive == chunk.drive && !c.dropped) {
                 let drive = &mut self.drives[usize::from(chunk.drive)];
-                (drive.alone, drive.shared) = (Pace::default(), Throughput::default());
+                (drive.alone, drive.alone_short) = (Pace::default(), Pace::default());
+                drive.shared = Throughput::default();
             }
         }
         !cancelled
@@ -1036,7 +1056,7 @@ impl Sched {
             bytes: d.bytes,
             in_flight: d.in_flight,
             peak_in_flight: d.peak_in_flight,
-            alone_ns_per_mib: d.alone.ns_per_mib,
+            alone_ns_per_mib: d.alone.get_or(d.alone_short),
             shared_ns_per_mib: d.shared.pace.ns_per_mib,
         };
         self.drives.iter().map(stats).collect()
@@ -1555,7 +1575,7 @@ mod tests {
         measure(&mut s, 1, 3, t0 + 10 * MS, 6 * MS);
         let stats = s.drive_stats(Instant::now());
         assert_eq!(stats[0].alone_ns_per_mib, 4_000_000, "unchanged");
-        assert_eq!(stats[0].shared_ns_per_mib, 2 * 2_048_000_000);
+        assert_eq!(stats[0].shared_ns_per_mib, 2 * 32_000_000);
         assert_eq!((stats[0].chunks, stats[0].bytes), (4, 4 * 512));
     }
 
@@ -1627,7 +1647,7 @@ mod tests {
         for p in &started {
             s.chunk_done(p, ChunkResult::Bytes(512), t3 + 3 * MS);
         }
-        assert_eq!(s.drive_stats(t3)[0].shared_ns_per_mib, 2_048_000_000 * 3 / 5);
+        assert_eq!(s.drive_stats(t3)[0].shared_ns_per_mib, 32_000_000 * 3 / 5);
     }
 
     #[test]
@@ -1713,11 +1733,11 @@ mod tests {
         measure(&mut s, 1, 1, t0, MS);
         measure(&mut s, 2, 1, t0, MS);
         let t1 = t0 + 10 * MS;
-        // One chunk of 8 KiB at drive 0, then four of 512 bytes: all go to drive 1, which has
+        // One chunk of 1 MiB at drive 0, then four of 64 KiB: all go to drive 1, which has
         // fewer bytes though more chunks.
-        s.submit(demand(0, 1, 8192), t1).unwrap();
+        s.submit(demand(0, 1, 1 << 20), t1).unwrap();
         for key in 1..5 {
-            s.submit(demand(key, 0, 512), t1).unwrap();
+            s.submit(demand(key, 0, 64 << 10), t1).unwrap();
         }
         let drives: Vec<u16> = start_all(&mut s, t1).iter().map(|p| p.drive).collect();
         assert_eq!(drives, [0, 1, 1, 1, 1]);
@@ -1727,9 +1747,9 @@ mod tests {
     fn a_short_chunk_does_not_make_a_drive_look_slow() {
         let mut s = mirrored_and_one_on_each();
         let t0 = Instant::now();
-        // Drive 0 is known by a chunk of 1 MiB in 1 ms, drive 1 by one of 4 KiB in 0.2 ms.
-        for (file, len, us) in [(1, 1 << 20, 1000), (2, 4096, 200)] {
-            s.submit(demand(file, file as u16, len), t0).unwrap();
+        // Both give 1 MiB in 1 ms, and drive 1 was slow with a chunk of 4 KiB since.
+        for (file, len, us) in [(1, 1 << 20, 1000), (2, 1 << 20, 1000), (2, 4096, 50_000)] {
+            s.submit(demand(file + len as u64, file as u16, len), t0).unwrap();
             let p = s.take_chunk(t0).unwrap();
             s.chunk_done(&p, ChunkResult::Bytes(p.len), t0 + Duration::from_micros(us));
         }
@@ -1739,6 +1759,51 @@ mod tests {
         let started = start_all(&mut s, t0 + MS);
         let second = started.iter().filter(|p| p.drive == 1).count();
         assert!((6..=10).contains(&second), "drive 1 got {second} of 16");
+    }
+
+    #[test]
+    fn the_first_chunk_of_a_burst_that_ends_last_was_not_alone() {
+        let mut s = mirrored_and_one_on_each();
+        let t0 = Instant::now();
+        measure(&mut s, 1, 1, t0, MS);
+        let t1 = t0 + 10 * MS;
+        for key in 0..20 {
+            s.submit(demand(key, 1, 512), t1).unwrap();
+        }
+        let started = start_all(&mut s, t1);
+        for (at, p) in started.iter().skip(1).chain(&started[..1]).enumerate() {
+            s.chunk_done(p, ChunkResult::Bytes(512), t1 + (at as u32 + 1) * MS);
+        }
+        assert_eq!(s.drive_stats(t1)[0].alone_ns_per_mib, 4_000_000, "not 20 ms");
+    }
+
+    #[test]
+    fn short_chunks_and_old_numbers_do_not_hide_what_is_queued() {
+        // Drive 1 has only ever had short chunks to itself, a while ago; bursts of long ones
+        // keep it measured. Its queue counts at its throughput all the same.
+        let mut s = mirrored_and_one_on_each();
+        let t0 = Instant::now();
+        for (file, len) in [(1, 1 << 20), (2, 4096)] {
+            s.submit(demand(file, file as u16, len), t0).unwrap();
+            let p = s.take_chunk(t0).unwrap();
+            s.chunk_done(&p, ChunkResult::Bytes(p.len), t0 + MS);
+        }
+        let t1 = t0 + 20_000 * MS;
+        for file in [1, 2] {
+            for key in 0..8 {
+                s.submit(demand(100 * file + key, file as u16, 1 << 20), t1).unwrap();
+            }
+        }
+        for (at, p) in start_all(&mut s, t1).iter().enumerate() {
+            s.chunk_done(p, ChunkResult::Bytes(p.len), t1 + (at as u32 / 2 + 1) * MS);
+        }
+        let t2 = t1 + 10 * MS;
+        for key in 1000..1032 {
+            s.submit(demand(key, 0, 1 << 20), t2).unwrap();
+        }
+        let started = start_all(&mut s, t2);
+        let second = started.iter().filter(|p| p.drive == 1).count();
+        assert!((10..=22).contains(&second), "drive 1 got {second} of 32");
     }
 
     /// Reads `n` reads of `len` bytes of file 0, all submitted at once, from made-up drives
