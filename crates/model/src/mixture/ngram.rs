@@ -37,6 +37,25 @@ pub(super) fn most_bytes(ngram: Option<&Lookup>, cache: usize, tokens: u32) -> u
     RowReader::most_bytes(row_bytes, cache, gathers, rows) + rows as u64 * 8
 }
 
+/// The depth at which the drive is asked for rows the steps wait for: 128 blocks of 4 KiB at
+/// once, half a MiB of device time. A drive that serves random 4 KiB reads at 32 deep gives
+/// 89K of them a second and at 128 deep 212K (measured on the development machine's QLC
+/// drive, 2026-12-31): a prompt step of 2000 tokens reads 32 000 rows, 0.36 s at 32 and
+/// 0.15 s at 128. Experts come through a reader of their own, so a read of an expert that
+/// arrives while rows are at the drive waits for at most these half MiB.
+pub(super) const ROW_DEPTH: usize = 128;
+
+/// How the table's reader is set up. Rows that a step waits for (demand reads) go ROW_DEPTH
+/// deep. The rows of prompts that wait are read as guesses, behind the reads a step waits for,
+/// and keep the default depth of demand reads: nothing waits for them, so they do not take
+/// the drive from the experts a running step needs. The default depth of guesses is for
+/// chunks of 512 KiB; these are blocks of 4 KiB, of which the drive takes as many at once as of
+/// any others (at 4 the 32 768 rows of a turn of 2K tokens came later than without, #196).
+pub(super) fn rows_config() -> ares_io::Config {
+    let config = ares_io::Config::default();
+    ares_io::Config { prefetch_depth: config.queue_depth, queue_depth: ROW_DEPTH, ..config }
+}
+
 /// The most prompts whose rows are read while they wait for their turn.
 const WAITING_KEPT: usize = 8;
 
@@ -144,13 +163,7 @@ impl NgramFeed {
                 let info = gguf
                     .tensor(Lookup::TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
-                // The rows of prompts that wait are read as guesses, behind the reads a step
-                // waits for. The default depth of guesses is for chunks of 512 KiB; these are
-                // blocks of 4 KiB, of which the drive takes as many at once as of any others
-                // (at 4 the 32 768 rows of a turn of 2K tokens came later than without, #196).
-                let config = ares_io::Config::default();
-                let config = ares_io::Config { prefetch_depth: config.queue_depth, ..config };
-                let reader = Reader::open_gguf(gguf, config)?;
+                let reader = Reader::open_gguf(gguf, rows_config())?;
                 reader.run_on(io_cpus)?;
                 let table = RowTable::for_reader(&reader, info)?;
                 let row_reader = RowReader::new(&reader, table, cache);
@@ -815,6 +828,53 @@ mod tests {
         let feed = NgramFeed::open(&gguf, &shape, 0, 96, 2, &[]).unwrap();
         let _ = std::fs::remove_file(&path);
         (feed, shape)
+    }
+
+    /// The reader of the table asks the drive for the rows a step waits for ROW_DEPTH deep, and
+    /// the rows of a prompt that waits keep the default depth of guesses. At 32 the drive gave
+    /// 89K reads a second of 4 KiB, at 128 212K. (The synthetic table is a few KiB and its rows
+    /// merge into one read, so this one has a table of scattered blocks of its own.)
+    #[test]
+    fn the_rows_of_a_step_are_read_deep_and_those_of_a_waiting_prompt_are_not() {
+        use ares_gguf::GgufBuilder;
+        use ares_io::RowTable;
+
+        const ROWS: u64 = 3000;
+        let default = ares_io::Config::default();
+        let table: Vec<u8> = (0..ROWS * 4096).map(|i| (i % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("ngram-deep-{}.gguf", std::process::id()));
+        let builder = GgufBuilder::new().str("general.architecture", "testrows").tensor(
+            "table.weight",
+            &[2048, ROWS],
+            ares_core::GgmlType::F16,
+            table,
+        );
+        std::fs::write(&path, builder.build()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+
+        // Every third row: no two share a read. The I/O thread is held while the reads are
+        // queued, so that what it starts when it is let go shows the depth it may go to.
+        let ids: Vec<u64> = (0..ROWS / 3).map(|i| 3 * i).collect();
+        for (class, most) in [(Class::Demand, ROW_DEPTH), (Class::Prefetch, default.queue_depth)] {
+            let reader = Reader::open_gguf(&gguf, rows_config()).unwrap();
+            let rows = RowTable::for_reader(&reader, gguf.tensor("table.weight").unwrap()).unwrap();
+            let mut rows = RowReader::new(&reader, rows, 0);
+            let mut gather = RowGather::new();
+            let hold = reader.hold();
+            rows.start(&reader, &ids, 0, class, &mut gather).unwrap();
+            drop(hold);
+            while !gather.is_done() {
+                let done = reader.wait_any(std::time::Duration::from_secs(20)).unwrap();
+                assert!(rows.accept(&reader, &mut gather, done).is_none());
+            }
+            gather.result().unwrap();
+            let peak = reader.stats().peak_in_flight;
+            match class {
+                Class::Demand => assert!(peak > 3 * default.queue_depth && peak <= most, "{peak}"),
+                Class::Prefetch => assert!(peak > 8 && peak <= most, "{peak}"),
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     fn wait_done(feed: &mut NgramFeed) {
