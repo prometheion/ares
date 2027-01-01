@@ -57,8 +57,10 @@ use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
 mod measure;
+mod tiles;
 
 pub use measure::{ExpertSample, InRamPrice};
+pub use tiles::{RowsChoice, RowsForm, RowsSection};
 
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
 static IMAGE: Image = image!("experts");
@@ -1726,14 +1728,17 @@ pub struct PlannedRows {
     pub tile: u32,
     /// The bytes of the buffer the pairs' hidden values are written to.
     pub held: u64,
+    /// The form of the rows the call reads.
+    pub form: RowsForm,
 }
 
 impl PlannedRows {
-    /// The plan at `at` that the device makes for `n_rows` rows of `shape`.
+    /// The plan at `at` that the device makes for `n_rows` rows of `shape`, which are f16 values.
     pub fn made(shape: &ExpertShape, at: DevicePtr, n_rows: u32, tile: u32) -> Self {
         let pairs = n_rows.saturating_mul(shape.top_k);
         let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
-        Self { at, pairs, items, tile, held: shape.rows_hidden_bytes(n_rows) }
+        let held = shape.rows_hidden_bytes(n_rows);
+        Self { at, pairs, items, tile, held, form: RowsForm::Halves }
     }
 }
 
@@ -1994,6 +1999,8 @@ pub struct ExpertRowKernels {
     amd: bool,
     sum_add: Function,
     sum_fold: Function,
+    /// The kernels whose products are written once, which NVIDIA's cards have.
+    tiles: Option<tiles::RowTiles>,
 }
 
 impl ExpertRowKernels {
@@ -2075,6 +2082,7 @@ impl ExpertRowKernels {
             amd,
             sum_add: module.function("ares_er_sum_add")?,
             sum_fold: module.function("ares_er_sum_fold")?,
+            tiles: (!amd).then(|| tiles::RowTiles::load(device)).transpose()?,
         })
     }
 
@@ -2200,7 +2208,8 @@ impl ExpertRowKernels {
         hidden: DevicePtr,
     ) -> Result<()> {
         Self::check_call(shape, n_rows, tile)?;
-        let plan = PlannedRows::made(shape, plan, n_rows, tile);
+        let form = self.rows_form(shape, tile);
+        let plan = PlannedRows { form, ..PlannedRows::made(shape, plan, n_rows, tile) };
         // SAFETY: the caller's guarantees.
         unsafe { self.planned_gate_up(stream, shape, n_rows, plan, addresses.into(), act, hidden) }
     }
@@ -2219,18 +2228,51 @@ impl ExpertRowKernels {
         hidden: DevicePtr,
     ) -> Result<()> {
         shape.check_rows()?;
-        let index = tile_index(plan.tile)?;
-        let PlannedRows { at: plan_at, pairs, items, tile, held } = plan;
-        let needed = shape.pairs_hidden_bytes(u64::from(pairs));
-        if needed > held {
-            let what =
-                format!("the values of {pairs} pairs take {needed} bytes, the buffer has {held}");
+        let needed = shape.pairs_hidden_bytes(u64::from(plan.pairs));
+        if needed > plan.held {
+            let what = format!(
+                "the values of {} pairs take {needed} bytes, the buffer has {}",
+                plan.pairs, plan.held
+            );
             return Err(invalid("hidden values", what));
         }
         check_align("expert addresses", addresses.at, 8)?;
-        check_align("plan", plan_at, 16)?;
+        check_align("plan", plan.at, 16)?;
         check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
+        // SAFETY: the caller's guarantees.
+        unsafe {
+            match (self.route(shape, plan)?, &self.tiles) {
+                (tiles::Route::Tiles { gate_up, .. }, Some(tiles)) => {
+                    tiles.gate_up(gate_up, stream, shape, n_rows, plan, addresses, act, hidden)
+                }
+                _ => self.first_gate_up(stream, shape, n_rows, plan, addresses, act, hidden),
+            }
+        }
+    }
+
+    /// The kernels for a plan: both stages take the same form of hidden values from it.
+    fn route(&self, shape: &ExpertShape, plan: PlannedRows) -> Result<tiles::Route> {
+        match &self.tiles {
+            Some(tiles) => tiles.route(shape, plan.tile, plan.form),
+            None => Ok(tiles::Route::First),
+        }
+    }
+
+    /// Gate and up by the first kernels: f16 rows, f32 sums.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn first_gate_up(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: PlannedRows,
+        addresses: ExpertTable,
+        act: DevicePtr,
+        hidden: DevicePtr,
+    ) -> Result<()> {
+        let index = tile_index(plan.tile)?;
+        let PlannedRows { at: plan_at, pairs, items, tile, .. } = plan;
         let Some(ty) = types::index(shape.gate_ty) else {
             return Err(invalid("expert shape", "no many-row kernel for the types".into()));
         };
@@ -2292,7 +2334,8 @@ impl ExpertRowKernels {
         sum: DevicePtr,
     ) -> Result<()> {
         Self::check_call(shape, n_rows, tile)?;
-        let plan = PlannedRows::made(shape, plan, n_rows, tile);
+        let form = self.rows_form(shape, tile);
+        let plan = PlannedRows { form, ..PlannedRows::made(shape, plan, n_rows, tile) };
         let addresses = addresses.into();
         // SAFETY: the caller's guarantees.
         unsafe { self.planned_down(stream, shape, n_rows, plan, addresses, act, hidden, sum) }
@@ -2313,13 +2356,37 @@ impl ExpertRowKernels {
         sum: DevicePtr,
     ) -> Result<()> {
         shape.check_rows()?;
-        let index = tile_index(plan.tile)?;
-        let PlannedRows { at: plan_at, pairs, items, tile, .. } = plan;
         check_align("expert addresses", addresses.at, 8)?;
-        check_align("plan", plan_at, 16)?;
+        check_align("plan", plan.at, 16)?;
         check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
         check_align("experts' sums", sum, 8)?;
+        // SAFETY: the caller's guarantees.
+        unsafe {
+            match (self.route(shape, plan)?, &self.tiles) {
+                (tiles::Route::Tiles { down, .. }, Some(tiles)) => {
+                    tiles.down(down, stream, shape, n_rows, plan, addresses, act, hidden, sum)
+                }
+                _ => self.first_down(stream, shape, n_rows, plan, addresses, act, hidden, sum),
+            }
+        }
+    }
+
+    /// Down by the first kernels: f16 hidden values, f32 sums.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn first_down(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        plan: PlannedRows,
+        addresses: ExpertTable,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        let index = tile_index(plan.tile)?;
+        let PlannedRows { at: plan_at, pairs, items, tile, .. } = plan;
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let down_offset =
             u32::try_from(shape.down_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;

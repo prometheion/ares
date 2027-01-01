@@ -4113,6 +4113,75 @@ fn models_of_other_expert_types_answer_as_the_reference_in_every_placement() {
     }
 }
 
+/// The many-row kernels written once (`kernels/expertrows_tile.cuh`) in a whole model, on f16 rows and on
+/// bytes, which a probe chooses at load and a test has to name: no other made-up model here has experts of their
+/// widths with enough rows an expert. A prompt in steps of 64 rows, and one read layer by layer whose chunk takes
+/// its rows from micro-batches of 64 and 16, so that each part of them is copied to its place in the chunk.
+#[test]
+fn prompts_on_either_form_of_the_experts_rows_answer_as_the_reference() {
+    use ares_gpu::RowsForm;
+    if !enabled() {
+        return;
+    }
+    let (gate_ty, down_ty) = (GgmlType::IQ3_S, GgmlType::Q4_K);
+    let mut synthetic = model(1);
+    synthetic.shape.expert_ff = 256;
+    // The most picks whose step of eight rows fits the 48 slots: eight rows an expert in 64.
+    synthetic.shape.n_expert_used = 6;
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-1-forms.gguf");
+    std::fs::write(&path, synthetic.bytes_with_experts(gate_ty, down_ty))
+        .expect("the test directory is writable");
+    let shape = ares_cuda::ExpertShape {
+        n_embd: synthetic.shape.n_embd as u32,
+        n_ff: 256,
+        n_experts: synthetic.shape.n_expert as u32,
+        top_k: 6,
+        gate_ty,
+        down_ty,
+        form: ares_cuda::ExpertForm::PLAIN,
+    };
+    let assume = |form| {
+        for device in 0..device_count().expect("the CUDA driver") {
+            ares_cuda::ExpertRowKernels::assume(device, &shape, form);
+        }
+    };
+    let (short, long) = (prompt(200, 5), prompt(400, 5));
+    for (form, chosen) in [(RowsForm::Halves, 1), (RowsForm::Bytes, 2)] {
+        assume(Some(form));
+        for placement in placements() {
+            let ran = |model: &Mixture| {
+                let reports = model.reports();
+                let rows: Vec<_> = reports.iter().flat_map(|part| &part.expert_rows).collect();
+                assert!(!rows.is_empty(), "{placement:?}: no part has the kernels");
+                for (of, tiles) in rows {
+                    assert_eq!(*of, shape);
+                    assert!(tiles.iter().all(|tile| tile.chosen == chosen), "{form:?}: {tiles:?}");
+                }
+            };
+            let (runtime, model) =
+                start_at(&path, placement, 16, RuntimeConfig::default(), WIDE_ROWS);
+            ran(&model);
+            let stepped = ask(&runtime, 1, &short, 16);
+            let wide = model.wide_stats().expect("the parts are open");
+            runtime.shutdown();
+            assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
+            let what = format!("{form:?}, {placement:?}, wide steps");
+            assert_near_the_reference_after_drift(&what, &path, &short, &stepped);
+
+            let (runtime, model) = start_passing_wide(&path, placement, 16, 512, 16, 64);
+            ran(&model);
+            assert_eq!(model.pass_micro(), Some(64), "{placement:?}");
+            let passed = ask(&runtime, 1, &long, 16);
+            let stats = model.take_store_stats().expect("the parts are open");
+            runtime.shutdown();
+            assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
+            let what = format!("{form:?}, {placement:?}, a pass");
+            assert_near_the_reference_after_drift(&what, &path, &long, &passed);
+        }
+    }
+    assume(None);
+}
+
 #[test]
 fn the_samplers_settings_of_a_request_reach_this_model_too() {
     if !enabled() {
@@ -4724,7 +4793,12 @@ fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
             .wait(Duration::from_secs(30))
             .unwrap_or_else(|| panic!("{placement:?}: the tiers are still held"));
         let back = free();
-        assert_eq!(dropped.thread, "holder", "{placement:?}");
+        // The watch of the devices' memory may be at a look of its own just then: it lets go last.
+        assert!(
+            ["holder", "ares-vram"].contains(&dropped.thread.as_str()),
+            "{placement:?}: {}",
+            dropped.thread
+        );
         assert!(dropped.at >= lets_go, "{placement:?}: the tiers went before they were let go");
         holder.join().unwrap();
         std::thread::sleep(Duration::from_millis(200));

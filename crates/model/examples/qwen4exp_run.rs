@@ -108,6 +108,10 @@
 //!   (`qwen4exp_divergence/mod.rs`, #333). `--compare A,B` compares two such directories (the
 //!   logits row by row, the greedy tokens) and sums the picks of each, without a device; with
 //!   the runs' `--text-file`s, each run's likelihood of the text's next tokens too.
+//! - `--last-logits N`: with `--divergence DIR`, each `--text-file` read once in steps of `N`
+//!   rows (9 or more run the many-row kernels), the logits of each step's last row written to
+//!   `DIR/NAME-0.logits` for `--compare`: what a change to the prompt's products does to the rows
+//!   of a prompt themselves (#444).
 //! - `--cpu-workers N`: `N` CPU workers that the scheduler places, instead of one
 //!   on every core but the host thread's: to measure what the workers' cores cost the
 //!   threads that drive the step and read the file.
@@ -179,6 +183,7 @@ struct Args {
     div_rows: usize,
     div_steps: usize,
     div_picks: usize,
+    last_logits: usize,
     compare: Option<(String, String)>,
 }
 
@@ -232,6 +237,7 @@ fn parse() -> Result<Args, AnyError> {
         div_rows: 8,
         div_steps: 16,
         div_picks: 4,
+        last_logits: 0,
         compare: None,
     };
     let mut it = std::env::args().skip(1);
@@ -323,6 +329,7 @@ fn parse() -> Result<Args, AnyError> {
             "--divergence" => args.divergence = Some(value()?),
             "--div-rows" => args.div_rows = value()?.parse()?,
             "--div-steps" => args.div_steps = value()?.parse()?,
+            "--last-logits" => args.last_logits = value()?.parse()?,
             "--div-picks" => args.div_picks = value()?.parse()?,
             "--compare" => {
                 let text = value()?;
@@ -655,6 +662,36 @@ fn generate(
     Ok((tokens, ms))
 }
 
+/// `--last-logits N`: every text in steps of `N` rows, the logits of each step's last row.
+fn last_logits(
+    session: &mut Session<'_>,
+    tokenizer: &Tokenizer,
+    args: &Args,
+    dir: &str,
+) -> Result<(), AnyError> {
+    use std::io::Write;
+
+    for path in &args.text_file {
+        let plain = std::fs::read_to_string(path)?;
+        let text =
+            tokenizer.encode(&plain, EncodeOptions { add_special: false, parse_special: false });
+        session.restart(0)?;
+        let out = divergence::out_path(dir, path, Some(0), "logits");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(out)?);
+        let started = Instant::now();
+        let steps = text.chunks_exact(args.last_logits);
+        let n = steps.len();
+        for tokens in steps {
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }])?;
+            for v in session.logits(0).ok_or("no logits")? {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        println!("{path}: {n} steps in {:.1} s", started.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
 /// `--divergence DIR`: every text on its own to every depth, the probed steps there and the
 /// greedy tokens after the last (`qwen4exp_divergence/mod.rs`).
 fn diverge(
@@ -666,6 +703,9 @@ fn diverge(
 ) -> Result<(), AnyError> {
     use std::io::Write;
 
+    if args.last_logits > 0 {
+        return last_logits(session, tokenizer, args, dir);
+    }
     let rule = session.options().model.part.rule;
     let mut depths = args.decode_at.clone();
     depths.sort_unstable();

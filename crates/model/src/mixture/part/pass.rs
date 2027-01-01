@@ -37,7 +37,7 @@
 use std::ops::Range;
 
 use ares_core::GgmlType;
-use ares_gpu::{DevicePtr, ExpertShape, PlannedRows, RowsPlanLayout};
+use ares_gpu::{DevicePtr, ExpertShape, PlannedRows, RowsForm, RowsPlanLayout};
 use ares_runtime::ModelError;
 
 use super::rounds::{ChunkPicks, batches};
@@ -1200,34 +1200,53 @@ impl<B: MixtureGpu> Part<B> {
         Some(sums.collect())
     }
 
-    /// In a pass: copies the experts' f16 input of the running micro-batch's `rows` rows,
-    /// prepared at `prepared` in the form of a step of its rows, into its chunk's.
+    /// The form of the rows that the experts of `shape` read for a chunk of `rows` rows of a pass.
+    fn chunk_form(&self, shape: &ExpertShape, rows: u32) -> Result<RowsForm, ModelError> {
+        let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
+        Ok(wide.kernels.rows_form(shape, B::ExpertRowKernels::tile_for(shape, rows)))
+    }
+
+    /// In a pass: makes the experts' input of the running micro-batch's `rows` rows, in the form the
+    /// experts of `shape` read, and copies it into its chunk's.
     ///
     /// # Safety
     ///
-    /// `prepared` must hold the f16 form of `rows` rows of the experts' width, written by what
-    /// is enqueued on `stream`.
+    /// What is enqueued on `stream` must have written the experts' input.
     pub(super) unsafe fn pass_keep_input(
         &self,
         stream: &B::Stream,
-        prepared: DevicePtr,
+        shape: &ExpertShape,
         rows: u32,
     ) -> Result<(), ModelError> {
         let state = self.pass.as_ref().ok_or_else(|| invalid("no pass is open"))?;
+        let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let m = state.running.ok_or_else(|| invalid("no micro-batch runs"))?;
         let (chunk, row0, _) = state.micro[m];
         let c = state.at.chunks[chunk];
-        let (pitch, scales) = B::Kernels::f16_activation_sections(self.width, rows);
-        let (_, chunk_scales) = B::Kernels::f16_activation_sections(self.width, c.rows);
-        // SAFETY: the chunk's input holds its rows in the same form, the caller the rest.
+        let form = self.chunk_form(shape, c.rows)?;
+        let prepared = self.at(self.f.s.experts_f16);
+        let from = B::ExpertRowKernels::rows_sections(shape, form, rows);
+        let to = B::ExpertRowKernels::rows_sections(shape, form, c.rows);
+        // SAFETY: the scratch holds the rows of a step; the chunk's input its rows in the same form, each
+        // part of a row at the same distance from the next's; the caller the rest.
         unsafe {
-            let values = (pitch * u64::from(rows)) as usize;
-            stream.copy(c.xf16.offset(u64::from(row0) * pitch), prepared, values)?;
-            stream.copy(
-                c.xf16.offset(chunk_scales + 4 * u64::from(row0)),
-                prepared.offset(scales),
-                4 * rows as usize,
+            let values = self.experts_input(rows);
+            wide.kernels.prepare_rows(
+                &self.kernels,
+                stream,
+                shape,
+                form,
+                rows,
+                values,
+                prepared,
             )?;
+            for (from, to) in from.into_iter().zip(to).filter(|(from, _)| from.bytes > 0) {
+                stream.copy(
+                    c.xf16.offset(to.at + u64::from(row0) * to.bytes),
+                    prepared.offset(from.at),
+                    (from.bytes * u64::from(rows)) as usize,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1245,10 +1264,15 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let moe = *self.moe_at(i);
         let shape = moe.shape;
-        let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
+        let state = self.pass.as_ref().ok_or_else(|| invalid("no pass is open"))?;
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {
             return Err(invalid("a pass has no group of chunks to run"));
         }
+        let forms = state.at.chunks[state.group.clone()]
+            .iter()
+            .map(|c| self.chunk_form(&shape, c.rows))
+            .collect::<Result<Vec<_>, _>>()?;
+        let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         let (n_experts, top_k) = (shape.n_experts as usize, shape.top_k as usize);
         let chunks = &state.at.chunks[state.group.clone()];
         let picks = &mut state.picks[state.group.clone()];
@@ -1275,7 +1299,7 @@ impl<B: MixtureGpu> Part<B> {
         let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let (plan_at, hidden, plans) = (state.at.plan, state.at.hidden, &mut state.plans);
         let held = state.at.hidden_bytes;
-        for (c, picks) in chunks.iter().zip(picks.iter()) {
+        for ((c, picks), form) in chunks.iter().zip(picks.iter()).zip(forms) {
             batches(picks, &experts, state.at.pairs, |batch| {
                 let pairs = batch.pairs.len() as u32;
                 let layout = RowsPlanLayout::new(shape.n_experts, pairs, batch.tile);
@@ -1294,6 +1318,7 @@ impl<B: MixtureGpu> Part<B> {
                     items: batch.items.len() as u32,
                     tile: batch.tile,
                     held,
+                    form,
                 };
                 let table = self.w.experts(&moe, plan_at.offset(table_at as u64));
                 // SAFETY: the loan holds the plan and the hidden values of `pairs` pairs, one launch

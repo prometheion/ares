@@ -272,6 +272,8 @@ pub struct PartReport {
     /// Which decode kernels the experts of each shape of the part's layers take, measured on
     /// the device.
     pub experts: Vec<(ares_gpu::ExpertShape, ares_gpu::ExpertChoice)>,
+    /// Per shape of its layers' experts, which many-row kernels compute them, where it was measured.
+    pub expert_rows: Vec<(ares_gpu::ExpertShape, Vec<ares_gpu::RowsChoice>)>,
     /// How the fused reads of the part's stream mixers run on the device, per shape: on the
     /// tensor cores, or in one launch or two, as measured.
     pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
@@ -315,6 +317,7 @@ impl PartReport {
             full_rate: part.tensor_cores_full_rate(),
             paths: part.prefill_paths(),
             experts: part.expert_choices(),
+            expert_rows: part.expert_rows_choices(),
             mixer_reads: part.mixer_read_choices(),
             dflash: part.dflash().map(|d| d.layouts().clone()),
             ledger: ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),

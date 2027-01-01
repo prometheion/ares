@@ -535,10 +535,11 @@ is added to the accumulators.
 
 **Invariants and limits.**
 
-- **A row's sum may differ in its last bits** from run to run and between a row alone and in a
-  batch: `red.add` order depends on the schedule. A row's hidden values do not (tested). This is
-  allowed by the owner's rule that greedy output may differ from run to run as long as it is not
-  wrong ([overview.md, "Scope"](overview.md#scope)). Whether the sum is atomic or ordered stays an
+- **A row's hidden values are the same bits** alone and in a batch within one family of kernels and form of
+  rows (tested), and its sum does not depend on the order of the adds. Which family and form run ("Two families" below)
+  depends on the plan's tile and on the measurement at load, so a row can have other bits alone than in a
+  prompt, and in another load. That is within the owner's rule that greedy output may differ from run to run
+  as long as it is not wrong ([overview.md, "Scope"](overview.md#scope)). Whether the sum is atomic or ordered stays an
   argument of the down kernel: without the branch nvcc gives the 16-pair Q2_0 kernel 64 registers
   instead of 70 and it is 5 % slower.
 - **An expert without an address is not read**: its pairs add nothing, are counted
@@ -556,21 +557,47 @@ is added to the accumulators.
 - **Memory per row** for Flash-Next (ten picks): 5.2 KB f16 activations, 13.2 KB hidden values,
   0.12 KB plan, 10 KB output.
 
-**f16 activations, f32 sums: why.**
+**Two families** (`src/experts/tiles.rs`, [expert-int8.md](../experiments/expert-int8.md)). What is
+above describes the *first* kernels: a loop for each role, f16 rows, f32 sums. Beside them the products
+are *written once* (`kernels/expertrows_tile.cuh`): gate with up, and two strips of down, go through one
+loop over chunks of 128 values of K, on NVIDIA's cards, for the twelve types with a reader
+(`kernels/expertrows_read.cuh`: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, the IQ3 and IQ2 types, Q2_0, IQ1_M).
 
-- int8 is not the fast path for these types: the dense tile kernels of IQ2_S are faster on
-  F16Flush than on int8.
-- int8 would need the scale of every 16 (IQ2_S) or 32 (IQ2_XXS) values applied to each `mma`'s
-  integer sum: four times the load instructions, or about three instructions per output.
-- f16 sums flushed to f32 every 64 values were built and measured (14 % faster at 4096 rows,
-  8e-4 more error) and not kept: these kernels are not bound by the tensor cores.
+- **What is loaded.** A kernel's code takes VRAM from when it is asked for, so only those of the types that are
+  measured are. Classes 8.6 and 8.9 have run; 12.0 and 7.5 have not (expert-int8.md).
+- **The reader.** The four lanes of a row load its bytes in 16-byte pieces in the order they lie in, 128
+  or 256 values at a time, one unit ahead. The pieces wait in registers, go to shared memory, and the
+  lanes read their fields there. The first kernels load each field from global memory: a load touches a
+  line a row, and the load unit takes them one after the other.
+- **Form `Halves`.** f16 values on `mma.m16n8k16` with f16 sums, added to f32 every 64 values. Twice the
+  rate of f32 sums on a GeForce card, 7e-4 from the exact layer instead of 4e-4.
+- **Form `Bytes`.** Signed bytes on `mma.m16n8k32`, i32 sums. A row has a scale for every 128 values, so
+  have the hidden values. The weights get one as well: the codes of the chunk's blocks times their scales,
+  less their minimums, become bytes of the largest value the chunk can hold, five instructions for four
+  codes of any type. 2 to 3 % from the exact layer. A NaN in a damaged weight comes out as an
+  ordinary value, where f16 shows it.
+- **A plan for both stages.** A kernel for fewer pairs than the plan's tile takes the items in parts
+  (`ares_ert_item`), so each stage runs the block it is fastest with.
+- **The choice** is measured at load (`ExpertRowKernels::measure`, some 20 ms a type and role): the most
+  exact of the three within 5 % of the fastest, at each tile of a plan. `Bytes` are considered only for
+  plans with items of 32 pairs and more, where an expert has ten pairs on average: those are prompts. Steps of
+  reply rows alone, and every call under `Precision::Exact`, keep f16; a reply's row in a step with a piece of a
+  prompt takes that step's form. A pass keeps its chunk's form for its items of every tile. The caller asks for the form
+  (`rows_form`), makes the rows (`prepare_rows`) and, in a pass, copies them by their parts
+  (`rows_sections`).
+
+**The rows' sums lie in two words.** A value's low 32 bits are added with an atomic that returns what was
+there, its high 32 bits only where the value or a carry needs them: the same 64 bits in any order, and half the
+memory traffic. At 8192 rows the sums of a layer of the 35B are 134 MB, beyond any L2 cache, and adding to them
+took most of down's time.
 
 **Speed.** From 16 rows on they match or beat the decode kernels (about 2x at 64 rows, 10x at
 1024, 13x at 4096 for IQ2_S); below that it depends on type and card, so no constant picks the
 family. Below 1024 rows the weights' loads bound them (each lane reads 2 to 4 bytes of a 41-byte
 row per step, eight rows at a time); above, the products. Tried and documented in the kernels'
 comments, none closing the gap: branching around unused columns, deeper pipelines, activations
-resident in shared memory, L2 prefetch hints, f16 sums. The layout of the loads is the open lead.
+resident in shared memory, L2 prefetch hints, f16 sums. The layout of the loads was what held them: the
+second family reads the weights in order.
 Tables: [kernel-measurements.md, "Many-row expert kernels"](../experiments/kernel-measurements.md#many-row-expert-kernels-2026-11-11).
 
 ## Experts in every weight type
@@ -644,7 +671,8 @@ decoder (32 values as f16 pairs), so the engine has one tensor-core decoder per 
 - An adapted type decodes an item whole when a step begins and holds 16 words per row stream
   across the step; a written decoder makes each group as it is used. The down kernel (16 values a
   thread) decodes an item for half of it.
-- Five modules compile side by side: `expertrows.cu`, `expertrows_{k,i,l,f}.cu`.
+- Nine modules compile side by side: `expertrows.cu`, `expertrows_{k,i,l,f}.cu`, and
+  `expertrows_t{1,2,3,4}.cu` with the kernels written once.
 
 **Types slower than their bytes** (both cards; numbers in
 [kernel-measurements.md](../experiments/kernel-measurements.md#experts-in-every-weight-type-tests-and-speed-by-type-2026-11-12-2026-11-22)):
