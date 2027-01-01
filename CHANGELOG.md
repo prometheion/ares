@@ -43,6 +43,7 @@ the release's notes.
 - Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens when it writes (#587)
 - Prompts of Qwen4-35B on NVIDIA cards 1.5 % faster: its stream mixers are read in a quarter less time (#589)
 - The CPU computes experts in MXFP4 (Mistral 5 Nano) with a kernel of their own (#605)
+- A mixture no longer reads from the drive the experts that a guess names and VRAM holds already, and asks the drive 128 rows of its n-gram table at once instead of 32: on an RTX 4070 the 35B IQ3 reads 3 GB instead of 10 GB of the drive for four agents' 32 turns and finishes about 4 % more turns a minute (#0)
 - Models with more than 8 query heads a KV head read K and V in RAM faster on CUDA, 12 to 15 times on an RTX 5060 Ti: Mistral 5 Nano keeps more experts in VRAM there and decodes 7 to 9 % faster at short lengths; cold prompts past 100K tokens are read 1.5 % slower (#606)
 - Drafts of an MTP block are asked for and end by what the rows cost that verify them: for one request on an RTX 5060 Ti Qwen4-35B and Mistral 5 Nano write short replies, and replies behind 6000 tokens, 2 to 7 % faster (#624)
 - With MTP drafts Qwen4-35B writes replies behind prompts of 9500 to 19 000 tokens about 10 % faster on an RTX 5060 Ti (#639)
