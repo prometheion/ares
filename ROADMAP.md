@@ -17,8 +17,8 @@ Coming:
 
 0.1.0 is out: one server binary for Linux x86_64, which runs on CUDA where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL. Its fixes land on `main` and come as 0.1.1, 0.1.2 and so on ([releases](https://github.com/prometheion/ares/releases)).
 
-- **0.1.1** holds fixes alone and is being released.
-- **0.1.2** brings #22 (DFlash2 on a mixture split by layers over two cards) and pictures in decisions (#82), both in work, and #29 (an unload that does not wait for the drive).
+- **0.1.1** is out. It holds fixes alone.
+- **0.1.2** brings pictures in decisions (#82, done), #22 (DFlash2 on a mixture split by layers over two cards) and #29 (an unload that does not wait for the drive), both in review.
 
 ## 2. After the first release: 0.2.0
 
@@ -58,7 +58,7 @@ Beside them: #161 (a turn asked again resumes at its prompt's end), #342 (prompt
 ### 3. What it finds
 
 - Cheap changes with a clear gain are built at once.
-- **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. What it is for: the throughput of parallel requests, and the work done for the RAM held. New approaches are welcome even where they rewrite much of it, and the search for them runs beside the profile. Ideas are tested against recorded agent runs before they are built.
+- **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. Three rules lead it: a wait of one request (for the drive, the link, another card) is used for the work of the others; an expert is read once for all who need it and is not thrown out while somebody will need it soon; and one placement decides for each part of the model where it lies and runs, by the card's speed, memory and link, in place of a split by layers or by tensors. It is built piece by piece. What it is for: the throughput of parallel requests, and the work done for the RAM held. New approaches are welcome even where they rewrite much of it, and the search for them runs beside the profile. Ideas are tested against recorded agent runs before they are built.
 
 ### 4. More models
 
@@ -71,11 +71,11 @@ These do not wait for the profile.
   - the prompt cache: #29, #364, #638 (Flash-Next loses pages before the drive has them), #637 (memory the driver refuses to lock), and #552 (idle conversations of a dense Qwen4 keep their place in VRAM);
   - Vulkan: #533 (long prompts pause on NVIDIA's own driver);
   - drafting and determinism: #356, #574, #82, and what is left of #363.
-- **Features:** #360, #27, #282, #328, #310, and #312 (the VRAM each model holds, live; in review).
+- **Features:** #360, #27, #282, #328, #310, and what is left of #312 (the VRAM each model holds is live since #625).
 - **Done on `dev/0.2`**, open until 0.2.0 is out: #471 (NVFP4 files with a scale for each matrix), #483 (a very long prompt resumed from its middle), #626 (a prompt cache on the drive that outlives a restart on two cards).
 - **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. It is on `dev/0.2` and computes right on the first card, an RX 9070 XT, where with several agents it finishes 1.5 to 1.6 times as many turns as Vulkan, so HIP is the default there; RDNA 3 and RDNA 2 have run on no card yet ([how to test it](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/hip-testing.md)). Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
 - **Vulkan** is then for what CUDA and HIP do not reach: Intel's GPUs (#256) and integrated GPUs with unified memory (#207), which run on one tried so far and wait for reports from others, and older cards without fast 16-bit floats or matrix units. What was planned to tune it for new Radeon cards (#439, a transfer queue for uploads; attention for wide windows in #42) is not needed for RDNA 4, where HIP is the faster way; it waits for RDNA 3 and RDNA 2.
-- **Prompts of NVFP4 and MXFP4 files on tensor cores** (#444). Dense NVFP4 models read theirs in FP4 on RTX 50 cards, on `dev/0.2`. Next, each measured on Mistral 5 Nano too: FP4 for mixtures and MXFP4 on RTX 50, and int8 for RTX 30 and 40. FP8 gets a kernel for RTX 40 only if it is clearly faster than int8. The bar for the precision of a prompt is what Basalt accepts for its own FP4 prompts; decode stays as it is.
+- **Prompts of NVFP4 and MXFP4 files on tensor cores** (#444). Dense NVFP4 models read theirs in FP4 on RTX 50 cards, on `dev/0.2`. Next, each measured on Mistral 5 Nano too: FP4 for mixtures and MXFP4 on RTX 50, and int8 for RTX 30 and 40, which is measured: an RTX 3060 computes the experts of a wide step in 30 % less time. FP8 is no faster than int8 there and gets no kernel. int8 is then tried for experts in the other formats. The bar for the precision of a prompt is what Basalt accepts for its own FP4 prompts; decode stays as it is.
 
 ## Tests
 
