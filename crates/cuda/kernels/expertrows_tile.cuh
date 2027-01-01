@@ -3,8 +3,10 @@
 // and for two forms of the operands. A type brings its reader (expertrows_read.cuh) and the decoder
 // it has in the dense tile kernels (mm_types.cuh).
 //
-// The loop follows EssEnn's prototype for MXFP4 (kernels/expertrows_b.cu, #444), which is that of
-// expertrows_gate_up.cuh with products of bytes.
+// The loop, the rows and the hidden values as bytes with a scale for 128 and for 64 of them, and one scale
+// for the weights of a chunk follow EssEnn's prototype for MXFP4: kernels/expertrows_b.cu at commit
+// 507ca8592 of this project's branch essenn/proto-ada-fp8 (#444), which is expertrows_gate_up.cuh with
+// products of bytes.
 //
 // A block multiplies an item (an expert and up to 8 NB of its pairs) by 2 x 16 x WARPS rows of
 // weights: two strips of 16 WARPS rows, A and B, whose bytes are read once for all pairs. The step is
@@ -15,8 +17,8 @@
 // - ARES_ERT_BYTES: `mma.m16n8k32` on signed bytes, exact sums of a chunk in i32. The rows have a
 //   scale for every chunk. The weights get one too: the file's codes and the scales and minimums
 //   of its blocks become bytes of the largest value the chunk's four blocks can hold, so a minimum
-//   costs nothing and no sum needs a scale of its own before the chunk ends. That rounds the weights to
-//   one part in 254 of the chunk's range, about what the rows lose as bytes.
+//   costs nothing and no sum needs a scale of its own before the chunk ends. That rounds a weight by
+//   0.75 of a step of the bytes at most, one part in 169 of the largest value. A chunk with a value that is no number has a scale that is none.
 // - ARES_ERT_HALVES: `mma.m16n8k16` on f16 with f16 sums, added to f32 every 64 values.
 #pragma once
 
@@ -66,6 +68,18 @@ static __device__ __forceinline__ void ares_ert_st16(void* dst, const uint4& v) 
 // ---------------------------------------------------------------------------
 // The weights as bytes of one scale.
 
+// The larger of two, or NaN if either is none: fmaxf would drop it, and a byte cannot hold one, so the scale
+// has to. One instruction, as fmaxf.
+static __device__ __forceinline__ float ares_ert_max(float a, float b) {
+#if ARES_TURING
+    return a >= b || a != a ? a : b;
+#else
+    float r;
+    asm("max.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#endif
+}
+
 static __device__ __forceinline__ float ares_ert_rcp(float v) {
     float r;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(v));
@@ -94,13 +108,13 @@ static __device__ __forceinline__ void ares_ert_bytes(const typename M::Raw (&ra
 #pragma unroll
         for (int run = 0; run < 2; run++) {
             if (M::HAS_MIN) {
-                top = fmaxf(top, fmaxf(fabsf(dec.mw[run]), fabsf(fmaf(dec.sw[run], MOST, -dec.mw[run]))));
+                top = ares_ert_max(top, ares_ert_max(fabsf(dec.mw[run]), fabsf(fmaf(dec.sw[run], MOST, -dec.mw[run]))));
             } else {
-                top = fmaxf(top, fabsf(dec.sw[run]) * MOST);
+                top = ares_ert_max(top, fabsf(dec.sw[run]) * MOST);
             }
         }
-        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
-        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
+        top = ares_ert_max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+        top = ares_ert_max(top, __shfl_xor_sync(0xffffffffu, top, 2));
         // The scale keeps 11 bits, so that ARES_MM_MAGIC times it is exact (ares_ert_flush).
         const float d = __uint_as_float((__float_as_uint(top * (1.0f / 127.0f)) + 0xFFFu) & ~0xFFFu);
         const float inv = top > 0.0f ? 256.0f * ares_ert_rcp(d) : 0.0f;
@@ -465,10 +479,10 @@ static __device__ __forceinline__ void ares_ert_gate_up(
     for (int i = 0; i < 2 * NB; i++) {
         const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
         if ((i >> 1) * 8 < count) {
-            float m = fmaxf(fmaxf(fabsf(h[0][i][0]), fabsf(h[0][i][1])), fmaxf(fabsf(h[1][i][0]), fabsf(h[1][i][1])));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 8));
-            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+            float m = ares_ert_max(ares_ert_max(fabsf(h[0][i][0]), fabsf(h[0][i][1])), ares_ert_max(fabsf(h[1][i][0]), fabsf(h[1][i][1])));
+            m = ares_ert_max(m, __shfl_xor_sync(0xffffffffu, m, 4));
+            m = ares_ert_max(m, __shfl_xor_sync(0xffffffffu, m, 8));
+            m = ares_ert_max(m, __shfl_xor_sync(0xffffffffu, m, 16));
             if (g == 0) {
                 redmax[warp * NMAX + col] = m;
             }
@@ -480,7 +494,7 @@ static __device__ __forceinline__ void ares_ert_gate_up(
     for (int i = 0; i < 2 * NB; i++) {
         const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
         if (col < count) {
-            const float m = fmaxf(fmaxf(redmax[col], redmax[NMAX + col]), fmaxf(redmax[2 * NMAX + col], redmax[3 * NMAX + col]));
+            const float m = ares_ert_max(ares_ert_max(redmax[col], redmax[NMAX + col]), ares_ert_max(redmax[2 * NMAX + col], redmax[3 * NMAX + col]));
             const size_t pos = item.first + col;
             uint8_t* const to = hidden + pos * pitch;
             float inv, scale;

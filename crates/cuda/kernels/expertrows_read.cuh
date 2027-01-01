@@ -23,18 +23,13 @@ struct ErCodes;
 template <> struct ErCodes<EngMmQ4K> { static constexpr float MOST = 15.0f; };
 template <> struct ErCodes<EngMmQ5K> { static constexpr float MOST = 31.0f; };
 template <> struct ErCodes<EngMmQ6K> { static constexpr float MOST = 32.0f; };
-template <> struct ErCodes<EngMmQ3K> { static constexpr float MOST = 4.0f; };
-template <> struct ErCodes<EngMmQ2K> { static constexpr float MOST = 3.0f; };
 template <> struct ErCodes<EngMmQ80> { static constexpr float MOST = 128.0f; };
 template <> struct ErCodes<EngMmIQ4XS> { static constexpr float MOST = 127.0f; };
-template <> struct ErCodes<EngMmIQ4NL> { static constexpr float MOST = 127.0f; };
 template <> struct ErCodes<EngMmIQ3XXS> { static constexpr float MOST = 62.0f; };
 template <> struct ErCodes<EngMmIQ3S> { static constexpr float MOST = 15.0f; };
 template <> struct ErCodes<EngMmIQ2XS> { static constexpr float MOST = 43.0f; };
 template <> struct ErCodes<EngMmIQ2S> { static constexpr float MOST = 43.0f; };
 template <> struct ErCodes<EngMmQ20> { static constexpr float MOST = 3.0f; };
-template <> struct ErCodes<EngMmMXFP4> { static constexpr float MOST = 12.0f; };
-template <> struct ErCodes<EngMmNVFP4> { static constexpr float MOST = 12.0f; };
 
 // The decoders of two types that the tile kernels have in f16 alone, as codes.
 //

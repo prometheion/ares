@@ -1,4 +1,6 @@
-// The rows of values as the many-row expert kernels read them in bytes (expertrows_tile.cuh).
+// The rows of values as the many-row expert kernels read them in bytes (expertrows_tile.cuh), a scale for
+// every 128: after EssEnn's prototype, which made them of f16 rows (kernels/expertrows_b.cu at commit
+// 507ca8592 of this project's branch essenn/proto-ada-fp8, #444).
 #pragma once
 
 #include "act_f16.cuh"
@@ -19,10 +21,10 @@ ARES_KERNEL ares_ert_rows_as_bytes(const float* __restrict__ x, uint8_t* __restr
     for (int k = 0; k < ARES_ERT_ROW_CHUNKS; k++) {
         const uint32_t c = warp + k * warps;
         v[k] = c < chunks ? row[32 * c + lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        top[k] = ares_f16_act_max4(v[k]);
+        top[k] = ares_ert_max(ares_ert_max(fabsf(v[k].x), fabsf(v[k].y)), ares_ert_max(fabsf(v[k].z), fabsf(v[k].w)));
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            top[k] = fmaxf(top[k], __shfl_xor_sync(0xffffffffu, top[k], o));
+            top[k] = ares_ert_max(top[k], __shfl_xor_sync(0xffffffffu, top[k], o));
         }
         most = fmaxf(most, top[k]);
     }
