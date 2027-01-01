@@ -29,7 +29,7 @@ the release's notes.
 
 ### Performance
 
-- The experts of prompts are computed up to twice as fast on NVIDIA's cards: weights read in order, sums that move half the bytes, and products of bytes where a measurement at load finds them faster (#444)
+- NVIDIA's cards compute the experts of prompts faster: a cold prompt of 14K tokens starts its reply 9.5 % sooner (35B IQ3_XXS, RTX 4070), and four agents finish 5 % more turns a minute (#444)
 - On Intel's GPUs the weight kernels run in the subgroups that spare their registers: Qwen3.5-0.8B replies 3 times as fast on the one tried, and the 27B in 2 bits, which did not load, does (#582)
 - A mixture with hyper-connections reads prompts faster on CUDA: the 35B 16K tokens about 20 % on an RTX 5060 Ti (UD-Q4_K_XL, four agents take 12 % more turns a minute) and 9 to 16 % on an RTX 4070 with an RTX 3060 (IQ3_XXS) (#580)
 - Its decode steps of 4 to 8 rows, as drafts and several requests make them, are about 4 to 16 % shorter on CUDA where the file has the stream mixers in Q8_0 (#580)
