@@ -355,24 +355,7 @@ impl Cache {
     /// behind it (review 2 of #90).
     pub(super) fn written(&mut self, done: WriteDone) {
         let Some(ssd) = &mut self.ssd else { return };
-        ssd.not_with_writer(done.kind, done.hash);
-        ssd.counters.write_ns += done.ns;
-        match (done.bytes, done.kind) {
-            (None, _) if done.over_budget => ssd.counters.writes_over_budget += 1,
-            (None, _) => ssd.counters.write_errors += 1,
-            (Some(0), _) => {}
-            (Some(bytes), Kind::Page) => {
-                ssd.counters.pages_written += 1;
-                ssd.counters.bytes_written += bytes;
-            }
-            (Some(bytes), Kind::State) => {
-                ssd.counters.states_written += 1;
-                ssd.counters.bytes_written += bytes;
-            }
-        }
-        if let Some(bytes) = done.bytes {
-            ssd.day.add(bytes, super::day::now());
-        }
+        ssd.count(&done);
         match done.kind {
             Kind::State if done.bytes.is_some() => {
                 let old = ssd.kept.replace((done.hash, done.parts));

@@ -65,7 +65,7 @@ mod machine;
 mod ordinary;
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
@@ -447,7 +447,9 @@ pub(crate) struct Shared {
     /// The tier of experts' seat in the pool of the process's expert tiers.
     seat: Mutex<Option<Arc<PoolSeat>>>,
     /// The engine shares the cap of [`Machine::set_cap`] with the others that share it.
-    shares: std::sync::atomic::AtomicBool,
+    shares: AtomicBool,
+    /// The engine has gone, and the books last as long as what its late writer holds.
+    retired: AtomicBool,
 }
 
 impl Shared {
@@ -468,6 +470,15 @@ impl Shared {
         } else {
             format!("the limit is {}; {}", Bytes(books.limit), books.holders())
         }
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// The part of the limit that the engine had of its own, and has given back, is the cap's.
+    pub(crate) fn joins_the_cap(&self) {
+        self.shares.store(true, Ordering::Release);
     }
 
     pub(crate) fn shares(&self) -> bool {
@@ -644,7 +655,8 @@ impl PinnedRam {
                 floor_places: AtomicU32::new(2),
                 devices: Mutex::new(Vec::new()),
                 seat: Mutex::new(None),
-                shares: std::sync::atomic::AtomicBool::new(false),
+                shares: AtomicBool::new(false),
+                retired: AtomicBool::new(false),
             }),
         }
     }
@@ -659,9 +671,28 @@ impl PinnedRam {
         self.shared.books()
     }
 
+    /// The limit is `limit` from now on, for a test of full books.
+    #[cfg(test)]
+    pub(crate) fn set_limit(&self, limit: u64) {
+        self.books().limit = limit;
+    }
+
     /// The most the engine may lock.
     pub fn limit(&self) -> u64 {
         self.books().limit
+    }
+
+    /// The engine has gone: the machine's memory is divided without it from now on, and its tier of
+    /// experts has left the pool.
+    pub(crate) fn retire(&self) {
+        self.shared.retired.store(true, Ordering::Release);
+        let seat = self.shared.seat.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(seat);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_retired(&self) -> bool {
+        self.shared.is_retired()
     }
 
     /// The engine shares its machine's cap ([`Machine::set_cap`]) with the other engines that
@@ -1202,6 +1233,12 @@ impl PinnedRam {
     /// The limit and who holds it now, for a message.
     pub fn who_holds(&self) -> String {
         self.shared.who_holds()
+    }
+
+    /// What the machine has available past its headroom; `None` when it does not say.
+    pub(crate) fn spare_of_the_machine(&self) -> Option<u64> {
+        let machine = self.shared.machine.as_ref()?;
+        Some(machine.available()?.saturating_sub(machine.headroom()))
     }
 
     /// The bytes of memory the devices reach that the limit leaves unbooked now.
