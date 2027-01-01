@@ -203,7 +203,9 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
   - The slots belong to every layer of the pool, so the layers give their coldest slots in
     proportion to what they have above a loan's floor (a row's picks, 10 for Flash-Next,
     `ExpertStore::scratch_floor`). What those held is evicted as usual; experts in the lent slots
-    that stay move on the device into the slots given (`SlotDevice::adopt`). The bookkeeping is the
+    that stay move on the device into the slots given (`SlotDevice::adopt`), behind the table entries the
+    store has written so far (`SlotDevice::order_moves`): a promotion's may still be on its way, and the
+    last one written is what the kernels read. The bookkeeping is the
     RAM tier's for the pieces it gives back (`Tier::vacate`).
   - A lent number is set aside in its `SlotSet` (`SlotSet::set_aside`): nothing takes it until the
     loan ends (`Tier::reopen`). This loan of scratch is not an upload "on loan" (`SlotSet::lend`);

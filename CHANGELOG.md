@@ -56,6 +56,7 @@ the release's notes.
 - On AMD cards through HIP the load no longer takes an upload for free when it prices experts in RAM, so the card may read the ones VRAM lacks itself (#514, #564)
 - Through HIP a model loaded right after another left finds all of the VRAM it gave back, and what ROCm keeps for itself is counted before a plan, not warned of as lost (#546)
 - A dense model split over several cards keeps the shares it measured and takes them at the next load, so a restart with `--cache` finds its prompt cache on the drive (#627)
+- A mixture no longer computes an expert from the wrong place in VRAM after long prompts that follow each other at once, which gave wrong numbers or ended the model with "writing K and V reported status 0x1" (#0)
 
 ### Other
 

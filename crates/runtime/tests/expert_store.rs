@@ -1352,6 +1352,69 @@ mod hybrid {
         assert_eq!(rig.store.stats().drafting_on_loan, 1, "drafting with the slots back");
     }
 
+    /// A prompt read right after a prompt: the loan of the first goes back, hot experts are promoted
+    /// into its slots, and their bytes have landed when the second loan begins. Their table entries
+    /// are still on the stream of uploads then, and the loan moves those that stay out of the slots it
+    /// takes: whichever of the device's streams runs first, every entry names the slot its expert is in.
+    #[test]
+    fn an_expert_that_moves_as_soon_as_it_has_landed_has_the_entry_of_its_new_slot() {
+        let (dir, map, reader, mut layers) = model();
+        layers[0].drafter = true;
+        let slot_bytes = layers[0].slot_bytes;
+        let mut config = StoreConfig::new(1, 2, vec![6 * slot_bytes * LAYERS as u64], u64::MAX / 4);
+        config.vram_reserve = 0;
+        config.rebalance_every = 0;
+        let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+        config.ram_bytes = 16 * probe.ram_slot_bytes(0) * LAYERS as u64;
+        let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+        let mut device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
+        device.overtaking();
+        let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+        let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
+        let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], Serve::Cpu).unwrap();
+        let mut rig = Rig { store, act: Vec::new(), _dir: dir };
+        fast_link(&mut rig);
+        let lists = [(0, (0..6).collect()), (1, (0..6).collect())];
+        let mut fill = rig.store.plan_listed_fill(&lists, FillOrder::File);
+        while !fill.is_done() {
+            rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+            rig.until("the fill", |store| store.is_settled() && store.device(0).waiting() == 0);
+        }
+        // The first loan takes four of the drafter's six slots and gives them back: its hot experts
+        // are promoted into them.
+        rig.store
+            .drafter_picked(0, &(0..EXPERTS).map(|e| 6_u32.saturating_sub(e)).collect::<Vec<_>>());
+        lend_one(&mut rig.store, 4 * slot_bytes).unwrap().expect("a loan");
+        rig.until("the loan", |store| store.is_settled() && store.device(0).waiting() == 0);
+        rig.store.return_scratch(0).unwrap();
+        // The device has their bytes, and the store hears of all of them at once.
+        rig.store.device_mut(0).run(usize::MAX);
+        rig.store.poll().unwrap();
+        assert!(rig.store.device(0).waiting() > 0, "the entries of the promoted experts");
+
+        // The second takes two slots, which hold the hottest experts now: they move.
+        let slots = 6 * LAYERS as u32;
+        let counts: Vec<u32> = (0..EXPERTS)
+            .map(|e| 50 * u32::from(rig.store.vram_slot(0, e).is_some_and(|s| s >= slots - 2)))
+            .collect();
+        assert_eq!(counts.iter().filter(|n| **n > 0).count(), 2, "{counts:?}");
+        rig.store.drafter_picked(0, &counts);
+        let moved = rig.store.stats().scratch_moves;
+        let loan = lend_one(&mut rig.store, 2 * slot_bytes).unwrap().expect("a loan at once");
+        assert_eq!((loan.first, loan.slots), (slots - 2, 2));
+        assert_eq!(rig.store.stats().scratch_moves, moved + 2);
+        rig.until("the loan", |store| store.is_settled() && store.device(0).waiting() == 0);
+        for (layer, expert) in (0..LAYERS).flat_map(|l| (0..EXPERTS).map(move |e| (l, e))) {
+            let slot = rig.store.vram_slot(layer, expert).map_or(-1, |slot| slot as i32);
+            assert_eq!(
+                rig.store.device(0).entry(layer, expert),
+                slot,
+                "layer {layer} expert {expert}"
+            );
+        }
+    }
+
     /// An expert of the running step gets a table entry or a claim, never
     /// both. Here the promotion lands, and the store hears of it, before the
     /// record of its layer arrives: the entry is written, and the record
