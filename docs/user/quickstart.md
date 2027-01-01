@@ -39,7 +39,7 @@ The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` her
 | Item | Needed for |
 | --- | --- |
 | Linux, with the GPU's driver: NVIDIA's for CUDA, else a Vulkan 1.2 driver such as Mesa's RADV; for mixtures of experts, Linux 6.0 or newer with io_uring on ([above](#the-release-binary)) | running |
-| For CUDA, an RTX 30, 40 or 50 card (Turing, RTX 20 and GTX 16, is [not checked](hardware.md#gpus)); any other GPU runs through Vulkan, more slowly on a card CUDA or HIP runs ([hardware.md](hardware.md)) | running |
+| For CUDA, an RTX 30, 40 or 50 card (Turing, RTX 20 and GTX 16, is [not checked](hardware.md#gpus)); any other GPU runs through Vulkan, which is slower for several agents or long prompts on a card CUDA or HIP runs ([hardware.md](hardware.md#vulkan)) | running |
 | Rust through `rustup`; `rust-toolchain.toml` picks the compiler | building |
 | CUDA toolkit 13.0 or newer, for `nvcc` | building for NVIDIA cards only |
 | `glslc` 2024 or newer, from the Vulkan SDK or LunarG's `shaderc` | building the Vulkan shaders |
