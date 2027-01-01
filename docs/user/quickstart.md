@@ -127,7 +127,7 @@ Or put it into the preset, as a full path: `cache = /home/me/.cache/ares-prompts
 | When RAM runs short | what gives way to other work is kept on the drive | what gives way is lost and read again |
 | Space on the drive | at most `--cache-size`, 32 GiB if you name none | none |
 | Wear of the drive | it writes what leaves RAM; `--cache-write-budget` limits a day's writes | none |
-| Stopping or unloading a model | an unload returns once the devices are free and a stop waits at the process's end while the late writer writes what RAM and the devices held (a second signal cuts it) | |
+| Stopping the server | frees the GPUs, then writes for up to two minutes; one more signal during this wait cuts it | |
 
 While a conversation stays in VRAM or RAM, its next turn starts from there either way.
 [options.md](options.md#prompt-cache-on-the-ssd) has the details.

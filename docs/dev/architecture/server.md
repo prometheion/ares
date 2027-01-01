@@ -22,9 +22,10 @@ What a request means, field by field, is in [API](api.md). The options a user se
 | `GET /slots`, `/tools`, `/v1/stream`, `POST /v1/streams/lookup` | llama.cpp's web UI | `webui.rs`, `replay.rs` |
 
 A client that disconnects frees its sequence. The first signal lets running requests finish;
-the second ends them. The devices are released before the process exits; the prompt cache's late
-writers finish (the rest of their stop's two minutes) before the process leaves, and a second
-signal cuts them, syncs and exits at once.
+the second ends them, and the third ends the process at once. The devices are released before the
+process exits. After that the prompt cache's late writers have the rest of their two minutes
+([Prompt cache](prompt-cache.md)); one more signal during this wait cuts it, whatever signals came
+before.
 
 ## Where the code is
 
@@ -269,8 +270,7 @@ unload gives back and the driver may no longer answer for. So the server replace
    logs it at ERROR and leaves its unit alone (a drop would ask the driver to free it).
 2. Every request from then on gets 503 `restarting` with the reason and `Retry-After: 10`;
    requests in flight end with the same error at once (`bridge::Stop`).
-3. The other models are unloaded in order, and their late writers finish or are cut, for a minute
-   at most.
+3. The other models are unloaded in order and their prompt caches written, for a minute at most.
 4. Every descriptor is marked close-on-exec (`close_range`) except a duplicate of the listening
    socket.
 5. `execve` of `/proc/self/exe` with the same arguments and environment, plus `ARES_LISTEN_FD`
@@ -726,21 +726,15 @@ nothing loaded holds no device memory.
 - It does not wait when the engine's last handle did not go: a request that still holds it after
   the 5 s the unload gives requests, or a conductor stuck in a step.
 - It compares what every device reports free before and after with what the model took at load,
-  logs both, and warns when less came back. While a late writer still holds the device's context
-  the line says so and does not warn.
-- With `--cache` the unload collects at most 5 s of the stop plan, releases the devices, the tier
-  of experts and the pool, and leaves the writing to a late writer (`LateWriters`); the unload
-  returns while the drive still writes, and `/models` lists the model as unloaded. A load of the
-  same store waits up to 10 s for its late writer, then cuts it; a load of another model counts the
-  late buffers' RAM as free in its plan and waits up to 10 s for the late writers, cutting them,
-  before it allocates its tier or its pool.
-- A failed or stuck engine is not collected: no drain, as before.
+  logs both, and warns when less came back. While the prompt cache is still being written, the
+  devices' contexts stay open: the line says so, and there is no warning.
 
 Without `--cache` the prefix cache does not outlive its model: its cells are VRAM pages and its
 checkpoints page-locked RAM, and keeping them would keep the memory the unload is for. With
-`--cache` the unload collects what is worth keeping and a late writer writes it to the SSD after
-the model is gone, and a load of the same file with the same formats and split resumes from there
-([Prompt cache](prompt-cache.md)).
+`--cache` what is worth keeping is written to the SSD, for the most part after the devices are
+free, and a load of the same file with the same formats and split waits for that and resumes from
+there ([Prompt cache](prompt-cache.md)). A load of another model waits ten seconds for it, before
+anything is planned (`LateWriters::before_load`), and then cuts it.
 
 ### Endpoints
 
@@ -775,11 +769,9 @@ running requests; a forced unload is not built.
   finishes only its weights: the loader is told (`Loader::stop`, `Models::stop_loads`) and the
   fill of the expert tiers that follows ends at its next turn (`Qwen4Exp::with_stop`). Nothing more
   is loaded, and a request waiting for an unloaded model is told the server stops
-  (`Models::drain`). Loaded models serve running requests until the shutdown. `Models::shutdown`
-  returns with the devices free; `main` then waits for `LateWriters::finish` (the rest of the
-  late writers' two minutes), logging the start and the end of the wait. A second signal cuts
-  them, syncs and exits at once. A restart in place waits for them within its minute
-  (`RESTART_UNLOADS`), since the exec would end their thread.
+  (`Models::drain`). Loaded models serve running requests until the shutdown. One task counts the
+  signals from the start to the end of the process (`Signals::counted` in `main.rs`), so the third
+  ends it also while models are unloaded.
 
 ### Limits
 

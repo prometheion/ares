@@ -153,19 +153,22 @@ conversation is long, and every turn sends all of it again.
 - **Without it,** it goes on only while VRAM or RAM holds it. After that, its next turn reads all of
   it again.
 - **What it costs:** space on the drive (`--cache-size`), writes that wear it
-  (`--cache-write-budget` limits them), and a stop or unload whose drive may take longer to write
-  what RAM and the devices held. An unload releases the model's devices, experts and memory at once
-  and the write goes on in the background; a stop waits for it at the process's end, and a second
-  signal cuts that wait at once. Stop the server with Ctrl-C or SIGTERM and let it finish
-  (`docker stop -t 120`): after a crash or a kill, what only RAM held is read again. Texts under
-  2048 tokens are not kept. systemd's 90 s and docker's 10 s cut off the end of the plan (the
-  oldest conversations and the replaced checkpoints, written last), never the newest conversation,
-  written first. What is kept is computed from your conversations: use a directory that only you
-  can read.
+  (`--cache-write-budget` limits them), and a longer stop, which writes what RAM and the GPUs hold.
+  Texts under 2048 tokens are not kept.
+- **Stopping the server:** the GPUs are free first, as soon as RAM has taken what only they hold. The
+  process then writes for up to two minutes, and the last flush of a busy drive can add to that. Stop
+  it with Ctrl-C or SIGTERM and let it finish (`docker stop -t 180`, or `TimeoutStopSec=180` in a
+  systemd unit: their defaults are 10 s and 90 s). One more signal during this wait cuts it. What is
+  not written is read again: the conversations used longest ago come last, so they are the first to
+  miss.
+- **Unloading a model:** the same, while the server goes on. If the same model is loaded again, the
+  load waits until everything is written. If another model is loaded, it waits ten seconds; what is
+  not on the drive by then is dropped, the newest conversations last.
+- **Privacy:** what is kept is computed from your conversations: use a directory that only you can read.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--cache <DIR>` | A directory where the engine keeps the state it computed (K and V, checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state left RAM, after an unload and after a restart. Texts of 2048 tokens and more are written when they leave RAM, and every checkpoint of recurrent state the cache gives up, so that a turn asked again or edited resumes from its own checkpoint; what RAM and the devices hold is collected at an unload or a stop (at most 5 s) and a late writer writes it after the devices and memory are released. A drive too slow for what is given up never holds requests back: checkpoints that later turns replaced are not written then, and the log says when that begins. One directory may serve all models. A mixture keeps the usage profile of its experts there. | none: nothing is written; the usage profiles go to `$XDG_CACHE_HOME/ares`, else `~/.cache/ares` |
+| `--cache <DIR>` | A directory where the engine keeps the state it computed (K and V, checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state left RAM, after an unload and after a restart. Texts of 2048 tokens and more are written when they leave RAM, and every checkpoint of recurrent state the cache gives up, so that a turn asked again or edited resumes from its own checkpoint; what RAM and the devices hold is written at an unload or a stop. A drive too slow for what is given up never holds requests back: checkpoints that later turns replaced are not written then, and the log says when that begins. One directory may serve all models. A mixture keeps the usage profile of its experts there. | none: nothing is written; the usage profiles go to `$XDG_CACHE_HOME/ares`, else `~/.cache/ares` |
 | `--cache-size <SIZE>` | The most the kept state may take in the directory, at least `1G`; what was used least recently goes first. Other folders in the directory are neither counted nor removed. | `32G` |
 | `--cache-write-budget <SIZE>` | The most the prompt cache writes to the drive in a day (any 24 hours), at least `1G`, for a drive that wears. The day counts what every model wrote to the `--cache` directory, over unloads and restarts (the file `written-hours` there); a model sees the others' writes up to a minute late. Once that much is written, it keeps only what RAM holds until the oldest of it is a day old, and still reads what the drive has. The log says when the budget is spent and when it is free again, and every hour what was written; `/metrics` has `ares_cache_ssd_written_bytes_day` and `ares_cache_ssd_writes_over_budget_total`. | no limit |
 
@@ -395,7 +398,7 @@ cache or not:
 | --- | --- |
 | load of the 27B (Q4_K_S), until it serves | 22 to 44 s |
 | load of Flash-Next (IQ2_XS, `--ram` 8 to 16 GiB), until it serves | 40 to 66 s; its first load on a machine longer by the warm-up that writes its usage profile |
-| unload | 1 to 10 s; the prompt cache's write to `--cache` goes on in the background |
+| unload | 1 to 10 s; more with `--cache` when RAM has no room for what only the GPUs hold, until the drive has made some |
 
 ```ini
 [*]

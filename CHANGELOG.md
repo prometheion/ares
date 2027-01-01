@@ -16,7 +16,7 @@ the release's notes.
 
 ### Bug fixes
 
-- An unload or a stop releases the devices, the expert tier and the pool without waiting for the drive, which writes what only RAM held in the background (#0)
+- With `--cache`, a stop or an unload frees the GPUs without waiting for the drive; the process can live up to two minutes longer and writes the prompt cache. A load of another model cuts that after ten seconds (#29)
 
 ### Other
 
