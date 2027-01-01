@@ -169,8 +169,8 @@ pub use instance::{
 pub use kernels::{ActivationForm, Kernels, MAX_BATCH, PrefillChoice};
 pub use layers::{LayerKernels, MAX_MERGE_WIDTH, MergeNorm};
 pub use memory::{
-    DeviceBuffer, ExpertTable, HostFill, HostPages, StagingBuffer,
-    WeightPtr, host_bytes_outside_rss,
+    DeviceBuffer, ExpertTable, HostFill, HostPages, StagingBuffer, WeightPtr,
+    host_bytes_outside_rss,
 };
 pub use mesh::{Lane, Mesh, Parcel, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
@@ -181,7 +181,7 @@ pub use placement::{
 };
 pub use prefill::{
     MatrixCheck, Outcome, PROBE_IN, PROBE_OUT, PROBE_ROWS, Precision, PrefillFamily,
-    PrefillKernels, PrefillPath,
+    PrefillKernels, PrefillPath, Sums, pin_fast_sums,
 };
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
