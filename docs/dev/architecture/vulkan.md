@@ -566,8 +566,8 @@ extension on the RTX cards:
   are to run through CUDA): a prompt and a batched decode read slower there (8 rows 24.0 ms with the
   layout, 40.7 without; 16 rows 33.6 and 96.8; 64 rows 68.1 and 102.4; one row equal, 27B passes,
   `experiments/vulkan-kernels.md`, 2026-11-11).
-- `coop_rate_*.comp` measures the matrices' own rate wherever the device has f16 cooperative
-  matrices.
+- `coop_rate_*.comp` measures the matrices' own rate where they serve the f16 paths; where the
+  tiles won the probe, the rate of the tiles' sums is measured instead (`accumulation_ms`).
 
 ### Prompts without cooperative matrices
 

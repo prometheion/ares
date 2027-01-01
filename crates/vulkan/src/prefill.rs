@@ -119,9 +119,9 @@ pub struct PrefillFamily {
     /// Whether the device has cooperative matrices the prefill kernels use (of f16, or of
     /// int8 only), whichever family serves the f16 paths.
     pub matrix_units: bool,
-    /// On a device with cooperative matrices of f16: whether they add f16 products into f32 as
-    /// fast as into f16 (`coop_rate_*.comp`, measured at load whichever family serves the f16
-    /// paths).
+    /// Where the cooperative matrices serve the f16 paths: whether they add f16 products into
+    /// f32 as fast as into f16 (`coop_rate_*.comp`, measured at load). `None` where the tiles
+    /// serve them: their rate is `accumulation_ms`.
     pub matrix_full_rate: Option<bool>,
     /// Whether the cooperative matrices were checked against the host at load, and what the
     /// check found.
@@ -253,7 +253,7 @@ pub(crate) struct Prefill {
     /// Whether the family that serves the f16 paths runs f16 products with f32 accumulation
     /// about as fast as with f16 accumulation (measured when the kernels are loaded: GeForce
     /// cards halve the rate of f32 accumulation on the tensor cores; on tiles the probe product
-    /// with each). The rate of the cooperative matrices alone is `family.matrix_full_rate`.
+    /// with each). On cooperative matrices it is `family.matrix_full_rate`.
     full_rate: bool,
     /// Why the cooperative matrices were not used, when the load's check found them wrong
     /// ([`MatrixCheck`]); `None` where they were not checked or passed.
@@ -440,9 +440,9 @@ impl Prefill {
         // The tiles sum in f16 only where small products are kept (`mm_tile_head.glsl`).
         let tiles_in_f16 = device.physical().denorm_preserve_f16;
         // Whether f32 accumulation is about as fast as f16 accumulation: on cooperative
-        // matrices by their rates (`coop_rate_*.comp`), measured wherever the device has them, on
-        // tiles by the probe product with each.
-        family.matrix_full_rate = f16_product.then(|| measure_full_rate(device).unwrap_or(false));
+        // matrices by their rates (`coop_rate_*.comp`), on tiles by the probe product with each.
+        family.matrix_full_rate = (family.kernels == PrefillKernels::Cooperative)
+            .then(|| measure_full_rate(device).unwrap_or(false));
         let full_rate = match family.kernels {
             _ if !f16_product && !tiles => false,
             PrefillKernels::Cooperative => family.matrix_full_rate.unwrap_or(false),
@@ -518,7 +518,7 @@ impl Prefill {
             precision,
             self.has_path(PrefillPath::F16),
             self.has_path(PrefillPath::Int8),
-            self.family.matrix_full_rate.is_some(),
+            self.f16_matrices,
             self.full_rate,
         )
     }

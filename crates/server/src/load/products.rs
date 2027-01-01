@@ -59,22 +59,6 @@ pub(crate) fn products_line(
         format!("{units} add f16 products into f32 at half the rate of f16 sums")
     };
     let mut parts = vec![rate];
-    // Where the tiles serve the file's layout, the device layout still runs on the matrix units,
-    // at their own rate.
-    if let Some(PrefillFamily {
-        kernels: PrefillKernels::Tiles,
-        matrix_full_rate: Some(matrix_full_rate),
-        ..
-    }) = family
-    {
-        let rate = match matrix_full_rate {
-            true => "at full rate",
-            false => "at half the rate of f16 sums",
-        };
-        parts.push(format!(
-            "{units} (the kernels of the device layout) add f16 products into f32 {rate}"
-        ));
-    }
     if let Some(PrefillFamily { kernels, probe_ms: Some([matrices, shared]), .. }) = family {
         let chosen = match kernels {
             PrefillKernels::Cooperative => units,
@@ -497,22 +481,21 @@ mod tests {
              tensor cores (a probe product of 1024 x 4096 by 256 rows: 0.250 ms on the tensor \
              cores, 1.500 ms in shared memory)"
         );
-        // One with both whose tiles measured faster: the rate of the tiles' sums serves the
-        // file's layout, the matrix units' own the device layout.
+        // One with both whose tiles measured faster: the rate of the tiles' sums is the one
+        // told, and the matrix units' own rate was not measured.
         let tiles_won = PrefillFamily {
             kernels: PrefillKernels::Tiles,
             probe_ms: Some([1.5, 0.25]),
             accumulation_ms: Some([0.25, 0.24]),
             matrix_units: true,
-            matrix_full_rate: Some(false),
+            matrix_full_rate: None,
             matrix_check: MatrixCheck::NotChecked,
         };
         assert_eq!(
             products_line(true, false, Some(tiles_won), &[], &[]),
             "the tile kernels in shared memory sum f16 products in f32, about as fast as in f16 \
-             (a probe product: 0.250 ms with f32 sums, 0.240 ms with f16); the matrix units (the \
-             kernels of the device layout) add f16 products into f32 at half the rate of f16 \
-             sums; f16 tile kernels on shared memory (a probe product of 1024 x 4096 by 256 \
+             (a probe product: 0.250 ms with f32 sums, 0.240 ms with f16); f16 tile kernels on \
+             shared memory (a probe product of 1024 x 4096 by 256 \
              rows: 1.500 ms on the matrix units, 0.250 ms in shared memory)"
         );
         // One whose matrix units multiply int8 only: it has them, though the tiles take f16.
