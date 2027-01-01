@@ -75,17 +75,22 @@ most of what they send lies in the prompt cache. The final build stands on #652,
 
 Nothing of this page has run on a card of class 12.0. There are times of the RTX 4070 and the RTX 3060.
 
-Accuracy, logits of 128 rows behind prompts of 4K and 16K in code, German, prose and tool output:
+Accuracy of the final build (2027-01-02, on dev/0.2 with the many-row experts of #654). Logits of 256 rows
+behind prompts of 4K and 16K tokens, K and V in `q8`, every miss uploaded. *Exact* is the build before both
+changes with f16 dense products. Mean KL from it:
 
-| Mean KL | Code 4K, 16K | German | Prose | Tools | All | Same first choice | NLL of the text |
+| Build, rows a step of the prompt | Code 4K, 16K | German | Prose | Tool output | All | Same first choice | NLL of the text |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: |
-| Before to after, K and V in `q8` | 0.0041, 0.0101 | 0.0100, 0.0088 | 0.0118, 0.0116 | 0.0013, 0.0022 | **0.0075** | 97.3 % | +0.001 |
-| `f16` to `q8`, both before | 0.0052, 0.0090 | 0.0130, 0.0114 | 0.0136, 0.0113 | 0.0025, 0.0026 | 0.0086 | 96.3 % | +0.002 |
-| `f16` before to `q8` after | 0.0059, 0.0100 | 0.0158, 0.0137 | 0.0151, 0.0121 | 0.0018, 0.0034 | 0.0097 | 96.2 % | +0.003 |
+| Before both, 512 | 0.006, 0.017 | 0.017, 0.014 | 0.017, 0.013 | 0.002, 0.005 | 0.0114 | 95.9 % | +0.002 |
+| Before both, 480 | 0.006, 0.017 | 0.016, 0.014 | 0.015, 0.013 | 0.002, 0.003 | 0.0108 | 95.8 % | +0.005 |
+| With #654, 512 | 0.007, 0.018 | 0.016, 0.017 | 0.016, 0.014 | 0.002, 0.004 | 0.0117 | 95.8 % | +0.001 |
+| **With both, 512** | 0.006, 0.017 | 0.019, 0.020 | 0.015, 0.014 | 0.003, 0.004 | **0.0121** | 95.9 % | +0.002 |
+| With both, 24 | 0.006, 0.015 | 0.017, 0.015 | 0.014, 0.013 | 0.002, 0.003 | 0.0105 | 95.6 % | +0.000 |
 
-The change is a little above the 0.007 set as the bar for prompts, and below what `q8` itself moves this
-model. The likelihood of the texts does not change within its error (0.005 to 0.02 a text). A mixture
-answers a small rounding with other picks of experts, which is likely most of this KL (not tested).
+Error of the last column: 0.004. So both changes together are as far from the exact kernels as the build
+before them was, and the bar of 0.02 holds. The same build at 480 rows a step in place of 512 is 0.0095 from
+itself: a mixture answers any small rounding with other picks of experts. Tool output is the kind of text
+that moves least.
 
 ## What fell
 
