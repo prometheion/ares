@@ -4,6 +4,10 @@
 //! the best candidates of each row, and the selector with the walk that makes
 //! the drafts. The products are the weight kernels of [`Kernels`](crate::Kernels).
 
+use ares_core::dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, Ring, Selector,
+};
+
 use crate::device::Device;
 use crate::error::{Result, invalid};
 use crate::memory::DevicePtr;
@@ -16,10 +20,6 @@ static IMAGE: Image = image!("dflash");
 /// Threads of the kernels with one thread per value.
 const THREADS: u32 = 256;
 
-/// The head size the attention takes.
-pub const DFLASH_HEAD_DIM: u32 = 128;
-/// The longest block the attention takes.
-pub const DFLASH_MAX_BLOCK: u32 = 16;
 /// The most queries of one K/V head the attention takes: the heads it serves times the rows of the
 /// block (`ARES_DFLASH_ATT_WARPS * ARES_DFLASH_ATT_QPW` in the kernel).
 pub const DFLASH_ATTEND_QUERIES: u32 = 64;
@@ -30,9 +30,6 @@ const ATTEND_PART_FLOATS: u64 = 132;
 /// The shared memory of a block of the attention's first stage, besides its queries: a tile of 32
 /// cells of K (rows padded to 136 halves) and V.
 const ATTEND_TILE_BYTES: u32 = 32 * 136 * 2 + 32 * 128 * 2;
-/// The most candidates per position and the largest rank of the selector.
-pub const DFLASH_MAX_TOP_K: u32 = 16;
-pub const DFLASH_MAX_RANK: u32 = 256;
 /// The columns of one chunk of [`DflashKernels::top`]'s first stage
 /// (`ARES_DFLASH_TOP_CHUNK` in the kernel).
 pub const DFLASH_TOP_CHUNK: u32 = 2048;
@@ -61,106 +58,6 @@ pub fn dflash_attend_scratch_bytes(sequences: u32, heads: u32, block: u32, windo
         * u64::from(attend_chunks(window))
         * ATTEND_PART_FLOATS
         * 4
-}
-
-/// One sequence of a pass, as [`DflashKernels::attend`] reads it: its slot,
-/// the position of its block's first row, and the first position its ring
-/// holds a cell of.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DflashSeq {
-    pub slot: u32,
-    pub position: u32,
-    pub from: u32,
-}
-
-impl DflashSeq {
-    pub const BYTES: usize = 16;
-
-    pub fn to_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        for (i, v) in [self.slot, self.position, self.from, 0].into_iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-}
-
-/// One sequence for [`DflashKernels::select`]: its newest token, the row of
-/// the step record that takes its first draft (`u32::MAX` for none), how many
-/// drafts its window takes, and where they go in the host's list.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DflashSelect {
-    pub newest: u32,
-    pub record_row: u32,
-    pub wanted: u32,
-    pub place: u32,
-}
-
-impl DflashSelect {
-    pub const BYTES: usize = 16;
-
-    pub fn to_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        let words = [self.newest, self.record_row, self.wanted, self.place];
-        for (i, v) in words.into_iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-}
-
-/// One node of the best-first draft tree of a pass (`ares_dflash_tree`): the
-/// token, its parent node in the window (`-1` for a child of the newest token,
-/// `-2` for an unused place), its depth and the chance of its path.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct DflashTreeNode {
-    pub token: u32,
-    pub parent: i32,
-    pub depth: u32,
-    pub chance: f32,
-}
-
-impl DflashTreeNode {
-    pub const BYTES: usize = 16;
-
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-        Self {
-            token: word(0),
-            parent: word(4) as i32,
-            depth: word(8),
-            chance: f32::from_bits(word(12)),
-        }
-    }
-}
-
-/// The shape of the ring of keys and values: per slot and layer the keys of
-/// `cells` cells, then their values, `kv` f16 values per cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ring {
-    pub ptr: DevicePtr,
-    pub layers: u32,
-    pub cells: u32,
-    pub kv: u32,
-}
-
-impl Ring {
-    /// The bytes of one slot's ring.
-    pub fn slot_bytes(layers: u32, cells: u32, kv: u32) -> u64 {
-        u64::from(layers) * 2 * u64::from(cells) * u64::from(kv) * 2
-    }
-}
-
-/// The selector's tables and sizes, for [`DflashKernels::select`].
-#[derive(Clone, Copy, Debug)]
-pub struct Selector {
-    pub successor: DevicePtr,
-    pub predecessor: DevicePtr,
-    /// The ggml type id of the tables and the bytes of one row.
-    pub ty: u32,
-    pub row_bytes: u32,
-    pub rank: u32,
-    pub top_k: u32,
 }
 
 /// The drafter's kernels on one device.
@@ -359,7 +256,7 @@ impl DflashKernels {
     /// Attention of `sequences` blocks of `block` rows: queries `q` (rows of
     /// `heads * 128`), the block's keys and values `k`, `v` (rows of
     /// `kv_heads * 128`), the ring's cells of the last `window` positions, into
-    /// `out` (rows of `heads * 128`). `seqs` holds a [`DflashSeq`] per block.
+    /// `out` (rows of `heads * 128`). `seqs` holds a `DflashSeq` per block.
     /// A row attends every row of its block, or with `causal` the rows up to
     /// its own.
     ///
@@ -529,7 +426,7 @@ impl DflashKernels {
     /// positions each: see `kernels/dflash.cu`. The scores of the positions are
     /// made in parallel (a block each), then the walk of each sequence follows
     /// them. `seqs` holds a
-    /// [`DflashSelect`] per sequence; `lattice` receives `k + k * k` f32 per
+    /// `DflashSelect` per sequence; `lattice` receives `k + k * k` f32 per
     /// sequence and position; the drafts go into `record_tokens` and `drafts`,
     /// their shares into `probs`.
     ///
@@ -596,7 +493,7 @@ impl DflashKernels {
     }
 
     /// Fills the best-first draft trees of `sequences` passes from the lattice
-    /// [`DflashKernels::select`] kept: per place one [`DflashTreeNode`] per
+    /// [`DflashKernels::select`] kept: per place one `DflashTreeNode` per
     /// node, the nodes in best-first order.
     ///
     /// # Safety

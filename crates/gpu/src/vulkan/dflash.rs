@@ -1,25 +1,9 @@
-//! The DFlash drafter's kernels on Vulkan, forwarded to `ares-vulkan`'s twins with the plain
-//! data converted: the ring and selector shapes are `ares-cuda`'s, converted into the Vulkan
-//! layer's twins, and every address goes through [`vk`].
+//! The DFlash drafter's kernels on Vulkan, forwarded to `ares-vulkan`'s kernels: the ring
+//! and selector shapes are the shared plain data, and every address goes through [`vk`].
 
 use super::{Vulkan, vk};
 use crate::{DevicePtr, Ring, Selector};
 use ares_vulkan::Stream;
-
-fn vk_ring(ring: &Ring) -> ares_vulkan::Ring {
-    ares_vulkan::Ring { ptr: vk(ring.ptr), layers: ring.layers, cells: ring.cells, kv: ring.kv }
-}
-
-fn vk_selector(selector: &Selector) -> ares_vulkan::Selector {
-    ares_vulkan::Selector {
-        successor: vk(selector.successor),
-        predecessor: vk(selector.predecessor),
-        ty: selector.ty,
-        row_bytes: selector.row_bytes,
-        rank: selector.rank,
-        top_k: selector.top_k,
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
@@ -146,7 +130,7 @@ impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
                 stream,
                 vk(k),
                 vk(v),
-                &vk_ring(ring),
+                ring,
                 vk(slots),
                 vk(positions),
                 layer,
@@ -181,7 +165,7 @@ impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
                 vk(q),
                 vk(k),
                 vk(v),
-                &vk_ring(ring),
+                ring,
                 vk(out),
                 vk(seqs),
                 layer,
@@ -262,7 +246,7 @@ impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
                 vk(vals),
                 vk(gate),
                 vk(head_tokens),
-                &vk_selector(selector),
+                selector,
                 positions,
                 vk(seqs),
                 vk(lattice),

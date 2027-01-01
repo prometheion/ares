@@ -117,7 +117,7 @@ fn ring(
     blocks: u32,
     lent: &Lent,
 ) -> Option<Ring> {
-    let ring_at = (lent.at.0 + state_bytes(n_out)).next_multiple_of(LINE) - lent.at.0;
+    let ring_at = (lent.at.as_raw() + state_bytes(n_out)).next_multiple_of(LINE) - lent.at.as_raw();
     let holds = lent.bytes.saturating_sub(ring_at) / slot_bytes(path, n_in).max(1);
     let wanted = blocks.div_ceil(n_rows.div_ceil(SHAPE.batch_rows).max(1)) + 1;
     let slots =
@@ -593,7 +593,7 @@ mod tests {
     use super::*;
 
     fn lent(bytes: u64) -> Lent {
-        Lent { at: DevicePtr(0x1_0010), bytes, status: DevicePtr(0x100) }
+        Lent { at: DevicePtr::from_raw(0x1_0010), bytes, status: DevicePtr::from_raw(0x100) }
     }
 
     /// The ring has a slot for every weight tile in work and one more, and gives way to the
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(slots(19968, 512, slot), None, "the state comes first");
         assert_eq!(slots(19968, 512, 0), None);
         let ring = ring(PrefillPath::F16, 6656, 19968, 512, 46, &lent(plenty)).unwrap();
-        assert_eq!((lent(plenty).at.0 + ring.ring_at) % LINE, 0);
+        assert_eq!((lent(plenty).at.as_raw() + ring.ring_at) % LINE, 0);
         assert!(ring.ring_at >= state_bytes(19968));
     }
 
@@ -622,9 +622,10 @@ mod tests {
     fn the_copy_of_the_activations_holds_the_ring() {
         for (rows, least) in [(512, 12), (1024, 25)] {
             let buffer = Kernels::quantized_activation_bytes(19968, rows);
-            let lent = Lent::behind(DevicePtr(0), buffer, 19968, rows, DevicePtr(0));
-            assert!(lent.at.0 >= u64::from(rows) * 19968 * 5 / 4, "codes and scales stay");
-            assert_eq!(lent.at.0 + lent.bytes, buffer);
+            let lent =
+                Lent::behind(DevicePtr::from_raw(0), buffer, 19968, rows, DevicePtr::from_raw(0));
+            assert!(lent.at.as_raw() >= u64::from(rows) * 19968 * 5 / 4, "codes and scales stay");
+            assert_eq!(lent.at.as_raw() + lent.bytes, buffer);
             let ring = ring(PrefillPath::Int8, 19968, 6656, rows, 1000, &lent).unwrap();
             assert_eq!(ring.slots, least, "{rows} rows");
         }

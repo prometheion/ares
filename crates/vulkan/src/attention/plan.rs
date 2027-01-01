@@ -26,64 +26,13 @@
 
 use std::ops::Range;
 
-use super::{AttnRow, CacheGeometry, ENTRY_CELLS};
+use ares_core::attention::{
+    AttnItem, AttnRow, ENTRY_CELLS, ITEM_CAUSAL, ITEM_CONVERTED, ITEM_FINAL,
+};
 
-pub const ITEM_CONVERTED: u32 = 1;
-pub const ITEM_CAUSAL: u32 = 2;
-pub const ITEM_FINAL: u32 = 4;
+use super::CacheGeometry;
+
 const CONVERTED_BIT: u32 = 0x8000_0000;
-
-/// One block of work, as the kernels read it (48 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AttnItem {
-    /// Index of the first entry of the sequence's table in the table array.
-    pub table: u32,
-    /// Index in the row-id list of the item's first row.
-    pub row0: u32,
-    pub n_rows: u32,
-    /// The KV head among those in the pools.
-    pub kv_head: u32,
-    /// Index in the range array of the item's `(start, end, cells before)` triples.
-    pub ranges_off: u32,
-    pub n_ranges: u32,
-    /// Cells in all of the ranges.
-    pub total: u32,
-    pub flags: u32,
-    /// Which piece of its rows the item is.
-    pub slot: u32,
-    /// One more than the tile whose entry the item takes from `swap_entry`
-    /// instead of the table; 0 for none.
-    pub swap_tile: u32,
-    pub swap_entry: u32,
-    /// For an item with `ITEM_SLIDING`: the newest cells each row reads.
-    pub window: u32,
-}
-
-impl AttnItem {
-    pub fn to_bytes(items: &[AttnItem]) -> Vec<u8> {
-        items
-            .iter()
-            .flat_map(|i| {
-                [
-                    i.table,
-                    i.row0,
-                    i.n_rows,
-                    i.kv_head,
-                    i.ranges_off,
-                    i.n_ranges,
-                    i.total,
-                    i.flags,
-                    i.slot,
-                    i.swap_tile,
-                    i.swap_entry,
-                    i.window,
-                ]
-            })
-            .flat_map(u32::to_le_bytes)
-            .collect()
-    }
-}
 
 /// The compiled shapes of the attention kernel: its capacity in vectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

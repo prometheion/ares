@@ -21,33 +21,7 @@ use crate::instance::{BUFFER_USAGE, Physical};
 use crate::placement::{LARGE_ALLOCATION, Watch};
 use crate::transfer;
 
-/// An address in device memory (`VK_KHR_buffer_device_address`).
-///
-/// This is a plain number: holding one proves nothing about the memory behind
-/// it, which is why the calls that take raw addresses are `unsafe` and the
-/// bounds-checked calls live on [`DeviceBuffer`]. Kernels receive these
-/// addresses in their push constants.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DevicePtr(pub(crate) u64);
-
-impl DevicePtr {
-    pub const NULL: DevicePtr = DevicePtr(0);
-
-    /// The address `raw` (what [`DevicePtr::as_raw`] gave): for a layer above that keeps
-    /// addresses of either backend in one type.
-    pub const fn from_raw(raw: u64) -> DevicePtr {
-        DevicePtr(raw)
-    }
-
-    /// The address `bytes` further on.
-    pub fn offset(self, bytes: u64) -> DevicePtr {
-        DevicePtr(self.0 + bytes)
-    }
-
-    pub fn as_raw(self) -> u64 {
-        self.0
-    }
-}
+pub use ares_core::DevicePtr;
 
 /// The bytes a buffer of device memory has behind what was asked for, on a device that runs kernels
 /// in narrow warps (`shaders/warp.glsl`): those read the 2-byte aligned blocks of a matrix in whole
@@ -757,7 +731,7 @@ impl DeviceBuffer {
         // SAFETY: the buffer was created with SHADER_DEVICE_ADDRESS and the
         // bufferDeviceAddress feature is enabled.
         let address = unsafe { raw.get_buffer_device_address(&address_info) };
-        let ptr = DevicePtr(address);
+        let ptr = DevicePtr::from_raw(address);
         // Device memory that this crate allocated, for a device without a memory budget; host
         // memory is none.
         let reserved = if imported || host { 0 } else { requirements.size };
@@ -1192,7 +1166,7 @@ mod tests {
 
     #[test]
     fn device_pointers_offset_and_compare() {
-        let base = DevicePtr(0x1000);
+        let base = DevicePtr::from_raw(0x1000);
         assert_eq!(base.offset(0x20).as_raw(), 0x1020);
         assert_ne!(base, DevicePtr::NULL);
         assert_eq!(DevicePtr::NULL.as_raw(), 0);

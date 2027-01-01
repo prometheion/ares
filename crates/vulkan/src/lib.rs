@@ -132,21 +132,31 @@ mod tower;
 mod transfer;
 mod weights;
 
-pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
+pub use ares_core::attention::{
+    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttnItem, AttnRow,
+    CacheFormat, CacheGeometry, ENTRY_CELLS, FAR_ENTRY, PlanLayout,
+};
+pub use ares_core::dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
+    DflashTreeNode, Ring, Selector,
+};
+pub use ares_core::layers::{
+    AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
+    StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
+};
+pub use ares_core::sampler::{Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleStep};
+pub use ares_core::tower::{HeadShape, PositionGrid};
+pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
+pub use ares_sampler::{SampleBatch, SamplePlan};
 pub use attention::{
-    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
-    AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
-    FAR_ENTRY, FarTable, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
+    AttendBuffers, AttentionKernels, AttnShape, FarTable, Plan, PlanBuffers, PlanConfig, Planner,
 };
 pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress, Wait,
     device_count, devices,
 };
-pub use dflash::{
-    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,
-    DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
-};
+pub use dflash::DflashKernels;
 pub use error::{Error, HeapState, Result};
 pub use expert_rows::{
     ExpertRowKernels, PlannedRows, ROWS_TILES, RowsItem, RowsPlan, RowsPlanLayout,
@@ -167,14 +177,10 @@ pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
     PrefillChoice,
 };
-pub use layers::{
-    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
-    NormKind, RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord, StreamRead, Wire,
-    partial_wire_bytes,
-};
+pub use layers::{LayerKernels, MAX_MERGE_WIDTH, MergeNorm};
 pub use memory::{
-    DeviceBuffer, DevicePtr, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory,
-    StagingBuffer, WeightPtr, host_bytes_outside_rss,
+    DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
+    WeightPtr, host_bytes_outside_rss,
 };
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};
@@ -194,13 +200,11 @@ pub use q4::{
     SELECT_MAX_PICKS, SelectionRule,
 };
 pub use report::{DeviceReport, device_reports};
-pub use sampler::{
-    Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
-};
+pub use sampler::SamplerKernels;
 pub use stream::{
     DEFAULT_BATCH, Event, FIRST_BATCH, MAX_IN_FLIGHT, SUBMISSION_BUDGET, Stream,
     turn_off_step_levers,
 };
 pub use testing::test_devices;
 pub use timeline::{Handoff, HostGate, SharedTimeline};
-pub use tower::{AttentionCheck, AttentionKind, HeadShape, PositionGrid, TowerKernels};
+pub use tower::{AttentionCheck, AttentionKind, TowerKernels};

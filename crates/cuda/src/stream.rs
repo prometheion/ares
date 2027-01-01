@@ -103,7 +103,7 @@ impl Stream {
         driver.count(|| calls::copy_of(len));
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyHtoDAsync", unsafe {
-            (driver.api.memcpy_htod_async)(dst.0, src.cast(), len, self.raw)
+            (driver.api.memcpy_htod_async)(dst.as_raw(), src.cast(), len, self.raw)
         })
     }
 
@@ -120,7 +120,7 @@ impl Stream {
         driver.count(|| calls::copy_of(len));
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyDtoHAsync", unsafe {
-            (driver.api.memcpy_dtoh_async)(dst.cast(), src.0, len, self.raw)
+            (driver.api.memcpy_dtoh_async)(dst.cast(), src.as_raw(), len, self.raw)
         })
     }
 
@@ -135,7 +135,7 @@ impl Stream {
         driver.count(|| Call::SmallCopy);
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyDtoDAsync", unsafe {
-            (driver.api.memcpy_dtod_async)(dst.0, src.0, len, self.raw)
+            (driver.api.memcpy_dtod_async)(dst.as_raw(), src.as_raw(), len, self.raw)
         })
     }
 
@@ -154,7 +154,7 @@ impl Stream {
         driver.count(|| calls::copy_of(len));
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyAsync", unsafe {
-            (driver.api.memcpy_async)(dst.0, src.0, len, self.raw)
+            (driver.api.memcpy_async)(dst.as_raw(), src.as_raw(), len, self.raw)
         })
     }
 
@@ -178,9 +178,9 @@ impl Stream {
         // SAFETY: guaranteed by the caller; both contexts are alive.
         driver.check("cuMemcpyPeerAsync", unsafe {
             (driver.api.memcpy_peer_async)(
-                dst.0,
+                dst.as_raw(),
                 dst_device.context(),
-                src.0,
+                src.as_raw(),
                 src_device.context(),
                 len,
                 self.raw,
@@ -212,7 +212,7 @@ impl Stream {
         let driver = self.device.bind()?;
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemsetD8Async", unsafe {
-            (driver.api.memset_d8_async)(dst.0, value, len, self.raw)
+            (driver.api.memset_d8_async)(dst.as_raw(), value, len, self.raw)
         })
     }
 }

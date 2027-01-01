@@ -14,7 +14,7 @@
 //! A sequence is a **table of entries**, one `u32` per [`ENTRY_CELLS`] (128) cells, which is
 //! one tile of the formats with a mean. Bit 31 of an entry says which pool it is in (set: the
 //! converted pool), the low 31 bits are the slot in that pool. A converted entry with bit 30 too
-//! ([`FAR_ENTRY`]) lies in the far pool, page-locked host memory the device reads over its link
+//! ([`crate::FAR_ENTRY`]) lies in the far pool, page-locked host memory the device reads over its link
 //! ([`AttendBuffers::far_pool`], [`FarTable`]), at the slot in the bits below. The table is the same for every
 //! attention layer; each layer and device has its own pair of pools, indexed by the slot,
 //! holding only the KV heads of that device.
@@ -75,6 +75,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+pub use ares_core::attention::{AttnItem, AttnRow};
+use ares_core::attention::{CacheFormat, CacheGeometry, PlanLayout};
+
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::{grid_1d, parallel_map};
@@ -87,174 +90,7 @@ mod far;
 mod plan;
 
 pub use far::FarTable;
-pub use plan::{AttnItem, AttnShape, Plan, PlanConfig, Planner};
-
-/// Cells per table entry: one tile.
-pub const ENTRY_CELLS: u32 = 128;
-
-/// The bit of a converted entry that lies in the far pool, page-locked host memory the device
-/// reads over its link ([`AttendBuffers::far_pool`], [`FarTable`]): `ares_cuda::FAR_ENTRY`.
-pub const FAR_ENTRY: u32 = 1 << 30;
-
-/// Bits of the status word of the writing kernels.
-pub const ATTN_STATUS_NONFINITE: u32 = 1;
-/// The rotation of a group overflowed f32.
-pub const ATTN_STATUS_OVERFLOW: u32 = 2;
-/// A row was written directly into an entry of a format with a mean.
-pub const ATTN_STATUS_DIRECT_MEAN: u32 = 4;
-
-/// A storage format of K or V rows: the ladder of `ares_quant::KvFormat`, in the
-/// same order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CacheFormat {
-    F16,
-    Q8,
-    Q7,
-    Q6,
-    Q5,
-    Q4,
-}
-
-impl CacheFormat {
-    pub const ALL: [CacheFormat; 6] = [
-        CacheFormat::F16,
-        CacheFormat::Q8,
-        CacheFormat::Q7,
-        CacheFormat::Q6,
-        CacheFormat::Q5,
-        CacheFormat::Q4,
-    ];
-
-    /// The number the kernels use (the index in [`CacheFormat::ALL`]).
-    pub const fn id(self) -> u32 {
-        self as u32
-    }
-
-    /// Code width of a `qB` format, 0 for f16.
-    pub const fn bits(self) -> u32 {
-        match self {
-            CacheFormat::F16 => 0,
-            other => 9 - other as u32,
-        }
-    }
-
-    /// Bytes of a group of 32 values.
-    pub const fn group_bytes(self) -> u32 {
-        match self {
-            CacheFormat::F16 => 64,
-            other => 2 + 4 * other.bits(),
-        }
-    }
-
-    /// Whether rows are stored per tile relative to a mean (q7 to q4).
-    pub const fn has_mean(self) -> bool {
-        self as u32 >= 2
-    }
-
-    /// Whether stored values are rotated (every `qB` format).
-    pub const fn is_rotated(self) -> bool {
-        self as u32 >= 1
-    }
-
-    /// Bytes of a row of `head_dim` values.
-    pub const fn row_bytes(self, head_dim: u32) -> u32 {
-        head_dim / 32 * self.group_bytes()
-    }
-
-    /// Bytes of the mean of a tile (`head_dim` f16), 0 without one.
-    pub const fn mean_bytes(self, head_dim: u32) -> u32 {
-        if self.has_mean() { 2 * head_dim } else { 0 }
-    }
-}
-
-/// The formats and head counts one set of pools is laid out for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheGeometry {
-    pub k: CacheFormat,
-    pub v: CacheFormat,
-    /// Values per head: 128 or 256 (a multiple of 32).
-    pub head_dim: u32,
-    /// KV heads held in the pools of this device.
-    pub kv_heads: u32,
-    /// KV heads of the model (the stride of the K and V rows a step writes).
-    pub kv_total: u32,
-    /// The first KV head of the model that this device holds.
-    pub first_kv_head: u32,
-    /// Query heads per KV head.
-    pub q_per_kv: u32,
-}
-
-impl CacheGeometry {
-    /// Bytes of an exact slot: `kv_heads * (K + V rows of 128 cells as f16)`.
-    pub const fn exact_entry_bytes(&self) -> u64 {
-        self.kv_heads as u64 * ENTRY_CELLS as u64 * 4 * self.head_dim as u64
-    }
-
-    /// Bytes of one head in a converted slot.
-    pub const fn converted_head_bytes(&self) -> u64 {
-        self.k.mean_bytes(self.head_dim) as u64
-            + self.v.mean_bytes(self.head_dim) as u64
-            + ENTRY_CELLS as u64
-                * (self.k.row_bytes(self.head_dim) + self.v.row_bytes(self.head_dim)) as u64
-    }
-
-    /// Bytes of a converted slot.
-    pub const fn converted_entry_bytes(&self) -> u64 {
-        self.kv_heads as u64 * self.converted_head_bytes()
-    }
-
-    /// The 64-bit configuration word the kernels take.
-    pub fn config(&self) -> u64 {
-        u64::from(self.k.id())
-            | u64::from(self.v.id()) << 4
-            | u64::from(self.kv_heads) << 8
-            | u64::from(self.kv_total) << 16
-            | u64::from(self.first_kv_head) << 24
-            | u64::from(self.q_per_kv) << 32
-            | u64::from(self.head_dim) << 40
-    }
-
-    fn check(&self) -> Result<()> {
-        let bad = |detail: String| Err(Error::invalid("cache geometry", detail));
-        if self.head_dim != 128 && self.head_dim != 256 {
-            return bad(format!("head size {} is not 128 or 256", self.head_dim));
-        }
-        if self.kv_heads == 0
-            || self.kv_heads > 255
-            || self.kv_total > 255
-            || self.first_kv_head + self.kv_heads > self.kv_total
-            || self.q_per_kv == 0
-            || self.q_per_kv > 255
-        {
-            return bad(format!("head counts {self:?}"));
-        }
-        Ok(())
-    }
-}
-
-/// One row of a step as the kernels see it (16 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AttnRow {
-    /// Index of the first entry of the row's sequence in the table array.
-    pub table: u32,
-    /// Position of the cell the row writes; a causal row sees cells `0..=pos`.
-    pub pos: u32,
-    /// First state slot of the row (see the attention kernels).
-    pub slot_base: u32,
-    /// Number of pieces the row has.
-    pub n_slots: u32,
-}
-
-impl AttnRow {
-    /// The rows as the bytes to upload.
-    pub fn to_bytes(rows: &[AttnRow]) -> Vec<u8> {
-        rows.iter()
-            .flat_map(|r| [r.table, r.pos, r.slot_base, r.n_slots])
-            .flat_map(u32::to_le_bytes)
-            .collect()
-    }
-}
+pub use plan::{AttnShape, Plan, PlanConfig, Planner};
 
 /// The attention module on one device.
 #[derive(Clone, Debug)]
@@ -296,26 +132,6 @@ impl PlanBuffers {
     pub fn rows(&self) -> DevicePtr {
         self.rows
     }
-}
-
-/// Where the four arrays of a plan lie in one block of bytes: offsets from its start,
-/// each a multiple of 16, and the length of the block. Ranges that a kernel writes come last,
-/// behind everything the host writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlanLayout {
-    /// Offset of the items (48 bytes each).
-    pub items: u64,
-    /// Offset of the ranges of cells (three `u32` each: start, end, cells before).
-    pub ranges: u64,
-    /// Offset of the rows (16 bytes each).
-    pub rows: u64,
-    /// Offset of the row lists of the items (`u32` each).
-    pub row_ids: u64,
-    /// Length of the part the host writes, from the start of the block: all of it, or what lies
-    /// in front of the ranges a kernel writes. A step sends no more than this.
-    pub written: u64,
-    /// Length of the block.
-    pub bytes: u64,
 }
 
 impl Plan {
@@ -437,6 +253,23 @@ pub struct AttendBuffers {
     pub scratch: DevicePtr,
 }
 
+/// Refuses a geometry the attention kernels cannot take.
+fn check_geometry(geo: &CacheGeometry) -> Result<()> {
+    let bad = |detail: String| Err(Error::invalid("cache geometry", detail));
+    if geo.head_dim != 128 && geo.head_dim != 256 {
+        return bad(format!("head size {} is not 128 or 256", geo.head_dim));
+    }
+    if geo.kv_heads == 0
+        || geo.kv_heads > 255
+        || geo.kv_total > 255
+        || geo.first_kv_head + geo.kv_heads > geo.kv_total
+        || geo.q_per_kv == 0
+        || geo.q_per_kv > 255
+    {
+        return bad(format!("head counts {geo:?}"));
+    }
+    Ok(())
+}
 /// Floats of partial outputs in the scratch (the log sums follow).
 fn plan_state_floats(plan: &PlanBuffers, hq: u64, d: u32) -> u64 {
     plan.state_slots * hq * u64::from(d)
@@ -507,7 +340,7 @@ impl AttentionKernels {
     /// its head size and K and V formats, the writing kernels and the merge. The runtime calls
     /// this when it loads a model, so that no step pays for a compilation.
     pub fn prepare(&self, geo: &CacheGeometry) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         let shapes: Vec<AttnShape> =
             AttnShape::ALL.into_iter().filter(|s| *s <= self.0.max_shape).collect();
         parallel_map(&shapes, |shape| self.item_function(geo, *shape).map(|_| ()))?;
@@ -557,7 +390,7 @@ impl AttentionKernels {
         buffers: &AttendBuffers,
         scale: f32,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if geo.q_per_kv > self.max_vectors() {
             return Err(Error::invalid(
                 "attention",
@@ -644,7 +477,7 @@ impl AttentionKernels {
         far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if n_rows == 0 {
             return Ok(());
         }
@@ -680,7 +513,7 @@ impl AttentionKernels {
         far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        geo.check()?;
+        check_geometry(geo)?;
         if n_jobs == 0 {
             return Ok(());
         }

@@ -102,15 +102,15 @@ Qwen3.8-27B) or read in the engines under [What is taken from where](#what-is-ta
 
 | Crate | What it holds | Topic |
 | --- | --- | --- |
-| `ares-core` | Element types and block geometry, byte units, memory ledgers, the timing loop of measurements at load (`timing::fastest`) | |
+| `ares-core` | Element types and block geometry, the plain data of a step shared by the device layers (step record, attention records and formats, DFlash records, image tower shapes, addresses), byte units, memory ledgers, the timing loop of measurements at load (`timing::fastest`) | |
 | `ares-gguf` | Zero-copy GGUF reader (version 3, split files, checked at open); a small writer for tests | |
 | `ares-quant` | CPU reference decoder of every GGUF type, bit-identical to ggml's C code; the specification and reference codec of the K/V formats (`f16`, `q8` to `q4`, tiles with a mean, exact cells), pinned by golden files | [Sequence state](sequence-state.md) |
-| `ares-sampler` | The sampler's definitions: a row's settings, the arithmetic both backends repeat bit for bit, the reference pick (`sample_reference`), penalties, DRY, logit bias, token masks | [Sampling](sampling.md) |
+| `ares-sampler` | The sampler's definitions: a row's settings, the plans of a batch (`SamplePlan`, `SampleBatch`), the arithmetic both backends repeat bit for bit, the reference pick (`sample_reference`), penalties, DRY, logit bias, token masks | [Sampling](sampling.md) |
 | `ares-grammar` | GBNF, JSON schemas and Lark grammars turned into the tokens that may come next (llguidance), the reasoning gate, the cut of forbidden drafts | [Structured output](structured-output.md) |
 | `ares-tokenizer` | Byte-level BPE as llama.cpp does it; chat templates (MiniJinja) and what a template declares about thinking and tool calls | |
 | `ares-cuda` | The driver API bound at run time; devices, memory, streams, events; every CUDA kernel; the mesh between devices | [Devices](devices.md), [Kernels](kernels.md) |
 | `ares-vulkan` | The same surface on Vulkan 1.2, kernels as GLSL compute shaders | [Vulkan](vulkan.md) |
-| `ares-gpu` | One surface over both: the trait `Gpu`, which names a backend by its types, and a trait per kernel family with `ares-cuda`'s names; `Cuda` forwards, `Vulkan` converts the plain data | [Pipelines](pipelines.md) |
+| `ares-gpu` | One surface over both: the trait `Gpu`, which names a backend by its types, and a trait per kernel family with `ares-cuda`'s names; `Cuda` forwards, `Vulkan` converts the plain data that still has twins | [Pipelines](pipelines.md) |
 | `ares-testing` | What both backends' tests share: a fixed generator, weight blocks of every type, the CPU emulation of a weight product | |
 | `ares-state` | Page pool, page tables with copy on write, the prefix index, the checkpoint policy of recurrent state, page layouts | [Sequence state](sequence-state.md) |
 | `ares-store` | Pages and checkpoints on disk by content hash, per fingerprint, under a size limit, with direct I/O | [Prompt cache](prompt-cache.md) |

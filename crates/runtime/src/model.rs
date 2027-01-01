@@ -230,6 +230,12 @@ impl From<ares_vulkan::Error> for ModelError {
     }
 }
 
+impl From<ares_core::Invalid> for ModelError {
+    fn from(error: ares_core::Invalid) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
 /// What a model's adapters are, for the runtime's scales and the prefix cache's names.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoraFile {

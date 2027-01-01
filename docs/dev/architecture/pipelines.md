@@ -407,8 +407,10 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
   graphs; reused command buffers on Vulkan). The image tower is written once over the backend
   (`TowerKernels`, `Kernels::matmul_input_multiple`, #450); the one thing the backends differ in
   there, the padding of `ffn_down`, is the tower plan's `Layout`.
-- The plain data both backends share (shapes, formats, the step record) is to move out of
-  `ares-cuda` into a crate without a backend (#42), so the Vulkan side stops converting twins.
+- The plain data both backends share (shapes, formats, the step record, the attention records,
+  the image tower shapes and the DFlash records) lives in `ares-core`, and the sampler's plans
+  (`SamplePlan`, `SampleBatch`) in `ares-sampler`. The device layers re-export the names, so no
+  caller changes (#42). The experts' and q4's data still have twins and are to follow (#42).
 
 ## What is not decided
 

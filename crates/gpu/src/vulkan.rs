@@ -1,5 +1,5 @@
-//! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the plain data
-//! converted from `ares-cuda`'s types.
+//! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the remaining plain
+//! data that has twins converted from `ares-cuda`'s types.
 
 mod dflash;
 mod mixture;
@@ -70,7 +70,7 @@ fn no_far_map(ptr: DevicePtr) -> Result<()> {
 
 /// An address of the Vulkan layer for one of the facade.
 pub(crate) fn vk(ptr: DevicePtr) -> ares_vulkan::DevicePtr {
-    ares_vulkan::DevicePtr::from_raw(ptr.as_raw())
+    ptr
 }
 
 fn vk_weight(w: WeightPtr) -> ares_vulkan::WeightPtr {
@@ -83,7 +83,7 @@ pub(crate) fn vk_table(table: crate::ExpertTable) -> ares_vulkan::ExpertTable {
 
 /// An address of the facade for one of the Vulkan layer.
 pub(crate) fn ptr(vk: ares_vulkan::DevicePtr) -> DevicePtr {
-    DevicePtr::NULL.offset(vk.as_raw())
+    vk
 }
 
 impl crate::Device<Vulkan> for ares_vulkan::Device {
@@ -905,15 +905,6 @@ fn choice_back(c: ares_vulkan::PrefillChoice) -> PrefillChoice {
     PrefillChoice { ty, measured, path: path_back(path), probe_ms, fp4: None }
 }
 
-fn vk_dims(d: StepDims) -> ares_vulkan::StepDims {
-    ares_vulkan::StepDims {
-        n_rows: d.n_rows,
-        n_segs: d.n_segs,
-        max_seg_rows: d.max_seg_rows,
-        n_out: d.n_out,
-    }
-}
-
 fn vk_indexer(s: crate::IndexerShape) -> ares_vulkan::IndexerShape {
     ares_vulkan::IndexerShape {
         n_head: s.n_head,
@@ -955,75 +946,6 @@ fn vk_ngram(s: crate::NgramShape) -> ares_vulkan::NgramShape {
         factor: s.factor,
         conv_kernel: s.conv_kernel,
         dilation: s.dilation,
-    }
-}
-
-fn vk_embed_rows(r: &EmbedRows) -> ares_vulkan::EmbedRows {
-    ares_vulkan::EmbedRows {
-        ty: r.ty,
-        n_vocab: r.n_vocab,
-        n_embd: r.n_embd,
-        kept: ares_vulkan::KeptRows {
-            rows: vk(r.kept.rows),
-            tokens: vk(r.kept.tokens),
-            count: r.kept.count,
-        },
-        staged: vk(r.staged),
-    }
-}
-
-fn vk_norm_kind(k: NormKind) -> ares_vulkan::NormKind {
-    match k {
-        NormKind::Rms => ares_vulkan::NormKind::Rms,
-        NormKind::L2 => ares_vulkan::NormKind::L2,
-    }
-}
-
-fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
-    ares_vulkan::RopeParams {
-        dim: r.dim,
-        freq_base: r.freq_base,
-        sections: r.sections,
-        normal: r.normal,
-        yarn: r.yarn.map(|y| ares_vulkan::RopeYarn {
-            factor: y.factor,
-            low: y.low,
-            high: y.high,
-            keep: y.keep,
-            magnitude: y.magnitude,
-        }),
-    }
-}
-
-fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
-    ares_vulkan::AttentionShape {
-        n_head: s.n_head,
-        n_kv_head: s.n_kv_head,
-        head_dim: s.head_dim,
-        separate_gate: s.separate_gate,
-        normal_rope: s.normal_rope,
-    }
-}
-
-fn vk_state_format(f: StateFormat) -> ares_vulkan::StateFormat {
-    match f {
-        StateFormat::F32 => ares_vulkan::StateFormat::F32,
-        StateFormat::F16 => ares_vulkan::StateFormat::F16,
-    }
-}
-
-fn vk_commit_set(c: CommitSet) -> ares_vulkan::CommitSet {
-    match c {
-        CommitSet::Deferred => ares_vulkan::CommitSet::Deferred,
-        CommitSet::Direct => ares_vulkan::CommitSet::Direct,
-        CommitSet::All => ares_vulkan::CommitSet::All,
-    }
-}
-
-fn vk_wire(w: Wire) -> ares_vulkan::Wire {
-    match w {
-        Wire::F16 => ares_vulkan::Wire::F16,
-        Wire::F32 => ares_vulkan::Wire::F32,
     }
 }
 
@@ -1098,14 +1020,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::LayerKernels::embed_gather(
-                self,
-                stream,
-                vk(step),
-                vk_dims(dims),
-                &vk_embed_rows(source),
-                vk(out),
-            )
+            ares_vulkan::LayerKernels::embed_gather(self, stream, vk(step), dims, source, vk(out))
         }?)
     }
 
@@ -1125,7 +1040,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::head_norm(
                 self,
                 stream,
-                vk_norm_kind(kind),
+                kind,
                 vk(x),
                 weight.map(vk),
                 vk(y),
@@ -1153,7 +1068,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk(x),
                 weight.map(vk),
                 vk(y),
@@ -1173,14 +1088,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_vulkan::LayerKernels::rope_table(
-                self,
-                stream,
-                vk(step),
-                vk_dims(dims),
-                vk(table),
-                vk_rope(rope),
-            )
+            ares_vulkan::LayerKernels::rope_table(self, stream, vk(step), dims, vk(table), rope)
         }?)
     }
 
@@ -1207,8 +1115,8 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
-                vk_attention_shape(shape),
+                dims,
+                shape,
                 rope_dim,
                 eps,
                 vk(qg),
@@ -1243,7 +1151,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
                 l2_eps,
                 (vk(qkv), apart),
@@ -1281,9 +1189,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_state_format(format),
+                format,
                 vk(q),
                 vk(kv),
                 vk(alpha),
@@ -1320,9 +1228,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_state_format(format),
+                format,
                 vk(kv),
                 vk(alpha),
                 vk(beta_in),
@@ -1351,9 +1259,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_commit_set(which),
+                which,
                 (vk(qkv), apart),
                 vk(conv_state),
                 conv_slot_stride,
@@ -1385,9 +1293,9 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 shape,
-                vk_state_format(format),
+                format,
                 (vk(qkv), apart),
                 vk(kv),
                 vk(alpha),
@@ -1583,7 +1491,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::partial_to_wire(
                 self,
                 stream,
-                vk_wire(form),
+                form,
                 vk(p),
                 vk(wire),
                 n_rows,
@@ -1612,7 +1520,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
             ares_vulkan::LayerKernels::merge_wire(
                 self,
                 stream,
-                vk_wire(form),
+                form,
                 vk(x),
                 vk(own),
                 vk(peers),
@@ -1645,29 +1553,6 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 .into(),
         }
         .into())
-    }
-}
-
-fn cache_format(f: CacheFormat) -> ares_vulkan::CacheFormat {
-    match f {
-        CacheFormat::F16 => ares_vulkan::CacheFormat::F16,
-        CacheFormat::Q8 => ares_vulkan::CacheFormat::Q8,
-        CacheFormat::Q7 => ares_vulkan::CacheFormat::Q7,
-        CacheFormat::Q6 => ares_vulkan::CacheFormat::Q6,
-        CacheFormat::Q5 => ares_vulkan::CacheFormat::Q5,
-        CacheFormat::Q4 => ares_vulkan::CacheFormat::Q4,
-    }
-}
-
-fn geometry(g: &CacheGeometry) -> ares_vulkan::CacheGeometry {
-    ares_vulkan::CacheGeometry {
-        k: cache_format(g.k),
-        v: cache_format(g.v),
-        head_dim: g.head_dim,
-        kv_heads: g.kv_heads,
-        kv_total: g.kv_total,
-        first_kv_head: g.first_kv_head,
-        q_per_kv: g.q_per_kv,
     }
 }
 
@@ -1706,14 +1591,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         };
         // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
         Ok(unsafe {
-            ares_vulkan::AttentionKernels::attend(
-                self,
-                stream,
-                &geometry(geo),
-                plan,
-                &buffers,
-                scale,
-            )
+            ares_vulkan::AttentionKernels::attend(self, stream, geo, plan, &buffers, scale)
         }?)
     }
 
@@ -1738,7 +1616,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
             ares_vulkan::AttentionKernels::append(
                 self,
                 stream,
-                &geometry(geo),
+                geo,
                 vk(rows),
                 n_rows,
                 vk(k),
@@ -1770,7 +1648,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
             ares_vulkan::AttentionKernels::convert(
                 self,
                 stream,
-                &geometry(geo),
+                geo,
                 vk(jobs),
                 n_jobs,
                 vk(exact_pool),
@@ -1801,7 +1679,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
                 vk(src),
                 rows,
                 head_dim,
-                cache_format(format),
+                format,
                 use_mean,
                 vk(mean_out),
                 vk(rows_out),
@@ -1855,7 +1733,7 @@ impl crate::PlanConfig for ares_vulkan::PlanConfig {
 
 impl crate::Planner<Vulkan> for ares_vulkan::Planner {
     fn new(geo: CacheGeometry, cfg: ares_vulkan::PlanConfig, n_rows: u32) -> Self {
-        ares_vulkan::Planner::new(geometry(&geo), cfg, n_rows)
+        ares_vulkan::Planner::new(geo, cfg, n_rows)
     }
 
     fn dense(&mut self, table: u32, entries: &[u32], first_row: u32, n_rows: u32, pos0: u32) {
@@ -1928,7 +1806,7 @@ impl crate::Planner<Vulkan> for ares_vulkan::Planner {
 
 impl crate::Plan<Vulkan> for ares_vulkan::Plan {
     fn state_bytes(&self, geo: &CacheGeometry) -> u64 {
-        ares_vulkan::Plan::state_bytes(self, &geometry(geo))
+        ares_vulkan::Plan::state_bytes(self, geo)
     }
 
     fn state_slots(&self) -> u32 {
@@ -1967,40 +1845,6 @@ impl crate::Plan<Vulkan> for ares_vulkan::Plan {
 impl crate::PlanBuffers for ares_vulkan::PlanBuffers {
     fn rows(&self) -> DevicePtr {
         ptr(ares_vulkan::PlanBuffers::rows(self))
-    }
-}
-
-fn sample_batch(b: &SampleBatch) -> ares_vulkan::SampleBatch {
-    ares_vulkan::SampleBatch {
-        logits: vk(b.logits),
-        stride: b.stride,
-        n_rows: b.n_rows,
-        capacity: b.capacity,
-        n_local: b.n_local,
-        tokens: vk(b.tokens),
-        first: b.first,
-        inverse: vk(b.inverse),
-        vocab: b.vocab,
-        params: vk(b.params),
-        entries: vk(b.entries),
-        masks: vk(b.masks),
-        mask_words: b.mask_words,
-        out: vk(b.out),
-        logprobs: vk(b.logprobs),
-        scratch: vk(b.scratch),
-        exchange: vk(b.exchange),
-        devices: b.devices,
-        rank: b.rank,
-    }
-}
-
-impl crate::SamplePlan for ares_vulkan::SamplePlan {
-    fn of<'a>(rows: impl IntoIterator<Item = &'a ares_sampler::SampleRow>) -> Self {
-        ares_vulkan::SamplePlan::of(rows)
-    }
-
-    fn logprobs(&self) -> bool {
-        ares_vulkan::SamplePlan::logprobs(self)
     }
 }
 
@@ -2057,14 +1901,7 @@ impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe {
-            ares_vulkan::SamplerKernels::scores(
-                self,
-                stream,
-                &sample_batch(batch),
-                vk(pairs),
-                n,
-                vk(out),
-            )
+            ares_vulkan::SamplerKernels::scores(self, stream, batch, vk(pairs), n, vk(out))
         }?)
     }
 
@@ -2087,13 +1924,9 @@ impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
         }
         // SAFETY: as above.
         let result = unsafe {
-            ares_vulkan::SamplerKernels::sample(
-                self,
-                stream,
-                &sample_batch(batch),
-                plan,
-                |at, n| exchange(ptr(at), n).map_err(Either::Exchange),
-            )
+            ares_vulkan::SamplerKernels::sample(self, stream, batch, plan, |at, n| {
+                exchange(ptr(at), n).map_err(Either::Exchange)
+            })
         };
         match result {
             Ok(()) => Ok(()),
@@ -2313,7 +2146,7 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_indexer(shape),
                 vk_key_format(format),
                 vk_index_norm(norm),
@@ -2351,9 +2184,9 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_indexer(shape),
-                vk_commit_set(which),
+                which,
                 vk(attn_rows),
                 vk(raw),
                 vk(rope),
@@ -2623,7 +2456,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(qkv),
                 vk(bias),
                 vk(heads),
-                vk_head_shape(shape),
+                shape,
                 p0,
                 n_rows,
                 nx,
@@ -2643,14 +2476,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::attention`, which
         // the Vulkan twin shares.
         Ok(unsafe {
-            ares_vulkan::TowerKernels::attention(
-                self,
-                stream,
-                vk(heads),
-                vk(out),
-                vk_head_shape(shape),
-                scale,
-            )
+            ares_vulkan::TowerKernels::attention(self, stream, vk(heads), vk(out), shape, scale)
         }?)
     }
 
@@ -2672,7 +2498,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 stream,
                 vk(heads),
                 vk(out),
-                vk_head_shape(shape),
+                shape,
                 first,
                 count,
                 scale,
@@ -2756,7 +2582,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(bias),
                 vk(heads),
                 vk(pos),
-                vk_head_shape(shape),
+                shape,
                 p0,
                 n_rows,
                 step,
@@ -2863,7 +2689,7 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(planes),
                 vk(heads),
                 vk(pos),
-                vk_head_shape(shape),
+                shape,
                 p0,
                 n_rows,
                 step,
@@ -2871,10 +2697,6 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
             )
         }?)
     }
-}
-
-fn vk_head_shape(s: crate::HeadShape) -> ares_vulkan::HeadShape {
-    ares_vulkan::HeadShape { n_head: s.n_head, head_dim: s.head_dim, n_patches: s.n_patches }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2962,7 +2784,7 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_ngram(shape),
                 vk(r),
                 vk(gated),
@@ -2992,9 +2814,9 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 self,
                 stream,
                 vk(step),
-                vk_dims(dims),
+                dims,
                 vk_ngram(shape),
-                vk_commit_set(which),
+                which,
                 vk(nrm),
                 vk(history),
                 slot_stride,
@@ -3005,8 +2827,9 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
 
 #[cfg(test)]
 mod tests {
-    //! The conversions of the plain data: every value reaches `ares-vulkan`'s twin as it was,
-    //! field by field and variant by variant, and what Vulkan does not have is refused.
+    //! The conversions of the plain data that still has twins: every value reaches
+    //! `ares-vulkan`'s twin as it was, field by field and variant by variant, and what Vulkan
+    //! does not have is refused.
 
     use super::*;
 
@@ -3051,24 +2874,6 @@ mod tests {
             assert_eq!(form(from), to);
             assert_eq!(form_back(to), from);
         }
-        for (from, to) in
-            [(NormKind::Rms, ares_vulkan::NormKind::Rms), (NormKind::L2, ares_vulkan::NormKind::L2)]
-        {
-            assert_eq!(vk_norm_kind(from), to);
-        }
-        for (from, to) in [
-            (StateFormat::F32, ares_vulkan::StateFormat::F32),
-            (StateFormat::F16, ares_vulkan::StateFormat::F16),
-        ] {
-            assert_eq!(vk_state_format(from), to);
-        }
-        for (from, to) in [
-            (CommitSet::Deferred, ares_vulkan::CommitSet::Deferred),
-            (CommitSet::Direct, ares_vulkan::CommitSet::Direct),
-            (CommitSet::All, ares_vulkan::CommitSet::All),
-        ] {
-            assert_eq!(vk_commit_set(from), to);
-        }
         for (from, to) in [
             (crate::KeyFormat::F32, ares_vulkan::KeyFormat::F32),
             (crate::KeyFormat::F16, ares_vulkan::KeyFormat::F16),
@@ -3081,150 +2886,6 @@ mod tests {
         ] {
             assert_eq!(vk_selection(from), to);
         }
-        for (from, to) in [(Wire::F16, ares_vulkan::Wire::F16), (Wire::F32, ares_vulkan::Wire::F32)]
-        {
-            assert_eq!(vk_wire(from), to);
-        }
-        for (from, to) in [
-            (CacheFormat::F16, ares_vulkan::CacheFormat::F16),
-            (CacheFormat::Q8, ares_vulkan::CacheFormat::Q8),
-            (CacheFormat::Q7, ares_vulkan::CacheFormat::Q7),
-            (CacheFormat::Q6, ares_vulkan::CacheFormat::Q6),
-            (CacheFormat::Q5, ares_vulkan::CacheFormat::Q5),
-            (CacheFormat::Q4, ares_vulkan::CacheFormat::Q4),
-        ] {
-            assert_eq!(cache_format(from), to);
-        }
-    }
-
-    #[test]
-    fn the_structures_keep_every_field() {
-        assert_eq!(
-            vk_dims(StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }),
-            ares_vulkan::StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }
-        );
-        let rows = EmbedRows {
-            ty: GgmlType::Q3_K,
-            n_vocab: 248_320,
-            n_embd: 5120,
-            kept: crate::KeptRows { rows: at(0x1000), tokens: at(0x2000), count: 7 },
-            staged: at(0x3000),
-        };
-        assert_eq!(
-            vk_embed_rows(&rows),
-            ares_vulkan::EmbedRows {
-                ty: GgmlType::Q3_K,
-                n_vocab: 248_320,
-                n_embd: 5120,
-                kept: ares_vulkan::KeptRows {
-                    rows: ares_vulkan::DevicePtr::from_raw(0x1000),
-                    tokens: ares_vulkan::DevicePtr::from_raw(0x2000),
-                    count: 7,
-                },
-                staged: ares_vulkan::DevicePtr::from_raw(0x3000),
-            }
-        );
-        assert_eq!(
-            vk_rope(RopeParams {
-                dim: 64,
-                freq_base: 1e7,
-                sections: [11, 11, 10, 0],
-                normal: false,
-                yarn: None,
-            }),
-            ares_vulkan::RopeParams {
-                dim: 64,
-                freq_base: 1e7,
-                sections: [11, 11, 10, 0],
-                normal: false,
-                yarn: None,
-            }
-        );
-        assert_eq!(
-            vk_attention_shape(AttentionShape {
-                n_head: 24,
-                n_kv_head: 4,
-                head_dim: 256,
-                separate_gate: false,
-                normal_rope: false
-            }),
-            ares_vulkan::AttentionShape {
-                n_head: 24,
-                n_kv_head: 4,
-                head_dim: 256,
-                separate_gate: false,
-                normal_rope: false
-            }
-        );
-        let geo = CacheGeometry {
-            k: CacheFormat::Q8,
-            v: CacheFormat::Q5,
-            head_dim: 256,
-            kv_heads: 4,
-            kv_total: 8,
-            first_kv_head: 2,
-            q_per_kv: 6,
-        };
-        assert_eq!(
-            geometry(&geo),
-            ares_vulkan::CacheGeometry {
-                k: ares_vulkan::CacheFormat::Q8,
-                v: ares_vulkan::CacheFormat::Q5,
-                head_dim: 256,
-                kv_heads: 4,
-                kv_total: 8,
-                first_kv_head: 2,
-                q_per_kv: 6,
-            }
-        );
-        let batch = SampleBatch {
-            logits: at(0x10),
-            stride: 1,
-            n_rows: 2,
-            capacity: 3,
-            n_local: 4,
-            tokens: at(0x20),
-            first: 5,
-            inverse: at(0x30),
-            vocab: 6,
-            params: at(0x40),
-            entries: at(0x50),
-            masks: at(0x60),
-            mask_words: 7,
-            out: at(0x70),
-            logprobs: at(0x80),
-            scratch: at(0x90),
-            exchange: at(0xa0),
-            devices: 8,
-            rank: 9,
-        };
-        let got = sample_batch(&batch);
-        let addresses = [
-            got.logits,
-            got.tokens,
-            got.inverse,
-            got.params,
-            got.entries,
-            got.masks,
-            got.out,
-            got.logprobs,
-            got.scratch,
-            got.exchange,
-        ]
-        .map(ares_vulkan::DevicePtr::as_raw);
-        assert_eq!(addresses, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0]);
-        let numbers = [
-            got.stride,
-            got.n_rows,
-            got.capacity,
-            got.n_local,
-            got.first,
-            got.vocab,
-            got.mask_words,
-            got.devices,
-            got.rank,
-        ];
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// The shapes of the indexer and the n-gram block keep every field: each is set to a value

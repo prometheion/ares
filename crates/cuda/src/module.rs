@@ -152,7 +152,7 @@ impl Args {
 
     /// A pointer parameter.
     pub fn ptr(self, value: DevicePtr) -> Self {
-        self.push(value.0)
+        self.push(value.as_raw())
     }
 
     /// A `uint32_t` parameter.

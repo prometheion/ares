@@ -204,7 +204,7 @@ impl DeviceRegion {
 
     /// Where the range starts.
     pub fn ptr(&self) -> DevicePtr {
-        DevicePtr(self.base)
+        DevicePtr::from_raw(self.base)
     }
 
     /// The bytes of the range.

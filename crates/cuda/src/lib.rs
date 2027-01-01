@@ -54,14 +54,27 @@ mod tower;
 pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
-pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
+pub use ares_core::attention::{
+    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttnItem, AttnRow,
+    CacheFormat, CacheGeometry, ENTRY_CELLS, FAR_ENTRY, PlanLayout,
+};
+pub use ares_core::dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
+    DflashTreeNode, Ring, Selector,
+};
+pub use ares_core::layers::{
+    AttentionShape, CommitSet, EmbedRows, KeptRows, NormKind, RopeParams, RopeYarn, Segment,
+    StateFormat, StepDims, StepRecord, StreamRead, Wire, partial_wire_bytes,
+};
+pub use ares_core::sampler::{Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleStep};
+pub use ares_core::tower::{HeadShape, PositionGrid};
+pub use ares_core::{Activation, BiasOn, DevicePtr, ExpertForm, RouterForm, Score};
 pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
+pub use ares_sampler::{SampleBatch, SamplePlan};
 pub use attention::{
-    ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
-    AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
-    FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters,
-    PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanBuffers, PlanConfig, PlanLayout,
-    Planner,
+    AttendBuffers, AttentionKernels, AttnShape, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY,
+    FAR_MIN_SLOTS, FarBlocks, FarCounters, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan,
+    PlanBuffers, PlanConfig, Planner,
 };
 pub use calls::{HipCalls, count_hip_calls, take_hip_calls};
 pub use device::{
@@ -70,9 +83,8 @@ pub use device::{
     peer_access,
 };
 pub use dflash::{
-    DFLASH_ATTEND_CHUNK, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK,
-    DFLASH_MAX_TOP_K, DFLASH_TOP_CHUNK, DflashKernels, DflashSelect, DflashSeq, DflashTreeNode,
-    Ring, Selector, dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
+    DFLASH_ATTEND_CHUNK, DFLASH_ATTEND_QUERIES, DFLASH_TOP_CHUNK, DflashKernels,
+    dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 pub use driver::{
     DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_needed,
@@ -95,15 +107,11 @@ pub use kernels::{
     WeightRange,
 };
 pub use layers::{
-    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, RopeParams, RopeYarn,
-    Segment, StateFormat, StepDims, StepRecord, StreamRead,
+    DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, LayerKernels,
+    chunk_stripe, chunks_by_default,
 };
-pub use layers::{
-    DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, chunk_stripe,
-    chunks_by_default,
-};
-pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
-pub use memory::{DeviceBuffer, DevicePtr, ExpertTable, HostRegistration, PinnedBuffer, WeightPtr};
+pub use layers::{MERGE_MAX_WIDTH, MergeNorm};
+pub use memory::{DeviceBuffer, ExpertTable, HostRegistration, PinnedBuffer, WeightPtr};
 pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, use_is_counted};
@@ -114,8 +122,6 @@ pub use q4::{
     SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use region::DeviceRegion;
-pub use sampler::{
-    Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
-};
+pub use sampler::SamplerKernels;
 pub use stream::{Event, Stream};
-pub use tower::{HeadShape, PositionGrid, TowerKernels};
+pub use tower::TowerKernels;

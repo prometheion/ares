@@ -406,7 +406,7 @@ impl ExpertKernels {
         let mut far = vec![0u8; (u64::from(n_experts) * super::FarExpert::BYTES) as usize];
         let (up, down) = (shape.up_offset().unwrap_or(0), shape.down_offset().unwrap_or(0));
         for i in 0..in_ram {
-            let base = at.offset(u64::from(i) * stride).0;
+            let base = at.offset(u64::from(i) * stride).as_raw();
             let record = super::FarExpert { gate: base, up: base + up, down: base + down };
             let e = (k + i) as usize;
             far[e * 32..e * 32 + 32].copy_from_slice(&record.to_bytes());

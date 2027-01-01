@@ -9,6 +9,7 @@ probabilities of what was drawn. All of it runs on the device: `ares-cuda`
 | Part | What |
 | --- | --- |
 | `SampleParams`, `SampleRow` | the settings of a row |
+| `SamplePlan`, `SampleBatch` | the plan of a batch and one device's view of its rows |
 | `arith` | the arithmetic every backend repeats operation by operation |
 | `sample_reference` | the pick of one row, written from its definitions |
 | `penalties` | the corrections the host works out |
