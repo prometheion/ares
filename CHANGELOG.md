@@ -8,6 +8,7 @@ the release's notes.
 
 ### Breaking changes
 
+- Vulkan is for the GPUs CUDA and HIP do not run, and no longer follows CUDA feature by feature: NVIDIA cards that CUDA runs are checked at load and run slower through Vulkan (no device layouts, no peer route, no tensor-split sums, no trusted-driver gate) (#0)
 - A request that names no temperature is no longer greedy: it takes the server's options or the model file's `general.sampling.*` defaults (`temp`, `top_k`, `top_p`, `min_p`); `--temperature 0` or `"temperature": 0` brings that back (#588)
 
 ### Features

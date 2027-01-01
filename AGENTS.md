@@ -19,15 +19,19 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
   a preset.
 - It runs GGUF models of the newest architectures only: recurrent hybrids, with dense or sparse
   attention. An architecture, tokenizer or format it does not support is refused by name.
-- It runs on CUDA 13 on the GPU classes that are tested (`TESTED` in `crates/cuda/build.rs`).
-  Every other GPU is to run through the Vulkan backend.
+- It runs on CUDA 13 on the GPU classes that are tested (`TESTED` in `crates/cuda/build.rs`), and
+  on AMD's RDNA 4 through HIP. Every other GPU runs through the Vulkan backend: integrated and
+  Intel GPUs, older cards, AMD cards HIP does not reach (RDNA 3 and 2 until one has run on HIP,
+  older ones, any machine without ROCm).
 - It has two weight paths:
   - A dense model lives wholly on the GPUs.
   - A mixture of experts keeps its experts in tiers of VRAM, RAM and the SSD, and the CPU
     computes misses beside the GPU.
 
   There is no CPU-only inference, and no layers of a dense model on the CPU.
-- What one supported model can do, the others must do too. What CUDA has, Vulkan gets.
+- What one supported model can do, the others must do too. Vulkan does not follow CUDA feature by
+  feature (owner, 2027-01-01): it runs every model right on the GPUs CUDA and HIP do not reach. What
+  only makes a card faster that CUDA or HIP runs is not built for Vulkan.
 
 ## Design decisions
 
@@ -50,15 +54,16 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
   device.
 - **Quality of a model's own output** (for example a weak language) is the model's and its
   quant's. Check against the CPU reference before looking for it in Ares.
-- **Release bar:** feature-complete against the other engines on CUDA and on Vulkan. CUDA first;
-  Vulkan is tuned on testers' AMD and Intel cards.
+- **Release bar:** feature-complete against the other engines on CUDA, and on HIP for RDNA 4.
+  Vulkan is checked for right output on every device it runs, and tuned on Intel, integrated and
+  old cards, not on new NVIDIA or AMD cards.
 
 ## Rules for every change
 
 - **No compatibility.** No legacy formats, no options kept for compatibility, no options that
-  do nothing, and no fallback paths for old GPUs or old models. An unknown option or preset key
-  is an error. Ares may be close to llama-server where that is familiar, but copying it is not
-  the goal.
+  do nothing, and no fallback paths for old GPUs or old models (Vulkan is the backend for them,
+  not a fallback inside another). An unknown option or preset key is an error. Ares may be close to
+  llama-server where that is familiar, but copying it is not the goal.
 - **A pure improvement is on, with no option.** Options exist only for real trade-offs and for
   facts about the machine.
 - **Nothing tuned to one machine.** Never hard-code a kernel shape, threshold or policy to the
@@ -66,7 +71,9 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
   say in the log what was measured.
 - **Nothing gets slower, and the output must not get worse.** Diverging from other engines for
   speed is fine. A different token at a near tie is acceptable; a wrong one is not. Check
-  against the CPU reference (`ares-model`, `ares-quant`).
+  against the CPU reference (`ares-model`, `ares-quant`). An exception: the owner removed what
+  made Vulkan fast on NVIDIA cards that CUDA runs (2027-01-01); there the Vulkan backend is slower
+  by decision.
 - **Memory.**
   - `--ram` is the one upper limit for all page-locked host memory, and the engine watches the
     machine's free memory.
