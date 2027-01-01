@@ -1842,7 +1842,7 @@ mod tests {
         assert_eq!(
             refused(&["--self-check", "quick", "--context", "4096"], &[]),
             "options '--self-check' and '--context': the self-check runs fixed settings and \
-             takes only --models-dir, --ram, --vram, --devices, --log-format, --log-file"
+             takes only --models-dir, --model-copy, --ram, --vram, --devices, --log-format, --log-file"
         );
         assert!(refused(&["--self-check", "quick", "--model", "m.gguf"], &[]).contains("--model"));
         // From the environment too, with the variable named.
