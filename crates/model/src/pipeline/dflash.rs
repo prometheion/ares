@@ -57,12 +57,11 @@ pub(crate) struct Hooks<B: Gpu> {
 /// rows of Flash-Next's 2 560 values are 10 MiB, twice on the drafter's device for the lane.
 const PIECE_ROWS: u32 = 1024;
 
-/// What the hooks of a drafter of `c` on a device of its own keep on the part's device: the
-/// rows of every tap of a step of up to `held_rows` rows and a piece of a wider step's tap
+/// What the hooks of a drafter that reads `taps` layers of `d` values on a device of its own keep
+/// on the part's device: the rows of every tap of a step of up to `held_rows` rows and a piece of a wider step's tap
 /// ([`Hooks::away`]).
-pub(crate) fn away_head_bytes(c: &crate::dflash::Config, held_rows: u32) -> u64 {
-    let (taps, d) = (c.target_layers.len() as u64, c.n_embd as u64);
-    (u64::from(held_rows) * taps + u64::from(PIECE_ROWS)) * d * 4
+pub(crate) fn away_head_bytes(taps: usize, d: usize, held_rows: u32) -> u64 {
+    (u64::from(held_rows) * taps as u64 + u64::from(PIECE_ROWS)) * d as u64 * 4
 }
 
 /// What the hooks of a drafter on a device of its own keep beside it.
@@ -123,7 +122,10 @@ impl<B: Gpu> Hooks<B> {
         let (taps, d) = (c.target_layers.len() as u64, c.n_embd as u64);
         let means = u64::from(held_rows) * taps * d * 4;
         let piece = u64::from(PIECE_ROWS) * d * 4;
-        debug_assert_eq!(means + piece, away_head_bytes(c, held_rows));
+        debug_assert_eq!(
+            means + piece,
+            away_head_bytes(c.target_layers.len(), c.n_embd, held_rows)
+        );
         ledger.reserve("dflash drafter: the rows of its taps, before they go", means + piece)?;
         let gear = Gear {
             kernels: B::DflashKernels::load(device)?,

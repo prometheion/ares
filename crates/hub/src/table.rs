@@ -118,11 +118,14 @@ pub struct File {
     pub older: &'static [&'static str],
 }
 
-/// A file of its own: a drafter.
+/// A file of its own: a drafter or a projector.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Single {
     pub source: Source,
     pub file: File,
+    /// The model's layers a DFlash drafter reads (`dflash.target_layers`), in its order; empty
+    /// for an MTP block and a projector.
+    pub target_layers: &'static [u32],
 }
 
 /// A tensor no quantizer touches, and the sha256 of its bytes in the files of one model.

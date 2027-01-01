@@ -71,6 +71,7 @@ fn the_drafter_has_a_line_of_its_own() {
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             older: &[],
         },
+        target_layers: &[],
     }));
     let root = scratch("setup-progress-drafter");
     let downloads = Dir::new(&root);
@@ -120,8 +121,11 @@ fn fetch_the_drafter(
     let experts = Some((GgmlType::Q8_0, GgmlType::Q8_0));
     let trunk = model.bytes_with_experts(GgmlType::Q8_0, GgmlType::Q8_0);
     let block = model.draft_bytes_named(experts, true);
-    let single =
-        |path: &str, data: &[u8]| ares_hub::Single { source: SOURCE, file: file_of(path, data) };
+    let single = |path: &str, data: &[u8]| ares_hub::Single {
+        source: SOURCE,
+        file: file_of(path, data),
+        target_layers: &[],
+    };
     let mut acts = acts(block.len());
     let files: &'static [File] = Box::leak(Box::new([file_of("model.gguf", &trunk)]));
     let named: &'static Named = Box::leak(Box::new(Named {

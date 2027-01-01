@@ -558,7 +558,12 @@ impl Placement {
         let drafters = if head { drafters(opts, memory)? } else { 0 };
         let inbox = if layers.start > 0 { inbox_bytes(c, opts) } else { 0 };
         let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
-        let step = frame.step_bytes(opts);
+        // A device before the one with the head holds the taps of its own layers for the
+        // drafter there.
+        let taps =
+            if head { 0 } else { opts.dflash_layers.iter().filter(|l| layers.contains(l)).count() };
+        let held = crate::pipeline::handover::held_tap_bytes(taps, opts.max_rows, c.n_embd as u32);
+        let step = frame.step_bytes(opts) + held;
         let fixed = dense + drafters + inbox + state + frame.pool_bytes() + step + MARGIN;
         let experts: u64 =
             layers.clone().map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
@@ -666,6 +671,20 @@ impl Placement {
     /// The device that holds `layer` when the model is split by layers.
     pub fn device_of(&self, layer: usize) -> Option<usize> {
         self.devices.iter().position(|d| d.layers.contains(&layer))
+    }
+
+    /// Of the taps of a DFlash drafter, which reads the model's layers `layers` (in their
+    /// order), those each device before the drafter's gives under a layer split: the numbers of
+    /// the taps, per device. Empty where the drafter's device holds every layer or every device
+    /// has a share of each.
+    pub fn taps_before(&self, layers: &[usize]) -> Vec<Vec<usize>> {
+        let Some(head) = self.devices.iter().position(|d| d.head) else { return Vec::new() };
+        if self.tensor.is_some() {
+            return Vec::new();
+        }
+        crate::pipeline::handover::taps_before(layers, head, |device, layer| {
+            self.devices[device].layers.contains(&layer)
+        })
     }
 
     /// The device that owns expert `expert` of `layer`: it computes the
@@ -1906,5 +1925,30 @@ mod tests {
         let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
         let part = Frame::new(&c, &opts, &shape, 46).unwrap();
         assert_eq!(placement.devices[0].step, part.step_bytes(&opts));
+    }
+
+    /// A layer split's plan counts the rows of the DFlash drafter's taps on the device that
+    /// gives them, not on the device that holds the head; the taps lie on the devices whose
+    /// layers the drafter reads.
+    #[test]
+    fn a_layer_split_counts_the_rows_of_a_drafters_taps_where_it_gives_them() {
+        let (gguf, c) = small("tap-plan");
+        let w = tensors(&gguf);
+        let base = Options { max_slots: 2, max_rows: 8, cells: 4096, ..Options::default() };
+        let memory = [DeviceMemory::cuda(8 << 29, 46), DeviceMemory::cuda(8 << 29, 46)];
+        let at = |layers: &[usize]| {
+            let opts = Options { dflash_layers: layers.to_vec(), ..base.clone() };
+            Placement::at(&c, &w, &opts, &memory, &[0, 4, 8]).unwrap()
+        };
+        let held = |taps: u64| taps * u64::from(base.max_rows) * c.n_embd as u64 * 4;
+        let none = at(&[]);
+        let first = at(&[1, 3]);
+        let both = at(&[1, 5]);
+        assert_eq!(first.devices[0].step, none.devices[0].step + held(2));
+        assert_eq!(first.devices[1].step, none.devices[1].step);
+        assert_eq!(both.devices[0].step, none.devices[0].step + held(1));
+        assert_eq!(both.devices[1].step, none.devices[1].step);
+        assert_eq!(first.taps_before(&[1, 3]), vec![vec![0, 1]]);
+        assert_eq!(both.taps_before(&[1, 5]), vec![vec![0]]);
     }
 }

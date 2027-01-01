@@ -22,7 +22,9 @@ What a request means, field by field, is in [API](api.md). The options a user se
 | `GET /slots`, `/tools`, `/v1/stream`, `POST /v1/streams/lookup` | llama.cpp's web UI | `webui.rs`, `replay.rs` |
 
 A client that disconnects frees its sequence. The first signal lets running requests finish;
-the second ends them. The devices are released before the process exits.
+the second ends them, and the third ends the process at once. The devices are released before the
+process exits, and after them the prompt caches are written to the end
+([Prompt cache](prompt-cache.md)).
 
 ## Where the code is
 
@@ -282,7 +284,7 @@ unload gives back and the driver may no longer answer for. So the server replace
    logs it at ERROR and leaves its unit alone (a drop would ask the driver to free it).
 2. Every request from then on gets 503 `restarting` with the reason and `Retry-After: 10`;
    requests in flight end with the same error at once (`bridge::Stop`).
-3. The other models are unloaded in order, for a minute at most.
+3. The other models are unloaded in order and their prompt caches written, for a minute at most.
 4. Every descriptor is marked close-on-exec (`close_range`) except a duplicate of the listening
    socket.
 5. `execve` of `/proc/self/exe` with the same arguments and environment, plus `ARES_LISTEN_FD`
@@ -746,12 +748,15 @@ nothing loaded holds no device memory.
 - It does not wait when the engine's last handle did not go: a request that still holds it after
   the 5 s the unload gives requests, or a conductor stuck in a step.
 - It compares what every device reports free before and after with what the model took at load,
-  logs both, and warns when less came back.
+  logs both, and warns when less came back. While the prompt cache is still being written, the
+  devices' contexts stay open: the line says so, and there is no warning.
 
 Without `--cache` the prefix cache does not outlive its model: its cells are VRAM pages and its
 checkpoints page-locked RAM, and keeping them would keep the memory the unload is for. With
-`--cache` the unload writes what is worth keeping to the SSD first, and a load of the same file
-with the same formats and split resumes from there ([Prompt cache](prompt-cache.md)).
+`--cache` what is worth keeping is written to the SSD, after the devices are free where `--ram` has
+room for what only they hold, and a load of the same file with the same formats and split resumes
+from there ([Prompt cache](prompt-cache.md)). Every load waits until it is written, before anything
+is planned.
 
 ### Endpoints
 

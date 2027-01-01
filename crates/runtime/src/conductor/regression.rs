@@ -8,13 +8,118 @@ use std::time::Instant;
 use ares_api::{DecisionOutcome, DecisionSink, EventSink, Json, Question, QuestionKind};
 
 use crate::model::Split;
+use crate::ram::PinnedRam;
 use crate::record::StateCopyKind;
 use crate::synthetic::{SyntheticConfig, SyntheticModel};
-use crate::testing::HostExecutor;
+use crate::testing::{HostExecutor, TestMachine};
 
 use super::*;
 
 const CHECKPOINT: u64 = 4096;
+
+/// The host executor, recording whether the books were retired when its devices are shut down.
+struct RetireProbe {
+    inner: HostExecutor,
+    ram: PinnedRam,
+    retired_at_shutdown: Arc<Mutex<Option<bool>>>,
+}
+
+impl Executor for RetireProbe {
+    fn devices(&self) -> usize {
+        self.inner.devices()
+    }
+
+    fn clock(&self) -> Clock {
+        self.inner.clock()
+    }
+
+    fn record(&mut self) -> &mut [u8] {
+        self.inner.record()
+    }
+
+    fn dispatch(&mut self, meta: &StepMeta) -> Result<(), ExecError> {
+        self.inner.dispatch(meta)
+    }
+
+    fn wait_for_step(&mut self, spin: Duration, limit: Duration) -> bool {
+        self.inner.wait_for_step(spin, limit)
+    }
+
+    fn step_share(&self) -> Option<f64> {
+        self.inner.step_share()
+    }
+
+    fn collect(&mut self, spin: Duration, out: &mut StepOutput) -> Result<crate::Woke, ExecError> {
+        self.inner.collect(spin, out)
+    }
+
+    fn transfer(&mut self, batch: &mut [crate::Transfer]) -> Result<(), ExecError> {
+        self.inner.transfer(batch)
+    }
+
+    fn checkpoint_ram(&self) -> u64 {
+        self.inner.checkpoint_ram()
+    }
+
+    fn ram(&self) -> Option<PinnedRam> {
+        Some(self.ram.clone())
+    }
+
+    fn device_wakes(&self) -> crate::WakeCounts {
+        self.inner.device_wakes()
+    }
+
+    fn shutdown(&mut self) {
+        *self.retired_at_shutdown.lock().unwrap() = Some(self.ram.is_retired());
+        self.inner.shutdown();
+    }
+}
+
+/// The books are retired only after the devices have been shut down.
+#[test]
+fn the_books_are_retired_only_after_the_devices_are_shut_down() {
+    let dir = std::env::temp_dir().join(format!("ares-retire-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut spec = SyntheticConfig::small(Split::Single, 1);
+    spec.context_length = 1024;
+    spec.prefix_cache = Some(CHECKPOINT);
+    spec.durable = Some(1);
+    let model = Arc::new(SyntheticModel::new(spec).unwrap());
+    let machine = TestMachine::new(64 << 30);
+    let ram = PinnedRam::following(1 << 20, machine.machine());
+    let retired_at_shutdown = Arc::new(Mutex::new(None));
+    let host = HostExecutor::new(model.clone(), model.config().max_rows, 4)
+        .with_pool(64, 4)
+        .with_ram(ram.clone());
+    let exec = RetireProbe {
+        inner: host,
+        ram: ram.clone(),
+        retired_at_shutdown: retired_at_shutdown.clone(),
+    };
+    let config = RuntimeConfig {
+        pages: 64,
+        cells_per_page: 4,
+        max_slots: 4,
+        window_rows: 1,
+        warm_up: false,
+        cache_ram: 8 * CHECKPOINT,
+        checkpoint_prompt_interval: 4,
+        checkpoint_generation_interval: 8,
+        ssd: Some(crate::SsdConfig { min_cells: 48, ..crate::SsdConfig::new(&dir, 1 << 30) }),
+        ..RuntimeConfig::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut conductor = Conductor::new(model, config, Box::new(exec), rx, None);
+    let _events = submit(&mut conductor, RequestId(1), &"a".repeat(200), Some(4), true);
+    drive(&mut conductor);
+    tx.send(Command::Shutdown).unwrap();
+    drop(tx);
+    conductor.run();
+    let seen = *retired_at_shutdown.lock().unwrap();
+    assert_eq!(seen, Some(false), "the books were retired before the devices were shut down");
+    assert!(ram.is_retired(), "the books stay retired after the engine ended");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 type Records = Arc<Mutex<Vec<Vec<(StateCopyKind, u32, u32)>>>>;
 

@@ -221,12 +221,12 @@ part. Two runs of the same request without drafts may part there too.
 | --- | --- | --- |
 | (not given) | what the model has: its MTP block, its DFlash2 drafter, both or none | measured at the first load ([what drafts by default](#what-drafts-by-default)) |
 | `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | in every placement |
-| `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | for Flash-Next not under a layer split |
+| `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | in every placement |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the model's MTP block, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the model's MTP block, from a file of its own | `shared-` and self-contained variants alike (details below) |
 | the 27B's own MTP file (`MTP/mtp-Qwen3.8-27B-*.gguf`, architecture `qwen35`) | the model's MTP block, from a file of its own | its embedding and head are left; the model's are used |
 | Mistral 5 Nano's own MTP file (`mtp-NemoChonk-Nano-95B-A7B-Preview-*.gguf`, architecture `nemochonk`), or a model file with the block behind its layers | the model's MTP block | its embedding and head are left; the model's are used, whatever type its quant has them in. Its experts, 1.59 GiB, share the tiers |
-| a file of architecture `dflash` | a DFlash2 block drafter | for a mixture not under a layer split |
+| a file of architecture `dflash` | a DFlash2 block drafter | in every placement |
 | `none` | no drafter | the server does not speculate at all |
 | (always) | the n-gram drafter | takes part next to a model drafter, never alone |
 
@@ -284,7 +284,7 @@ skips the comparison.
 | Qwen4 35B-A3B, by name or by file | the MTP block; none (its DFlash2 drafter has no stated licence and is not fetched). A file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) drafts with none |
 | A mixture file Ares does not know that carries a block | the block; none |
 | A dense file Ares does not know that carries a block | nothing: the block drafts |
-| A mixture under a layer split | the MTP block; none (its DFlash2 drafter is not built there) |
+| A mixture with `--split layer` | the MTP block; none (its DFlash2 drafter drafts only when `--drafters` names it) |
 
 The first load answers the same eight questions (English prose, code and tool calls) with each of
 them, as a server would, and compares the speed of whole answers, prompts and short answers:

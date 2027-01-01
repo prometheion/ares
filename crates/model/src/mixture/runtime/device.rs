@@ -68,6 +68,10 @@ pub(super) struct MixtureDevice<B: MixtureGpu = Cuda> {
     /// The embedding rows, for the DFlash drafter's newest tokens, on the part
     /// that holds it.
     pub(super) dflash_embedding: Option<Arc<HostTable>>,
+    /// For tests: where the last steps' fused tap rows go.
+    fused_watch: Option<super::DflashFused>,
+    /// Rows of the step whose fused taps are read by `fused_watch`.
+    last_rows: u32,
     /// Where the part left the residual of the rows of its last step.
     pub(super) residual: Option<DevicePtr>,
     /// The host's copy of the picks of a pass's layer, for the part that routes: taken
@@ -129,6 +133,8 @@ impl<B: MixtureGpu> MixtureDevice<B> {
             inputs: StepInputs::default(),
             ids: DrafterIds::new(model.mtp.is_some(), model.dflash.is_some()),
             dflash_embedding,
+            fused_watch: model.dflash_fused.clone(),
+            last_rows: 0,
             residual: None,
             picks: None,
             pass_run: None,
@@ -191,6 +197,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
         let record = &step.record;
         let stream = step.stream;
         let rows = record.rows();
+        self.last_rows = rows;
         self.copies_only = rows == 0;
         self.faults.clear();
         self.part.set_lora_step(
@@ -408,11 +415,6 @@ impl<B: MixtureGpu> MixtureDevice<B> {
         // The step: every layer, with the host serving the store behind it.
         let (token, xbase) =
             (number as u32, (number as u32).wrapping_mul(self.per_step).wrapping_add(1));
-        let inbound = if self.by_layers && self.index > 0 {
-            Some(step.links.receive(self.index - 1, stream)?)
-        } else {
-            None
-        };
         macro_rules! env {
             ($fetched:expr, $inbound:expr) => {
                 StepEnv {
@@ -431,10 +433,25 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                 }
             };
         }
-        self.part.begin(&env!(None, inbound))?;
-        self.part.dflash_begin(&env!(None, None))?;
-        if inbound.is_some() {
+        if self.by_layers && self.index > 0 && self.part.has_taps() {
+            // The drafter on this part reads the taps of the devices before it: it is begun
+            // before they arrive, and they go to it before the residual of the same rows.
+            self.part.dflash_begin(&env!(None, None))?;
+            self.part.receive_taps(step.links, stream, rows)?;
+            let inbound = step.links.receive(self.index - 1, stream)?;
+            self.part.begin(&env!(None, Some(inbound)))?;
             step.links.release(self.index - 1, stream)?;
+        } else {
+            let inbound = if self.by_layers && self.index > 0 {
+                Some(step.links.receive(self.index - 1, stream)?)
+            } else {
+                None
+            };
+            self.part.begin(&env!(None, inbound))?;
+            self.part.dflash_begin(&env!(None, None))?;
+            if inbound.is_some() {
+                step.links.release(self.index - 1, stream)?;
+            }
         }
         let mut fetched: Option<Vec<u8>> = None;
         let ngram_at = self.part.ngram_layer();
@@ -477,6 +494,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
             self.residual = Some(self.part.residual());
         }
         if self.by_layers && self.index + 1 < self.devices {
+            self.part.send_taps(step.links, stream, rows)?;
             step.links.send(self.index, stream, self.part.residual(), rows * self.wide)?;
         }
         Ok((n_out > 0 && self.part.has_head()).then(|| Logits {
@@ -513,6 +531,21 @@ impl<B: MixtureGpu> MixtureDevice<B> {
         flow.wait_for(end, "a device ran the step")?;
         if self.copies_only {
             return Ok(());
+        }
+        // A step that only drafts runs none of the model's rows: the buffer still holds the
+        // fused rows of the model step before, not this step's.
+        if let Some(watch) = &self.fused_watch
+            && let Some(drafter) = self.part.dflash()
+            && !self.only_drafts
+            && self.last_rows > 0
+        {
+            let (buffer, at) = drafter.fused_rows();
+            let n = self.last_rows as usize * self.part.n_embd() as usize;
+            let mut bytes = vec![0u8; n * 4];
+            buffer.read(at, &mut bytes)?;
+            let values: Vec<f32> =
+                bytes.chunks(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            watch.lock().unwrap_or_else(|e| e.into_inner()).push((self.last_rows, values));
         }
         // Every route record of this part is with the store.
         flow.follow(self.index)?;

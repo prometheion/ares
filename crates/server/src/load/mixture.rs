@@ -35,10 +35,11 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::mixture::{
-    BlockPlan, DeviceMemory, Mixture, MixtureGpu, ModelOptions, OpenError, Options, Placement,
-    PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
-    indexer_of, memory_of, near_price, page_parts, page_parts_for, place, place_for, profile_key,
-    reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
+    BlockPlan, DRAFTER_MARGIN, DeviceMemory, Mixture, MixtureGpu, ModelOptions, OpenError, Options,
+    Placement, PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, away_bytes_of, batch_rows,
+    drafter_bytes, indexer_of, memory_of, near_price, page_parts, page_parts_for, place, place_for,
+    profile_key, reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for,
+    tier_want,
 };
 use ares_model::pipeline::Shape;
 use ares_model::vision::Projector;
@@ -48,7 +49,7 @@ use ares_runtime::{FarPrice, Model, Runtime};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
+    DeviceFacts, Held, backend, backend_of, describe_links, hold_devices_on, ordinals, tower_of,
 };
 use super::files::{chat_options, drafter_files, lora_set, open_projector, read_vocabulary};
 use super::host_heap::{Booking, HeapCap};
@@ -559,6 +560,38 @@ struct Asked {
 pub(super) const MTP_AWAY: &str = "--draft-device: the MTP block on a device of its own is not \
                                    built yet; the DFlash drafter goes there (--drafters dflash)";
 
+/// Why `--draft-device` is refused for a mixture split by layers.
+pub(super) const LAYER_SPLIT_AWAY: &str = "--draft-device: a mixture split by layers keeps its \
+                                           DFlash drafter on the device with the output head, not \
+                                           on a card of its own";
+
+/// Whether `options` alone say that a mixture is split by layers: `--split layer`, or devices
+/// named without a split that share no layer ([`hold_and_spread`]): several on Vulkan or HIP, more
+/// than two on CUDA. Two CUDA devices that cannot write each other's memory are split by layers too,
+/// which only the open devices say.
+pub(super) fn split_by_layers(options: &LoadOptions) -> bool {
+    match (options.split, options.devices.as_ref().map_or(0, Vec::len)) {
+        (Some(split), _) => split == SplitKind::Layer,
+        (None, 0 | 1) => false,
+        (None, 2) => backend_of(options).is_ok_and(|(backend, _)| backend != Backend::Cuda),
+        (None, _) => true,
+    }
+}
+
+/// What the DFlash drafter of `file_bytes` that reads `layers` takes of the head's device, for an
+/// outlook of the model of `gguf` with `options`: what a load counts there.
+pub(super) fn dflash_bytes(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    file_bytes: u64,
+    layers: &[u32],
+) -> Result<u64, LoadError> {
+    Ok(match options.draft_device {
+        Some(DraftDevice::Own(..)) => away_bytes_of(layers.len(), planned(gguf)?.n_embd),
+        _ => file_bytes + DRAFTER_MARGIN,
+    })
+}
+
 /// Why `--draft-device` is refused for a load that drafts with no DFlash drafter.
 pub(super) const NO_DFLASH: &str = "--draft-device without a DFlash drafter does nothing";
 
@@ -656,6 +689,11 @@ impl Asked {
         };
         // A drafter on a device of its own takes nothing of the head's but the rows of its taps
         // before they go (`ares_model::pipeline::away`).
+        if let Some(DraftDevice::Own(..)) = options.draft_device
+            && split_by_layers(options)
+        {
+            return Err(refuse(LAYER_SPLIT_AWAY));
+        }
         if let Some(DraftDevice::Own(..)) = options.draft_device
             && mtp.is_some()
         {
@@ -1057,6 +1095,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 mtp_block: self.block.clone(),
                 trees: plan::SERVED_TREES,
                 lora: self.lora.clone(),
+                dflash_layers: asked
+                    .dflash
+                    .as_ref()
+                    .map(|file| {
+                        file.config.target_layers.iter().map(|layer| *layer as usize).collect()
+                    })
+                    .unwrap_or_default(),
                 ..Options::default()
             },
             pass_rows,
@@ -1163,8 +1208,10 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // What a pool's device takes that the trial does not hold: the image tower, and what the
         // widest step `steps` may choose adds.
         let widest = self.options.batch.unwrap_or(DEFAULT_BATCH).max(self.prompt_rows);
+        let given = placement.taps_before(&trial_options.part.dflash_layers);
+        let taps = given.iter().map(Vec::len).max().unwrap_or(0);
         let later = self.asked.projector.as_ref().map_or(0, Projector::vram_bytes)
-            + step_growth(config, &trial_options.part, self.own_rows, widest)
+            + step_growth(config, &trial_options.part, self.own_rows, widest, taps)
                 .map_err(model_error)?;
         let floors = slot_floors(config, &placement);
         let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
@@ -1917,15 +1964,17 @@ pub(crate) struct Outlook {
 
 /// What a load with `options` would do with the model of `gguf` on `devices` (CUDA devices, of
 /// which two can write each other's memory or not: `peers`), by the same placement and the same
-/// rule for the context, with `drafter_bytes` for the drafters, and the layers where `--split
-/// layer --shares` puts them. Nothing is measured: where a load measures how two devices share
-/// the layers or where a split by layers puts its bounds, a nominal choice stands in.
+/// rule for the context, with `drafter_bytes` for the drafters, whose DFlash drafter reads
+/// `dflash_layers`, and the layers where `--split layer --shares` puts them. Nothing is measured:
+/// where a load measures how two devices share the layers or where a split by layers puts its
+/// bounds, a nominal choice stands in.
 pub(super) fn outlook(
     gguf: &Gguf,
     options: &LoadOptions,
     devices: &[DeviceFacts],
     peers: bool,
     drafter_bytes: u64,
+    dflash_layers: &[u32],
     backend: Backend,
 ) -> Result<Outlook, LoadError> {
     let failed = |e: OpenError| match e.is_no_room() {
@@ -1969,6 +2018,11 @@ pub(super) fn outlook(
         max_slots: parallel,
         drafter_bytes,
         trees: plan::SERVED_TREES,
+        dflash_layers: if drafter_bytes > 0 {
+            dflash_layers.iter().map(|layer| *layer as usize).collect()
+        } else {
+            Vec::new()
+        },
         ..Options::default()
     };
     let total: Vec<(u64, u64)> = devices
@@ -3088,7 +3142,7 @@ mod tests {
             largest_buffer: u64::MAX,
         };
         let options = LoadOptions::new(path.to_str().unwrap());
-        let found = outlook(&gguf, &options, &[card], false, 0, Backend::Cuda);
+        let found = outlook(&gguf, &options, &[card], false, 0, &[], Backend::Cuda);
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(found.unwrap().context, trained as u32);
     }
@@ -3126,7 +3180,8 @@ mod tests {
         };
         let base = LoadOptions { ram: Some(64 << 30), ..LoadOptions::new(path.to_str().unwrap()) };
         let of = |options: &LoadOptions| {
-            outlook(&gguf, options, std::slice::from_ref(&card), false, 0, Backend::Cuda).unwrap()
+            outlook(&gguf, options, std::slice::from_ref(&card), false, 0, &[], Backend::Cuda)
+                .unwrap()
         };
         assert_eq!(of(&base).context, 262_144);
         for named in [524_288u32, 131_072] {
@@ -3156,6 +3211,7 @@ mod tests {
             std::slice::from_ref(&card),
             false,
             0,
+            &[],
             Backend::Cuda,
         )
         .unwrap();
@@ -3299,9 +3355,13 @@ mod tests {
         assert_eq!(ram(&own, 0).ordinary, (1 << 40) - own.cap);
         assert_eq!(free(0) - free(GIB), GIB);
         let part = Options { max_slots: rows, cells: TRIAL_CONTEXT, ..Options::default() };
-        let growth = |asked| step_growth(&config, &part, MAX_ROWS, asked).unwrap();
+        let growing = |asked, taps| step_growth(&config, &part, MAX_ROWS, asked, taps).unwrap();
+        let growth = |asked| growing(asked, 0);
         assert_eq!(growth(MAX_ROWS), 0);
         assert!(0 < growth(DEFAULT_BATCH / 2) && growth(DEFAULT_BATCH / 2) < growth(DEFAULT_BATCH));
+        // A device that gives two taps to a drafter on another holds the rows of both.
+        let held = 2 * u64::from(DEFAULT_BATCH - MAX_ROWS) * config.n_embd as u64 * 4;
+        assert_eq!(growing(DEFAULT_BATCH, 2) - growth(DEFAULT_BATCH), held);
         std::fs::remove_file(&path).ok();
     }
 

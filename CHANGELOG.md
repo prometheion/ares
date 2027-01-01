@@ -26,7 +26,6 @@ the release's notes.
 - Mistral 5 Nano drafts with its MTP block, which is fetched, on CUDA and Vulkan, on one card and split by layers (#609)
 - Mistral 5 Nano reads images with `--mmproj mistral-5-nano`, which fetches its projector, on CUDA and Vulkan (#614)
 - `ares_vram_bytes` in `/metrics` follows a mixture's expert slots while the model serves, by the engine's own books, without the driver's own memory (#625)
-- Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
 
 ### Performance
 
@@ -58,9 +57,6 @@ the release's notes.
 - On AMD cards through HIP the load no longer takes an upload for free when it prices experts in RAM, so the card may read the ones VRAM lacks itself (#514, #564)
 - Through HIP a model loaded right after another left finds all of the VRAM it gave back, and what ROCm keeps for itself is counted before a plan, not warned of as lost (#546)
 - A dense model split over several cards keeps the shares it measured and takes them at the next load, so a restart with `--cache` finds its prompt cache on the drive (#627)
-- A mixture no longer computes an expert from the wrong place in VRAM after long prompts that follow each other at once, which gave wrong numbers or ended the model with "writing K and V reported status 0x1" (#649)
-- After a mixture gave VRAM back to other programs, the next short prompt no longer computes an expert from a slot it had not moved into yet (#649)
-- A prompt whose reading another request interrupted no longer takes part of that request's text for its own where the CPU computes experts (#649)
 
 ### Other
 
@@ -75,6 +71,21 @@ the release's notes.
 - The unused `--mtp-window` option and the MTP links' window code are gone (#642)
 - A study: a cache of n-gram rows larger than 16 MiB saves reads on agent runs up to about 256 MiB, but made no run faster on an RTX 4080; the replay that shows it is an example of `ares-io` (#635)
 - The test of a branched DFlash tree in a mixture no longer fails now and then at a near tie (#644)
+- The plain data of a step that the CUDA and Vulkan layers shared (the step record, sampler plans, attention records, image tower shapes and DFlash records) lives once in `ares-core` and `ares-sampler`, with the same bytes (#645)
+
+## 0.1.2 - 2027-01-01
+
+### Features
+
+- Decisions (`/v1/systemone`) read pictures, with a model that has a vision tower (#641)
+- A mixture split by layers drafts with its named DFlash2 drafter on the last device, alone and beside its MTP block (#646)
+
+### Bug fixes
+
+- With `--cache`, a stop or an unload frees the GPUs before the drive has the whole prompt cache, where `--ram` has room for what only they hold; the next load still waits until it is written (#651)
+- A mixture no longer computes an expert from the wrong place in VRAM after long prompts that follow each other at once, which gave wrong numbers or ended the model with "writing K and V reported status 0x1" (#648)
+- After a mixture gave VRAM back to other programs, the next short prompt no longer computes an expert from a slot it had not moved into yet (#648)
+- A prompt whose reading another request interrupted no longer takes part of that request's text for its own where the CPU computes experts (#648)
 
 ## 0.1.1 - 2026-12-31
 
@@ -96,7 +107,6 @@ the release's notes.
 - Vulkan: a prompt that continues from the middle of a 128-cell block (a prompt-cache hit, a chunked prompt) no longer fails with "a logit that is not finite" on the RTX 5060 Ti (#629)
 - A small JSON schema that would take gigabytes to compile is refused, and at most two grammars compile at once, also when clients leave (#630)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
-- The plain data of a step that the CUDA and Vulkan layers shared (the step record, sampler plans, attention records, image tower shapes and DFlash records) lives once in `ares-core` and `ares-sampler`, with the same bytes (#645)
 
 ## 0.1.0 - 2026-12-29
 

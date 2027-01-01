@@ -643,7 +643,9 @@ impl Runtime {
     }
 
     /// Ends every request with a terminal event, stops the threads and joins
-    /// them. Idempotent; also done when the runtime is dropped.
+    /// them. Idempotent; also done when the runtime is dropped. What the prompt cache has not
+    /// written to the SSD yet is written after that ([`LateWriters::finish`](crate::LateWriters::finish)
+    /// waits for it).
     pub fn shutdown(&self) {
         // Taking the sender under the lock closes the door: a `submit` that
         // got in before has its command ahead of the shutdown in the channel.

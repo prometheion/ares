@@ -66,7 +66,7 @@ use ares_core::units::{Bytes, MIB};
 use ares_gguf::Gguf;
 use ares_hub::Hub;
 use ares_model::architectures::{self, Architecture};
-use ares_runtime::{DropWatch, Runtime};
+use ares_runtime::{DropWatch, LateWriters, Runtime};
 
 pub use devices::list_devices;
 pub(crate) use devices::{
@@ -434,6 +434,9 @@ impl Loaded {
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
         let Self { mut runtime, held, name, free_loaded, gone, booking, .. } = self;
+        // The page-locked buffers of a prompt cache keep the devices' contexts open until they are
+        // written.
+        let late_writer = LateWriters::busy();
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -493,12 +496,17 @@ impl Loaded {
                     };
                     let back = release.free_after.saturating_sub(release.free_before);
                     tracing::info!(
-                        "device {} ({}): {} released of the {} the model took, {} free",
+                        "device {} ({}): {} released of the {} the model took, {} free{}",
                         info.ordinal,
                         info.name,
                         Bytes(back),
                         Bytes(release.taken),
                         Bytes(after.free),
+                        match late_writer {
+                            true =>
+                                "; a prompt cache is still being written, which keeps its context",
+                            false => "",
+                        },
                     );
                     checks.push((
                         info.ordinal,
@@ -533,6 +541,11 @@ impl Loaded {
                 (Some(before), Ok(now)) => now.own.saturating_sub(before),
                 _ => fallback,
             };
+            // What a prompt cache that is still being written keeps comes back once it is, so it is
+            // neither a leak nor what HIP's runtime keeps for the next model.
+            if late_writer {
+                continue;
+            }
             if kept > 16 * MIB && amd {
                 let all = kept_by_hip(ordinal, kept);
                 if all <= HIP_KEEPS {
@@ -661,19 +674,27 @@ impl Loader for DeviceLoader {
         // What is kept of the drafters is for the RAM that was named; each load has what the
         // other models leave of it.
         options.ram = site.named_ram;
-        let loaded = crate::names::resolve(&options).and_then(|options| {
+        // Here for the choice of the cards and the drafters, which reads files and devices before
+        // a load does.
+        let free = wait_for_late_writers(&self.stop);
+        let loaded = free.and_then(|()| crate::names::resolve(&options)).and_then(|options| {
             let mut plain = |options: &LoadOptions| {
                 let options = drafters::plain(options);
                 let options = LoadOptions { ram: site.ram, ..options };
                 load_until(&options, site, &self.stop)
             };
-            let (mode, rooms) = (self.drafters, &vram::rooms);
+            let mode = self.drafters;
+            // Read when the devices are free of the load before.
+            let rooms = |options: &LoadOptions| {
+                let _ = wait_for_late_writers(&self.stop);
+                vram::rooms(options)
+            };
             let mut rest = |options: &LoadOptions| {
                 let mut one = |options: &LoadOptions| {
                     let options = LoadOptions { ram: site.ram, ..options.clone() };
                     load_until(&options, site, &self.stop)
                 };
-                drafters::load(options, mode, site.beside, &self.stop, rooms, &mut one)
+                drafters::load(options, mode, site.beside, &self.stop, &rooms, &mut one)
             };
             cards::load(&options, site, mode, &self.stop, &mut plain, &mut rest)
         });
@@ -747,14 +768,26 @@ pub(crate) mod outlook {
         devices: &[DeviceFacts],
         peers: bool,
         drafter_bytes: u64,
+        dflash_layers: &[u32],
         backend: crate::plan::Backend,
     ) -> Result<Experts, LoadError> {
-        mixture::outlook(gguf, options, devices, peers, drafter_bytes, backend)
+        mixture::outlook(gguf, options, devices, peers, drafter_bytes, dflash_layers, backend)
     }
 
     /// What the MTP block of the mixture of `gguf` keeps on its device besides its own tensors.
     pub(crate) fn drafter_rows(gguf: &Gguf) -> u64 {
         mixture::drafter_rows(gguf)
+    }
+
+    /// What a DFlash drafter of `file_bytes` that reads `layers` takes of the head's device beside
+    /// the mixture of `gguf`.
+    pub(crate) fn dflash_bytes(
+        gguf: &Gguf,
+        options: &LoadOptions,
+        file_bytes: u64,
+        layers: &[u32],
+    ) -> Result<u64, LoadError> {
+        mixture::dflash_bytes(gguf, options, file_bytes, layers)
     }
 
     /// Refuses what `options` ask of the model of `gguf` that no load would do; `promised`: a
@@ -911,6 +944,8 @@ fn load_until(
 ) -> Result<Loaded, LoadError> {
     let begun = Instant::now();
     let options = &crate::names::resolve(options)?;
+    // Before anything is planned: what the last model's prompt cache still holds is free then.
+    wait_for_late_writers(stop)?;
     let gguf = open(options)?;
     debug_assert!(!gguf.is_hollow(), "a model opened from its file");
     crate::progress::total(gguf.file_size());
@@ -938,6 +973,19 @@ fn load_until(
         }
         PipelineKind::Mixture => mixture::load(gguf, options, site, stop, begun),
     }
+}
+
+/// Waits until the prompt caches of the models before are on the drive. Refuses the load when
+/// `stop` is set meanwhile.
+fn wait_for_late_writers(stop: &AtomicBool) -> Result<(), LoadError> {
+    if LateWriters::busy() {
+        crate::tell!("waiting until the prompt cache of the model before is written");
+        let ended = LateWriters::finish(|| stop.load(Ordering::Acquire));
+        if !ended && stop.load(Ordering::Acquire) {
+            return Err(refuse("stopped before the model was loaded"));
+        }
+    }
+    Ok(())
 }
 
 /// The end of the load of `loaded` for people: what drafts, and whether a `stop` came meanwhile.

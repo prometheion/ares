@@ -323,9 +323,9 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     // A model the table knows drafts with its MTP block by default where the table says so, by
     // name or by a file of its family; a file the table does not know drafts with the block it
     // carries. An older block is left out unless `--drafters` names it. The official DFlash
-    // drafter drafts by default too, where the table has one, but for a mixture under a layer
-    // split, for which it is not built. Which of them do is measured where there is a choice
-    // ([`survey`]).
+    // drafter drafts by default too, where the table has one, but a mixture under a layer split
+    // takes it only when `--drafters` names it: Flash-Next was never measured there and a default
+    // would fetch a file. Which of them do is measured where there is a choice ([`survey`]).
     let block = Full::mtp(gguf).is_some();
     let named = named_of(options, gguf);
     let wants_block = named.map_or(block, |named| named.mtp_by_default);
@@ -1087,7 +1087,7 @@ fn get(
 ) -> Result<(), Unfetched> {
     let failed = |why: String| Unfetched::Failed(why);
     let downloads = dir.below(DOWNLOADS);
-    let Single { source, file } = single;
+    let Single { source, file, .. } = single;
     let there = downloads.there(source, file);
     // The download, and what is written of it while it is there: less than it again.
     ares_hub::fetch::has_room(&downloads, (file.bytes - there).saturating_add(file.bytes))
