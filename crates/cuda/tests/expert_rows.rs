@@ -784,6 +784,11 @@ fn bound(form: Option<RowsForm>) -> f64 {
     if form == Some(RowsForm::Bytes) { 3.5e-2 } else { 2e-3 }
 }
 
+/// How far one row alone may be from the exact one ([`check_rows_alone`] says why).
+fn bound_alone(form: Option<RowsForm>) -> f64 {
+    if form == Some(RowsForm::Bytes) { 0.15 } else { bound(form) }
+}
+
 /// Holds the deviations of single rows to [`bound`]. f16 keeps every row to it. In bytes one row can be
 /// further off than the whole: its rounding is a hundredth of its largest values, and the sums of some rows
 /// nearly cancel (5.3e-2 was seen among 200 rows with values ten times the others). So there the rows are held
@@ -792,7 +797,7 @@ fn check_rows_alone(off: &[f64], form: Option<RowsForm>, what: &str) {
     let rms = (off.iter().map(|d| d * d).sum::<f64>() / off.len() as f64).sqrt();
     let worst = off.iter().copied().fold(0.0, f64::max);
     eprintln!("{what}, {form:?}: single rows off by {rms:.2e} in rms, {worst:.2e} at worst");
-    let alone = if form == Some(RowsForm::Bytes) { 0.15 } else { bound(form) };
+    let alone = bound_alone(form);
     assert!(
         rms <= bound(form) && worst <= alone,
         "{what}, {form:?}: {rms} in rms, {worst} at worst"
@@ -1116,16 +1121,13 @@ fn missing_experts_in(gpus: &[Device], form: Option<RowsForm>) {
     for (n_rows, tile) in [(1u32, 8u32), (10, 16), (150, 64)] {
         let x = activations(&mut rng, n_rows, shape.n_embd);
         let picks = picks(&Pattern::Random, shape, n_rows, &mut rng);
+        let most = if n_rows == 1 { bound_alone(form) } else { bound(form) };
         let missing_pairs = picks.ids.iter().filter(|e| !present(**e)).count() as u32;
         assert!(missing_pairs > 0);
         for device in gpus {
             let dev = check_layer(device, &layer, &x, &picks, n_rows, tile, &present);
-            assert!(
-                dev.out <= bound(form),
-                "the output of the present experts is off by {}",
-                dev.out
-            );
-            assert!(dev.hidden <= bound(form));
+            assert!(dev.out <= most, "the output of the present experts is off by {}", dev.out);
+            assert!(dev.hidden <= most);
             let run = run(device, &layer, &x, &picks, n_rows, tile, &present);
             let plan = RowsPlan::parse(&run.plan, shape, n_rows, tile).unwrap();
             assert_eq!(plan.missing_pairs(), missing_pairs);

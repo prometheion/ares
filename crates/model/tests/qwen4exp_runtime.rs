@@ -4126,16 +4126,16 @@ fn prompts_on_either_form_of_the_experts_rows_answer_as_the_reference() {
     let (gate_ty, down_ty) = (GgmlType::IQ3_S, GgmlType::Q4_K);
     let mut synthetic = model(1);
     synthetic.shape.expert_ff = 256;
-    synthetic.shape.n_expert = 16;
-    synthetic.shape.n_expert_used = 4;
+    // Ten rows an expert in 64 rows, and slots enough to lend a pass its micro-batches.
+    synthetic.shape.n_expert_used = 8;
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-1-forms.gguf");
     std::fs::write(&path, synthetic.bytes_with_experts(gate_ty, down_ty))
         .expect("the test directory is writable");
     let shape = ares_cuda::ExpertShape {
         n_embd: synthetic.shape.n_embd as u32,
         n_ff: 256,
-        n_experts: 16,
-        top_k: 4,
+        n_experts: synthetic.shape.n_expert as u32,
+        top_k: 8,
         gate_ty,
         down_ty,
         form: ares_cuda::ExpertForm::PLAIN,
