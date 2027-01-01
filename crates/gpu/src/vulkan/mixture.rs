@@ -436,8 +436,8 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
 
     /// Nothing: [`crate::ExpertRowKernels::prepare`] measured what there is to choose, and the kernels
     /// make bytes of the f16 rows themselves.
-    fn measure(&self, _: &[ExpertShape]) -> Result<()> {
-        Ok(())
+    fn measure(&self, _: &[ExpertShape]) -> Result<Vec<ExpertShape>> {
+        Ok(Vec::new())
     }
 
     fn rows_form(&self, _: &ExpertShape, _: u32) -> crate::RowsForm {

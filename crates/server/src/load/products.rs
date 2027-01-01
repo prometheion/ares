@@ -367,12 +367,16 @@ pub(crate) fn expert_rows_line(choices: &[(ExpertShape, Vec<RowsChoice>)]) -> Op
     let shapes: Vec<String> = choices
         .iter()
         .map(|(shape, tiles)| {
+            let name = format!("{} / {}", shape.gate_ty.name(), shape.down_ty.name());
+            if tiles.is_empty() {
+                return format!("{name} not measured (no memory for the probe): {}", NAMES[0]);
+            }
             let taken = join(tiles.iter().map(|c| NAMES[c.chosen.min(2)].to_owned()), ", ");
             let times = join(
                 tiles.iter().map(|c| join(c.us.iter().map(|us| format!("{us:.0}")), " / ")),
                 ", ",
             );
-            format!("{} / {}: {taken} ({times})", shape.gate_ty.name(), shape.down_ty.name())
+            format!("{name}: {taken} ({times})")
         })
         .collect();
     (!shapes.is_empty()).then(|| {
@@ -842,10 +846,10 @@ mod tests {
             RowsChoice { us: [300.0, 200.0, 150.0], chosen: 2 },
         ];
         assert_eq!(
-            expert_rows_line(&[(shape, tiles)]).unwrap(),
+            expert_rows_line(&[(shape, tiles), (shape, Vec::new())]).unwrap(),
             "experts' many-row kernels measured at items of 8, 16, 32 and 64 rows (us of the probe's \
              layer: f16 with f32 sums / f16 / bytes): iq3_s / q6_K: f16, bytes (100 / 80 / 90, \
-             300 / 200 / 150)"
+             300 / 200 / 150); iq3_s / q6_K not measured (no memory for the probe): f16 with f32 sums"
         );
         assert_eq!(expert_rows_line(&[]), None);
     }

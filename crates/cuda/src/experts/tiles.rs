@@ -11,7 +11,8 @@
 //! plan: the time of every kernel that fits it, on experts of random bytes. Between the forms the
 //! sum of both roles decides: the most exact of those within [`AS_FAST_WITHIN`] of the fastest. Bytes are
 //! taken only from [`BYTES_TILE`] on, where an expert has ten pairs and more: those are prompts.
-//! A step of reply rows keeps f16.
+//! A step of reply rows alone keeps f16; a reply's row that rides in a step with a piece of a prompt takes
+//! that step's form.
 
 use std::sync::{Arc, Mutex};
 
@@ -26,15 +27,22 @@ use crate::memory::{DeviceBuffer, DevicePtr, ExpertTable};
 use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 
-static IMAGES: [Image; 4] = [
-    image!("expertrows_t1"),
-    image!("expertrows_t2"),
-    image!("expertrows_t3"),
-    image!("expertrows_t4"),
+/// The modules, and the types whose kernels each has: those with a reader
+/// (`kernels/expertrows_read.cuh`).
+static MODULES: [(Image, &[GgmlType]); 4] = [
+    (image!("expertrows_t1"), &[GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::IQ1_M]),
+    (image!("expertrows_t2"), &[GgmlType::IQ2_S, GgmlType::IQ2_XS, GgmlType::IQ2_XXS]),
+    (image!("expertrows_t3"), &[GgmlType::IQ4_XS, GgmlType::IQ3_S, GgmlType::IQ3_XXS]),
+    (image!("expertrows_t4"), &[GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K]),
 ];
 
-/// The module with the kernel that makes bytes of the rows, of [`IMAGES`].
+/// The module with the kernel that makes bytes of the rows, of [`MODULES`].
 const ROWS_MODULE: usize = 0;
+
+/// The module with the kernels of `ty`, of [`MODULES`]; `None` for a type without a reader.
+fn module_of(ty: GgmlType) -> Option<usize> {
+    MODULES.iter().position(|(_, types)| types.contains(&ty))
+}
 
 /// Threads of a block, and the rows of weights its four warps hold: two strips of 64.
 const THREADS: u32 = 128;
@@ -134,12 +142,15 @@ fn weights_pitch(ty: GgmlType) -> u64 {
     ((16 - step + bytes).div_ceil(16) | 1) * 16
 }
 
-/// The kernels of a type in both roles, in the order of [`GATE_UP`] and [`DOWN`].
+/// A kernel a device holds: its type, whether it is down's, its place in [`GATE_UP`] or [`DOWN`], and the
+/// shared memory it is launched with.
 #[derive(Debug, Clone)]
-struct Typed {
+struct Fetched {
     ty: GgmlType,
-    gate_up: Vec<(Function, u32)>,
-    down: Vec<(Function, u32)>,
+    down: bool,
+    at: usize,
+    function: Function,
+    shared: u32,
 }
 
 /// What was measured of a type in a role at a tile of a plan: microseconds of the first kernel and of the
@@ -149,6 +160,13 @@ struct Timed {
     first: f32,
     halves: (u8, f32),
     bytes: (u8, f32),
+}
+
+impl Timed {
+    /// The place of the fastest kernel of `form` in the role's list.
+    fn best(&self, form: RowsForm) -> usize {
+        usize::from(if form == RowsForm::Bytes { self.bytes.0 } else { self.halves.0 })
+    }
 }
 
 /// The times of a type in a role, one for each of [`ROWS_TILES`].
@@ -168,23 +186,56 @@ struct RoleKey {
 /// Every role measured in this process: a part opened again, or a model, takes the first measurement.
 static MEASURED: Mutex<Vec<(RoleKey, Role)>> = Mutex::new(Vec::new());
 
+/// The forms that tests gave experts of a shape on a device ([`ExpertRowKernels::assume`]).
+static ASSUMED: Mutex<Vec<(u32, ExpertShape, RowsForm)>> = Mutex::new(Vec::new());
+
+/// What decides a shape's kernels.
+#[derive(Clone, Copy, Debug)]
+enum Known {
+    /// The times of its two roles.
+    Measured(Role, Role),
+    /// A test's word.
+    Assumed(RowsForm),
+}
+
 /// What was chosen for experts of a shape at a tile of a plan ([`ExpertRowKernels::rows_choice`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowsChoice {
     /// Microseconds of the probe's layer with the first kernels (f16 and f32 sums), the written-once ones
     /// on f16 (f16 sums) and on bytes.
     pub us: [f32; 3],
-    /// Which of the three runs.
+    /// Which of the three is the most exact within 5 % of the fastest.
     pub chosen: usize,
 }
 
-/// The kernels of the loop that is written once, on a device of NVIDIA's.
+impl RowsChoice {
+    fn of(us: [f32; 3], tile: u32) -> Self {
+        let open = |i: usize| i != 2 || tile >= BYTES_TILE;
+        let least = (0..3).filter(|i| open(*i)).map(|i| us[i]).fold(f32::INFINITY, f32::min);
+        let chosen = (0..3).find(|i| open(*i) && us[*i] <= least * AS_FAST_WITHIN).unwrap_or(0);
+        Self { us, chosen }
+    }
+
+    /// Whether the first kernels take a plan of f16 rows: as chosen, and where bytes were chosen and the
+    /// plan is of f16 rows all the same, the better of the two f16 families.
+    fn first_of_halves(&self) -> bool {
+        match self.chosen {
+            0 => true,
+            1 => false,
+            _ => self.us[0] <= self.us[1] * AS_FAST_WITHIN,
+        }
+    }
+}
+
+/// The kernels of the loop that is written once, on a device of NVIDIA's. A kernel's code takes VRAM
+/// from when it is asked for by name, so only those of the types that are measured are.
 #[derive(Debug, Clone)]
 pub(super) struct RowTiles {
-    typed: Vec<Typed>,
+    modules: Vec<Module>,
     as_bytes: Function,
-    /// The shapes that were measured, with the times of their two roles.
-    chosen: Arc<Mutex<Vec<(ExpertShape, Role, Role)>>>,
+    fetched: Arc<Mutex<Vec<Fetched>>>,
+    /// The shapes whose kernels are decided.
+    known: Arc<Mutex<Vec<(ExpertShape, Known)>>>,
     /// A form every call takes, whatever was measured: for tests and benches.
     forced: Option<RowsForm>,
 }
@@ -198,42 +249,15 @@ pub(super) enum Route {
 
 impl RowTiles {
     pub(super) fn load(device: &Device) -> Result<Self> {
-        let limit = device.info().max_shared_per_block_optin;
-        let modules =
-            IMAGES.iter().map(|i| Module::built(device, i)).collect::<Result<Vec<_>>>()?;
-        let mut typed = Vec::new();
-        for t in types::TYPES.iter() {
-            // The module that has the type, if one does.
-            let probe = GATE_UP[0].name("gate_up", t.ty);
-            let Some(module) = modules.iter().find(|m| m.function(&probe).is_ok()) else {
-                continue;
-            };
-            let list = |role: &str, kinds: &[Kind]| -> Result<Vec<(Function, u32)>> {
-                kinds
-                    .iter()
-                    .map(|kind| {
-                        let name = kind.name(role, t.ty);
-                        let bytes = kind.shared(t, role == "down") as u32;
-                        if bytes > limit {
-                            let what = format!("{name} needs {bytes} bytes of shared memory");
-                            return Err(invalid("many-row experts", what));
-                        }
-                        let function = module.function(&name)?;
-                        function.allow_dynamic_shared(bytes)?;
-                        Ok((function, bytes))
-                    })
-                    .collect()
-            };
-            typed.push(Typed {
-                ty: t.ty,
-                gate_up: list("gate_up", &GATE_UP)?,
-                down: list("down", &DOWN)?,
-            });
-        }
+        let modules = MODULES
+            .iter()
+            .map(|(image, _)| Module::built(device, image))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            typed,
             as_bytes: modules[ROWS_MODULE].function("ares_ert_rows_as_bytes")?,
-            chosen: Arc::default(),
+            modules,
+            fetched: Arc::default(),
+            known: Arc::default(),
             forced: None,
         })
     }
@@ -242,40 +266,48 @@ impl RowTiles {
         self.forced = Some(form);
     }
 
-    fn of(&self, ty: GgmlType) -> Option<&Typed> {
-        self.typed.iter().find(|t| t.ty == ty)
-    }
-
     /// Whether the kernels exist for experts of `shape`: both types have a reader, and the widths are
     /// whole chunks.
-    fn fit(&self, shape: &ExpertShape) -> bool {
-        self.of(shape.gate_ty).is_some()
-            && self.of(shape.down_ty).is_some()
+    fn fit(shape: &ExpertShape) -> bool {
+        module_of(shape.gate_ty).is_some()
+            && module_of(shape.down_ty).is_some()
             && shape.n_embd.is_multiple_of(CHUNK)
             && shape.n_ff.is_multiple_of(CHUNK)
             && shape.n_embd <= ROW_CHUNKS * CHUNK * 32
     }
 
-    fn times(&self, shape: &ExpertShape) -> Option<(Role, Role)> {
-        let chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
-        chosen.iter().find(|(s, ..)| s == shape).map(|(_, g, d)| (*g, *d))
+    fn known(&self, shape: &ExpertShape) -> Option<Known> {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        known.iter().find(|(s, _)| s == shape).map(|(_, known)| *known)
+    }
+
+    /// The form every call for experts of `shape` takes: a test's word.
+    fn told(&self, shape: &ExpertShape) -> Option<RowsForm> {
+        self.forced.or(match self.known(shape) {
+            Some(Known::Assumed(form)) => Some(form),
+            _ => None,
+        })
     }
 
     pub(super) fn choice(&self, shape: &ExpertShape, tile: u32) -> Option<RowsChoice> {
         let at = super::tile_index(tile).ok()?;
-        let (gate_up, down) = self.times(shape)?;
-        let (g, d) = (gate_up[at], down[at]);
-        let us = [g.first + d.first, g.halves.1 + d.halves.1, g.bytes.1 + d.bytes.1];
-        let open = |i: usize| i != 2 || tile >= BYTES_TILE;
-        let least = (0..3).filter(|i| open(*i)).map(|i| us[i]).fold(f32::INFINITY, f32::min);
-        let chosen = (0..3).find(|i| open(*i) && us[*i] <= least * AS_FAST_WITHIN).unwrap_or(0);
-        Some(RowsChoice { us, chosen })
+        match self.known(shape)? {
+            Known::Assumed(form) => {
+                let chosen = if form == RowsForm::Bytes { 2 } else { 1 };
+                Some(RowsChoice { us: [0.0; 3], chosen })
+            }
+            Known::Measured(gate_up, down) => {
+                let (g, d) = (gate_up[at], down[at]);
+                let us = [g.first + d.first, g.halves.1 + d.halves.1, g.bytes.1 + d.bytes.1];
+                Some(RowsChoice::of(us, tile))
+            }
+        }
     }
 
     /// The form of the rows of a call of `shape` whose plan's largest items have `tile` pairs.
     pub(super) fn form(&self, shape: &ExpertShape, tile: u32) -> RowsForm {
-        match self.forced {
-            _ if !self.fit(shape) => RowsForm::Halves,
+        match self.told(shape) {
+            _ if !Self::fit(shape) => RowsForm::Halves,
             Some(form) => form,
             None if self.choice(shape, tile).is_some_and(|c| c.chosen == 2) => RowsForm::Bytes,
             None => RowsForm::Halves,
@@ -285,7 +317,7 @@ impl RowTiles {
     /// The kernels for a plan of `tile` of rows in `form`.
     pub(super) fn route(&self, shape: &ExpertShape, tile: u32, form: RowsForm) -> Result<Route> {
         let at = super::tile_index(tile)?;
-        if !self.fit(shape) {
+        if !Self::fit(shape) {
             return match form {
                 RowsForm::Halves => Ok(Route::First),
                 RowsForm::Bytes => {
@@ -293,21 +325,16 @@ impl RowTiles {
                 }
             };
         }
-        // f16 rows serve both families: the first where nothing was measured, or where they are as fast.
-        let first = self.forced.is_none()
+        // f16 rows serve both families: the first where nothing was measured, or where they were chosen.
+        let first = self.told(shape).is_none()
             && form == RowsForm::Halves
-            && self
-                .choice(shape, tile)
-                .is_none_or(|choice| choice.us[0] <= choice.us[1] * AS_FAST_WITHIN);
+            && self.choice(shape, tile).is_none_or(|choice| choice.first_of_halves());
         if first {
             return Ok(Route::First);
         }
-        let (gate_up, down) = match self.times(shape) {
-            Some((g, d)) => {
-                let of = |t: Timed| if form == RowsForm::Bytes { t.bytes } else { t.halves };
-                (usize::from(of(g[at]).0), usize::from(of(d[at]).0))
-            }
-            None => (nearest(&GATE_UP, form, tile), nearest(&DOWN, form, tile)),
+        let (gate_up, down) = match self.known(shape) {
+            Some(Known::Measured(g, d)) => (g[at].best(form), d[at].best(form)),
+            _ => (nearest(&GATE_UP, form, tile), nearest(&DOWN, form, tile)),
         };
         Ok(Route::Tiles { form, gate_up, down })
     }
@@ -433,22 +460,39 @@ impl RowTiles {
         unsafe { function.launch(stream, grid, [THREADS, 1, 1], shared, args) }
     }
 
-    fn kernel(&self, ty: GgmlType, down: bool, at: usize) -> Result<(&Function, u32)> {
-        let typed = self
-            .of(ty)
-            .ok_or_else(|| invalid("expert shape", "no many-row kernel for the types".into()))?;
-        let (function, shared) = if down { &typed.down[at] } else { &typed.gate_up[at] };
-        Ok((function, *shared))
+    /// The kernel `at` of a role's list for `ty`, asked of its module the first time.
+    fn kernel(&self, ty: GgmlType, down: bool, at: usize) -> Result<(Function, u32)> {
+        let mut fetched = self.fetched.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = fetched.iter().find(|f| (f.ty, f.down, f.at) == (ty, down, at)) {
+            return Ok((f.function.clone(), f.shared));
+        }
+        let (Some(module), Some(info)) = (module_of(ty), types::index(ty)) else {
+            return Err(invalid("expert shape", "no many-row kernel for the types".into()));
+        };
+        let (role, kind) = if down { ("down", &DOWN[at]) } else { ("gate_up", &GATE_UP[at]) };
+        let shared = kind.shared(&types::TYPES[info], down) as u32;
+        let function = self.modules[module].function(&kind.name(role, ty))?;
+        function.allow_dynamic_shared(shared)?;
+        fetched.push(Fetched { ty, down, at, function: function.clone(), shared });
+        Ok((function, shared))
     }
 
     /// Measures both roles of `shape`, once for each in the process, and keeps the times for
     /// [`RowTiles::route`]. Nothing for a shape the kernels do not fit.
     pub(super) fn measure(&self, kernels: &ExpertRowKernels, shape: &ExpertShape) -> Result<()> {
-        if !self.fit(shape) || self.times(shape).is_some() {
+        if !Self::fit(shape) || self.known(shape).is_some() {
             return Ok(());
         }
+        let ordinal = kernels.device().ordinal();
+        let assumed = ASSUMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((.., form)) = assumed.iter().find(|(d, s, _)| *d == ordinal && s == shape) {
+            let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            known.push((*shape, Known::Assumed(*form)));
+            return Ok(());
+        }
+        drop(assumed);
         let key = |down: bool| RoleKey {
-            ordinal: kernels.device().ordinal(),
+            ordinal,
             down,
             ty: if down { shape.down_ty } else { shape.gate_ty },
             n_embd: shape.n_embd,
@@ -472,8 +516,16 @@ impl RowTiles {
             }
         }
         if let [Some(gate_up), Some(down)] = roles {
-            let mut chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
-            chosen.push((*shape, gate_up, down));
+            // What a prompt may run is here before the expert slots take the memory: roles measured by a
+            // part opened before this one have asked this part's modules for nothing yet.
+            for form in [RowsForm::Halves, RowsForm::Bytes] {
+                for (g, d) in gate_up.iter().zip(&down) {
+                    self.kernel(shape.gate_ty, false, g.best(form))?;
+                    self.kernel(shape.down_ty, true, d.best(form))?;
+                }
+            }
+            let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            known.push((*shape, Known::Measured(gate_up, down)));
         }
         Ok(())
     }
@@ -713,10 +765,28 @@ impl<'a> Probe<'a> {
 impl ExpertRowKernels {
     /// Measures which kernels run experts of `shapes` on this device ([`RowsChoice`]), once for each type
     /// in the process, while the device is idle; about 20 ms a type and role, and for that time 8 slots and
-    /// some MiB beside them. Without it, and on a device of AMD's, the first kernels run.
-    pub fn measure(&self, shapes: &[ExpertShape]) -> Result<()> {
-        let Some(tiles) = &self.tiles else { return Ok(()) };
-        shapes.iter().try_for_each(|shape| tiles.measure(self, shape))
+    /// some MiB beside them. Returns the shapes there was no room to measure: they, those that are not
+    /// measured at all, and every shape on a device of AMD's run the first kernels.
+    pub fn measure(&self, shapes: &[ExpertShape]) -> Result<Vec<ExpertShape>> {
+        let Some(tiles) = &self.tiles else { return Ok(Vec::new()) };
+        let mut left = Vec::new();
+        for shape in shapes {
+            match tiles.measure(self, shape) {
+                Err(e) if e.is_out_of_memory() && !left.contains(shape) => left.push(*shape),
+                Err(e) if !e.is_out_of_memory() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(left)
+    }
+
+    /// Makes every later [`ExpertRowKernels::measure`] of `shape` on the device `ordinal` in this process
+    /// take the kernels written once on rows of `form` without probing, or probe again for `None`: for a test
+    /// that runs a whole model on a form the probe may not choose.
+    pub fn assume(ordinal: u32, shape: &ExpertShape, form: Option<RowsForm>) {
+        let mut assumed = ASSUMED.lock().unwrap_or_else(|e| e.into_inner());
+        assumed.retain(|(device, s, _)| !(*device == ordinal && s == shape));
+        assumed.extend(form.map(|form| (ordinal, *shape, form)));
     }
 
     /// These kernels with every call on the kernels written once and on rows of `form` where they fit
@@ -840,6 +910,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The kernels that run are the chosen ones, also where the fastest is the third and the first two are
+    /// close: until the review of 2027-01-01 the first ran here where f16 was chosen and logged.
+    #[test]
+    fn f16_rows_run_on_the_family_that_was_chosen() {
+        let of = |us, tile| {
+            let choice = RowsChoice::of(us, tile);
+            (choice.chosen, choice.first_of_halves())
+        };
+        assert_eq!(of([104.0, 100.0, 98.0], 32), (1, false));
+        assert_eq!(of([102.0, 100.0, 98.0], 32), (0, true));
+        // Bytes are no candidate for few pairs an expert.
+        assert_eq!(of([104.0, 100.0, 50.0], 16), (0, true));
+        // Bytes chosen, and a plan of f16 rows: the better family of the two.
+        assert_eq!(of([104.0, 100.0, 50.0], 32), (2, true));
+        assert_eq!(of([120.0, 100.0, 50.0], 32), (2, false));
+    }
+
+    #[test]
+    fn every_type_with_a_reader_is_in_one_module() {
+        let all: Vec<GgmlType> =
+            MODULES.iter().flat_map(|(_, types)| types.iter().copied()).collect();
+        assert_eq!(all.len(), 12);
+        for ty in &all {
+            assert_eq!(all.iter().filter(|other| *other == ty).count(), 1, "{ty}");
+            assert!(types::index(*ty).is_some());
+        }
+        assert_eq!(module_of(GgmlType::MXFP4), None);
     }
 
     #[test]

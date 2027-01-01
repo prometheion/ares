@@ -129,6 +129,8 @@ struct Layer {
 /// What a part needs for wide steps.
 pub(super) struct State<B: MixtureGpu = Cuda> {
     pub(super) kernels: B::ExpertRowKernels,
+    /// The experts' shapes the load had no room to measure the kernels for.
+    pub(super) unmeasured: Vec<ExpertShape>,
     precision: Precision,
     /// The form of the activations each quantized dense type reads, and whether any reads
     /// f16 and any int8.
@@ -237,14 +239,12 @@ impl<B: MixtureGpu> State<B> {
         }
         let shapes: Vec<ExpertShape> = w.moes().map(|moe| moe.shape).collect();
         rows.prepare(&shapes)?;
-        if opts.precision == Precision::Fast {
-            // Which kernels the experts of prompts take. The weights are on the device already: where the
-            // probe finds no room for its experts, the shape keeps the most exact.
-            match rows.measure(&shapes) {
-                Err(e) if e.is_out_of_memory() => {}
-                other => other?,
-            }
-        }
+        // Which kernels the experts of prompts take. The weights are on the device already: where the
+        // probe finds no room for its experts, the shape keeps the most exact.
+        let unmeasured = match opts.precision {
+            Precision::Fast => rows.measure(&shapes)?,
+            Precision::Exact => Vec::new(),
+        };
         let types = dense_types(w);
         // The path of the tile kernels each quantized dense type takes (the float
         // matrices take the f16 path of `Part::wide_float`), measured on the device. The
@@ -291,6 +291,7 @@ impl<B: MixtureGpu> State<B> {
         let sums_rows = opts.cpu_sums_rows(width as u64);
         let act_bytes = act_room(width, (cpu_rows, opts.cpu_rows_beside(width as u64)));
         Ok(Self {
+            unmeasured,
             precision: opts.precision,
             forms,
             f16,

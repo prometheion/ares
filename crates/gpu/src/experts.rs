@@ -181,8 +181,9 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
     /// first launch, so that no prompt pays for it.
     fn prepare(&self, shapes: &[ExpertShape]) -> Result<()>;
     /// Measures which of their kernels run experts of `shapes` on the device, where a backend has several
-    /// that differ in their arithmetic (`ares_cuda::ExpertRowKernels::measure`). Without it the most exact run.
-    fn measure(&self, shapes: &[ExpertShape]) -> Result<()>;
+    /// that differ in their arithmetic (`ares_cuda::ExpertRowKernels::measure`). Without it the most exact run, as
+    /// they do for the shapes it returns, which there was no room to measure.
+    fn measure(&self, shapes: &[ExpertShape]) -> Result<Vec<ExpertShape>>;
     /// The form of the rows that a call for experts of `shape` reads whose plan has items of up to `tile`
     /// pairs.
     fn rows_form(&self, shape: &ExpertShape, tile: u32) -> RowsForm;

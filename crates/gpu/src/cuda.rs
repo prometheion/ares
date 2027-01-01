@@ -2912,7 +2912,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         Ok(())
     }
 
-    fn measure(&self, shapes: &[crate::ExpertShape]) -> Result<()> {
+    fn measure(&self, shapes: &[crate::ExpertShape]) -> Result<Vec<crate::ExpertShape>> {
         Ok(ares_cuda::ExpertRowKernels::measure(self, shapes)?)
     }
 
