@@ -124,7 +124,7 @@ mod split;
 mod table;
 
 pub use expert::{ExpertHeat, Given, SPARE_WORTH, SlotSet, Start, Swap, SwapRule, Want};
-pub use guess::{GuessQueue, Started};
+pub use guess::{GuessQueue, Started, Verdict};
 pub use lookahead::{Lookahead, LookaheadRule};
 pub use split::{LayerNeed, SplitRule, split_slots};
 pub use table::{Entry, TableBuilder, TableConfig, TableError, TokenTable};
