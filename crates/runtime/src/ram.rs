@@ -476,6 +476,11 @@ impl Shared {
         self.retired.load(Ordering::Acquire)
     }
 
+    /// The part of the limit that the engine had of its own, and has given back, is the cap's.
+    pub(crate) fn joins_the_cap(&self) {
+        self.shares.store(true, Ordering::Release);
+    }
+
     pub(crate) fn shares(&self) -> bool {
         self.shares.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -677,9 +682,12 @@ impl PinnedRam {
         self.books().limit
     }
 
-    /// The engine has gone: the machine's memory is divided without it from now on.
+    /// The engine has gone: the machine's memory is divided without it from now on, and its tier of
+    /// experts has left the pool.
     pub(crate) fn retire(&self) {
         self.shared.retired.store(true, Ordering::Release);
+        let seat = self.shared.seat.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(seat);
     }
 
     #[cfg(test)]

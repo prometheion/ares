@@ -527,6 +527,9 @@ impl Machine {
         for member in members.iter().filter(|m| m.shares()) {
             member.cap_limit(cap);
         }
+        // The cap has the part of an engine that has gone again, and what its late writer still
+        // holds of it lies under the cap.
+        members.iter().filter(|m| m.is_retired()).for_each(|m| m.joins_the_cap());
         self.look();
     }
 
