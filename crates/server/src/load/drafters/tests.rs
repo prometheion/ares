@@ -78,7 +78,11 @@ fn world_with(name: &str, mtp_by_default: bool, dflash: Option<&[u8]>) -> World 
     let hub = Hub::at(&server.origin, pace);
     let model = synthetic();
     let (trunk, block) = (trunk(&model), model.draft_bytes_named(EXPERTS, true));
-    let single = |path: &str, data: &[u8]| Single { source: SOURCE, file: file_of(path, data) };
+    let single = |path: &str, data: &[u8]| Single {
+        source: SOURCE,
+        file: file_of(path, data),
+        target_layers: &[],
+    };
     let files: &'static [File] = Box::leak(Box::new([file_of("model.gguf", &trunk)]));
     let named: &'static Named = Box::leak(Box::new(Named {
         name: "tiny",
@@ -1137,8 +1141,11 @@ fn a_named_model_without_an_mtp_block_refuses_mtp_and_points_at_its_dflash() {
             mtp: None,
             mtp_by_default: false,
             older_mtp: &[],
-            dflash: dflash
-                .then(|| Single { source: SOURCE, file: file_of("dflash.gguf", b"not a drafter") }),
+            dflash: dflash.then(|| Single {
+                source: SOURCE,
+                file: file_of("dflash.gguf", b"not a drafter"),
+                target_layers: &[],
+            }),
             tables: &[],
             family: &[],
             shape: "",
@@ -1278,6 +1285,27 @@ fn dense(block: bool) -> Vec<u8> {
         file = file.tensor_f32("blk.2.nextn.eh_proj.weight", &[256, 8], &values);
     }
     file.build()
+}
+
+/// A mixture under a layer split keeps the 0.1.1 default lineup: its MTP block or none. Its
+/// DFlash drafter takes part there only when `--drafters` names its kind or a file.
+#[test]
+fn a_mixture_under_a_layer_split_drafts_with_its_dflash_drafter_only_when_named() {
+    let w = world_with("layer-split-dflash", true, Some(&dflash_file()));
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    let layer = LoadOptions { split: Some(SplitKind::Layer), ..w.options.clone() };
+    let kinds = |options: &LoadOptions| -> Vec<Kind> {
+        wanted(options, &gguf).unwrap().0.iter().map(|wanted| wanted.kind).collect()
+    };
+    assert_eq!(kinds(&layer), [Kind::Mtp], "nothing named");
+    for list in [vec![Drafter::Dflash], vec![Drafter::Mtp, Drafter::Dflash]] {
+        let named = LoadOptions { drafters: Some(list.clone()), ..layer.clone() };
+        assert!(kinds(&named).contains(&Kind::Dflash), "{list:?}");
+    }
+    let path = w.root.join("named-dflash.gguf");
+    fs::write(&path, dflash_file()).unwrap();
+    let file = LoadOptions { drafters: Some(vec![Drafter::File(path)]), ..layer };
+    assert_eq!(kinds(&file), [Kind::Dflash]);
 }
 
 #[test]
@@ -1661,7 +1689,7 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: &[],
-        mtp: Some(Single { source: SOURCE, file }),
+        mtp: Some(Single { source: SOURCE, file, target_layers: &[] }),
         mtp_by_default: true,
         older_mtp: older_mtp.leak(),
         dflash: None,
@@ -1772,6 +1800,22 @@ fn a_header_alone_that_carries_its_block_is_checked_for_drafting() {
         options.drafters = drafters;
         check(&hollow, &options).unwrap_or_else(|e| panic!("{:?}: {e}", options.drafters));
     }
+}
+
+/// A mixture split by layers cannot run its DFlash drafter on a card of its own: the server
+/// refuses an explicit `--draft-device` before a device or a file is opened.
+#[test]
+fn a_draft_device_is_refused_for_a_mixture_under_a_layer_split() {
+    let w = world_with("layer-device", true, Some(&dflash_file()));
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    let options = LoadOptions {
+        drafters: Some(vec![Drafter::Dflash]),
+        draft_device: Some(DraftDevice::Own(1, None)),
+        split: Some(SplitKind::Layer),
+        ..w.options.clone()
+    };
+    let error = check(&gguf, &options).unwrap_err().to_string();
+    assert!(error.contains("split by layers") && error.contains("card of its own"), "{error}");
 }
 
 /// A drafter on a device of its own is the DFlash drafter: the MTP block there is not built, and

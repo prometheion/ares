@@ -719,14 +719,26 @@ pub(crate) mod outlook {
         devices: &[DeviceFacts],
         peers: bool,
         drafter_bytes: u64,
+        dflash_layers: &[u32],
         backend: crate::plan::Backend,
     ) -> Result<Experts, LoadError> {
-        qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes, backend)
+        qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes, dflash_layers, backend)
     }
 
     /// What the MTP block of the mixture of `gguf` keeps on its device besides its own tensors.
     pub(crate) fn drafter_rows(gguf: &Gguf) -> u64 {
         qwen4exp::drafter_rows(gguf)
+    }
+
+    /// What a DFlash drafter of `file_bytes` that reads `layers` takes of the head's device beside
+    /// the mixture of `gguf`.
+    pub(crate) fn dflash_bytes(
+        gguf: &Gguf,
+        options: &LoadOptions,
+        file_bytes: u64,
+        layers: &[u32],
+    ) -> Result<u64, LoadError> {
+        qwen4exp::dflash_bytes(gguf, options, file_bytes, layers)
     }
 
     /// Refuses what `options` ask of the model of `gguf` that no load would do; `promised`: a

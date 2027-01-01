@@ -124,7 +124,11 @@ fn an_older_block_is_told_by_its_norm() {
     let older: String =
         Sha256::digest(b"the old norm").iter().map(|b| format!("{b:02x}")).collect();
     let source = Source { repository: "someone/Model-GGUF", revision: "0" };
-    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "", older: &[] } };
+    let single = || Single {
+        source,
+        file: File { path: "x", bytes: 1, sha256: "", older: &[] },
+        target_layers: &[],
+    };
     let mut model = Named {
         name: "tiny",
         title: "Tiny",
@@ -261,7 +265,11 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         .leak()
     };
     let source = Source { repository: "someone/Model-GGUF", revision: "0" };
-    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "", older: &[] } };
+    let single = || Single {
+        source,
+        file: File { path: "x", bytes: 1, sha256: "", older: &[] },
+        target_layers: &[],
+    };
     let mut model = Named {
         name: "tiny",
         title: "Tiny",
