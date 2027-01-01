@@ -78,6 +78,9 @@ pub enum WorkerLag {
     /// it stands still until the pass has paused. The mixer lets that piece run only then, and
     /// after it stands still as with [`WorkerLag::AwaitAsk`]: it pauses before the second piece.
     BetweenLooks,
+    /// As [`WorkerLag::AwaitAsk`], and the copy of the first micro-batch's mixed input to the host waits
+    /// on its stream behind other copies, as it does behind the experts that are uploaded.
+    Copies,
 }
 
 /// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the

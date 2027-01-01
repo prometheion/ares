@@ -286,6 +286,12 @@ impl Options {
         self.wide_cpu_rows(width).min(self.pieces.sums_rows)
     }
 
+    /// The most rows of a step between the pieces of a pass in which the CPU takes part: of the
+    /// part's own rows.
+    pub(crate) fn cpu_rows_beside(&self, width: u64) -> u32 {
+        if self.pass_rows > 0 { self.own_rows().min(self.wide_cpu_rows(width)) } else { 0 }
+    }
+
     /// The most rows of a step on the part's own scratch.
     pub fn own_rows(&self) -> u32 {
         if self.own_rows == 0 { self.max_rows } else { self.own_rows.min(self.max_rows) }
@@ -2371,8 +2377,10 @@ impl<B: MixtureGpu> Part<B> {
                 prune.begin(stream)?;
             }
         }
-        // The predictions of the step before read rows this step writes again.
+        // The predictions of the step before read rows this step writes again, and so does the copy
+        // for the CPU of a pass that paused.
         self.predictions_done(stream)?;
+        self.cpu_act_done(stream)?;
         // The status of the step before, once its copy has run: a part whose
         // steps follow each other without the host waiting reads it later.
         if self.status_pending && self.status_copied.is_done()? {
