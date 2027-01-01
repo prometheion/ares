@@ -1,7 +1,7 @@
 //! The prefill weight kernels: a quantized matrix times many rows of activations on the
 //! tensor cores (`VK_KHR_cooperative_matrix`), for a matrix in the file's layout. The
 //! counterpart of the CUDA layer's `PrefillPath`, `Kernels::prepare_prefill_activations` and
-//! `Kernels::matmul`. (The kernels over the device layouts are in `kernels/layout.rs`.)
+//! `Kernels::matmul`.
 //!
 //! Three ways to compute the product, chosen by the caller (see [`PrefillPath`]) and, for
 //! the common case, by [`Precision`] and what the device does fastest:
@@ -121,7 +121,7 @@ pub struct PrefillFamily {
     pub matrix_units: bool,
     /// On a device with cooperative matrices of f16: whether they add f16 products into f32 as
     /// fast as into f16 (`coop_rate_*.comp`, measured at load whichever family serves the f16
-    /// paths). The kernels over the device layouts run on them and take their shapes by it.
+    /// paths).
     pub matrix_full_rate: Option<bool>,
     /// Whether the cooperative matrices were checked against the host at load, and what the
     /// check found.
@@ -255,10 +255,6 @@ pub(crate) struct Prefill {
     /// cards halve the rate of f32 accumulation on the tensor cores; on tiles the probe product
     /// with each). The rate of the cooperative matrices alone is `family.matrix_full_rate`.
     full_rate: bool,
-    /// Whether the elements of a cooperative matrix of use A are held in the order of an
-    /// `mma` fragment (checked when the kernels are loaded), so that a kernel can build the
-    /// operand from the weights in registers.
-    register_operand: bool,
     /// Why the cooperative matrices were not used, when the load's check found them wrong
     /// ([`MatrixCheck`]); `None` where they were not checked or passed.
     matrix_failure: Option<String>,
@@ -444,9 +440,8 @@ impl Prefill {
         // The tiles sum in f16 only where small products are kept (`mm_tile_head.glsl`).
         let tiles_in_f16 = device.physical().denorm_preserve_f16;
         // Whether f32 accumulation is about as fast as f16 accumulation: on cooperative
-        // matrices by their rates (`coop_rate_*.comp`), measured wherever the device has them
-        // (the kernels over the device layouts run on them even where the tiles serve the file's
-        // layout), on tiles by the probe product with each.
+        // matrices by their rates (`coop_rate_*.comp`), measured wherever the device has them, on
+        // tiles by the probe product with each.
         family.matrix_full_rate = f16_product.then(|| measure_full_rate(device).unwrap_or(false));
         let full_rate = match family.kernels {
             _ if !f16_product && !tiles => false,
@@ -477,7 +472,6 @@ impl Prefill {
         } else {
             Vec::new()
         };
-        let register_operand = f16_product && check_register_operand(device).unwrap_or(false);
         Ok(Self {
             int8,
             convert_f16,
@@ -485,7 +479,6 @@ impl Prefill {
             family,
             tables,
             full_rate,
-            register_operand,
             matrix_failure,
             f16_matrices: f16_product,
         })
@@ -519,13 +512,6 @@ impl Prefill {
         self.full_rate
     }
 
-    /// Whether the cooperative matrices of f16 run f16 products with f32 accumulation as fast
-    /// as with f16 accumulation (`PrefillFamily::matrix_full_rate`; false without them): the
-    /// rate the kernels over the device layouts take their shapes by.
-    pub(crate) fn matrix_full_rate(&self) -> bool {
-        self.family.matrix_full_rate.unwrap_or(false)
-    }
-
     /// The path of `precision` on this device (see [`path_for`]).
     pub(crate) fn path(&self, precision: Precision) -> Option<PrefillPath> {
         path_for(
@@ -535,11 +521,6 @@ impl Prefill {
             self.family.matrix_full_rate.is_some(),
             self.full_rate,
         )
-    }
-
-    /// Whether the matrix operand can be built from registers (see `register_operand`).
-    pub(crate) fn register_operand(&self) -> bool {
-        self.register_operand
     }
 
     /// Whether a prefill path is available on this device.
@@ -775,24 +756,6 @@ impl Prefill {
         // SAFETY: the argument list matches mm_q4_K.comp; the ranges are the caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
     }
-}
-
-/// Whether a cooperative matrix of use A (f16, 16 x 16) holds its elements in the order of an
-/// `mma` m16n8k16 A fragment, which `coop_layout_check.comp` finds out by setting them in
-/// that order and multiplying by the identity.
-fn check_register_operand(device: &Device) -> Result<bool> {
-    let stream = Stream::new(device)?;
-    let out = DeviceBuffer::new(device, 256 * 4)?;
-    let function = Module::load_32(device, image("coop_layout_check")?)?.function("main")?;
-    // SAFETY: `out` holds the 256 floats the kernel writes.
-    unsafe { function.launch(&stream, [1, 1, 1], Args::new().ptr(out.ptr()))? };
-    stream.synchronize()?;
-    let mut bytes = [0u8; 256 * 4];
-    out.read(0, &mut bytes)?;
-    Ok((0..256).all(|i| {
-        f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
-            == i as f32
-    }))
 }
 
 /// Times a loop of f16 products on the tensor cores (`coop_rate_*.comp`) with f16 and with f32

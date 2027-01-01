@@ -9,16 +9,11 @@
 //! - [`Stream`] and [`Event`] order work on a device, by recording commands
 //!   into batches (see the [`Stream`] docs for the design).
 //! - [`Kernels`] holds the engine's weight kernels on a device, behind one call
-//!   ([`Kernels::product`]) for a matrix in either [`Layout`]. In the file's layout:
-//!   the decode kernels for every type a GGUF file can carry (integer dot products
-//!   on the quantized data, one pipeline per number of activation rows) and the
-//!   tile kernels on the tensor cores (`VK_KHR_cooperative_matrix`), or on tiles in shared
-//!   memory where the device has none or they measured faster. In the device
-//!   layout (twelve types, the bytes `ares_quant::layout` specifies and CUDA makes
-//!   too): one family on the tensor cores for every number of rows, from one copy
-//!   of the matrix, where the device's cooperative matrices allow it
-//!   ([`Kernels::layout_for`]). A device without cooperative matrices keeps the
-//!   file's layout.
+//!   ([`Kernels::product`]) for a matrix as the model file holds it: the decode kernels for
+//!   every type a GGUF file can carry (integer dot products on the quantized data, one
+//!   pipeline per number of activation rows) and the tile kernels on the tensor cores
+//!   (`VK_KHR_cooperative_matrix`), or on tiles in shared memory where the device has none or
+//!   they measured faster. CUDA's rearranged device layouts are not built here (#42).
 //! - [`TowerKernels`] holds what the image tower of a vision projector computes besides its
 //!   products: norms and GELU as f16 activations, the residual, the position table, the rotation
 //!   of query and key, and the attention over the patches of an image.
@@ -42,9 +37,8 @@
 //! `copy`, `fill`), `Event` (`new`, `timed`, `record`, `is_done`,
 //! `synchronize`, `elapsed_ms_since`), `Module`, `Function`, `Args`, `Kernels`
 //! with the same first four kernels, arguments, limits and results, the weight
-//! layouts ([`Layout`], [`ActivationForm`], `layout_for`, `layout_bytes`,
-//! `rearrange`, `measure_layout`, `activation_form`, `prepare_activations`,
-//! `product`) and [`LayerKernels`] with CUDA's step record.
+//! products ([`ActivationForm`], `activation_form`, `prepare_activations`, `product`, without
+//! CUDA's device layouts) and [`LayerKernels`] with CUDA's step record.
 //!
 //! Different, because Vulkan is:
 //!
@@ -172,10 +166,7 @@ pub use instance::{
     AllocateWhy, HostRule, require_subgroup_size, with_processor_devices,
     without_cooperative_matrices, without_doubles,
 };
-pub use kernels::{
-    ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
-    PrefillChoice,
-};
+pub use kernels::{ActivationForm, Kernels, MAX_BATCH, PrefillChoice};
 pub use layers::{LayerKernels, MAX_MERGE_WIDTH, MergeNorm};
 pub use memory::{
     DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,

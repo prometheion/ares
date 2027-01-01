@@ -130,8 +130,8 @@ its place that is up to 2.5 % faster (#533;
 
 Anything measured on a device can meet such a moment, on any vendor's (another program's work, a
 clock on its way up). So what is measured at load is measured in passes, not in rounds one after
-another (`ares_core::timing::Least` and `in_passes`): [the layouts](devices.md#weight-layouts-measured-at-load)
-and [the price of a step](speculation.md#the-price-of-a-step-is-a-table).
+another (`ares_core::timing::Least` and `in_passes`): [the price of a step](speculation.md#the-price-of-a-step-is-a-table)
+(and, on CUDA, [the layouts](devices.md#weight-layouts-measured-at-load)).
 
 ### Queues and devices
 
@@ -264,9 +264,6 @@ tiles.
   (`cooperative matrices checked at load against the host: f16 at 3 % of the limit, int8 at 1 %
   of the limit`), or that it failed and what serves instead (the f16 kernels are named only
   where the device has them, and as running on the tiles where the probe picked those).
-- *The device layouts' kernels* need no check of their own: they load only where
-  `check_register_operand` and `check_near_operands` pass, which already run real products
-  against an expected result, and only where the f16 path passed.
 - *Cost*: about 13 M multiply-adds on the host and three small launches at load; under 1 MiB
   of transient buffers, freed before `load` returns.
 
@@ -391,8 +388,8 @@ never a protected type or AMD's uncached one. The choice is the same on RADV wit
 resizable BAR (held by host tests on RADV's tables). That is no promise of video memory: RADV asks amdgpu
 for "video or system memory", amdgpu puts a new buffer that does not fit in the free video memory
 of that instant into GTT (whole, evicting nothing) and never moves it back; memory freed a moment
-earlier comes back from a worker after unmapping. (The layout chooser's probe freed just before
-the weights' arena could leave all weights in system memory for the life of the process.)
+earlier comes back from a worker after unmapping. (A probe that freed its memory just before the
+weights' arena could leave all weights in system memory for the life of the process.)
 
 So an allocation of fresh memory of 32 MiB or more:
 
@@ -451,8 +448,7 @@ buffer is refused by name before the driver is asked (#257).
   contiguous). A single tensor above the limit is refused by name. On CUDA, and under the limit,
   it is one buffer.
 - Both pipelines' weight arenas are `Arena`s (`dense/load.rs`, `mixture/load.rs`; the 27B's
-  6.4 GiB are two buffers on ANV). A matrix rearranged into the device layout takes its file form's
-  moment at the end of the arena only where that lies in one buffer, else in a scratch buffer.
+  6.4 GiB are two buffers on ANV).
 - K and V pages are one buffer per device: the plan holds the pool under the largest buffer
   (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold, and a named
   context past it is refused. The mixture's pool of K/V and the indexer's keys likewise
@@ -562,17 +558,19 @@ extension on the RTX cards:
 
 | Family | Shaders | Types | Rows |
 | --- | --- | --- | --- |
-| Decode kernels, file layout | `mmvq_<type>` (written by `build.rs` from a table), `mmvf_<type>.comp` (a shader per activation-row count 1 to 8, `-DARES_NB`) | all 28 | up to 8 |
-| Device layout | `mml_repack.glsl` (rearranges into `ares_quant::layout`'s bytes), `mml_near.glsl`, `mml_wide.glsl` (per type and shape) | the twelve of CUDA's device layout | every count, from one row |
-| Tiles on cooperative matrices, file layout | `mm_f_<type>`, `mm_h_<type>` (from a table of `build.rs` too; f16 paths with f32 / f16 sums: `mm_f16_core.glsl` and the decoders `mmd_<type>.glsl`); the int8 path for Q4_K only (`mm_q4_K.comp`) | every type | many |
-| Tiles in shared memory, file layout | `mm_tf_<type>`, `mm_th_<type>` (generated from `mm_tile_head.glsl` and `mm_tile_core.glsl`) | all with a decoder | many, devices without cooperative matrices |
+| Decode kernels | `mmvq_<type>` (written by `build.rs` from a table), `mmvf_<type>.comp` (a shader per activation-row count 1 to 8, `-DARES_NB`) | all 28 | up to 8 |
+| Tiles on cooperative matrices | `mm_f_<type>`, `mm_h_<type>` (from a table of `build.rs` too; f16 paths with f32 / f16 sums: `mm_f16_core.glsl` and the decoders `mmd_<type>.glsl`); the int8 path for Q4_K only (`mm_q4_K.comp`) | every type | many |
+| Tiles in shared memory | `mm_tf_<type>`, `mm_th_<type>` (generated from `mm_tile_head.glsl` and `mm_tile_core.glsl`) | all with a decoder | many, devices without cooperative matrices |
 | Exact products | `mmvx.glsl` with `weight_value.glsl` | all 28 | few (see below) |
 
-- **One upload format serves both backends**: the device layout is rearranged by a shader into the
-  same bytes as CUDA's, tested byte for byte against `ares_quant::layout`.
-- The device layout's kernels use a table per device from a measurement at load, with CUDA's API
-  (`coop_rate_*.comp` measures the matrices' own rate wherever the device has f16 cooperative
-  matrices).
+- **No device layout.** CUDA rearranges matrices into `ares_quant::layout`'s bytes for its tensor
+  cores; Vulkan does not (#42, 2027-01-01): every matrix lies as in the file, in every product. What
+  the rearranged layouts gave an NVIDIA card through Vulkan is gone on purpose (the cards CUDA runs
+  are to run through CUDA): a prompt and a batched decode read slower there (8 rows 24.0 ms with the
+  layout, 40.7 without; 16 rows 33.6 and 96.8; 64 rows 68.1 and 102.4; one row equal, 27B passes,
+  `experiments/vulkan-kernels.md`, 2026-11-11).
+- `coop_rate_*.comp` measures the matrices' own rate wherever the device has f16 cooperative
+  matrices.
 
 ### Prompts without cooperative matrices
 
@@ -591,8 +589,8 @@ fused multiply-adds on f16 pairs).
   within a third of the f16 sums' time serve, as `tensor_cores_full_rate` decides on cooperative
   matrices.
 - **A device with both families** takes the faster for the f16 paths by the same probe with f32
-  sums (`Kernels::prefill_family`, in the load log's line of products). The int8 kernel and the
-  device layouts stay on cooperative matrices. A device whose cooperative matrices do int8 but not
+  sums (`Kernels::prefill_family`, in the load log's line of products). The int8 kernel stays on
+  cooperative matrices. A device whose cooperative matrices do int8 but not
   f16 keeps int8 for `Precision::Fast` (Q4_K; its other types take the f16 tiles).
 - **Needs** f16 arithmetic (`shaderFloat16`, switched on wherever a device has it) and 38912 bytes
   of shared memory, no subgroup operation. So their pipelines require no width (`Lanes::Any` in
@@ -749,7 +747,7 @@ them, their bits.
 - **Padding.** The weight kernels of this backend take inputs in steps of 64 values, CUDA's in
   steps of 32 (`Kernels::matmul_input_multiple`): `ffn_down` has 4304 inputs, so its rows are
   padded to 4352 here and 4320 there, and the plan of the tower's VRAM works the sizes out
-  per backend (`Layout`).
+  per backend.
 - **Streams.** One queue per device: the tower's copy stream and its compute stream are recording
   contexts, which the events order (a wait on an event not yet recorded returns at once, so the
   pass records the upload of a unit before the launches that read it, as on CUDA). The weights'
@@ -851,9 +849,8 @@ from the host), so the load needs `shaderFloat64` and refuses a device without i
 selector decodes every weight type `weight_value.glsl` takes.
 The draft tree (`dflash_tree.comp`) is CUDA's walk of one thread, on invocation 0 of a workgroup
 of 32 per sequence.
-The drafter's matrices lie in the device layout where their type has one and the device the kernels
-for it (`Kernels::layout_for`), as on CUDA. A product of more than 8 rows of a matrix in the file's
-layout (Muse Glimmer's BF16 ones, the draft head; every one on a device without cooperative
+The drafter's matrices lie in the file's layout, as all of Vulkan's do. A product of more than 8 rows
+of a matrix (Muse Glimmer's BF16 ones, the draft head; every one on a device without cooperative
 matrices) takes the tile kernels where the device has them for the weight's type, else the decode
 kernels 8 rows at a time (`Drafter::product_at`). The tile kernels of every type but Q4_K round the activations to f16
 where the decode kernels and CUDA's tiles of most types round them to int8, so the drafts of a wide

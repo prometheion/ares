@@ -300,8 +300,8 @@ with the vocabulary); its scratch grows by the staged rows (0.6 and 1.1 MiB); ev
 
 ### Weight layouts measured at load
 
-At load the dense pipeline first times how the few-row kernels launch for every matrix shape
-that can have the device layout (`Kernels::tune_layout`: four launches over the probe buffer,
+On CUDA (Vulkan has no device layouts, #42), at load the dense pipeline first times how the
+few-row kernels launch for every matrix shape that can have the device layout (`Kernels::tune_layout`: four launches over the probe buffer,
 about 1.5 s per card). It then probes its own products in both layouts, for every type and shape,
 at one row and at a prompt group. Each group of matrices gets the layout that does not slow a
 decode step by more than a probe's noise (2 % of the group) and is fastest for prompts after
@@ -319,7 +319,8 @@ How much two loads differ depends on the backend (`choose.rs`, "When the probe t
 timed in passes until two times agree, and a run goes to the device in one piece with both its stamps
 and a few launches ahead that do not count, so that no time holds a wait for the host. On Vulkan 53 to
 184 matrices of a 27B on an RTX 4070 were in the file's layout from load to load before, and 116 in each of
-six loads since. On CUDA the choice still varies from load to load as before, 58 to 75 on that card (#533,
+six loads since (the layouts were removed from Vulkan on 2027-01-01). On CUDA the choice still varies from
+load to load as before, 58 to 75 on that card (#533,
 [`vulkan-pauses.md`](../experiments/vulkan-pauses.md#one-submission-a-probe)). A debug line
 of the log (`probes_line`) has the times of every shape. The 2- and 3-bit
 i-quants have no device layout and stay in the file's.
