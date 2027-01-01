@@ -3686,6 +3686,55 @@ fn a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses() {
     }
 }
 
+/// The CPU computes the misses of a prompt read layer by layer from the prompt's own rows when other
+/// requests cut in between its micro-batches: one of few rows, whose steps write the scratch that the
+/// copy of the micro-batch before reads, which waits for the link here; and one of more rows, whose
+/// step leaves its own rows for the CPU. The part compares what it gives the CPU with what the device
+/// had, byte for byte ([`WorkerLag::Copies`]), and the engine fails where they differ. (Without the
+/// wait, or the second place for the rows, the log-probabilities behind the prompt were 0.17 to 0.5
+/// apart, and nothing said so.)
+#[test]
+fn the_cpu_reads_the_rows_of_a_paused_pass_whatever_runs_between_its_pieces() {
+    if !enabled() {
+        return;
+    }
+    let (warm_up, long) = (prompt(400, 9), prompt(400, 5));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    for rows in [6, 30] {
+        let (runtime, model) = start_serving_with_lag(
+            &path,
+            Placement::One,
+            16,
+            512,
+            32,
+            Serve::Cpu,
+            Some(16 << 20),
+            RuntimeConfig::default(),
+            Some(WorkerLag::Copies),
+        );
+        model.set_await_ask(false);
+        let _ = ask(&runtime, 1, &warm_up, 4);
+        model.set_await_ask(true);
+        let (passes, on_cpu) = (model.passes().unwrap(), model.wide_stats().unwrap().cpu_experts);
+        let long_rx = submit(&runtime, 2, &long, 1);
+        let waited = std::time::Instant::now();
+        while model.passes().unwrap() == passes {
+            assert!(waited.elapsed() < Duration::from_secs(60), "the pass never began");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        let short_rx = submit(&runtime, 3, &prompt(rows, 8), 4);
+        for (what, rx) in [("the short request", short_rx), ("the long prompt", long_rx)] {
+            let answer = rx.recv_timeout(Duration::from_secs(300)).unwrap();
+            assert!(answer.is_ok(), "beside {rows} rows, {what}: {answer:?}");
+        }
+        let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+        let on_cpu = model.wide_stats().unwrap().cpu_experts - on_cpu;
+        runtime.shutdown();
+        eprintln!("PAUSED ROWS {rows}: {paused} steps paused, {on_cpu} experts on the CPU");
+        assert!(paused > 0 && on_cpu > 0, "{paused} steps paused, {on_cpu} experts on the CPU");
+    }
+}
+
 /// [`start_at`] whose prompts read alone run layer by layer in steps of up to `pass_rows`
 /// rows (0: in steps of the own scratch), in micro-batches of `own` rows.
 fn start_passing(
