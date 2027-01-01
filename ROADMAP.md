@@ -13,15 +13,9 @@ Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
 - #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), text and images, which runs on `dev/0.2`. After the new mixture pipeline #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware (in work by a contributor). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
-## 1. Patches: 0.1
+## The next version: 0.2.0
 
-Fixes for the released version land on `main` ([releases](https://github.com/prometheion/ares/releases)).
-
-- **0.1.2** is complete on `main` and is being released. It mends a fault that could compute an expert of a mixture from the wrong place in VRAM, frees the GPUs at a stop before the drive has the whole prompt cache, and brings pictures in decisions (#82) and DFlash2 on a mixture split by layers over two cards (#22).
-
-## 2. The next version: 0.2.0
-
-All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`).
+Fixes for the released version land on `main` and come as patches ([releases](https://github.com/prometheion/ares/releases)). All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`).
 
 The order follows from the profile of agent runs (#451, [its page](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/experiments/profile-pc.md)): a model that does not fit into RAM waits for the drive for most of a turn, the others for the kernels of prompts.
 
