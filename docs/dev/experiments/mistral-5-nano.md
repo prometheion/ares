@@ -511,7 +511,7 @@ their experts computed by the CPU, the long one none, and a real joint pass woul
 2027-01-01, machine B (RTX 4070 and RTX 3060, 31 GiB of RAM), UD-Q4_K_XL, `--split layer --shares 0.65,0.35 --ram 8G
 --context 131072 --drafters none`: 24 % of the experts that VRAM does not hold are in RAM, the rest is read from the drive.
 The model lies on a Transcend 110S, its copy on a Crucial P3 Plus (`--model-copy`, #542). Exclusive runs, every one from the
-same usage profile, load average 3 to 11.
+same usage profile, load average 3 to 11 (the servers' own work in it).
 
 **The drives add up.** Direct reads of 1.25 MiB at random places of the 46 GiB file, GB/s:
 
@@ -525,18 +525,24 @@ same usage profile, load average 3 to 11.
 
 (The Crucial gave 2.0 within one stretch of 8 GiB: over the whole file it is no faster than the other.)
 
+Without and with the copy, in turn, two rounds (the second the other way round, after the merge of #649):
+
 | | without the copy | with it |
 | --- | ---: | ---: |
-| First token of a cold prompt of 1843 tokens (s) | 15.8 | 9.1 |
-| First token of a cold prompt of 14 270 tokens (s) | 23.4 | 14.7 |
-| Decode behind it, one reply (tokens/s) | 15.7 | 20.3 |
-| One agent, two turns (turns a minute) | 2.28 | 3.76 |
-| Four agents, two turns each (turns a minute) | 2.50 | 3.97 |
-| Median first token of the four agents (s) | 70.8 | 40.0 |
-| Ready after (s) | 41.6 | 27.7 |
+| First token of a cold prompt of 1843 tokens (s) | 15.8, 15.9 | 9.1, 8.6 |
+| First token of a cold prompt of 14 270 tokens (s) | 23.4, 23.5 | 14.7, 14.3 |
+| Decode behind it, one reply (tokens/s) | 15.7, 15.7 | 20.3, 19.7 |
+| One agent, two turns (turns a minute) | 2.28, 2.27 | 3.76, 3.74 |
+| Four agents, two turns each (turns a minute) | 2.50, 2.47 | 3.97, 4.08 |
+| Median first token of the four agents (s) | 70.8, 71.9 | 40.0, 36.6 |
+| Ready after (s) | 41.6, 42.2 | 27.7, 28.0 |
 
 Each drive is at its rate while it is asked (1.2 and 1.0 to 1.2 GB/s), and the steps still wait for both of them most of
-the time. The replies are the same in both (10 of 10 of the first pair).
+the time. The replies are the same in both (all 20).
+
+**Without a copy nothing changes.** The 35B (IQ3_XXS, the RTX 4070 alone, `--ram 8G`, no drafter), `dev/0.2` and this change,
+A B B A: the first prompt of 15 232 tokens 5.78 and 5.82 s before, 5.61 and 5.76 s after, the next three 4.42 to 4.54 and
+4.40 to 4.47 s; in an earlier A B B A four agents 33.6 and 34.0 turns a minute before, 34.8 and 35.0 after.
 
 **What the first tries taught about measuring a drive.** The reader sends a read to the drive that will have it first, by
 what it measured of each. Two builds left the second drive with 0.3 and 3 % of the bytes. A chunk of 4 to 28 KiB (an

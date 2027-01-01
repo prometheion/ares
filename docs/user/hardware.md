@@ -504,6 +504,10 @@ Copy the model's files to a directory on each further drive, under their names, 
 ares --model /fast/Nano/model-00001-of-00002.gguf --model-copy /mnt/second/Nano --ram 8G
 ```
 
+Measured with Mistral 5 Nano UD-Q4_K_XL at `--ram 8G` on an RTX 4070 and an RTX 3060, from one NVMe drive and from two of
+1.2 GB/s each: four agents finish 4.0 turns a minute instead of 2.5, a cold prompt of 14K tokens is answered after 14.5 s
+instead of 23.5, and the load takes 28 s instead of 42.
+
 - The drives may be of any speed: each read goes to the drive that will have it first, so a slower
   one takes what it can and does not hold up the faster.
 - A directory may hold some of the files. The one with the experts matters most.
