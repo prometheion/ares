@@ -57,20 +57,23 @@ much off a layer of a dense model (1334 to about 1240 us at 4K). Largest differe
 
 ## Whole runs
 
-RTX 4070, before and after in turn.
+RTX 4070, before and after in turn; load 3 to 8.
 
 | Run | Before | After | |
 | --- | ---: | ---: | ---: |
 | Attention, device ms a step of 512 rows, 14K prompt (`qwen4exp_run`) | 22.0 | 9.3 | -58 % |
 | The whole step, device ms | 210.9 | 198.3 | -6 % |
 | 14K prompt, second reading, s (`qwen4exp_run`, shared, 2 rounds) | 5.95 | 5.60 | -6 % |
-| Cold prompts of 14K to 17K through the server, s (exclusive, 2 rounds of 3) | 5.46 | 5.10 | -7 % |
-| Cold prompt of 58K, s (the same, 2 rounds of 1) | 23.6 | 20.3 | -14 % |
-| Four agents, turns a minute (exclusive, 5 rounds of 32 turns, every pair better) | 38.64 | 39.33 | +1.8 % |
+| The final build, cold prompts of 14K to 17K through the server, s (exclusive, 4 rounds of 3) | 4.92 | 4.60 | -6.5 % |
+| The same, four agents, turns a minute (4 rounds of 32 turns) | 40.1 | 40.2 | +0.2 % |
+| An earlier build, the same prompts (exclusive, 2 rounds of 3) | 5.46 | 5.10 | -7 % |
+| The same, one prompt of 58K, s (2 rounds) | 23.6 | 20.3 | -14 % |
+| The same, four agents, turns a minute (5 rounds, every pair better) | 38.64 | 39.33 | +1.8 % |
 
-The server's runs have both parts of this page. The prompts ran with tiles
-up to 29 % of the rows' cells, the agents with 56, the rule is 50 now. The 58K prompts scatter: in another
-run the build of before took 20.2 to 20.7 s, so their gain is not certain.
+The server's runs have both parts of this page. So long prompts gain, and **four agents gain 0 to 2 %**:
+most of what they send lies in the prompt cache. The 58K prompts
+scatter: in another run the build of before took 20.2 to 20.7 s, so their gain is not certain. The final
+build stands on #652, the earlier one on #645.
 
 Accuracy, logits of 128 rows behind prompts of 4K and 16K in code, German, prose and tool output:
 

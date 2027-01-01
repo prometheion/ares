@@ -51,7 +51,7 @@ the release's notes.
 - Prompts of Mistral 5 Nano whose experts are not all in VRAM are read 1.2 to 2.7 times as fast on an RTX 5060 Ti (300 tokens 1.2, 1000 to 2000 1.8, 6000 2.7, 24 500 1.5 times); four agents take twice as many turns a minute there, and 13 % more on Qwen4-35B: the CPU has a kernel for many rows of an expert and helps at every length, and a pass computes each expert for all its rows at once. Prompts of Flash-Next are read 2 to 3 % slower at `--ram 12G`, since the CPU's job now counts in the limit (#636)
 - Sparse attention in mixtures scores its blocks on the tensor cores of NVIDIA cards from Ampere on when it reads a prompt (#636)
 - A prompt that shares only the first part of a long earlier one resumes inside it where the experts need the RAM: on an RTX 4080 the 35B reads 280K tokens, half of them cached, in 53 to 56 s, 86 to 88 s before (#616)
-- Prompts of Qwen4-35B (IQ3_XXS) on an RTX 4070 are read 7 % faster at 14K to 17K tokens: rows that pick much the same cells read them together; four agents take about 2 % more turns a minute (#N)
+- Prompts of Qwen4-35B (IQ3_XXS) on an RTX 4070 are read about 6 % sooner at 14K to 17K tokens: rows that pick much the same cells read them together (#N)
 - Steps of 9 to 32 rows of a mixture on NVIDIA cards from Ampere on, as drafts of several requests make them, are 5 to 17 % shorter (35B on an RTX 4070): the dense matrices are read in one launch made for a few rows (#N)
 
 ### Bug fixes
