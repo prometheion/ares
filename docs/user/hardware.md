@@ -135,10 +135,10 @@ one card ([below](#vram)).
 **Prompts** run on the device's cooperative matrices where it has them
 (`VK_KHR_cooperative_matrix`). Elsewhere they run on tiles in shared memory, which needs f16
 arithmetic (`shaderFloat16`): Intel's integrated GPUs, AMD before RDNA3, older NVIDIA cards. The
-matrices are used on drivers and architectures known to run them right; elsewhere the load first
-checks them against the host, and the line of products says what it found. Some drivers are never
-used for them (AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line
-of products says which.
+matrices are used only where the load's check against the host passes (every device with them is
+checked), and the line of products says what it found. Some drivers are never used for them
+(AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line of products says
+which.
 
 **Images.** The projector's tower runs on the Vulkan device as on CUDA. On an RTX 4070 an image
 of 1024 x 1024 pixels takes 162 ms to encode against CUDA's 141 ms, and one of 2048 x 2048
