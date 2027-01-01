@@ -505,3 +505,42 @@ the tiers go on from one usage profile. A B A B A B in each load, two loads of N
 the 35B (means).** The first two would wait longer: on Nano the first token of the first comes after 6.2 s instead
 of 2.2, and the mean of the four after 6.2 instead of 5.5. It is no exact bound: the four short prompts have part of
 their experts computed by the CPU, the long one none, and a real joint pass would carry four caches and four states.
+
+## The model on two drives
+
+2027-01-01, machine B (RTX 4070 and RTX 3060, 31 GiB of RAM), UD-Q4_K_XL, `--split layer --shares 0.65,0.35 --ram 8G
+--context 131072 --drafters none`: 24 % of the experts that VRAM does not hold are in RAM, the rest is read from the drive.
+The model lies on a Transcend 110S, its copy on a Crucial P3 Plus (`--model-copy`, #542). Exclusive runs, every one from the
+same usage profile, load average 3 to 11.
+
+**The drives add up.** Direct reads of 1.25 MiB at random places of the 46 GiB file, GB/s:
+
+| In flight at each | Transcend alone | Crucial alone | both at once |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.82 | 0.61 | 1.50 |
+| 2 | 1.15 | 1.05 | 2.31 |
+| 4 | 1.21 | 1.21 | 2.45 |
+| 8 | 1.22 | 1.23 | 2.44 |
+| 16 | 1.21 | 1.13 | 2.33 |
+
+(The Crucial gave 2.0 within one stretch of 8 GiB: over the whole file it is no faster than the other.)
+
+| | without the copy | with it |
+| --- | ---: | ---: |
+| First token of a cold prompt of 1843 tokens (s) | 15.8 | 9.1 |
+| First token of a cold prompt of 14 270 tokens (s) | 23.4 | 14.7 |
+| Decode behind it, one reply (tokens/s) | 15.7 | 20.3 |
+| One agent, two turns (turns a minute) | 2.28 | 3.76 |
+| Four agents, two turns each (turns a minute) | 2.50 | 3.97 |
+| Median first token of the four agents (s) | 70.8 | 40.0 |
+| Ready after (s) | 41.6 | 27.7 |
+
+Each drive is at its rate while it is asked (1.2 and 1.0 to 1.2 GB/s), and the steps still wait for both of them most of
+the time. The replies are the same in both (10 of 10 of the first pair).
+
+**What the first tries taught about measuring a drive.** The reader sends a read to the drive that will have it first, by
+what it measured of each. Two builds left the second drive with 0.3 and 3 % of the bytes. A chunk of 4 to 28 KiB (an
+expert's smallest matrix, the last piece of a guess) takes as long as a far larger one: by its bytes the drive looked dozens of
+times slower. And the first chunk of a burst that came back last counted as one that had had the drive to itself. The
+reader before this change had both faults and took numbers 4 to 45 times too slow; it still shared the work, as it forgot
+them after a second. Bursts of 24 reads over both drives: 1.62 to 2.0 GB/s before, 1.95 to 2.1 now; of 450: 2.1 in both.
