@@ -37,7 +37,7 @@ What is left:
 
 ### 2. The profile (#451)
 
-**Kernels (#545), all along.** Each kernel is set beside its card's peak and beside the engine that does the same work fastest, on RTX 30, 40 and 50 cards first; Turing (#26) and AMD through HIP (#514) follow with testers who have such cards. Where another engine is clearly faster and its licence allows it (Strata, Basalt, Radiance, Caldera), its kernel is taken over first and improved after. It stays if the results are right and a whole step gets faster. In this order: prompts of dense models, the stream mixers of prompts, the experts' rows, attention in long prompts, steps of several rows.
+**Kernels (#545), all along.** Each kernel is set beside its card's peak and beside the engine that does the same work fastest, on RTX 30, 40 and 50 cards first; Turing (#26) and AMD through HIP follow with testers who have such cards. Where another engine is clearly faster and its licence allows it (Strata, Basalt, Radiance, Caldera), its kernel is taken over first and improved after. It stays if the results are right and a whole step gets faster. In this order: prompts of dense models, the stream mixers of prompts, the experts' rows, attention in long prompts, steps of several rows.
 
 **Prompts first (#541).** Prompts of mixtures whose experts are not all in VRAM have had their first round (#636). Other engines read prompts of the same or a like mixture two to five times as fast as Ares on several cards (#610 and our own runs), and with several agents prompts are most of the time. Each stage of a prompt is set beside the fastest engine on the same card, and what is better there is taken over where the licence allows it. Several waiting prompts in one pass belongs to it (#540).
 
