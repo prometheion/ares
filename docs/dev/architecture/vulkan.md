@@ -272,7 +272,8 @@ tiles.
 - Intel's Windows specialization constants and warptiles: Windows-only and tied to llama.cpp's
   shaders.
 - Turing's coopmat1 attention bug: Ares has no attention on cooperative matrices. A future one
-  is checked at load as the prefill is.
+  needs a check of its own at load: the prefill's check covers only the prefill's kernels, and
+  the gate no longer tells NVIDIA's architectures (Turing runs on CUDA).
 - Coopmat1 attention's need of full subgroups: no such kernel.
 
 ### Exact division

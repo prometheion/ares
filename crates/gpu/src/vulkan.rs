@@ -884,8 +884,8 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         }?)
     }
 
-    /// Vulkan has no kernels of a few rows to tune: its device layout runs one family at
-    /// every number of rows, by the table of `Kernels::measure_layout`.
+    /// Vulkan has no kernels of a few rows to tune: it has no device layout (#42), and its
+    /// kernels of the file's layout run one family at every number of rows.
     fn tune_layout(&self, _ty: GgmlType, _n_out: u32, _n_in: u32) -> Result<()> {
         Ok(())
     }
