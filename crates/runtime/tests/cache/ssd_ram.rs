@@ -11,14 +11,14 @@
 //! The books follow a machine whose available memory and clock are the
 //! test's, so "the machine has no room for checkpoints" is a line of a test.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ares_runtime::testing::TestMachine;
 use ares_runtime::{
-    Machine, PinnedRam, RecordView, Rule, RuntimeConfig, SsdConfig, StateCopyKind, SyntheticConfig,
-    SyntheticModel,
+    Machine, PinnedRam, RecordView, Rule, RuntimeConfig, SsdConfig, SsdGate, StateCopyKind,
+    SyntheticConfig, SyntheticModel,
 };
 
 use super::*;
@@ -102,6 +102,50 @@ fn engine(
 /// Whether the record carries the save of a checkpoint.
 fn saves(record: &RecordView<'_>) -> bool {
     (0..record.state_copies()).any(|i| record.state_copy(i).kind == StateCopyKind::Save)
+}
+
+/// An engine that has gone wants no part of the machine's memory any more, though its late writer
+/// still holds buffers; of a cap that the engines share, what it holds is taken.
+#[test]
+fn an_engine_that_has_gone_takes_only_what_its_late_writer_holds() {
+    for cap in [None, Some(512 << 10)] {
+        let rule = Rule {
+            period: Duration::ZERO,
+            reserve: 0,
+            speed: 0,
+            latency: Duration::ZERO,
+            piece: 1,
+            ..Rule::default()
+        };
+        let available = 32 << 20;
+        let machine = TestMachine::with_rule(available, rule);
+        machine.machine().set_cap(cap);
+        let dir = TempDir::new("gone");
+        let shut = Arc::new((Mutex::new(true), Condvar::new()));
+        let gate = shut.clone();
+        let before_write = SsdGate(Arc::new(move || {
+            let (shut, changed) = &*gate;
+            drop(changed.wait_while(shut.lock().unwrap(), |shut| *shut).unwrap());
+        }));
+        let at = SsdConfig { before_write: Some(before_write), ..store(&dir.0) };
+        let e = engine(&model(), config(Some(at)), machine.machine(), None);
+        let gone = e.ram.clone();
+        gone.share_the_cap();
+        e.ask(&text_of(81, 200), 20);
+        e.rt.shutdown();
+        drop(e);
+        let held = gone.used();
+        assert!(held > 0, "the late writer holds nothing");
+        let next = PinnedRam::following(RAM_LIMIT, machine.machine());
+        next.share_the_cap();
+        next.want_cache(RAM_LIMIT, 0, 0);
+        machine.machine().look();
+        let most = cap.map_or(RAM_LIMIT, |cap| cap - held);
+        assert_eq!(next.cache_allowance(), most, "{cap:?}");
+        let (shut, changed) = &*shut;
+        *shut.lock().unwrap() = false;
+        changed.notify_all();
+    }
 }
 
 #[test]
