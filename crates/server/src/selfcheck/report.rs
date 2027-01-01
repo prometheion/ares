@@ -137,7 +137,7 @@ pub(super) fn summary(report: &Report) -> String {
             None => format!("{} device(s)", m.vulkan.devices.len()),
         }
     );
-    if let Some(drive) = &report.drive {
+    for drive in report.drive.iter().chain(&report.copies) {
         let _ = writeln!(
             s,
             "| Drive | {} ({}, {}{}): {} in order, {} at random (1 MiB, 4 threads){} |",
@@ -175,6 +175,14 @@ pub(super) fn summary(report: &Report) -> String {
             }
             (None, None) => {}
         }
+    }
+    if let Some(together) = &report.together {
+        let _ = writeln!(
+            s,
+            "| Drives together | {} at random, all read at once ({} threads) |",
+            rate(together.bytes_per_second),
+            together.threads
+        );
     }
     s.push('\n');
 

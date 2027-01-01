@@ -194,16 +194,30 @@ asked (`--expert-prune`). See [experts.md](experts.md), "Pruning as a fourth lev
   until its chunk is whole; one that brings nothing sixteen times in a row ends as a short read,
   an error.
 
-**Several SSDs.** A model can have copies on more than one drive (a mirror directory per extra
-drive), and the parts of a split model can lie on different drives.
+**Several SSDs.** The files of a model can have copies on any number of drives (`--model-copy`,
+`ares_io::ModelCopies`), and the parts of a split model can lie on different drives. The readers
+of the experts and of the n-gram table spread their reads over them.
 
-- Every drive has its own queue depth; each chunk of a mirrored file goes to the drive expected
-  to deliver it soonest.
-- A drive is described by two measured numbers: the time of a chunk alone there and the time per
-  chunk when several are. A lone read goes to the drive with the shorter access time; a burst is
-  shared by throughput. A drive not measured for a second is tried again.
-- The copies must be identical: sizes are compared and contents sampled at open. The price is
-  the disk space.
+- Every drive has its own queue depth. A chunk goes to the drive expected to have it first: the
+  bytes at the drive and the chunk's own, at the pace the drive has shown lately.
+- A drive is described by two measured numbers: the time per MiB of a chunk alone there, and the
+  time per MiB between the chunks that come back while several are there. A lone read goes to the
+  drive with the shorter access time; a burst is shared by throughput. A measurement counts whole
+  for a second; then the drive counts as twice as fast with every second, so a slower drive is
+  tried again after a while, a far slower one seldom. A drive that is silent for longer than its
+  pace says is late by at least that and gets no more while another answers.
+- Where the best drive is at its depth, another takes the chunk only if it has it before all
+  drives together are done with what waits: a slow drive does not hold up the end of a burst.
+- Demand goes before prefetches on every drive, as with one.
+- A copy is checked at the load: its size, its GGUF header (every byte before the first tensor)
+  and 64 KiB at 16 places. A copy on a drive that is read already is left out with a warning; a
+  file without a copy is read where the model is.
+- A copy that fails a read, or is found cut, is dropped for the rest of the load and the read is
+  made from another (`Reader::dropped_copies`; the server warns within 20 s). The model's own file
+  is one of the copies here. Only the last copy's errors reach a step. A drive that never answers
+  holds the reads it has until the kernel gives up on them.
+- What each drive gave, and how long its reads took, is in `/metrics` (`ares_drive_*`) and in the
+  step profile.
 
 <details><summary>Two NVMe drives, measured (2026-11-10)</summary>
 

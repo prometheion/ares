@@ -20,7 +20,7 @@ How an option is written:
 | switch | `--log-text`, `--no-reasoning-preserve` | takes no value |
 | size | `16G`, `512M`, `1.5G` | binary units `K`, `M`, `G`, `T`, upper or lower case, `B` or `iB` after them allowed; a number alone is bytes |
 
-An option given twice is an error, except `--chat-var`, `--lora` and `--lora-scaled`. An
+An option given twice is an error, except `--chat-var`, `--lora`, `--lora-scaled` and `--model-copy`. An
 unknown name is refused; for the names of llama-server that Ares has under another name, or
 has no need of, the error names the option of Ares that does the job (`-c` is `--context`,
 `-ts` is `--shares`) or says why there is none (`-ngl`: all of a model is on the devices).
@@ -176,6 +176,7 @@ conversation is long, and every turn sends all of it again.
 | `--window <ROWS>` | Most rows of one sequence's window: its newest token and the drafts verified with it. The rows take VRAM (about 5 MiB a row for the 27B, for every sequence). At least 2, and for a mixture at most 8. For every model the format of K and V sets a limit too: `--kv q7` 32, `q6` 64, `q5` and `q4` 128. Only with a model drafter. | Dense models: `8`. Mixtures: `4` |
 | `--draft-vocab <FILE>` | Token ids the model drafters may propose, one per line (lines that begin with `#` are comments; an empty list is an error); a shorter list makes a draft cheaper. Only with a model drafter. Ready lists, and how to make one: [draft-vocab.md](draft-vocab.md). | every token whose row of the output head is on the drafters' device |
 | `--expert-prune <RULE:RANK>` | Mixtures only. What a step does with a pick whose expert only the SSD holds, from the RANK-th pick of a row on (1 is the strongest), instead of waiting for the drive: `skip` leaves it out, `router` takes the router's next best expert that VRAM or RAM holds, `similar` the one most like it there, from a table of similar experts for the model file in the directory of the usage profile (the `qwen4exp_prune` example of `ares-model` writes it; without it the load is refused). `similar:8` touches the 8th to 10th of ten picks; a RANK above the picks of a row is refused. Changes the output. `off` turns it off. | `off` |
+| `--model-copy <DIR or FILE>` | A mixture of experts only. A place on another drive that holds copies of the model's files: a directory, or one of the files (its directory is then searched; for a model of one file the copy may have any name). May be given several times, for any number of drives. The experts and the rows of the n-gram table that the model reads while it runs then come from all of the drives, each read from the one that will have it first ([when it pays](hardware.md#a-model-on-several-drives)). The files are found by their names, and one without a copy is read where the model is. A copy of another size, with another GGUF header or with other bytes at 16 places is refused by name; one on a drive that is read already is left out with a warning, and so is one that stops giving reads while the model serves. An MTP block's own file is read from its one place. | none |
 | `--ngram-table <FILE or TYPE>` | Qwen4 35B-A3B (a model with an n-gram table). The table to read in place of the one in the model's files: a GGUF that holds one tensor, `per_layer_token_embd.weight`, in its own type (BF16, Q8_0, Q5_1, IQ4_NL, or FP8 with its scale). A quant whose second file holds only its table need not have that file. For a model by name a type (`bf16`, `q8_0`, `q5_1`, `iq4_nl`) is the table unsloth ships in that type, fetched with the quant in place of the quant's own. The table is refused by name where its rows are not the model's. RAM and VRAM stay as they are: rows are read from the file as tokens need them. The usage profile, the prompt cache on the SSD and the drafters made for the model are kept for the table too. | the model's own |
 
 ## Images
@@ -208,7 +209,7 @@ conversation is long, and every turn sends all of it again.
 | `--queue <N>` | The most requests that may wait for a sequence while `--parallel` run; one more is refused with 503 and `Retry-After`, unless it has a better priority than one waiting that has not started: then that one is refused in its place (see [api.md](api.md#priorities)). | no limit: a request waits until it runs |
 | `--generation-floor <TOKENS/S>` | The rate every generating request keeps while a prompt is read beside it; the prompt gets the rest of the devices' time, and at least half. `0` reads prompts at once, except behind a better priority: a prompt of a worse priority than a generating request gets a third of the time at most, whatever this says. | `15` |
 | `--watchdog <SECONDS>` | The longest one step may take, the warm-up's too, before the engine is taken for stuck: every request then gets 503 `restarting` with the reason, and the server restarts in place (the same process and port, a new image that loads the model again, which frees the devices); when it cannot, it exits with code 75 for its supervisor to start it again. A warm-up that does not come back fails the load. `0` watches nothing. | `600` |
-| `--step-profile <STEPS>` | Log one line every `STEPS` steps of each device: the steps' rows, how often one starts, the host's time recording and waiting a step (the recording split into the upload of the step's record and page tables and the model's and the sampler's commands) and the conductor's time between steps (the record of the next step); for a mixture of experts also how many of its layers were enqueued ahead of the host, where the steps are split at the experts (AMD through HIP, Vulkan), and what the host did in that time (launching, waiting for the device and for missing experts, which the CPU computes or which are uploaded or read, working for the store of experts, waiting for rows of the n-gram table), how the experts that had no slot in VRAM were served (read in RAM, uploaded, computed by the CPU) and how many of the steps only drafted; on AMD's cards through HIP also what the process asked of HIP a step (launches, copies, events, waits and questions); on Vulkan also the device's time a step in commands (from each barrier to the next: the command, the barrier and the next launch), between batches (waiting for the host) and before the step, the submissions a step with the host's time in them and the host waits, the kind of command with the shortest time (an upper bound on a barrier and a launch) and the eight kernels that took longest, with their counts. On Vulkan every barrier and every batch's end get a timestamp, which costs the device their writes and the host their reading: a diagnosis, not for serving. A device whose queue writes no timestamps serves without the device's numbers. | none |
+| `--step-profile <STEPS>` | Log one line every `STEPS` steps of each device: the steps' rows, how often one starts, the host's time recording and waiting a step (the recording split into the upload of the step's record and page tables and the model's and the sampler's commands) and the conductor's time between steps (the record of the next step); for a mixture of experts also how many of its layers were enqueued ahead of the host, where the steps are split at the experts (AMD through HIP, Vulkan), and what the host did in that time (launching, waiting for the device and for missing experts, which the CPU computes or which are uploaded or read, working for the store of experts, waiting for rows of the n-gram table), how the experts that had no slot in VRAM were served (read in RAM, uploaded, computed by the CPU), how many of the steps only drafted, and what each drive gave a step, how long it was asked for it and how long the reads a step waited for took there; on AMD's cards through HIP also what the process asked of HIP a step (launches, copies, events, waits and questions); on Vulkan also the device's time a step in commands (from each barrier to the next: the command, the barrier and the next launch), between batches (waiting for the host) and before the step, the submissions a step with the host's time in them and the host waits, the kind of command with the shortest time (an upper bound on a barrier and a launch) and the eight kernels that took longest, with their counts. On Vulkan every barrier and every batch's end get a timestamp, which costs the device their writes and the host their reading: a diagnosis, not for serving. A device whose queue writes no timestamps serves without the device's numbers. | none |
 
 ## Thinking
 
@@ -299,7 +300,7 @@ the command line only.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--models-dir`, `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
+| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--models-dir`, `--model-copy` (the drives there are tested too), `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
 | `--self-check-models <LIST>` | Directories (and what is below them) and model files to find the models in, separated by commas; the models directory is searched besides them. Only with `--self-check`. | the current directory |
 | `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
 
@@ -329,7 +330,7 @@ turned into an underscore, in capitals.
 | `--no-reasoning-preserve` | `ARES_REASONING_PRESERVE=false` |
 
 - `ARES_CONFIG=<FILE>` names the config file when the command line names none.
-- An option that may repeat (`--chat-var`, `--lora`, `--lora-scaled`) takes one value from the
+- An option that may repeat (`--chat-var`, `--lora`, `--lora-scaled`, `--model-copy`) takes one value from the
   environment.
 - Variables without the `ARES_` prefix are never read: a shell's `CTX` or
   `CONTEXT` changes nothing.
@@ -347,7 +348,7 @@ reader as the preset file, without sections.
 | a line that begins with `#` or `;` | a comment; only whole lines are comments |
 | an empty line | nothing |
 
-- A key stands once, except `chat-var`, `lora` and `lora-scaled`.
+- A key stands once, except `chat-var`, `lora`, `lora-scaled` and `model-copy`.
 - Server options and `models-preset` may stand here; `config`, `help`, `version` and the
   options of the self-check may not.
 - `[section]` lines are an error: several models go in a preset file.
@@ -424,7 +425,7 @@ drafters = mtp
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| a model option without the dashes (`model`, `context`, `kv`, `drafters`, `temperature`, ...) | as on the command line; `chat-var`, `lora` and `lora-scaled` may stand several times | as on the command line |
+| a model option without the dashes (`model`, `context`, `kv`, `drafters`, `temperature`, ...) | as on the command line; `chat-var`, `lora`, `lora-scaled` and `model-copy` may stand several times | as on the command line |
 | `ram` | in `[*]`: the most RAM of the server, for all models together; in a model's section: that model's part of it, booked whole. Models without a part of their own share what the parts leave: each takes of it for sure what it locks to run, and their tiers of experts and prompt caches divide the rest as they go (see [Several models at once](#several-models-at-once)) | all the machine has |
 | `aliases` | more ids the model answers to, separated by commas; only in a model's section | none |
 | `load-on-startup` | `true`: loaded when the server starts, not at its first request | `false` |

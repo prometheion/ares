@@ -27,7 +27,7 @@ ares --self-check quick --self-check-models ~/models
 
 | Rule | |
 | --- | --- |
-| Other options | only the facts of the machine: `--models-dir` ([options.md](options.md#a-model-by-name)), `--ram`, `--vram`, `--devices`, `--log-format`, `--log-file`. Every other option is refused, from the command line, the environment or a config file: the scenarios are fixed, so that two reports compare. |
+| Other options | only the facts of the machine: `--models-dir` ([options.md](options.md#a-model-by-name)), `--model-copy`, `--ram`, `--vram`, `--devices`, `--log-format`, `--log-file`. Every other option is refused, from the command line, the environment or a config file: the scenarios are fixed, so that two reports compare. |
 | The check's own options | command line only |
 | Output | its steps on standard error, the summary on standard output |
 | Exit code | 0 when nothing failed, 1 when something did, 2 for a wrong option |
@@ -97,6 +97,9 @@ the first that loads with the check's context is measured.
    For an NVMe drive, how worn it is from its SMART / health log (the share of its rated
    endurance used, what was written over its life, its spare blocks), when the check runs as
    root: Linux gives that log to root alone, and the summary says so otherwise.
+   With `--model-copy <DIR>`, as often as there are drives, the same of the drive of each place, and
+   what all of them give at random places when they are read at once: whether their rates add up.
+   The models of the check are loaded without the copies.
    From the machine and the drive it also says, for each model by name, which quant Ares
    recommends here and what every quant would mean ([models.md](models.md#models-by-name));
    nothing is fetched for it.
@@ -179,6 +182,7 @@ does not tell is `null`.
 | `machine.cuda` | `driver_api` (the CUDA version of the driver), `kernel_module` (the NVIDIA driver's version), `library` (`ARES_LIBCUDA`), `error`, `built_classes`; `devices[]`: `ordinal`, `name`, `compute_capability`, `class`, `runs`, `refused`, `vram_bytes`, `multiprocessors`, `memory_bus_bits`, `memory_clock_mhz`, `l2_cache_bytes`, `pci`, `pcie` (`speed`, `width`, `max_speed`, `max_width`), `display`, `others_bytes` (what other programs held); `links[]`: `from`, `to`, `peer_access`, `rank` |
 | `machine.hip` | only on a machine with an AMD GPU: the fields of `machine.cuda` for HIP (`driver_api` is HIP's version, `compute_capability` the card's target, such as `gfx1201`, `multiprocessors` pairs of compute units), `integrated` where it is a GPU of the processor, and `visible_vram_bytes`, how much of the card's memory the processor reaches (all of it with a resizable BAR) |
 | `machine.vulkan` | `error`; `devices[]`: `ordinal`, `name`, `vendor`, `device_id`, `kind`, `api_version`, `driver_version`, `driver_name`, `driver_info`, `vram_bytes`, `pci`, `cuda_ordinal` (the same GPU in CUDA), `hip_ordinal` (in HIP, where there is one), `subgroup_size`, `subgroup_range` (min and max a pipeline may require), `required_subgroup`, `shader_float16`, `shader_float64`, `cooperative_matrix` (the shapes), `integer_dot_product`, and why the engine cannot use the device (`unusable`) or its weight kernels, attention or sampler (`quantized_unsupported`, `attention_unsupported`, `sampler_unsupported`) |
+| `copies`, `together` | the drives of the places `--model-copy` names, each as `drive`, and what all drives give at once at random places (`bytes_per_second` and the rest of a rate); `[]` and `null` without |
 | `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error`; `wear` of an NVMe drive (`used_percent` of its rated endurance, `spare_percent`, `spare_threshold_percent`, `written_bytes`, `read_bytes`, `power_on_hours`, `critical_warning`) or why it was not read (`wear_error`) |
 | `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`, `qwen4`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` (of a model by name the first file of the quant recommended here, `null` where none is) |
 | `passed_over` | files that were no model of the check, or could not be read |

@@ -475,6 +475,7 @@ What UD-Q4_K_XL held on one and on two 12 GiB cards is in
 | Experts of a mixture | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
 | Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next, 20 to 105 GiB for Qwen4 35B-A3B and 25 to 54 GiB for Mistral 5 Nano; the free space is checked before a download, with 1 GiB to spare |
 | The n-gram table of Flash-Next and Qwen4 35B-A3B | read row by row from the model file as tokens need them, through a cache of 16 MiB; it never takes VRAM, and RAM only as the system's page cache keeps it |
+| Copies of the model on other drives | `--model-copy <DIR>`, for a mixture, as often as there are drives: the experts and the rows of the n-gram table come from all of them ([below](#a-model-on-several-drives)) |
 | Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart; segments are preallocated, on btrfs without copy on write, and `--cache-write-budget` caps what it writes in a day |
 
 The 35B's n-gram table is the second part of every quant:
@@ -489,6 +490,41 @@ The 35B's n-gram table is the second part of every quant:
 `--ngram-table` reads another of these in place of the quant's own, and the quant's own file need
 not be there. The table takes no VRAM and no RAM beyond its row cache of 16 MiB in any type: a row
 (128 values, 72 bytes in IQ4_NL, 136 in Q8_0, 256 in BF16) is read from the file as a token needs it.
+
+### A model on several drives
+
+It pays where a mixture reads many experts from the drive while it runs: the log line `reads of the
+model file` counts many GiB, and `ares_expert_wait_file_microseconds_total` in `/metrics` grows.
+Where VRAM and RAM hold every expert it changes nothing, and a dense model refuses it. RAM for the
+experts helps more than another drive, where there is some to give.
+
+Copy the model's files to a directory on each further drive, under their names, and name it:
+
+```sh
+ares --model /fast/Nano/model-00001-of-00002.gguf --model-copy /mnt/second/Nano --ram 8G
+```
+
+- The drives may be of any speed: each read goes to the drive that will have it first, so a slower
+  one takes what it can and does not hold up the faster.
+- A directory may hold some of the files. The one with the experts matters most.
+- A file that is not the same as the model's is refused, by its size, its header and samples of its
+  data. Compare the whole files once yourself (`cmp`) after copying.
+- A drive that fails while the model serves is left out with a warning, and the model goes on from
+  the others until the next load.
+- The experts that a load puts into RAM and VRAM come from all of the drives too.
+- `ares_drive_read_bytes_total{drive="nvme1n1",reads="experts"}` and its neighbours in `/metrics`
+  say what each drive gave and how long its reads took; `--step-profile` says it for each step.
+
+| | Copies (`--model-copy`) | A RAID 0 of the drives |
+| --- | --- | --- |
+| Drives of different speed | each gives what it can | every drive runs at the pace of the slowest |
+| Drives of the same speed | as fast as the RAID | the better way: nothing is stored twice |
+| Room | the model once on each drive | the model once over all |
+| Setting it up | copy files, nothing else changes | the drives are made anew and lose what they hold |
+| A drive fails | the model goes on | everything on the RAID is lost |
+
+Ares sees a RAID as one drive. Two partitions of a disk are one drive as well: a copy there is left
+out.
 
 ## CPU
 

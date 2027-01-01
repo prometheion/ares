@@ -161,7 +161,7 @@ pub struct SelfCheck {
 /// machine, and where the log goes. Its settings are otherwise fixed, so that
 /// reports compare.
 const SELF_CHECK_TAKES: &[&str] =
-    &["--models-dir", "--ram", "--vram", "--devices", "--log-format", "--log-file"];
+    &["--models-dir", "--model-copy", "--ram", "--vram", "--devices", "--log-format", "--log-file"];
 
 /// What `ares setup` is to do, and where its log goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -708,6 +708,7 @@ pub fn parse_with(
             devices: model.load.devices,
             backend: model.load.device_backend,
             models_dir: model.load.models_dir,
+            copies: model.load.model_copies,
         };
         let summary = ares_server::selfcheck::summary_path(&check.out);
         if let Some(file) = &log.file
@@ -934,6 +935,13 @@ mod tests {
         assert_eq!(
             run(&["--model=m", "--expert-prune=skip:1"]).model.load.expert_prune,
             Some(ExpertPrune { rule: PruneRule::Skip, from_rank: 1 })
+        );
+        // Copies of the model on other drives: as many as are named.
+        assert!(run(&["--model=m"]).model.load.model_copies.is_empty());
+        let copies = ["--model=m", "--model-copy", "/a", "--model-copy=/b/m.gguf"];
+        assert_eq!(
+            run(&copies).model.load.model_copies,
+            [PathBuf::from("/a"), PathBuf::from("/b/m.gguf")]
         );
         // The prompt cache on SSD: off without a directory, and a size of its own.
         let load = run(&["--model=m"]).model.load;
@@ -1311,6 +1319,7 @@ mod tests {
             (&["--ram", "-1"], "--ram"),
             (&["--cache", ""], "--cache"),
             (&["--cache-size", "plenty"], "--cache-size"),
+            (&["--model-copy", ""], "--model-copy"),
             (&["--cache-size", "100M"], "--cache-size"),
             (&["--cache-write-budget", "100M"], "--cache-write-budget"),
             (&["--drafters", "none,mtp"], "--drafters"),

@@ -194,7 +194,7 @@ fn why(sides: &[(Way, Side)], parallel: u32) -> String {
 /// What a kept way holds for: the setup [`drafters::setup`] names, and what else of a load
 /// changes which way is fastest.
 fn key(options: &LoadOptions, site: &Site, gguf: &Gguf) -> String {
-    format!(
+    let text = format!(
         "{} mmproj {:?} {:?} loras {:?} prune {:?} batch {:?} ubatch {:?} ways {WAYS}",
         drafters::setup(&LoadOptions { ram: site.named_ram, ..options.clone() }, gguf),
         options.mmproj,
@@ -203,7 +203,12 @@ fn key(options: &LoadOptions, site: &Site, gguf: &Gguf) -> String {
         options.expert_prune,
         options.batch,
         options.ubatch,
-    )
+    );
+    // Only where there are any, so that what was measured without stays measured.
+    match options.model_copies.is_empty() {
+        true => text,
+        false => format!("{text} copies {:?}", options.model_copies),
+    }
 }
 
 /// How a trial ended.

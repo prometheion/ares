@@ -35,8 +35,8 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::mixture::{
-    BlockPlan, DeviceMemory, Mixture, MixtureGpu, ModelOptions, OpenError, Options, Placement,
-    PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
+    BlockPlan, DeviceMemory, Mixture, MixtureGpu, ModelCopies, ModelOptions, OpenError, Options,
+    Placement, PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
     indexer_of, memory_of, near_price, page_parts, page_parts_for, place, place_for, profile_key,
     reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
 };
@@ -172,7 +172,8 @@ impl Pipeline for MixtureLoad<'_> {
             config.n_vocab,
             config.n_ctx,
         );
-        let asked = Asked::read(&self.gguf, &config, self.options, false)?;
+        let mut asked = Asked::read(&self.gguf, &config, self.options, false)?;
+        use_copies(&self.gguf, &mut asked.copies)?;
         // The tiers of experts of every mixture the server loads are one pool: the log says who
         // holds what of it.
         ares_runtime::expert_store::ExpertPool::system()
@@ -553,6 +554,43 @@ struct Asked {
     vocabulary: Option<Arc<[u32]>>,
     prune: Option<PruneSetup>,
     projector: Option<Projector>,
+    /// The copies of the model's files on other drives (`--model-copy`).
+    copies: ModelCopies,
+}
+
+/// Takes the copies of the model's files that lie on drives of their own, and says in the log
+/// what is read from where: a copy on a drive that is read already is left out.
+fn use_copies(gguf: &Gguf, copies: &mut ModelCopies) -> Result<(), LoadError> {
+    let name = |part: usize| {
+        let name = gguf.path(part as u16).file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    let left_out = copies.on_other_drives(gguf).map_err(model_error)?;
+    for copy in &left_out {
+        tracing::warn!(
+            "--model-copy: {} is left out: it is on the same drive ({}) as {}, and two files on \
+             one drive are no faster than one",
+            copy.path.display(),
+            copy.drive,
+            copy.beside.display()
+        );
+    }
+    for part in (0..gguf.n_parts()).filter(|part| !copies.of_part(*part).is_empty()) {
+        tracing::info!(
+            "{} is read from {} drives: it has a copy at {}",
+            name(part),
+            1 + copies.of_part(part).len(),
+            join(copies.of_part(part).iter().map(|copy| copy.display().to_string()), ", ")
+        );
+    }
+    let missing = copies.missing();
+    if !missing.is_empty() {
+        tracing::warn!(
+            "--model-copy: no copy on another drive of {}: read where the model is",
+            join(missing.into_iter().map(name), ", ")
+        );
+    }
+    Ok(())
 }
 
 /// Why `--draft-device <DEVICE>` is refused for the MTP block.
@@ -681,6 +719,12 @@ impl Asked {
         }
         let prune = expert_prune(options, gguf, config)?;
         let projector = open_projector(options, config.n_embd)?;
+        // A header alone (a load by name checked before its file is there) has no copies yet.
+        let copies = match gguf.is_hollow() {
+            true => ModelCopies::default(),
+            false => ModelCopies::find(gguf, &options.model_copies)
+                .map_err(|e| refuse(format!("--model-copy: {e}")))?,
+        };
         Ok(Self {
             kv,
             parallel,
@@ -692,6 +736,7 @@ impl Asked {
             vocabulary,
             prune,
             projector,
+            copies,
         })
     }
 
@@ -1064,6 +1109,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             spread,
             roles_dir: profile_dir(self.options),
             bounds: self.bounds.clone(),
+            copies: asked.copies.clone(),
             ..ModelOptions::default()
         }
     }
@@ -1176,7 +1222,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             kv_ram(
                 (self.options, self.heap.as_ref(), later),
                 &gguf,
-                mtp,
+                (mtp, &self.asked.copies),
                 &placement,
                 (&rooms, &parts),
                 (context, near),
@@ -1399,23 +1445,30 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
-        let drive = (held < 1.0).then(|| {
-            crate::selfcheck::drive::random_rate(
-                &self.options.model,
-                NEAR_DRIVE_READ,
-                NEAR_DRIVE_ROUNDS,
-            )
-        });
+        let rate_of = |file: &Path| {
+            crate::selfcheck::drive::random_rate(file, NEAR_DRIVE_READ, NEAR_DRIVE_ROUNDS)
+        };
+        let drive = (held < 1.0).then(|| rate_of(&self.options.model));
+        // The copies on other drives add their rates: each read goes to the drive that has it
+        // first. One that cannot be read here is the reader's to drop.
+        let copies = match held < 1.0 {
+            true => self.asked.copies.of_part(0),
+            false => &[],
+        };
+        let more: Vec<f64> = copies
+            .iter()
+            .filter_map(|copy| Some(rate_of(copy).ok()?.fastest.bytes_per_second))
+            .collect();
         let (drive_rate, drive_said) = match drive {
             None => {
                 (None, "the tier of experts holds all it wants: a miss is an upload".to_owned())
             }
             Some(Ok(rate)) => (
-                Some(rate.fastest.bytes_per_second),
+                Some(rate.fastest.bytes_per_second + more.iter().sum::<f64>()),
                 format!(
                     "the tier of experts holds {:.0} % of what it wants, the rest is read from \
                      the drive at {}/s (the fastest of {} rounds of {} at random places{}, {} \
-                     ms; the slowest {}/s)",
+                     ms; the slowest {}/s){}",
                     held * 100.0,
                     Bytes(rate.fastest.bytes_per_second as u64),
                     rate.rounds,
@@ -1423,6 +1476,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
                     if rate.direct { "" } else { " through the page cache" },
                     (rate.fastest.seconds * 1e3).round(),
                     Bytes(rate.slowest as u64),
+                    match more.as_slice() {
+                        [] => String::new(),
+                        more => format!(
+                            " and from its copies on other drives at {}/s",
+                            join(more.iter().map(|rate| Bytes(*rate as u64).to_string()), ", ")
+                        ),
+                    },
                 ),
             ),
             Some(Err(e)) => (
@@ -1857,7 +1917,7 @@ fn final_heap(heap: Option<HeapCap>, placement: &Placement, tower: u64) -> Optio
 fn kv_ram(
     (options, heap, later): (&LoadOptions, Option<&HeapCap>, u64),
     gguf: &Gguf,
-    mtp: Option<&Gguf>,
+    (mtp, copies): (Option<&Gguf>, &ModelCopies),
     placement: &Placement,
     (rooms, parts): (&[u64], &[(u64, u64)]),
     (context, near): (u32, u32),
@@ -1874,7 +1934,7 @@ fn kv_ram(
             room.saturating_sub(keys.saturating_mul(u64::from(pages)) + kv.saturating_mul(near))
         })
         .collect();
-    let tier = tier_want(gguf, mtp, placement, &room).map_err(model_error)?;
+    let tier = tier_want(gguf, mtp, copies, placement, &room).map_err(model_error)?;
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
     let room_for_slots = room.first().copied().unwrap_or(0);
@@ -2039,7 +2099,7 @@ pub(super) fn outlook(
         kv_ram(
             (options, None, 0),
             gguf,
-            None,
+            (None, &ModelCopies::default()),
             &placement,
             (&rooms, &parts),
             near,
@@ -2930,6 +2990,7 @@ mod tests {
         let path = dir.path().join("dflash.gguf");
         let file = crate::load::test_dflash_file(&path, None);
         let asked = Asked {
+            copies: ModelCopies::default(),
             kv: (CacheFormat::Q8, CacheFormat::Q8),
             parallel: 1,
             window: 4,
@@ -2989,6 +3050,7 @@ mod tests {
         );
 
         let asked = Asked {
+            copies: ModelCopies::default(),
             kv: (CacheFormat::Q8, CacheFormat::Q5),
             parallel: 4,
             window: 8,
@@ -3203,6 +3265,37 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// `--model-copy`: a copy is found beside the model's name, one on the model's own drive is
+    /// left out, and a place without one is refused with the option's name.
+    #[test]
+    fn copies_of_the_model_are_checked_and_those_on_its_own_drive_left_out() {
+        use ares_model::qwen4exp::synthetic::Synthetic;
+        let dir = std::env::temp_dir().join(format!("ares-server-copies-{}", std::process::id()));
+        let (place, empty) = (dir.join("copy"), dir.join("empty"));
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let path = dir.join("model.gguf");
+        Synthetic::small(5).write(&path).unwrap();
+        std::fs::copy(&path, place.join("model.gguf")).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let read = |places: &[&PathBuf]| {
+            let model_copies = places.iter().map(|place| (*place).clone()).collect();
+            let options = LoadOptions { model_copies, ..LoadOptions::new(&path) };
+            Asked::read(&gguf, &config, &options, false)
+        };
+        let found = read(&[&place]).map(|asked| asked.copies);
+        let refused = read(&[&place, &empty]).err().map(|e| e.to_string());
+        let mut copies = found.unwrap();
+        let of_part = copies.of_part(0).to_vec();
+        use_copies(&gguf, &mut copies).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(of_part, [place.join("model.gguf")]);
+        assert!(copies.is_empty(), "both are on one drive");
+        let refused = refused.expect("a place without a copy is refused");
+        assert!(refused.contains("--model-copy") && refused.contains("empty"), "{refused}");
+    }
+
     /// A made-up mixture placed on one device with far more memory than its experts need: a pool
     /// of 42 GiB with 31.5 GiB for the device.
     fn roomy_mixture(
@@ -3288,7 +3381,17 @@ mod tests {
         let ram = |heap: &HeapCap, later| {
             let on = (&options, Some(heap), later);
             let (rooms, tokens) = ((&rooms[..], &parts[..]), (TRIAL_CONTEXT, 1));
-            kv_ram(on, &gguf, None, &placement, rooms, tokens, 1 << 20, rows).unwrap()
+            kv_ram(
+                on,
+                &gguf,
+                (None, &ModelCopies::default()),
+                &placement,
+                rooms,
+                tokens,
+                1 << 20,
+                rows,
+            )
+            .unwrap()
         };
         let free = |later| ram(&heap, later).free;
         assert!(free(0) <= planned.cap);
@@ -3319,7 +3422,7 @@ mod tests {
         let ram = kv_ram(
             (&options, None, 0),
             &gguf,
-            None,
+            (None, &ModelCopies::default()),
             &placement,
             (&rooms, &parts),
             (1 << 20, 1),
@@ -3358,6 +3461,7 @@ mod tests {
 
     fn mixture_asked(options: &LoadOptions) -> Asked {
         Asked {
+            copies: ModelCopies::default(),
             kv: (CacheFormat::Q8, CacheFormat::Q8),
             parallel: options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS),
             window: 1,
