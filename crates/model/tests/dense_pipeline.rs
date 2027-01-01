@@ -50,6 +50,37 @@ const FORMATS: [CacheFormat; 6] = [
     CacheFormat::Q4,
 ];
 
+/// Holds the sums of a Vulkan device's fast f16 products to one arithmetic until it is dropped.
+///
+/// The load times the tile kernels with f32 sums against f16 sums and takes f32 where the ratio
+/// is under 1.3 (`ares_vulkan::PrefillFamily::accumulation_ms`): a card whose ratio lies near
+/// that takes either from one load to the next, and the rounding of every fast product follows
+/// (the RTX 4070 on tiles measures 1.27 to 1.30). A test that holds a number of rows or picks to
+/// a limit runs with each of the two, each with a limit that fits it. A device that cannot sum
+/// in f16 keeps f32 sums, whatever is asked.
+struct PinnedSums;
+
+impl PinnedSums {
+    /// Pins the sums and loads the kernels once to say what they took: f32 sums must be taken.
+    fn pin(device: &ares_vulkan::Device, sums: ares_vulkan::Sums) -> Self {
+        ares_vulkan::pin_fast_sums(Some(sums));
+        let pinned = PinnedSums;
+        let kernels = ares_vulkan::Kernels::load(device).unwrap();
+        let (family, f32_sums) = (kernels.prefill_family(), kernels.tensor_cores_full_rate());
+        eprintln!(
+            "RES fast products pinned to {sums:?} sums: f32 sums taken {f32_sums} ({family:?})"
+        );
+        assert!(f32_sums || sums == ares_vulkan::Sums::F16, "the f32 sums were not taken");
+        pinned
+    }
+}
+
+impl Drop for PinnedSums {
+    fn drop(&mut self) {
+        ares_vulkan::pin_fast_sums(None);
+    }
+}
+
 /// A made-up model of an architecture, its file written.
 struct Model {
     label: String,
@@ -277,7 +308,18 @@ fn rows_past_the_dense_limit_read_the_cells_the_reference_picks() {
                 reads_the_picks(device, model, limit as usize, precision, most);
             }
             if let Some(device) = vulkan() {
-                reads_the_picks(device, model, limit as usize, precision, most);
+                if precision == Precision::Exact {
+                    reads_the_picks(device, model, limit as usize, precision, most);
+                    continue;
+                }
+                // The fast products with f32 sums and with f16 sums: the second rounds more, so
+                // more rows read the other of two cells that nearly tie (154 of 1728 against 61
+                // on an RTX 4070 on tiles).
+                for (sums, most) in [(ares_vulkan::Sums::F32, most), (ares_vulkan::Sums::F16, 0.12)]
+                {
+                    let _pinned = PinnedSums::pin(device, sums);
+                    reads_the_picks(device, model, limit as usize, precision, most);
+                }
             }
         }
     }
@@ -592,8 +634,11 @@ fn every_placement_picks_the_references_tokens() {
         if enabled() {
             placements_match::<ares_cuda::Device>(&model, 200, 30);
         }
-        if vulkan_enabled() {
-            placements_match::<ares_vulkan::Device>(&model, 200, 30);
+        if let Some(device) = vulkan() {
+            for sums in [ares_vulkan::Sums::F32, ares_vulkan::Sums::F16] {
+                let _pinned = PinnedSums::pin(device, sums);
+                placements_match::<ares_vulkan::Device>(&model, 200, 30);
+            }
         }
     }
 }
@@ -774,8 +819,11 @@ fn k_and_v_in_ram_change_no_pick() {
         if enabled() {
             ram_changes_nothing::<ares_cuda::Device>(&model);
         }
-        if vulkan_enabled() {
-            ram_changes_nothing::<ares_vulkan::Device>(&model);
+        if let Some(device) = vulkan() {
+            for sums in [ares_vulkan::Sums::F32, ares_vulkan::Sums::F16] {
+                let _pinned = PinnedSums::pin(device, sums);
+                ram_changes_nothing::<ares_vulkan::Device>(&model);
+            }
         }
     }
 }

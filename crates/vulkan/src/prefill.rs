@@ -173,6 +173,35 @@ pub(crate) fn tiles_unsupported(physical: &Physical) -> Option<String> {
     }
 }
 
+/// What a test pinned the sums of [`Precision::Fast`]'s f16 paths to: 0 the load's measurement,
+/// 1 [`Sums::F32`], 2 [`Sums::F16`].
+static PINNED_SUMS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The arithmetic the f16 products of [`Precision::Fast`] add their terms in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sums {
+    /// f32 sums ([`PrefillPath::F16`]).
+    F32,
+    /// f16 sums, flushed to f32 every 64 values ([`PrefillPath::F16Flush`]).
+    F16,
+}
+
+/// A switch for tests: the kernels loaded after this call take the f16 path of the given sums
+/// for [`Precision::Fast`], in place of the one the load measures (f32 sums where the probe
+/// finds them within 1.3 of the f16 ones, on a card whose ratio is near that the load picks
+/// either, and the rounding of what follows differs with it). `None` measures again. A device
+/// that cannot sum in f16 (its tiles flush small f16 values to zero) keeps f32 sums whatever
+/// is asked. Tests that open GPUs run one at a time (`--test-threads=1`), so that a pin
+/// holds for the test that made it.
+pub fn pin_fast_sums(sums: Option<Sums>) {
+    let code = match sums {
+        None => 0,
+        Some(Sums::F32) => 1,
+        Some(Sums::F16) => 2,
+    };
+    PINNED_SUMS.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The path of `precision` on a device whose prefill kernels have the f16 paths (`f16`, on
 /// either family) and the int8 path on cooperative matrices (`int8`); `f16_matrices` says
 /// whether the device has cooperative matrices of f16, and `full_rate` whether f32 accumulation
@@ -452,6 +481,12 @@ impl Prefill {
                 family.accumulation_ms = measure_probe(device, &probe, tables).ok();
                 family.accumulation_ms.is_none_or(|ms| ms[0] < ms[1] * 1.3)
             }
+        };
+        let can_sum_in_f16 = family.kernels == PrefillKernels::Cooperative || tiles_in_f16;
+        let full_rate = match PINNED_SUMS.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => true,
+            2 if can_sum_in_f16 => false,
+            _ => full_rate,
         };
         let generic = if f16_product || tiles {
             let (exact, flush) = match family.kernels {
