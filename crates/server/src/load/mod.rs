@@ -863,6 +863,8 @@ fn load_until(
     stop: &Arc<AtomicBool>,
 ) -> Result<Loaded, LoadError> {
     let begun = Instant::now();
+    // Before the model is opened or its host RAM planned: the late buffers' RAM is free then.
+    LateWriters::before_allocating();
     let options = &crate::names::resolve(options)?;
     let gguf = open(options)?;
     debug_assert!(!gguf.is_hollow(), "a model opened from its file");

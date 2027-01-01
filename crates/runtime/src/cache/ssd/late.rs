@@ -194,7 +194,7 @@ impl LateWriters {
 
     /// Waits for the late writers before another load allocates its tier or its pool, up to
     /// [`LOAD_PATIENCE`], then cuts what is left.
-    pub(crate) fn before_allocating() {
+    pub fn before_allocating() {
         let deadline = Instant::now() + LOAD_PATIENCE;
         loop {
             let entries = active();
