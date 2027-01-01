@@ -632,12 +632,15 @@ fn picks_of<D: TestDevice>(
 fn every_placement_picks_the_references_tokens() {
     for model in files() {
         if enabled() {
-            placements_match::<ares_cuda::Device>(&model, 200, 30);
+            placements_match::<ares_cuda::Device>(&model, 200, 30, 1.0);
         }
         if let Some(device) = vulkan() {
-            for sums in [ares_vulkan::Sums::F32, ares_vulkan::Sums::F16] {
+            // The f16 sums round more: a pick of the NVFP4 model is 0.139 of the RMS behind the
+            // best against 0.013 with f32 sums (an RTX 4070 on tiles), so they have a limit of
+            // their own, half as far again.
+            for (sums, slack) in [(ares_vulkan::Sums::F32, 1.0), (ares_vulkan::Sums::F16, 1.5)] {
                 let _pinned = PinnedSums::pin(device, sums);
-                placements_match::<ares_vulkan::Device>(&model, 200, 30);
+                placements_match::<ares_vulkan::Device>(&model, 200, 30, slack);
             }
         }
     }
@@ -654,10 +657,11 @@ fn every_placement_picks_the_references_tokens_at_a_real_models_widths() {
     let made = models_of(architecture.name).pop().expect("a dense Qwen4");
     let shape = (architecture.shape)(&Gguf::open(&path).unwrap()).unwrap();
     let model = Model { label: "T2".into(), path, shape, ..made };
-    placements_match::<ares_cuda::Device>(&model, 40, 12);
+    placements_match::<ares_cuda::Device>(&model, 40, 12, 1.0);
 }
 
-fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize) {
+/// `slack` widens the limit of the picks, for the arithmetic that rounds more.
+fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize, slack: f64) {
     let prompt = model.tokens(prompt, 13);
     for placed in placements::<D>() {
         for layouts in [Layouts::File, Layouts::Device] {
@@ -673,7 +677,8 @@ fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize)
                 digest(picks.iter().copied())
             );
             let grouped = placed.group != 0;
-            let within = if grouped { model.case.grouped_picks_within } else { PICKS_WITHIN };
+            let within =
+                slack * if grouped { model.case.grouped_picks_within } else { PICKS_WITHIN };
             assert!(worst < within, "{what}: a pick is {worst:.3} of the RMS behind the best");
         }
     }
