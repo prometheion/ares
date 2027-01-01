@@ -545,7 +545,7 @@ static __device__ __forceinline__ void ares_ert_down(
         return;
     }
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const uint32_t count = item.count, nb_act = (count + 7) >> 3;
+    const uint32_t count = item.count;
     const float3 by = ares_expert_factors<M>(expert_factors, item.expert);
     for (uint32_t i = threadIdx.x; i < NMAX; i += Room::THREADS) {
         const uint32_t row = i < count ? plan.pair_row()[item.first + i] : 0;
