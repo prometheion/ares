@@ -15,7 +15,6 @@
 use std::cmp::Reverse;
 
 use super::*;
-use crate::ram::MemorySource;
 
 /// How soon a checkpoint goes to the drive at the stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,11 +114,23 @@ impl Cache {
                     && !self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::State, *hash))
             })
             .count();
-        let available = crate::ram::Meminfo.available().unwrap_or(u64::MAX);
+        let available =
+            self.books.as_ref().and_then(crate::ram::PinnedRam::available_after_headroom);
+        let ram_left = self.books.as_ref().map(|books| books.limit().saturating_sub(books.used()));
         if let Some(ssd) = &mut self.ssd {
-            ssd.state_buffers =
-                ssd.state_buffers.max(ssd.made_states.saturating_add(planned_states));
-            ssd.state_bytes_left = Some(available);
+            match available {
+                Some(available) => {
+                    let room = ram_left.map_or(available, |left| available.min(left));
+                    ssd.state_buffers =
+                        ssd.state_buffers.max(ssd.made_states.saturating_add(planned_states));
+                    ssd.state_bytes_left = Some(room);
+                }
+                None => {
+                    // With no reading of the machine only the base buffers the budget holds.
+                    ssd.state_buffers = STATE_BUFFERS.max(ssd.made_states);
+                    ssd.state_bytes_left = None;
+                }
+            }
         }
         let mut run = Vec::new();
         for &(kind, hash) in &plan {

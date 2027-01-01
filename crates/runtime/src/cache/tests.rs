@@ -655,6 +655,140 @@ impl Following {
     }
 }
 
+/// A cache like [`Following::shaped`] whose books follow `machine` with `limit` and `floor`
+/// places, for tests that control the machine and the limit themselves. The `machine` field is
+/// only for tests of the shared watch.
+fn following_on(
+    tag: &str,
+    machine: &Arc<crate::ram::Machine>,
+    limit: u64,
+    budget: u64,
+    floor: u32,
+    shape: impl FnOnce(SsdConfig) -> SsdConfig,
+) -> Following {
+    let dir =
+        std::env::temp_dir().join(format!("ares-cache-following-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gate = Arc::new(Gate::default());
+    let ram = PinnedRam::following(limit, machine);
+    let durable = Durable {
+        fingerprint: b"cache tests".to_vec(),
+        page_bytes: vec![64],
+        state_bytes: vec![STATE],
+        settle_cells: 0,
+    };
+    let config = RuntimeConfig {
+        cells_per_page: PER_PAGE,
+        cache_ram: budget,
+        ssd: Some(shape(SsdConfig::new(&dir, 1 << 30))).map(|ssd| {
+            let gate = gate.clone();
+            let before_write = Some(super::SsdGate(Arc::new(move || gate.pass())));
+            SsdConfig { before_write, ..ssd }
+        }),
+        ..RuntimeConfig::default()
+    };
+    let spec = PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
+    let mut cache = Cache::new("m", &spec, Some(&durable), &config);
+    cache.floor = floor;
+    let mut cache = cache.with_ram(Some(ram.clone()));
+    assert!(cache.ssd_problem.is_none(), "{:?}", cache.ssd_problem);
+    let mut pool = PagePool::new(64, PER_PAGE);
+    let hashes = three_pages(&mut cache, &mut pool);
+    Following { cache, pool, hashes, ram, machine: TestMachine::new(PLENTY), dir, gate, steps: 0 }
+}
+
+fn three_conversations_in_ram(f: &mut Following) {
+    let mut devices = Devices::default();
+    for i in 0..3 {
+        two_turns(f, i);
+    }
+    f.all_into_ram(&mut devices);
+}
+
+#[test]
+fn the_collect_state_buffers_keep_the_machines_headroom() {
+    let mut f =
+        Following::shaped("state-headroom", true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
+            min_cells: PER_PAGE,
+            patience: Duration::from_secs(20),
+            stop_limit: Duration::from_secs(1),
+            ..ssd
+        });
+    three_conversations_in_ram(&mut f);
+    let headroom = f.machine.machine().headroom();
+    f.machine.has(headroom + 2 * STATE);
+    f.gate.shut(true);
+    let mut devices = Devices::default();
+    let late = f.cache.collect(&mut f.pool, &mut devices).expect("the drive");
+    f.gate.shut(false);
+    late.wait();
+    let made = f.cache.ssd_counters().transit_bytes / STATE;
+    assert!(made <= 2, "made {made} state buffers into the machine's headroom");
+}
+
+#[test]
+fn the_collect_state_buffers_without_a_memory_reading_are_only_three() {
+    let rule = crate::ram::Rule {
+        period: Duration::ZERO,
+        reserve: 0,
+        speed: 0,
+        latency: Duration::ZERO,
+        piece: 1,
+        ..crate::ram::Rule::default()
+    };
+    let machine =
+        Arc::new(crate::ram::Machine::new(rule, || -> Option<u64> { None }, || Duration::ZERO));
+    let mut f =
+        following_on("state-no-reading", &machine, 1 << 30, 16 * STATE + 64 * PAGE, 6, |ssd| {
+            SsdConfig {
+                min_cells: PER_PAGE,
+                patience: Duration::from_secs(20),
+                stop_limit: Duration::from_secs(1),
+                ..ssd
+            }
+        });
+    three_conversations_in_ram(&mut f);
+    f.gate.shut(true);
+    let mut devices = Devices::default();
+    let late = f.cache.collect(&mut f.pool, &mut devices).expect("the drive");
+    f.gate.shut(false);
+    late.wait();
+    let made = f.cache.ssd_counters().transit_bytes / STATE;
+    assert!(made <= 3, "made {made} state buffers with no memory reading");
+}
+
+#[test]
+fn the_collect_state_buffers_stay_within_the_ram_limit() {
+    let shape = |ssd| SsdConfig {
+        min_cells: PER_PAGE,
+        patience: Duration::from_secs(20),
+        stop_limit: Duration::from_secs(1),
+        ..ssd
+    };
+    let budget = 16 * STATE + 64 * PAGE;
+    let probe_machine = TestMachine::new(PLENTY);
+    let mut probe =
+        following_on("state-ram-limit", probe_machine.machine(), 1 << 30, budget, 2, shape);
+    let mut devices = Devices::default();
+    two_turns(&mut probe, 0);
+    probe.all_into_ram(&mut devices);
+    let used = probe.ram.used();
+    drop(probe);
+    let machine = TestMachine::new(PLENTY);
+    let mut f = following_on("state-ram-limit", machine.machine(), used + STATE, budget, 2, shape);
+    let mut devices = Devices::default();
+    two_turns(&mut f, 0);
+    f.all_into_ram(&mut devices);
+    assert_eq!(f.ram.used(), used, "the same pages are booked");
+    f.gate.shut(true);
+    let mut devices = Devices::default();
+    let late = f.cache.collect(&mut f.pool, &mut devices).expect("the drive");
+    f.gate.shut(false);
+    late.wait();
+    let made = f.cache.ssd_counters().transit_bytes / STATE;
+    assert!(made <= 1, "made {made} state buffers beyond what --ram left");
+}
+
 impl Drop for Following {
     fn drop(&mut self) {
         // The writer ends only once it may write what it has.

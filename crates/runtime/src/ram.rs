@@ -1218,6 +1218,17 @@ impl PinnedRam {
         self.shared.who_holds()
     }
 
+    /// What the machine following these books has available for more memory, less the headroom
+    /// it keeps; `None` when it does not say. Books without a watch use the machine of the
+    /// process.
+    pub(crate) fn available_after_headroom(&self) -> Option<u64> {
+        let machine = match &self.shared.machine {
+            Some(machine) => machine.clone(),
+            None => Machine::system(),
+        };
+        Some(machine.available()?.saturating_sub(machine.headroom()))
+    }
+
     /// The bytes of memory the devices reach that the limit leaves unbooked now.
     pub fn unbooked(&self) -> u64 {
         let books = self.books();
