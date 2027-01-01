@@ -1280,17 +1280,25 @@ fn dense(block: bool) -> Vec<u8> {
     file.build()
 }
 
-/// A mixture under a layer split drafts by default with the drafters it has, the DFlash
-/// drafter included.
+/// A mixture under a layer split keeps the 0.1.1 default lineup: its MTP block or none. Its
+/// DFlash drafter takes part there only when `--drafters` names its kind or a file.
 #[test]
-fn a_mixture_under_a_layer_split_drafts_with_its_dflash_drafter_by_default() {
+fn a_mixture_under_a_layer_split_drafts_with_its_dflash_drafter_only_when_named() {
     let w = world_with("layer-split-dflash", true, Some(&dflash_file()));
-    let options = LoadOptions { split: Some(SplitKind::Layer), ..w.options.clone() };
-    let gguf = Gguf::open(&options.model).unwrap();
-    let (found, others) = wanted(&options, &gguf).unwrap();
-    let kinds: Vec<Kind> = found.iter().map(|wanted| wanted.kind).collect();
-    assert_eq!(kinds, [Kind::Mtp, Kind::Dflash]);
-    assert!(others.is_empty(), "{others:?}");
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    let layer = LoadOptions { split: Some(SplitKind::Layer), ..w.options.clone() };
+    let kinds = |options: &LoadOptions| -> Vec<Kind> {
+        wanted(options, &gguf).unwrap().0.iter().map(|wanted| wanted.kind).collect()
+    };
+    assert_eq!(kinds(&layer), [Kind::Mtp], "nothing named");
+    for list in [vec![Drafter::Dflash], vec![Drafter::Mtp, Drafter::Dflash]] {
+        let named = LoadOptions { drafters: Some(list.clone()), ..layer.clone() };
+        assert!(kinds(&named).contains(&Kind::Dflash), "{list:?}");
+    }
+    let path = w.root.join("named-dflash.gguf");
+    fs::write(&path, dflash_file()).unwrap();
+    let file = LoadOptions { drafters: Some(vec![Drafter::File(path)]), ..layer };
+    assert_eq!(kinds(&file), [Kind::Dflash]);
 }
 
 #[test]

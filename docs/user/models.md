@@ -247,6 +247,7 @@ skips the comparison.
 | Qwen4 35B-A3B, by name or by file | the MTP block; none (its DFlash2 drafter has no stated licence and is not fetched). A file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) drafts with none |
 | A mixture file Ares does not know that carries a block | the block; none |
 | A dense file Ares does not know that carries a block | nothing: the block drafts |
+| A mixture under a layer split | the MTP block; none (its DFlash2 drafter drafts only when `--drafters` names it) |
 
 The first load answers the same eight questions (English prose, code and tool calls) with each of
 them, as a server would, and compares the speed of whole answers, prompts and short answers:

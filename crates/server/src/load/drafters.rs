@@ -49,7 +49,7 @@ use super::acceptance::{self, Asked, Measured, Time, Within};
 use super::{LoadError, Loaded, VRAM_HEADROOM, refuse};
 use crate::models::{Drafting, LeftOut};
 use crate::names;
-use crate::plan::{DraftDevice, Drafter, LoadOptions};
+use crate::plan::{DraftDevice, Drafter, LoadOptions, SplitKind};
 use crate::say;
 
 /// What the name of a file ends in that says which drafters draft with a setup ([`KeptLineup`]).
@@ -323,12 +323,14 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     // A model the table knows drafts with its MTP block by default where the table says so, by
     // name or by a file of its family; a file the table does not know drafts with the block it
     // carries. An older block is left out unless `--drafters` names it. The official DFlash
-    // drafter drafts by default too, where the table has one. Which of them do is measured
-    // where there is a choice ([`survey`]).
+    // drafter drafts by default too, where the table has one, but a mixture under a layer split
+    // takes it only when `--drafters` names it: Flash-Next was never measured there and a default
+    // would fetch a file. Which of them do is measured where there is a choice ([`survey`]).
     let block = Full::mtp(gguf).is_some();
     let named = named_of(options, gguf);
     let wants_block = named.map_or(block, |named| named.mtp_by_default);
-    let wants_dflash = named.is_some_and(|n| n.dflash.is_some());
+    let wants_dflash = named.is_some_and(|n| n.dflash.is_some())
+        && !(mixture(gguf) && options.split == Some(SplitKind::Layer));
     let list = match &options.drafters {
         Some(list) => list.clone(),
         None => {
