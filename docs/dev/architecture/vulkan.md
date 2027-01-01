@@ -585,7 +585,9 @@ fused multiply-adds on f16 pairs).
 
 - **Choice**: a probe at load (a Q4_K matrix of 1024 x 4096 by 256 rows, best of three): f32 sums
   within a third of the f16 sums' time serve, as `tensor_cores_full_rate` decides on cooperative
-  matrices.
+  matrices. A card whose ratio lies near 1.3 takes either from one load to the next (an RTX 4070
+  on tiles measures 1.27 to 1.30): the rounding of every fast product follows, so the tests that
+  hold picks to a limit pin the sums (`ares_vulkan::pin_fast_sums`) and run both.
 - **A device with both families** takes the faster for the f16 paths by the same probe with f32
   sums (`Kernels::prefill_family`, in the load log's line of products). The int8 kernel stays on
   cooperative matrices. A device whose cooperative matrices do int8 but not
