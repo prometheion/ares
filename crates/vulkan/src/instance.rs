@@ -474,16 +474,11 @@ pub(crate) fn host_rule(driver_id: i32, can_import: bool, switch: Option<&str>) 
     HostRule::Import
 }
 
-/// What a device can export and import, as the loader reports it (reading it
+/// What a device can import and share, as the loader reports it (reading it
 /// opens nothing). That a handle type is listed does not mean data crosses:
 /// the mesh checks that with a real exchange when it is made.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Sharing {
-    /// Buffers of device memory can be exported to and imported from a file
-    /// descriptor of the driver's own kind (`OPAQUE_FD`).
-    pub(crate) opaque_fd: bool,
-    /// The same for `DMA_BUF`.
-    pub(crate) dma_buf: bool,
     /// Page-aligned host memory can be imported as a buffer
     /// (`VK_EXT_external_memory_host`).
     pub(crate) host_pointer: bool,
@@ -510,8 +505,6 @@ pub(crate) const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from
 /// shares nothing.
 pub(crate) const SHARING_EXTENSIONS: &[&std::ffi::CStr] = &[
     ash::khr::external_memory::NAME,
-    ash::khr::external_memory_fd::NAME,
-    ash::ext::external_memory_dma_buf::NAME,
     ash::ext::external_memory_host::NAME,
     ash::khr::external_semaphore::NAME,
     ash::khr::external_semaphore_fd::NAME,
@@ -1071,8 +1064,8 @@ fn test_max_buffer(value: Option<&str>) -> u64 {
     value.and_then(|text| text.trim().parse::<u64>().ok()).filter(|b| *b > 0).unwrap_or(u64::MAX)
 }
 
-/// What the device can export and import, read from the loader's capability
-/// queries.
+/// What the device can import and share (host pages, timeline semaphores), read from the
+/// loader's capability queries.
 fn describe_sharing(
     instance: &ash::Instance,
     raw: vk::PhysicalDevice,
@@ -1089,9 +1082,6 @@ fn describe_sharing(
         unsafe { instance.get_physical_device_external_buffer_properties(raw, &info, &mut props) };
         props.external_memory_properties.external_memory_features.contains(wanted)
     };
-    let both =
-        vk::ExternalMemoryFeatureFlags::EXPORTABLE | vk::ExternalMemoryFeatureFlags::IMPORTABLE;
-    let fd = has_extension(ash::khr::external_memory_fd::NAME);
     let mut timeline =
         vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let semaphore_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
@@ -1107,10 +1097,6 @@ fn describe_sharing(
         )
     };
     Sharing {
-        opaque_fd: fd && buffer(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD, both),
-        dma_buf: fd
-            && has_extension(ash::ext::external_memory_dma_buf::NAME)
-            && buffer(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, both),
         host_pointer: host_alignment.is_some()
             && buffer(
                 vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,

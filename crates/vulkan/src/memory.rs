@@ -9,7 +9,6 @@
 
 use std::alloc::Layout;
 use std::ops::{Deref, DerefMut};
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -197,55 +196,6 @@ pub enum HostFill {
     Any,
 }
 
-/// How memory of one device is handed to another one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShareKind {
-    /// A file descriptor in the driver's own format (`VK_KHR_external_memory_fd`,
-    /// `OPAQUE_FD`). Only devices of one driver can import it.
-    OpaqueFd,
-    /// A `dma-buf` (`VK_EXT_external_memory_dma_buf`), which other drivers
-    /// can import as well.
-    DmaBuf,
-}
-
-impl ShareKind {
-    fn flag(self) -> vk::ExternalMemoryHandleTypeFlags {
-        match self {
-            ShareKind::OpaqueFd => vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
-            ShareKind::DmaBuf => vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            ShareKind::OpaqueFd => "OPAQUE_FD",
-            ShareKind::DmaBuf => "DMA_BUF",
-        }
-    }
-
-    /// Whether `device` lists this kind as importable and exportable for
-    /// buffers.
-    pub fn supported_by(self, device: &Device) -> bool {
-        let sharing = &device.physical().sharing;
-        device.0.memory_fd.is_some()
-            && match self {
-                ShareKind::OpaqueFd => sharing.opaque_fd,
-                ShareKind::DmaBuf => sharing.dma_buf,
-            }
-    }
-}
-
-/// A buffer of one device, exported, on its way to be imported by another.
-/// Dropping it before it is imported closes the descriptor.
-#[derive(Debug)]
-pub struct SharedMemory {
-    fd: OwnedFd,
-    kind: ShareKind,
-    len: u64,
-    /// The size of the allocation behind the buffer.
-    allocation: u64,
-}
-
 /// Page-aligned host memory that several devices can import
 /// (`VK_EXT_external_memory_host`) and the host reads and writes through
 /// plain pointers.
@@ -323,10 +273,6 @@ impl Drop for HostPages {
 enum Source {
     /// Fresh video memory.
     Local,
-    /// Fresh video memory that can be exported.
-    Export(ShareKind),
-    /// Video memory of another device, imported.
-    ImportFd(SharedMemory),
     /// Host memory, imported: `len` bytes at `ptr`, owned by `pages` when this crate made
     /// them (otherwise by the caller of [`DeviceBuffer::import_host_range`]).
     ImportHost { ptr: *mut u8, len: usize, pages: Option<Arc<HostPages>> },
@@ -341,8 +287,7 @@ enum Source {
 /// Dropping a buffer first waits for everything enqueued on its device (the
 /// way `cuMemFree` does), so commands that use it cannot outlive it.
 ///
-/// A buffer can also be a view of memory that lives elsewhere: video memory
-/// of another device ([`DeviceBuffer::import`]) or host pages
+/// A buffer can also be a view of host pages that live elsewhere
 /// ([`DeviceBuffer::import_host`]). It has an address on this device like any
 /// other, kernels and copies use it the same way, and what they read and write
 /// is the other memory.
@@ -355,10 +300,6 @@ pub struct DeviceBuffer {
     len: u64,
     /// Bytes the driver reserved, for the device's allocation count.
     reserved: u64,
-    /// The kind this buffer was made exportable as.
-    export: Option<ShareKind>,
-    /// The size of the allocation, which an importer needs to know.
-    allocation: u64,
     /// The host pages this buffer is a view of.
     _pages: Option<Arc<HostPages>>,
     /// Bytes of the driver's host memory that the kernel does not count as this process's
@@ -382,33 +323,6 @@ impl DeviceBuffer {
     /// undefined.
     pub fn new(device: &Device, len: u64) -> Result<Self> {
         Self::allocate(device, len, Source::Local)
-    }
-
-    /// Allocates `len` bytes of video memory that another device can import
-    /// (see [`DeviceBuffer::export`]).
-    pub fn new_exportable(device: &Device, len: u64, kind: ShareKind) -> Result<Self> {
-        if !kind.supported_by(device) {
-            return Err(Error::Unsupported {
-                device: device.info().name.clone(),
-                reason: format!("it cannot export and import buffers as {}", kind.name()),
-            });
-        }
-        Self::allocate(device, len, Source::Export(kind))
-    }
-
-    /// A buffer on `device` over the video memory that `shared` came from,
-    /// which belongs to another device. Fails when the driver refuses the
-    /// import; that the call succeeds does not say that the other device's
-    /// memory can really be read and written from here (the mesh checks that
-    /// with data).
-    pub fn import(device: &Device, shared: SharedMemory) -> Result<Self> {
-        if !shared.kind.supported_by(device) {
-            return Err(Error::Unsupported {
-                device: device.info().name.clone(),
-                reason: format!("it cannot import buffers as {}", shared.kind.name()),
-            });
-        }
-        Self::allocate(device, shared.len, Source::ImportFd(shared))
     }
 
     /// A buffer on `device` over the host `pages`: the memory of the buffer is
@@ -510,25 +424,6 @@ impl DeviceBuffer {
         Ok((buffer.counted_outside_rss(), ptr))
     }
 
-    /// Exports the memory of a buffer made with
-    /// [`DeviceBuffer::new_exportable`]. Every call gives a new descriptor, to
-    /// be imported once by [`DeviceBuffer::import`].
-    pub fn export(&self) -> Result<SharedMemory> {
-        let Some(kind) = self.export else {
-            return Err(Error::invalid("export", "the buffer was not made exportable"));
-        };
-        let loader = self.device.0.memory_fd.as_ref().ok_or_else(|| Error::Unsupported {
-            device: self.device.info().name.clone(),
-            reason: "VK_KHR_external_memory_fd is not enabled".into(),
-        })?;
-        let info = vk::MemoryGetFdInfoKHR::default().memory(self.memory).handle_type(kind.flag());
-        // SAFETY: the memory was allocated exportable as this handle type.
-        let fd = unsafe { loader.get_memory_fd(&info) }.check("vkGetMemoryFdKHR")?;
-        // SAFETY: the driver returned a new descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(SharedMemory { fd, kind, len: self.len, allocation: self.allocation })
-    }
-
     fn allocate(device: &Device, len: u64, source: Source) -> Result<Self> {
         if len == 0 {
             return Err(Error::invalid("device allocation", "a buffer of 0 bytes was requested"));
@@ -546,8 +441,6 @@ impl DeviceBuffer {
             Source::Local | Source::Host | Source::HostCached => {
                 vk::ExternalMemoryHandleTypeFlags::empty()
             }
-            Source::Export(kind) => kind.flag(),
-            Source::ImportFd(shared) => shared.kind.flag(),
             Source::ImportHost { .. } => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
         };
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
@@ -566,27 +459,7 @@ impl DeviceBuffer {
         // The memory types the buffer may use, and the rules to choose by.
         let mut type_bits = requirements.memory_type_bits;
         let mut rules = DEVICE_RULES;
-        let mut fd_properties = None;
         match &source {
-            Source::ImportFd(shared) if shared.kind == ShareKind::DmaBuf => {
-                let loader = device.0.memory_fd.as_ref().expect("checked by import");
-                let mut props = vk::MemoryFdPropertiesKHR::default();
-                // SAFETY: the descriptor is a dma-buf, which this call is for.
-                let result = unsafe {
-                    (loader.fp().get_memory_fd_properties_khr)(
-                        raw.handle(),
-                        vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-                        std::os::fd::AsRawFd::as_raw_fd(&shared.fd),
-                        &mut props,
-                    )
-                };
-                if result != vk::Result::SUCCESS {
-                    destroy_buffer();
-                    return Err(Error::vk("vkGetMemoryFdPropertiesKHR", result));
-                }
-                type_bits &= props.memory_type_bits;
-                fd_properties = Some(props.memory_type_bits);
-            }
             Source::ImportHost { ptr, .. } => {
                 let loader = device.0.host_memory.as_ref().expect("checked by import_host");
                 let mut props = vk::MemoryHostPointerPropertiesEXT::default();
@@ -624,12 +497,12 @@ impl DeviceBuffer {
                 "device allocation",
                 format!(
                     "the device has no suitable memory type for this buffer (types allowed by the \
-                     buffer {:#x}, by the import {fd_properties:x?})",
+                     buffer {:#x})",
                     requirements.memory_type_bits
                 ),
             ));
         };
-        let imported = matches!(source, Source::ImportFd(_) | Source::ImportHost { .. });
+        let imported = matches!(source, Source::ImportHost { .. });
         let host = matches!(source, Source::ImportHost { .. } | Source::Host | Source::HostCached);
         if !imported
             && let Err(error) = check_fits_heap(
@@ -648,21 +521,9 @@ impl DeviceBuffer {
             .then(|| Watch::begin(device, memory_type, requirements.size));
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
         let mut allocation_size = requirements.size;
-        // The descriptor and the pointer are taken by the call when it succeeds.
-        let mut import_fd = None;
         let mut import_host = None;
         match &source {
-            Source::ImportFd(shared) => {
-                allocation_size = shared.allocation.max(requirements.size);
-                import_fd = Some(
-                    vk::ImportMemoryFdInfoKHR::default()
-                        .handle_type(shared.kind.flag())
-                        .fd(std::os::fd::AsRawFd::as_raw_fd(&shared.fd)),
-                );
-            }
             Source::ImportHost { ptr, len, .. } => {
                 allocation_size = (*len as u64).max(requirements.size);
                 import_host = Some(
@@ -677,15 +538,6 @@ impl DeviceBuffer {
             .allocation_size(allocation_size)
             .memory_type_index(memory_type)
             .push_next(&mut flags);
-        if matches!(source, Source::Export(_)) {
-            allocate = allocate.push_next(&mut export_info);
-        }
-        if matches!(source, Source::Export(_) | Source::ImportFd(_)) {
-            allocate = allocate.push_next(&mut dedicated);
-        }
-        if let Some(import) = import_fd.as_mut() {
-            allocate = allocate.push_next(import);
-        }
         if let Some(import) = import_host.as_mut() {
             allocate = allocate.push_next(import);
         }
@@ -709,15 +561,9 @@ impl DeviceBuffer {
             watch.retry();
             memory = allocate_memory()?;
         }
-        let (export, pages) = match source {
-            Source::Export(kind) => (Some(kind), None),
-            Source::ImportHost { pages, .. } => (None, pages),
-            Source::ImportFd(shared) => {
-                // The driver owns the descriptor now.
-                let _ = shared.fd.into_raw_fd();
-                (None, None)
-            }
-            Source::Local | Source::Host | Source::HostCached => (None, None),
+        let pages = match source {
+            Source::ImportHost { pages, .. } => pages,
+            Source::Local | Source::Host | Source::HostCached => None,
         };
         // SAFETY: the memory is at least as large as the buffer requires and
         // is bound once, at offset 0.
@@ -747,8 +593,6 @@ impl DeviceBuffer {
             ptr,
             len,
             reserved,
-            export,
-            allocation: allocation_size,
             _pages: pages,
             outside_rss: 0,
         })

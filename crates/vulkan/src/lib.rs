@@ -86,9 +86,9 @@
 //! partial results across devices. What the layers below provide: [`SharedTimeline`] (a timeline
 //! semaphore several devices share, the one cross-device event Vulkan has),
 //! [`DeviceBuffer::import_host`] and [`HostPages`] (page-aligned host memory
-//! imported by several devices), [`DeviceBuffer::new_exportable`],
-//! [`DeviceBuffer::export`] and [`DeviceBuffer::import`] (video memory of one
-//! device used by another, where the driver honours it). There is no
+//! imported by several devices). Video memory of one device is not imported by another: what
+//! one NVIDIA card exported the other imported without data (see the `mesh` module), and the
+//! API for it was removed (#42). There is no
 //! `peer_access`, `enable_peer_access` or `Stream::copy_peer`: Vulkan has no
 //! peer copy between logical devices.
 
@@ -169,7 +169,7 @@ pub use instance::{
 pub use kernels::{ActivationForm, Kernels, MAX_BATCH, PrefillChoice};
 pub use layers::{LayerKernels, MAX_MERGE_WIDTH, MergeNorm};
 pub use memory::{
-    DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
+    DeviceBuffer, ExpertTable, HostFill, HostPages, StagingBuffer,
     WeightPtr, host_bytes_outside_rss,
 };
 pub use mesh::{Lane, Mesh, Parcel, Route};
