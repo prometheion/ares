@@ -170,8 +170,8 @@ pub use fault::{DeviceFault, FaultAddress, FaultReport, VendorFault};
 pub use gate::{Architecture, MatrixGate};
 pub use host::{HostRegistration, PinnedBuffer, reaches};
 pub use instance::{
-    AllocateWhy, HostRule, check_cooperative_matrices, require_subgroup_size,
-    with_processor_devices, without_cooperative_matrices, without_doubles,
+    AllocateWhy, HostRule, require_subgroup_size, with_processor_devices,
+    without_cooperative_matrices, without_doubles,
 };
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,

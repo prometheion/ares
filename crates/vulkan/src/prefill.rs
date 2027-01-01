@@ -133,8 +133,7 @@ pub struct PrefillFamily {
 /// is wrong on is not used for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MatrixCheck {
-    /// No check ran: the device has no matrices the prefill kernels use, or its driver and
-    /// architecture are ones the kernels were tested on.
+    /// No check ran: the device has no matrices the prefill kernels use.
     NotChecked,
     /// The check ran: each path's outcome, where the device has the path.
     Checked {
@@ -264,8 +263,7 @@ pub(crate) struct Prefill {
     /// ([`MatrixCheck`]); `None` where they were not checked or passed.
     matrix_failure: Option<String>,
     /// Whether the device has cooperative matrices of f16 that the load trusts (their shapes
-    /// are there and the check, where the device is one that is checked, passed), whichever
-    /// family serves the f16 paths.
+    /// are there and the load's check passed), whichever family serves the f16 paths.
     f16_matrices: bool,
 }
 
@@ -341,9 +339,9 @@ impl Prefill {
             made.push((name, made_now.clone()));
             Ok(made_now)
         };
-        // Where the driver and architecture are not known to compute the matrices right, one
-        // known problem runs on each path first, and a path that is wrong is not used
-        // (`check.rs`). A check that cannot run counts as wrong.
+        // A device that has matrices (the gate turned none off) runs one known problem on each
+        // path first, and a path that is wrong is not used (`check.rs`). A check that cannot run
+        // counts as wrong.
         let checked = matches!(device.physical().matrix_gate, MatrixGate::Checked(_));
         let (mut int8_product, mut f16_product) = (int8_shape, f16_shape);
         let mut int8 = Vec::new();
@@ -381,8 +379,6 @@ impl Prefill {
                 }
                 outcomes.1 = Some(outcome);
             }
-        } else if int8_product {
-            int8 = vec![(GgmlType::Q4_K, main(MM_Q4_K)?)];
         }
         let matrix_check = if checked {
             MatrixCheck::Checked { f16: outcomes.0, int8: outcomes.1, tiles, error: error.clone() }
@@ -416,14 +412,10 @@ impl Prefill {
                         matrix_full_rate: None,
                         matrix_check,
                     },
-                    // A probe that cannot run keeps the matrices where they are trusted; where
-                    // they were only checked, the tiles serve: speed was not shown for them.
+                    // A probe that cannot run leaves the tiles: speed was not shown for the
+                    // matrices.
                     Err(_) => PrefillFamily {
-                        kernels: if checked {
-                            PrefillKernels::Tiles
-                        } else {
-                            PrefillKernels::Cooperative
-                        },
+                        kernels: PrefillKernels::Tiles,
                         probe_ms: None,
                         accumulation_ms: None,
                         matrix_units: true,

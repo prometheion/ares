@@ -1319,7 +1319,7 @@ fn kernel_widths(report: &ares_vulkan::DeviceReport) -> String {
     let matrices = match &report.matrix_gate {
         ares_vulkan::MatrixGate::Absent => "no cooperative matrices".to_owned(),
         ares_vulkan::MatrixGate::Off(why) => format!("cooperative matrices off: {why}"),
-        ares_vulkan::MatrixGate::Trusted(why) | ares_vulkan::MatrixGate::Checked(why) => {
+        ares_vulkan::MatrixGate::Checked(why) => {
             format!("cooperative matrices {} ({why})", report.cooperative_matrix.join(", "))
         }
     };
