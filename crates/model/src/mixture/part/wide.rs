@@ -56,11 +56,19 @@ pub(super) const ROUNDS: u64 = 2;
 /// rows than this few experts are, and the buffers grow with the rows.
 pub(crate) const CPU_ROWS: u32 = 2048;
 
-/// Page-locked bytes for the CPU's part of wide steps of up to `rows` rows of `n` values:
-/// the rows' activations as the CPU reads them (int8 codes and their scales) and their sums.
-pub(super) fn cpu_host_bytes(n: u64, rows: u32) -> u64 {
-    let act = ares_runtime::expert_store::cpu::act_bytes(n as usize, rows as usize) as u64;
-    act.next_multiple_of(64) + u64::from(rows) * n * 4
+/// Page-locked bytes for the CPU's part of wide steps of up to `rows` rows of `n` values, and of steps
+/// beside a paused pass ([`act_room`]): the rows' activations as the CPU reads them (int8 codes and
+/// their scales) and their sums.
+pub(super) fn cpu_host_bytes(n: u64, rows: (u32, u32)) -> u64 {
+    (act_room(n as usize, rows) as u64).next_multiple_of(64) + u64::from(rows.0) * n * 4
+}
+
+/// Page-locked bytes for the activations of a wide step or a pass of up to `rows` rows of `n` values as
+/// the CPU reads them, and behind them for those of a step of up to `beside` rows between the pieces
+/// of a paused pass ([`Part::cpu_act_base`]).
+fn act_room(n: usize, (rows, beside): (u32, u32)) -> usize {
+    let bytes = |rows: u32| ares_runtime::expert_store::cpu::act_bytes(n, rows as usize);
+    bytes(rows).next_multiple_of(64) + bytes(beside)
 }
 
 /// Bytes of the record of a wide step: a header, then the ids and the weights of the picks.
@@ -138,6 +146,8 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     /// A copy of the mixed input was enqueued for the layer being computed, and sums were
     /// copied since the host last wrote them.
     act_pending: bool,
+    /// Where that copy lies in `host_act` ([`Part::cpu_act_base`]).
+    act_base: usize,
     sums_pending: bool,
 }
 
@@ -234,7 +244,7 @@ impl<B: MixtureGpu> State<B> {
         let float_width =
             float_width(streams.is_some(), u64::from(streams.unwrap_or(0)), u64::from(n));
         let cpu_rows = opts.wide_cpu_rows();
-        let act_bytes = ares_runtime::expert_store::cpu::act_bytes(n as usize, cpu_rows as usize);
+        let act_bytes = act_room(n as usize, (cpu_rows, opts.cpu_rows_beside()));
         Ok(Self {
             precision: opts.precision,
             forms,
@@ -247,6 +257,7 @@ impl<B: MixtureGpu> State<B> {
             act_copied: B::Event::new(device)?,
             sums_copied: B::Event::new(device)?,
             act_pending: false,
+            act_base: 0,
             sums_pending: false,
             kernels: rows,
             float_width,
@@ -592,22 +603,25 @@ impl<B: MixtureGpu> Part<B> {
         // A micro-batch of a pass copies its rows where they are among the running group's,
         // whose experts the CPU takes part in when the whole pass has few enough rows.
         let (first, all, pass_rows) = self.pass_rows().unwrap_or((0, rows, rows));
+        let base = self.cpu_act_base();
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         wide.act_pending = false;
-        if pass_rows > wide.cpu_rows {
+        let bytes = ares_runtime::expert_store::cpu::act_bytes(n, all as usize);
+        if pass_rows > wide.cpu_rows || base + bytes > wide.host_act.len() {
             return Ok(());
         }
+        wide.act_base = base;
         wide.act_ready.record(stream)?;
         self.side.wait_event(&wide.act_ready)?;
         // The codes of the rows, then their scales, each in the layout of all the rows
         // (`ares_runtime::expert_store::cpu::act_bytes`).
         let codes = rows as usize * n;
         let codes_all = all as usize * n;
-        let host = wide.host_act.as_mut_ptr();
-        // SAFETY: the buffer holds the codes and scales of `cpu_rows` rows; the host reads
-        // it only between `act_copied` and the next layer's copy, which is enqueued after
-        // the host is done with this layer.
+        // SAFETY: the buffer holds the codes and scales of the rows from `base` on (checked); the
+        // host reads them only between `act_copied` and the next layer's copy, which is enqueued
+        // after the host is done with this layer.
         unsafe {
+            let host = wide.host_act.as_mut_ptr().add(base);
             self.side.copy_to_host(host.add(first as usize * n), m, codes)?;
             self.side.copy_to_host(
                 host.add(codes_all.next_multiple_of(16) + first as usize * n / 32 * 8),
@@ -617,6 +631,59 @@ impl<B: MixtureGpu> Part<B> {
         }
         wide.act_copied.record(&self.side)?;
         wide.act_pending = true;
+        Ok(())
+    }
+
+    /// Where the rows of the running step or pass lie in the page-locked memory the CPU reads their
+    /// mixed input from: behind those of a pass that is paused, whose micro-batches before the pause
+    /// have left theirs there for the layer it stopped in. (Until 2027-01-01 a short prompt read
+    /// between two pieces wrote its rows over them, and the CPU computed the pass's misses from the
+    /// short prompt's rows.)
+    fn cpu_act_base(&self) -> usize {
+        let paused = self
+            .paused_rows()
+            .filter(|rows| self.wide_state.as_ref().is_some_and(|wide| *rows <= wide.cpu_rows));
+        paused.map_or(0, |rows| {
+            ares_runtime::expert_store::cpu::act_bytes(self.n as usize, rows as usize)
+                .next_multiple_of(64)
+        })
+    }
+
+    /// The copy of the mixed input that was enqueued last is done with before what is enqueued on
+    /// `stream` next: a step begins, which writes its own rows into the scratch the copy reads. It
+    /// follows a pass that paused behind a micro-batch, whose copy on the side stream may still wait
+    /// for the link behind the experts that are uploaded. (Until 2027-01-01 nothing waited,
+    /// and the CPU computed the pass's misses from rows that had been written over.)
+    pub(super) fn cpu_act_done(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
+        self.await_cpu_act(stream)?;
+        if let Some(wide) = &mut self.wide_state {
+            wide.act_pending = false;
+        }
+        Ok(())
+    }
+
+    /// What is enqueued on `stream` next waits for the copy of the mixed input that was enqueued last
+    /// ([`Part::cpu_act`]): the next micro-batch of a pass writes its own where that lies.
+    pub(super) fn await_cpu_act(&self, stream: &B::Stream) -> Result<(), ModelError> {
+        if let Some(wide) = self.wide_state.as_ref().filter(|wide| wide.act_pending) {
+            stream.wait_event(&wide.act_copied)?;
+        }
+        Ok(())
+    }
+
+    /// For a test ([`WorkerLag::Copies`](crate::mixture::WorkerLag::Copies)): what goes to the host on
+    /// the side stream next waits behind 256 MiB of copies nobody reads, into the memory of the CPU's
+    /// sums, which has none to hold before the copy of the rows they are computed from.
+    pub(in crate::mixture) fn hold_copies(&self) -> Result<(), ModelError> {
+        let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
+        let len = wide.host_sums.len().min(self.scratch.len() as usize);
+        for _ in 0..(256usize << 20).div_ceil(len) {
+            // SAFETY: both hold `len` bytes; the host writes its sums behind the copies.
+            unsafe {
+                let to = wide.host_sums.as_ptr().cast_mut();
+                self.side.copy_to_host(to, self.scratch.ptr(), len)?;
+            }
+        }
         Ok(())
     }
 
@@ -639,8 +706,10 @@ impl<B: MixtureGpu> Part<B> {
         }
         let bytes = ares_runtime::expert_store::cpu::act_bytes(self.n as usize, rows as usize);
         // SAFETY: the copy has run, nothing writes the buffer before the next layer is
-        // enqueued, and it holds `bytes`.
-        Ok(Some(unsafe { std::slice::from_raw_parts(wide.host_act.as_ptr(), bytes) }))
+        // enqueued, and it holds `bytes` from there on (`copy_cpu_act`).
+        Ok(Some(unsafe {
+            std::slice::from_raw_parts(wide.host_act.as_ptr().add(wide.act_base), bytes)
+        }))
     }
 
     /// Adds `sums`, what the CPU computed for the rows from `first` on of the wide step (a

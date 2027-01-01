@@ -715,6 +715,14 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// For tests with [`WorkerLag::Copies`](super::WorkerLag::Copies): turns the hold of a pass on or off,
+    /// so that a pass before the one a request must cut into can run free.
+    pub fn set_await_ask(&self, on: bool) {
+        if let Some(flow) = self.flow.get() {
+            flow.await_ask_armed.store(on, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// For tests with the layers lag: whether the last part of a split by layers has
     /// reached its hold; `None` before the parts are open.
     pub fn layers_lag_at(&self) -> Option<bool> {
