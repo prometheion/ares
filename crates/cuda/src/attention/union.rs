@@ -225,7 +225,7 @@ impl AttentionKernels {
         self.union.is_some()
     }
 
-    /// Takes every tile whose cells are at most `most` / 256 of its rows' ([`UnionKernels`]), for
+    /// Takes every tile whose cells are at most `most` / 256 of its rows' (see `UnionKernels`), for
     /// a bench: 0 takes none.
     pub fn with_union_share(mut self, most: u32) -> Self {
         if let Some(union) = &mut self.union {
@@ -520,13 +520,13 @@ mod tests {
                 }
             }
             assert!(seen[..n as usize].iter().all(|s| *s == 1) && seen[n as usize..] == [0; 3]);
+            let whole = pieces.max(union.pieces) == 1;
+            let tiled = if whole { 0 } else { pieces.max(union.pieces) };
             let mut end = 0;
             for (r, row) in plan.rows.iter().enumerate() {
                 assert!(row.slot_base >= end, "row {r}");
-                end =
-                    row.slot_base + if r < n as usize { pieces.max(union.pieces) } else { pieces };
+                end = row.slot_base + if r < n as usize { tiled } else { pieces };
             }
-            let whole = pieces.max(union.pieces) == 1;
             assert_eq!(plan.items[0].flags & ITEM_FINAL != 0, whole, "a row in one piece is done");
             assert_eq!(plan.rows[0].n_slots, if whole { 0 } else { pieces });
             assert!(plan.needs_merge);

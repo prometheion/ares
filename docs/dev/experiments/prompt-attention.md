@@ -44,16 +44,16 @@ for each tile, by a share measured at load, whether the union pays.
 A layer of 512 rows, `picked_attention_bench` with picks that overlap as the recorded ones do (RTX 4070,
 shared, fastest of several rounds):
 
-| Cells | Alone, us | Together, us | |
+| Cells | Alone, us | Together, us | Gain |
 | ---: | ---: | ---: | ---: |
-| 4K | 2355 | BENCH4 | |
-| 8K | 2352 | BENCH8 | |
-| 16K | 2400 | BENCH16 | |
-| 63K | 2390 | BENCH63 | |
+| 4K | 2353 | 736 | 3.2x |
+| 8K | 2359 | 833 | 2.8x |
+| 16K | 2397 | 1126 | 2.1x |
+| 63K | 2398 | 1194 | 2.0x |
 
-Gathering each warp's own blocks gave 840 to 1336 us before the cheaper scores; asking for all queries
-of a warp before the first is prepared took another 110 us off. Largest difference to the kernel
-before: 8e-4 of a head's largest output.
+Asking for all queries of a warp before the first is prepared took 100 us off at every length, and as
+much off a layer of a dense model (1334 to about 1240 us at 4K). Largest difference to the kernel before:
+9e-4 of a head's largest output.
 
 ## Whole runs
 
@@ -65,7 +65,6 @@ TABLE-RUNS
   registers ran over into the stack.
 - *Rows put together by likeness* in place of their order: 15 % fewer blocks at most, for a sort on the
   device. Some 1 % of a prompt's kernel time; not built.
-
 - *`q8` cells loaded in words of 8 bytes*: 1.5 % slower (866 for 853 us).
 - *FP8 or NVFP4 cells* to save the decode: less exact than `q8` at the same size
   ([kv-real-data.md, section 15](../studies/kv-real-data.md)).
@@ -89,7 +88,17 @@ tile kernels, which take the same time for 9 rows as for 64. us a launch (RTX 40
 
 ms a step of the 35B (`qwen4exp_run --prefill 2048 --rows R --breakdown`, shared):
 
-TABLE-STEPS
+| Rows | Dense products before | now | Whole step before | now |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 4.2 | 4.2 | 15.4 | 14.8 |
+| 9 | 11.6 | 5.9 | 28.2 | 22.3 |
+| 16 | 10.9 | 6.7 | 31.3 | 26.7 |
+| 24 | 10.2 | 8.6 | 33.5 | 32.0 |
+| 32 | 9.9 | 8.7 | 36.3 | 34.5 |
+| 48 | 13.3 | 12.4 | 44.7 | 44.0 |
+| 64 | 12.6 | 11.7 | 48.3 | 47.2 |
+
+What is left between 8 and 9 rows: the experts (7.1 to 11.4 ms) and the stream mixers (2.0 to 3.4).
 
 - *The decode kernels with 32 rows a launch* (`dp4a` on the CUDA cores, no tensor cores): 20.4 ms of
   dense products at 32 rows for 9.9 with the tile kernels. Only the form for 16 rows stayed, for types

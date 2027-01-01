@@ -1422,5 +1422,19 @@ where decoding the V of those cells is shared by 128 vectors.
 That is NVFP4, and since the model rounds to it itself, storing it so loses nothing. A reader of NVFP4
 would serve it on every class; it would not be a better format for the other models.
 
+*Mistral 5 Nano* was trained with K, V and the index keys in E4M3, one power-of-two scale for 128 values
+([mistral-5-nano.md](mistral-5-nano.md)). On paper, not built:
+
+- FP8 is the reference for this model. `f16` holds every one of its values too: 4 significant bits over 18
+  powers of two, with the scale beside it. `q8` rounds them.
+- **Its index keys are worth more than K and V**: they lie in VRAM, and 132 bytes a key in place of 256
+  free 1 GiB at a million cells. The scores on the tensor cores already stage their keys as `f16`
+  (`kernels/q4_scores.cuh`), so the decode above fits there: a shuffle, two masks, two shifts and an
+  addition for two values, with the scale applied to the score. That holds from class 8.6 on. 7.5 and the
+  path for a few rows decode to f32 in registers by the same shifts.
+- **Shifting the values into int8** for the integer products is not exact: E4M3 spans 2^18 from its smallest
+  step to its largest value, int8 2^7. Exact only for a key whose values lie within 7 powers of two.
+- For Qwen4's pooled keys, which were not trained so, it is a question for a measurement of the picks.
+
 Not done: a second model, contexts past 3.7K cells, the KL of a model's logits. For the formats the engine
 has, `tools/kv-formats.py` measures that, per model, K and V apart, for each kind of text and depth.
