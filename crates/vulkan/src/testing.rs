@@ -18,9 +18,6 @@
 //! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
 //! - `ARES_TEST_VULKAN_NO_DOUBLES=1`: no `shaderFloat64` ([`crate::without_doubles`]), so the
 //!   sampler computes its doubles in integers.
-//! - `ARES_TEST_VULKAN_CHECK_MATRICES=1`: the cooperative matrices of every device are checked
-//!   against the host at load ([`crate::check_cooperative_matrices`]), also where the driver
-//!   and the architecture are ones the kernels were tested on.
 
 use crate::error::{Error, Result};
 
@@ -49,9 +46,6 @@ pub fn test_devices() -> Result<Vec<u32>> {
             }
             if std::env::var_os("ARES_TEST_VULKAN_NO_DOUBLES").is_some() {
                 crate::without_doubles()?;
-            }
-            if std::env::var_os("ARES_TEST_VULKAN_CHECK_MATRICES").is_some() {
-                crate::check_cooperative_matrices()?;
             }
             if std::env::var_os("ARES_TEST_VULKAN_DEVICE").is_some() {
                 crate::with_processor_devices()?;

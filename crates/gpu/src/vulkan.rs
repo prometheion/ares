@@ -37,7 +37,7 @@ impl Gpu for Vulkan {
     type PlanBuffers = ares_vulkan::PlanBuffers;
     type SamplerKernels = ares_vulkan::SamplerKernels;
     type SamplePlan = ares_vulkan::SamplePlan;
-    type LayoutTable = ares_vulkan::LayoutTable;
+    type LayoutTable = NoLayoutTable;
     type Mesh = ares_vulkan::Mesh;
     type Lane = ares_vulkan::Lane;
     type Parcel = ares_vulkan::Parcel;
@@ -287,10 +287,24 @@ impl crate::PinnedBuffer<Vulkan> for ares_vulkan::PinnedBuffer {
     }
 }
 
-fn layout(layout: WeightLayout) -> ares_vulkan::Layout {
-    match layout {
-        WeightLayout::File => ares_vulkan::Layout::File,
-        WeightLayout::Device => ares_vulkan::Layout::Device,
+/// What a Vulkan device refuses of a weight matrix in CUDA's device layout: no matrix of the
+/// Vulkan backend lies in it ([`crate::Kernels::has_device_layout`] is false), so no caller asks.
+fn no_device_layout(kernels: &ares_vulkan::Kernels) -> crate::Error {
+    let device = kernels.device().info().name.clone();
+    ares_vulkan::Error::Unsupported {
+        device,
+        reason: "a weight matrix in the device layout is not built on Vulkan".into(),
+    }
+    .into()
+}
+
+/// The layout tables CUDA measures: Vulkan has no device layout, so it has no table.
+#[derive(Clone, Debug)]
+pub enum NoLayoutTable {}
+
+impl From<NoLayoutTable> for crate::LayoutSummary {
+    fn from(table: NoLayoutTable) -> Self {
+        match table {}
     }
 }
 
@@ -757,46 +771,44 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         }?)
     }
 
-    fn has_device_layout(ty: GgmlType, n_in: u32) -> bool {
-        ares_vulkan::Kernels::has_device_layout(ty, n_in)
+    /// No type has a device layout on Vulkan: CUDA's rearranged layouts are not built (#42).
+    fn has_device_layout(_ty: GgmlType, _n_in: u32) -> bool {
+        false
     }
 
-    fn layout_for(&self, ty: GgmlType, n_in: u32) -> WeightLayout {
-        match ares_vulkan::Kernels::layout_for(self, ty, n_in) {
-            ares_vulkan::Layout::File => WeightLayout::File,
-            ares_vulkan::Layout::Device => WeightLayout::Device,
-        }
+    fn layout_for(&self, _ty: GgmlType, _n_in: u32) -> WeightLayout {
+        WeightLayout::File
     }
 
     fn layout_bytes(ty: GgmlType, l: WeightLayout, n_out: u32, n_in: u32) -> Option<u64> {
-        ares_vulkan::Kernels::layout_bytes(ty, layout(l), n_out, n_in)
+        match l {
+            WeightLayout::File => ares_vulkan::Kernels::matrix_bytes(ty, n_out, n_in),
+            WeightLayout::Device => None,
+        }
     }
 
-    fn layout_alignment(ty: GgmlType, l: WeightLayout) -> u64 {
-        ares_vulkan::Kernels::layout_alignment(ty, layout(l))
+    fn layout_alignment(_ty: GgmlType, _l: WeightLayout) -> u64 {
+        16
     }
 
     unsafe fn rearrange(
         &self,
-        stream: &Stream,
-        ty: GgmlType,
-        src: DevicePtr,
-        dst: DevicePtr,
-        n_out: u32,
-        n_in: u32,
+        _stream: &Stream,
+        _ty: GgmlType,
+        _src: DevicePtr,
+        _dst: DevicePtr,
+        _n_out: u32,
+        _n_in: u32,
     ) -> Result<()> {
-        // SAFETY: as above.
-        Ok(unsafe {
-            ares_vulkan::Kernels::rearrange(self, stream, ty, vk(src), vk(dst), n_out, n_in)
-        }?)
+        Err(no_device_layout(self))
     }
 
-    fn layout_table(&self, ty: GgmlType) -> Result<ares_vulkan::LayoutTable> {
-        Ok(ares_vulkan::Kernels::layout_table(self, ty)?)
+    fn layout_table(&self, _ty: GgmlType) -> Result<NoLayoutTable> {
+        Err(no_device_layout(self))
     }
 
-    fn measure_layout(&self, ty: GgmlType) -> Result<ares_vulkan::LayoutTable> {
-        Ok(ares_vulkan::Kernels::measure_layout(self, ty)?)
+    fn measure_layout(&self, _ty: GgmlType) -> Result<NoLayoutTable> {
+        Err(no_device_layout(self))
     }
 
     fn activation_form(
@@ -806,13 +818,10 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         p: Precision,
         n_rows: u32,
     ) -> Result<ActivationForm> {
-        Ok(form_back(ares_vulkan::Kernels::activation_form(
-            self,
-            ty,
-            layout(l),
-            precision(p),
-            n_rows,
-        )?))
+        if l == WeightLayout::Device {
+            return Err(no_device_layout(self));
+        }
+        Ok(form_back(ares_vulkan::Kernels::activation_form(self, ty, precision(p), n_rows)?))
     }
 
     fn activation_bytes(f: ActivationForm, n_in: u32, n_rows: u32) -> u64 {
@@ -855,13 +864,15 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        if l == WeightLayout::Device {
+            return Err(no_device_layout(self));
+        }
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::Kernels::product(
                 self,
                 stream,
                 ty,
-                layout(l),
                 precision(p),
                 vk_weight(w),
                 vk(act),
@@ -873,8 +884,8 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         }?)
     }
 
-    /// Vulkan has no kernels of a few rows to tune: its device layout runs one family at
-    /// every number of rows, by the table of `Kernels::measure_layout`.
+    /// Vulkan has no kernels of a few rows to tune: it has no device layout (#42), and its
+    /// kernels of the file's layout run one family at every number of rows.
     fn tune_layout(&self, _ty: GgmlType, _n_out: u32, _n_in: u32) -> Result<()> {
         Ok(())
     }
@@ -1996,8 +2007,9 @@ fn not_built(mesh: &ares_vulkan::Mesh, what: &str) -> crate::Error {
 }
 
 impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
-    fn new(devices: &[ares_vulkan::Device], max_values: u32) -> Result<Self> {
-        Ok(ares_vulkan::Mesh::new(devices, max_values)?)
+    /// A mesh has no sums here, so no size for them.
+    fn new(devices: &[ares_vulkan::Device], _max_values: u32) -> Result<Self> {
+        Ok(ares_vulkan::Mesh::new(devices)?)
     }
 
     fn with_slots(self, _slots: u32, _slot_bytes: u64) -> Result<Self> {
@@ -2007,8 +2019,9 @@ impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
         ))
     }
 
-    fn device_bytes(&self, rank: usize) -> u64 {
-        ares_vulkan::Mesh::device_bytes(self, rank)
+    /// A mesh holds no device memory: a lane's ring is the lane's ([`crate::Lane::device_bytes`]).
+    fn device_bytes(&self, _rank: usize) -> u64 {
+        0
     }
 
     /// No kernel of a Vulkan mesh waits on the device for a peer's flag.
@@ -2033,16 +2046,8 @@ impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
         }
     }
 
-    unsafe fn sum_f32(&self, streams: &[&Stream], partials: &[DevicePtr], n: u32) -> Result<()> {
-        if partials.len() > ares_vulkan::MAX_DEVICES {
-            return Err(not_built(self, "a sum over more devices than a mesh holds"));
-        }
-        let mut at = [ares_vulkan::DevicePtr::from_raw(0); ares_vulkan::MAX_DEVICES];
-        for (to, from) in at.iter_mut().zip(partials) {
-            *to = vk(*from);
-        }
-        // SAFETY: the caller's guarantee is the one of the call it forwards to.
-        Ok(unsafe { ares_vulkan::Mesh::sum_f32(self, streams, &at[..partials.len()], n) }?)
+    unsafe fn sum_f32(&self, _streams: &[&Stream], _partials: &[DevicePtr], _n: u32) -> Result<()> {
+        Err(not_built(self, "the sum of a tensor split"))
     }
 
     fn push_bytes(&self) -> u64 {
@@ -2847,12 +2852,6 @@ mod tests {
 
     #[test]
     fn the_enums_map_variant_by_variant() {
-        for (from, to) in [
-            (WeightLayout::File, ares_vulkan::Layout::File),
-            (WeightLayout::Device, ares_vulkan::Layout::Device),
-        ] {
-            assert_eq!(layout(from), to);
-        }
         for (from, to) in [
             (PrefillPath::Int8, ares_vulkan::PrefillPath::Int8),
             (PrefillPath::F16, ares_vulkan::PrefillPath::F16),

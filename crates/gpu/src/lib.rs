@@ -164,7 +164,6 @@ macro_rules! layout_summary {
 }
 
 layout_summary!(ares_cuda::LayoutTable);
-layout_summary!(ares_vulkan::LayoutTable);
 
 /// An error of either device layer.
 #[derive(Debug, thiserror::Error)]
@@ -222,7 +221,7 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     type SamplerKernels: SamplerKernels<Self>;
     type SamplePlan: SamplePlan;
     /// Which kernel of a device layout serves which number of rows, as measured at load
-    /// (`ares_cuda::LayoutTable`, `ares_vulkan::LayoutTable`).
+    /// (`ares_cuda::LayoutTable`; Vulkan has none).
     type LayoutTable: Clone + Send + Sync + std::fmt::Debug + Into<LayoutSummary>;
     type Mesh: Mesh<Self>;
     type Lane: Lane<Self>;

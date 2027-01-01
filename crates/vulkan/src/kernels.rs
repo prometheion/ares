@@ -22,11 +22,11 @@ use crate::prefill::{Precision, Prefill, PrefillFamily, PrefillPath};
 use crate::stream::Stream;
 use crate::weights::{self, Quantized};
 
-mod layout;
 mod paths;
+mod product;
 
-pub use layout::{ActivationForm, Layout, LayoutKernel, LayoutRows, LayoutTable};
 pub use paths::PrefillChoice;
+pub use product::ActivationForm;
 
 static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
 static ADD_TO_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_to_f32.spv"));
@@ -58,9 +58,6 @@ struct Set {
     /// The kernels for many rows: on cooperative matrices where the device has them, else
     /// (or where they measured faster) on tiles in shared memory.
     prefill: Option<Prefill>,
-    /// The kernels over the device layouts, on a device whose cooperative matrices can be
-    /// built in registers.
-    layouts: Option<layout::Layouts>,
     lora_rank: Function,
     lora_add: Function,
     lora_add_picked: Function,
@@ -121,7 +118,7 @@ pub(crate) fn grid_1d(groups: u32, limit_x: u32) -> [u32; 3] {
 
 impl Kernels {
     /// Compiles the small kernels for `device` (one pipeline per kernel), measures what its
-    /// tensor cores do (the speed of f16 accumulation, the element order of an operand: about
+    /// tensor cores do (the speed of f16 accumulation: about
     /// 50 ms) and uploads the codebooks. The driver compiles the shaders for the GPU as
     /// pipelines are made, which takes a moment; do it once per device. The weight kernels
     /// (hundreds: each type has a pipeline for each number of activation rows, and the prefill
@@ -140,14 +137,6 @@ impl Kernels {
             Some(q) if Prefill::runs_on(device) => Some(Prefill::load(device, q.tables())?),
             _ => None,
         };
-        let layouts = match &prefill {
-            // They run on the cooperative matrices of f16 whichever family serves the file's layout,
-            // and take their shapes by those matrices' rate.
-            Some(p) if p.register_operand() => {
-                Some(layout::Layouts::load(device, p.matrix_full_rate())?)
-            }
-            _ => None,
-        };
         Ok(Self(Arc::new(Set {
             device: device.clone(),
             add_f32: main(ADD_F32)?,
@@ -157,7 +146,6 @@ impl Kernels {
             scale_softcap_f32: main(SCALE_SOFTCAP_F32)?,
             quantized,
             prefill,
-            layouts,
             lora_rank: main(LORA_RANK)?,
             lora_add: main(LORA_ADD)?,
             lora_add_picked: main(LORA_ADD_PICKED)?,
@@ -198,9 +186,6 @@ impl Kernels {
         }
         if let Some(p) = &self.0.prefill {
             p.prepare(types)?;
-        }
-        if let Some(l) = &self.0.layouts {
-            l.prepare(types)?;
         }
         Ok(())
     }
@@ -298,8 +283,7 @@ impl Kernels {
     }
 
     /// Whether the device has cooperative matrices of f16 into f32 that the load trusts: their
-    /// shapes are there and, on a device whose driver and architecture are not known to compute
-    /// them right, the load's check against the host passed. It is true whichever family serves
+    /// shapes are there and the load's check against the host passed. It is true whichever family serves
     /// the f16 prefill paths ([`Kernels::prefill_family`] picks that by the speed of a probe
     /// product), so a kernel of another shape that wants matrices (the tower's attention) asks
     /// this, and measures its own speed.
@@ -396,14 +380,6 @@ impl Kernels {
     /// accumulation is within a third of the speed of the one with f16 accumulation.
     pub fn tensor_cores_full_rate(&self) -> bool {
         self.0.prefill.as_ref().is_some_and(Prefill::full_rate)
-    }
-
-    /// Whether the elements of a cooperative matrix of use A are held in the order of an
-    /// `mma` fragment on this device (checked when the kernels were loaded): the kernels over
-    /// the device layouts, which decode the weights straight into the operand, need it
-    /// ([`Kernels::has_layout_kernels`]).
-    pub fn cooperative_operand_in_registers(&self) -> bool {
-        self.0.prefill.as_ref().is_some_and(Prefill::register_operand)
     }
 
     /// `y[b] = W x[b]` for `n_rows` (any number) rows of f32 activations `x`, with the decode

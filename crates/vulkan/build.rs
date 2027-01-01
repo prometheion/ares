@@ -12,11 +12,6 @@
 //! loop (`-DARES_UNROLL`). `$OUT_DIR/shader_images.rs` lists every shader with its variants
 //! for the host.
 //!
-//! The kernels over the device layouts (`mml_repack.glsl`, `mml_near.glsl`, `mml_wide.glsl`)
-//! are templates: one source compiled once per weight type that has a device layout
-//! (`-DLT_TYPE`) and, for the products, per shape (`LAYOUT_SHAPES`), into
-//! `mml_<shape>_<type>.spv`.
-//!
 //! The f16 prefill kernels without cooperative matrices (`mm_tf_<type>` and `mm_th_<type>`, f32
 //! and f16 accumulation) are generated per weight type from `mm_tile_head.glsl`, the type's
 //! decoder and `mm_tile_core.glsl`.
@@ -107,27 +102,6 @@ const NARROW_ROWS: u32 = 4;
 /// lane keeps a sum of each pair of them; which shape is faster depends on the weight type, so the
 /// load measures (`src/kernels/paths.rs`).
 const RUNS: [(u32, u32); 2] = [(16, 2), (16, 4)];
-
-/// The weight types with a device layout, in the order of `LT_TYPE` in
-/// `shaders/mml_types.glsl` (`ares_quant::layout::spec` lists the same twelve).
-const LAYOUT_TYPES: [&str; 12] = [
-    "q4_K", "q5_K", "q6_K", "q3_K", "q2_K", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_xs",
-    "iq4_nl",
-];
-
-/// The kernels over a device layout: the name of the shape, the template and its
-/// definitions. The shapes are those of CUDA's `kernels/mmr.cuh`: up to 8, 16, 32 and 64
-/// activation rows per workgroup, with f32 accumulation (`f`) or, for the wide ones, f16
-/// accumulation added to f32 every 64 values (`h`).
-const LAYOUT_SHAPES: [(&str, &str, &[&str]); 7] = [
-    ("repack", "mml_repack.glsl", &[]),
-    ("r8f", "mml_near.glsl", &["-DARES_NB=1"]),
-    ("r16f", "mml_near.glsl", &["-DARES_NB=2"]),
-    ("r32f", "mml_wide.glsl", &["-DARES_NBT=2", "-DARES_ACC32=1"]),
-    ("r32h", "mml_wide.glsl", &["-DARES_NBT=2", "-DARES_ACC32=0"]),
-    ("r64f", "mml_wide.glsl", &["-DARES_NBT=4", "-DARES_ACC32=1"]),
-    ("r64h", "mml_wide.glsl", &["-DARES_NBT=4", "-DARES_ACC32=0"]),
-];
 
 /// The weight types of the f16 prefill kernels without cooperative matrices (`mm_t{f,h}_<type>`,
 /// generated from `shaders/mm_tile_head.glsl`): every type with a decoder `shaders/mmd_<type>.glsl`,
@@ -923,23 +897,6 @@ fn main() {
             });
         }
         listing.push((name, shape.rows, variants));
-    }
-    for (id, ty) in LAYOUT_TYPES.iter().enumerate() {
-        for (shape, template, defines) in LAYOUT_SHAPES {
-            let name = format!("mml_{shape}_{ty}");
-            let mut defines: Vec<String> = defines.iter().map(|d| (*d).to_owned()).collect();
-            defines.push(format!("-DLT_TYPE={id}"));
-            jobs.push(Job {
-                source: Path::new("shaders").join(template),
-                target: out.join(format!("{name}.spv")),
-                rows: 0,
-                batch: 0,
-                unroll: 0,
-                defines,
-                narrow: false,
-            });
-            listing.push((name.clone(), 0, vec![name]));
-        }
     }
     // The sampler's kernels with doubles, once more in 64-bit integers.
     for name in SOFT_DOUBLE {
