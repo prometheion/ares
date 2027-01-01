@@ -43,7 +43,9 @@ extern "C" __global__ void ares_er_sum_add(unsigned long long* sum, const float*
                                            uint32_t n_embd, uint32_t values) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < values) {
-        sum[i] += ares_er_fixed(ldexpf(x[i], ares_er_sum_shift(factors[i / n_embd])));
+        const uint32_t row = i / n_embd, col = i % n_embd;
+        const int high = ares_er_sum_low(sum, n_embd, row, col, ares_er_fixed(ldexpf(x[i], ares_er_sum_shift(factors[row]))));
+        ares_er_sum_high(sum, n_embd, row, col, high);
     }
 }
 
@@ -54,7 +56,10 @@ extern "C" __global__ void ares_er_sum_fold(float* out, const unsigned long long
                                             uint32_t n_embd, uint32_t values) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < values) {
-        const float units = __ll2float_rn(static_cast<long long>(sum[i]));
-        out[i] += ldexpf(units, -ares_er_sum_shift(factors[i / n_embd]));
+        const uint32_t row = i / n_embd;
+        const int* const low = reinterpret_cast<const int*>(sum + static_cast<size_t>(row) * n_embd) + i % n_embd;
+        const unsigned long long whole =
+            (static_cast<unsigned long long>(static_cast<uint32_t>(low[n_embd])) << 32) + static_cast<unsigned long long>(static_cast<long long>(low[0]));
+        out[i] += ldexpf(__ll2float_rn(static_cast<long long>(whole)), -ares_er_sum_shift(factors[row]));
     }
 }

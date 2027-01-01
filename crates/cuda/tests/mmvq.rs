@@ -456,7 +456,8 @@ fn a_row_gives_the_same_result_alone_and_in_a_batch() {
 fn a_launch_of_9_to_32_rows_computes_the_dequantized_product() {
     let Some(gpus) = gpus() else { return };
     let mut rng = Rng(0x3c6e_f372_fe94_f82b);
-    for device in gpus {
+    // (Not built for AMD's cards.)
+    for device in gpus.iter().filter(|device| device.info().gfx.is_none()) {
         let kernels = Kernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
         for ty in TYPES {

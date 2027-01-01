@@ -51,23 +51,23 @@ enum Kernel {
     Wide(Function, bool),
 }
 
-/// The kernels by the index of their type in [`TYPES`]: none for an int8 type on a device
-/// without the first family (AMD's).
+/// The kernels by the index of their type in [`TYPES`]: none on AMD's devices, for which neither
+/// module is built.
 #[derive(Debug)]
 struct RowKernels(Vec<Option<Kernel>>);
 
 impl RowKernels {
     fn load(kernels: &Kernels) -> Result<Self> {
         let device: &Device = &kernels.device;
+        if device.info().gfx.is_some() {
+            return Ok(Self(vec![None; TYPES.len()]));
+        }
         let stream = Module::built(device, &STREAM_IMAGE)?;
         let wide = Module::built(device, &WIDE_IMAGE)?;
         let of = |(index, t): (usize, &types::TypeInfo)| -> Result<Option<Kernel>> {
             if !t.tile.int8 {
                 let f = wide.function(&format!("ares_mmvq_wide_{}", t.ty))?;
                 return Ok(Some(Kernel::Wide(f, kernels.decode[index].walks)));
-            }
-            if device.info().gfx.is_some() {
-                return Ok(None);
             }
             let load = |rows: u32| -> Result<(Function, u32)> {
                 let f = stream.function(&format!("ares_mm_st{rows}_{}", t.ty))?;
@@ -89,8 +89,7 @@ pub(super) struct Lazy(Arc<OnceLock<RowKernels>>);
 
 impl Kernels {
     /// Loads the kernels of [`Kernels::matvec_rows`], which would else load in the first step that
-    /// runs one. CUDA brings a kernel's code to the card at its first launch, so what VRAM it takes is
-    /// neither booked nor taken here.
+    /// runs one. Their code is under 1 MB a class; no ledger books it.
     pub fn prepare_rows(&self) -> Result<()> {
         if !self.has_row_kernels() {
             return Ok(());

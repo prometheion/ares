@@ -132,6 +132,8 @@ struct Layer {
 /// What a part needs for wide steps.
 pub(super) struct State<B: MixtureGpu = Cuda> {
     pub(super) kernels: B::ExpertRowKernels,
+    /// The experts' shapes the load had no room to measure the kernels for.
+    pub(super) unmeasured: Vec<ExpertShape>,
     precision: Precision,
     /// The form of the activations each quantized dense type reads, and whether any reads
     /// f16 and any int8.
@@ -243,6 +245,12 @@ impl<B: MixtureGpu> State<B> {
         }
         let shapes: Vec<ExpertShape> = w.moes().map(|moe| moe.shape).collect();
         rows.prepare(&shapes)?;
+        // Which kernels the experts of prompts take. The weights are on the device already: where the
+        // probe finds no room for its experts, the shape keeps the most exact.
+        let unmeasured = match opts.precision {
+            Precision::Fast => rows.measure(&shapes)?,
+            Precision::Exact => Vec::new(),
+        };
         let types = dense_types(w);
         // The path of the tile kernels each quantized dense type takes (the float
         // matrices take the f16 path of `Part::wide_float`), measured on the device. The
@@ -292,6 +300,7 @@ impl<B: MixtureGpu> State<B> {
         let sums_rows = opts.cpu_sums_rows(width as u64);
         let act_bytes = act_room(width, (cpu_rows, opts.cpu_rows_beside(width as u64)));
         Ok(Self {
+            unmeasured,
             precision: opts.precision,
             forms,
             f16,
@@ -800,15 +809,7 @@ impl<B: MixtureGpu> Part<B> {
                     self.mark(stream, Phase::Dense)?;
                 }
                 if in_pass {
-                    self.kernels.prepare_prefill_activations(
-                        stream,
-                        ares_gpu::PrefillPath::F16,
-                        self.experts_input(rows),
-                        self.at(s.experts_f16),
-                        self.width,
-                        rows,
-                    )?;
-                    self.pass_keep_input(stream, self.at(s.experts_f16), rows)?;
+                    self.pass_keep_input(stream, &w.shape, rows)?;
                 }
                 return self.mark(stream, Phase::Experts);
             }
@@ -839,15 +840,7 @@ impl<B: MixtureGpu> Part<B> {
                     stream, &w.shape, logits, bias, chunk, rows, row0, chunk_rows,
                 )?;
                 self.routed[i].record(stream)?;
-                self.kernels.prepare_prefill_activations(
-                    stream,
-                    ares_gpu::PrefillPath::F16,
-                    self.experts_input(rows),
-                    self.at(s.experts_f16),
-                    self.width,
-                    rows,
-                )?;
-                self.pass_keep_input(stream, self.at(s.experts_f16), rows)?;
+                self.pass_keep_input(stream, &w.shape, rows)?;
             } else {
                 let logits = self.at(s.logits);
                 self.experts.pick_rows(stream, &w.shape, logits, bias, record, rows)?;
@@ -1196,14 +1189,9 @@ impl<B: MixtureGpu> Part<B> {
                     let record = record.get(..bytes).ok_or_else(|| invalid("a short record"))?;
                     stream.copy_from_host(record_at, record.as_ptr(), bytes)?;
                 }
-                self.kernels.prepare_prefill_activations(
-                    stream,
-                    ares_gpu::PrefillPath::F16,
-                    self.experts_input(rows),
-                    self.at(s.experts_f16),
-                    self.width,
-                    rows,
-                )?;
+                let form = wide.kernels.rows_form(&shape, tile);
+                let (values, to) = (self.experts_input(rows), self.at(s.experts_f16));
+                wide.kernels.prepare_rows(&self.kernels, stream, &shape, form, rows, values, to)?;
                 wide.kernels.plan_rows(
                     stream,
                     &shape,
