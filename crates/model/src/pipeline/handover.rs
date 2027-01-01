@@ -178,6 +178,7 @@ impl<B: Gpu> Taps<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dense::GRAPH_ROWS;
 
     /// A step of 128 rows in groups of 24 and a last one of 8, a step of few rows and steps of
     /// one group: every row of every tap reaches the drafter once, at its row of the step,
@@ -186,11 +187,15 @@ mod tests {
     fn every_row_of_a_tap_arrives_at_its_row_of_the_step() {
         // The drafter's taps the device before gives, by their numbers.
         let given = [1usize, 2, 4];
-        for (step, group, per) in [(128u32, 24u32, 24u32), (128, 16, 16), (16, 16, 5), (40, 40, 24)]
-        {
+        for (step, group, per) in [
+            (128u32, 24u32, 24u32),
+            (128, GRAPH_ROWS, GRAPH_ROWS),
+            (GRAPH_ROWS, GRAPH_ROWS, 5),
+            (40, 40, 24),
+        ] {
             let mut arrived = Vec::new();
             for (base, rows) in parcels(step, group) {
-                for run in runs(&given, rows, 16) {
+                for run in runs(&given, rows, GRAPH_ROWS) {
                     // What the sender puts in the run: the rows of its taps, tap after tap.
                     let sent: Vec<(usize, u32)> = run
                         .iter()
@@ -215,7 +220,7 @@ mod tests {
             assert_eq!(arrived, all, "a step of {step} rows in groups of {group}");
         }
         // The taps of a wide group go one by one, those of a narrow one together.
-        assert_eq!(runs(&given, 17, 16).count(), 3);
-        assert_eq!(runs(&given, 16, 16).count(), 1);
+        assert_eq!(runs(&given, GRAPH_ROWS + 1, GRAPH_ROWS).count(), 3);
+        assert_eq!(runs(&given, GRAPH_ROWS, GRAPH_ROWS).count(), 1);
     }
 }
