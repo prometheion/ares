@@ -1,4 +1,4 @@
-// The products of a step with a few more rows than a decode step: 9 to 64 rows of activations.
+// The products of a step with a few more rows than a decode step: 9 to 32 rows of activations.
 //
 // The decode kernels (mmvq.cuh) stream the weights through registers and multiply them on the CUDA
 // cores: bound by the memory up to some 8 rows, by the products from there. The tile kernels (mm.cuh)

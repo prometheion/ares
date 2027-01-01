@@ -1,4 +1,4 @@
-// The products of steps of 9 to 64 rows (mm_stream.cuh), for the types whose tile kernels have an
+// The products of steps of 9 to 32 rows (mm_stream.cuh), for the types whose tile kernels have an
 // int8 form. A module of its own (build.rs). The Rust side makes the names from the types of
 // src/kernels/types.rs: ares_mm_st<rows>_<type>.
 
@@ -17,8 +17,7 @@
 #endif
 #define ARES_MM_STREAM(SUFFIX, T)                    \
     ARES_MM_STREAM_KERNEL(ares_mm_st16_##SUFFIX, T, 16) \
-    ARES_MM_STREAM_KERNEL(ares_mm_st32_##SUFFIX, T, 32) \
-    ARES_MM_STREAM_KERNEL(ares_mm_st64_##SUFFIX, T, 64)
+    ARES_MM_STREAM_KERNEL(ares_mm_st32_##SUFFIX, T, 32)
 
 ARES_MM_STREAM(q4_K, EngMmQ4K)
 ARES_MM_STREAM(q5_K, EngMmQ5K)

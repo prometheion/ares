@@ -3,7 +3,7 @@
 //! layout, at 1 to 16 activation rows.
 //!
 //! The file's layout runs what `Kernels::product` runs there: the integer decode kernels
-//! up to their rows (`Kernels::decode_kernel_rows`), the tile kernels above, and from 9 to 64
+//! up to their rows (`Kernels::decode_kernel_rows`), the tile kernels above, and from 9 to 32
 //! rows the kernels for a few more rows beside them (`Kernels::matvec_rows`). The device
 //! layout runs the few-row kernels. The matrices of a pool larger than any L2 cache are
 //! walked in turn, as the matrices of a model are, so every launch reads its weights from
@@ -69,7 +69,11 @@ fn main() -> Result<()> {
     for info in devices()?.into_iter().filter(|i| only_device.is_none_or(|d| d == i.ordinal)) {
         let device = Device::open(info.ordinal, Wait::Spin)?;
         let kernels = Kernels::load(&device)?;
+        let (free, start) = (device.mem_info()?.free, std::time::Instant::now());
+        kernels.prepare_rows()?;
+        let (taken, ms) = (free - device.mem_info()?.free, start.elapsed().as_millis());
         println!("CUDA{} {}", info.ordinal, info.name);
+        println!("the kernels for a few more rows: {} KiB, {ms} ms to load", taken >> 10);
         for &(ty, n_out, n_in) in &shapes {
             shape(&device, &kernels, ty, n_out, n_in, &rows, pool_mib << 20, plans)?;
         }

@@ -1,45 +1,37 @@
-//! The products of steps with a few more rows than a decode step: 9 to 64 rows of activations
+//! The products of steps with a few more rows than a decode step: 9 to 32 rows of activations
 //! over the file's layout.
 //!
 //! Two families, by what a type's tile kernels can do. With an int8 form: the tensor cores over
-//! weight tiles each warp decodes for itself (`kernels/mm_stream.cuh`), up to 64 rows. Without
+//! weight tiles each warp decodes for itself (`kernels/mm_stream.cuh`), up to 32 rows. Without
 //! (the float types among them): the decode kernels with room for 16 rows
 //! (`kernels/mmvq_wide.cu`). Both read and decode a matrix once, while it streams, where the tile
 //! kernels ([`Kernels::matmul`]) decode it into the shared memory of large blocks and take as
-//! long for 9 rows as for 64. Up to how many rows one is the faster is a matter of the matrix and
-//! the card: [`Kernels::measure_rows`].
+//! long for 9 rows as for 64. [`Kernels::rows_in_one_launch`] says where a wide step takes them: a
+//! rule and no measurement, so that a prompt of a few rows has the same bits after every load.
 
 use std::sync::{Arc, OnceLock};
 
 use ares_core::GgmlType;
 
-use super::timing::time_best;
 use super::types::{self, TYPES};
-use super::{
-    DECODE_WALK_BLOCKS_PER_SM, Kernels, MAX_BATCH, MMVQ_THREADS, Precision, WeightLayout,
-    check_factor,
-};
+use super::{DECODE_WALK_BLOCKS_PER_SM, Kernels, MAX_BATCH, MMVQ_THREADS, check_factor};
 use crate::device::Device;
 use crate::error::{Error, Result, check_align};
-use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
+use crate::memory::{DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Image, Module, image};
-use crate::stream::{Event, Stream};
+use crate::stream::Stream;
 
 static STREAM_IMAGE: Image = image!("mm_stream");
 static WIDE_IMAGE: Image = image!("mmvq_wide");
 
 /// The most rows each kernel over weight tiles of its own takes, `ares_mm_st<rows>_<type>`.
-const STREAM_ROWS: [u32; 3] = [16, 32, 64];
+const STREAM_ROWS: [u32; 2] = [16, 32];
 /// The output rows a thread block of theirs computes: eight a warp.
 const STREAM_ROWS_PER_BLOCK: u32 = 8 * MMVQ_THREADS / 32;
 /// The most rows a decode kernel with room for more takes, `ares_mmvq_wide_<type>`, and the
 /// output rows a thread block of it computes: one a warp.
 const WIDE_ROWS: u32 = 16;
 const WIDE_ROWS_PER_BLOCK: u32 = MMVQ_THREADS / 32;
-
-/// Launches in a row of a measurement, and the rounds that count.
-const BURST: usize = 4;
-const ROUNDS: usize = 3;
 
 /// Shared memory of a block of `ares_mm_st<rows>_*` for a type whose decoder keeps `table`
 /// bytes: `AresStLayout` of `kernels/mm_stream.cuh`.
@@ -53,7 +45,7 @@ const fn stream_shared_bytes(rows: u32, table: u32) -> u32 {
 #[derive(Clone, Debug)]
 enum Kernel {
     /// By [`STREAM_ROWS`], with the shared memory of a block.
-    Stream([(Function, u32); 3]),
+    Stream([(Function, u32); 2]),
     /// Whether a thread block walks several tiles of rows, as the type's decode kernel.
     Wide(Function, bool),
 }
@@ -82,18 +74,25 @@ impl RowKernels {
                 f.allow_dynamic_shared(bytes)?;
                 Ok((f, bytes))
             };
-            let [a, b, c] = STREAM_ROWS.map(load);
-            Ok(Some(Kernel::Stream([a?, b?, c?])))
+            let [a, b] = STREAM_ROWS.map(load);
+            Ok(Some(Kernel::Stream([a?, b?])))
         };
         Ok(Self(TYPES.iter().enumerate().map(of).collect::<Result<_>>()?))
     }
 }
 
-/// The kernels of the device, loaded at their first use: a dense model has none.
+/// The kernels of the device, loaded when a mixture with wide steps opens
+/// ([`Kernels::prepare_rows`]): a dense model has none.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Lazy(Arc<OnceLock<RowKernels>>);
 
 impl Kernels {
+    /// Loads the kernels of [`Kernels::matvec_rows`], which would else load in the first step that
+    /// runs one: for a model whose wide steps use them, before its slots take what VRAM is left.
+    pub fn prepare_rows(&self) -> Result<()> {
+        self.rows(GgmlType::F32).map(|_| ())
+    }
+
     fn rows(&self, ty: GgmlType) -> Result<Option<&Kernel>> {
         let rows = &self.prefill.rows.0;
         if rows.get().is_none() {
@@ -104,10 +103,27 @@ impl Kernels {
         Ok(types::index(ty).and_then(|index| kernels.0[index].as_ref()))
     }
 
+    /// Up to how many rows a wide step multiplies a matrix of `ty` with `n_out` rows in one launch
+    /// of [`Kernels::matvec_rows`]: 0 where the tile kernels are the faster from 9 rows on.
+    ///
+    /// On the tensor cores up to 32 rows: from there the small tile kernels' blocks are full. On the
+    /// decode kernels 16 rows cost about twice what eight do, so they gain only where the tile
+    /// kernels leave the device idle: a matrix whose tiles of 64 rows, one a block for 16 rows of
+    /// activations, are fewer than half of its multiprocessors. Measured on an RTX 4070 and an RTX
+    /// 3060 (`examples/few_rows_bench.rs`).
+    pub fn rows_in_one_launch(&self, ty: GgmlType, n_out: u32) -> u32 {
+        let idle = 2 * n_out.div_ceil(64) < self.device.info().multiprocessors;
+        match types::info(ty) {
+            Some(t) if t.tile.int8 && self.device.info().gfx.is_none() => STREAM_ROWS[1],
+            Some(t) if !t.tile.int8 && idle => WIDE_ROWS,
+            _ => 0,
+        }
+    }
+
     /// The most rows one launch of [`Kernels::matvec_rows`] takes of a matrix of `ty`.
     pub fn matvec_rows_most(ty: GgmlType) -> u32 {
         match types::info(ty) {
-            Some(t) if t.tile.int8 => STREAM_ROWS[2],
+            Some(t) if t.tile.int8 => STREAM_ROWS[1],
             Some(_) => WIDE_ROWS,
             None => 0,
         }
@@ -159,8 +175,7 @@ impl Kernels {
         let (function, blocks, shared, args) = match kernel {
             Kernel::Stream(sizes) => {
                 check_align("weight matrix", w.at, info.tile.align)?;
-                let (function, shared) =
-                    &sizes[STREAM_ROWS.iter().position(|rows| n_batch <= *rows).unwrap_or(2)];
+                let (function, shared) = &sizes[usize::from(n_batch > STREAM_ROWS[0])];
                 (function, n_out.div_ceil(STREAM_ROWS_PER_BLOCK), *shared, args)
             }
             Kernel::Wide(function, walks) => {
@@ -173,83 +188,5 @@ impl Kernels {
         };
         // SAFETY: the argument list matches the kernels'; the ranges are the caller's guarantee.
         unsafe { function.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], shared, args) }
-    }
-
-    /// Up to how many rows [`Kernels::matvec_rows`] is faster on this device for the matrix at
-    /// `w`, which is on it already, than the tile kernels at `precision`; 0 where it never is or
-    /// has no kernel. Timed at 16 rows, and for a type that takes them at 32 and 64: some
-    /// 1 ms a matrix.
-    ///
-    /// # Safety
-    ///
-    /// `w` must address the matrix as [`Kernels::matvec`] asks.
-    pub unsafe fn measure_rows(
-        &self,
-        ty: GgmlType,
-        w: impl Into<WeightPtr>,
-        n_in: u32,
-        n_out: u32,
-        precision: Precision,
-    ) -> Result<u32> {
-        let w = w.into();
-        let whole = n_in.is_multiple_of(ty.block_values().max(32));
-        if !whole || n_out == 0 || self.rows(ty)?.is_none() {
-            return Ok(0);
-        }
-        let most = Self::matvec_rows_most(ty);
-        let stream = Stream::new(&self.device, 0)?;
-        let (start, end) = (Event::timed(&self.device)?, Event::timed(&self.device)?);
-        let y = DeviceBuffer::new(&self.device, 4 * u64::from(most) * u64::from(n_out))?;
-        let zeros = |bytes: u64| -> Result<DeviceBuffer> {
-            let buffer = DeviceBuffer::new(&self.device, bytes)?;
-            // SAFETY: the whole buffer.
-            unsafe { stream.fill(buffer.ptr(), 0, bytes as usize)? };
-            Ok(buffer)
-        };
-        let int8 = zeros(Self::activation_bytes(super::ActivationForm::Int8, n_in, most))?;
-        let form = self.activation_form(ty, WeightLayout::File, precision, most)?;
-        let tile = zeros(Self::activation_bytes(form, n_in, most))?;
-        let mut best = 0;
-        for rows in STREAM_ROWS.into_iter().filter(|rows| *rows <= most) {
-            let times = time_best(&stream, (&start, &end), 2, 1, ROUNDS, |way| {
-                for _ in 0..BURST {
-                    // SAFETY: the matrix is the caller's; the other buffers hold `most` rows.
-                    unsafe {
-                        if way == 0 {
-                            self.matvec_rows(
-                                &stream,
-                                ty,
-                                w,
-                                int8.ptr(),
-                                y.ptr(),
-                                n_in,
-                                n_out,
-                                rows,
-                            )?;
-                        } else {
-                            let layout = WeightLayout::File;
-                            self.product(
-                                &stream,
-                                ty,
-                                layout,
-                                precision,
-                                w,
-                                tile.ptr(),
-                                y.ptr(),
-                                n_in,
-                                n_out,
-                                rows,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-            if times[0] >= times[1] {
-                break;
-            }
-            best = rows;
-        }
-        Ok(best)
     }
 }

@@ -545,16 +545,12 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::matvec(self, stream, ty, w, q, y, n_in, n_out, n_batch) }?)
     }
 
-    unsafe fn measure_rows(
-        &self,
-        ty: GgmlType,
-        w: WeightPtr,
-        n_in: u32,
-        n_out: u32,
-        precision: Precision,
-    ) -> Result<u32> {
-        // SAFETY: as above.
-        Ok(unsafe { ares_cuda::Kernels::measure_rows(self, ty, w, n_in, n_out, precision) }?)
+    fn prepare_rows(&self) -> Result<()> {
+        Ok(ares_cuda::Kernels::prepare_rows(self)?)
+    }
+
+    fn rows_in_one_launch(&self, ty: GgmlType, n_out: u32) -> u32 {
+        ares_cuda::Kernels::rows_in_one_launch(self, ty, n_out)
     }
 
     unsafe fn matvec_rows(

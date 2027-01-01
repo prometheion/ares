@@ -237,22 +237,17 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_batch: u32,
     ) -> Result<()>;
 
-    /// Up to how many rows [`Kernels::matvec_rows`] is faster on the device than the tile kernels
-    /// for the matrix at `w` (`ares_cuda::Kernels::measure_rows`); 0 on a backend without it.
-    ///
-    /// # Safety
-    ///
-    /// As `ares_cuda::Kernels::measure_rows`.
-    unsafe fn measure_rows(
-        &self,
-        ty: GgmlType,
-        w: WeightPtr,
-        n_in: u32,
-        n_out: u32,
-        precision: Precision,
-    ) -> Result<u32> {
-        let _ = (ty, w, n_in, n_out, precision);
-        Ok(0)
+    /// Loads the kernels of [`Kernels::matvec_rows`] (`ares_cuda::Kernels::prepare_rows`).
+    fn prepare_rows(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Up to how many rows a wide step multiplies a matrix of `ty` with `n_out` rows in one launch
+    /// of [`Kernels::matvec_rows`] (`ares_cuda::Kernels::rows_in_one_launch`); 0 on a backend
+    /// without it.
+    fn rows_in_one_launch(&self, ty: GgmlType, n_out: u32) -> u32 {
+        let _ = (ty, n_out);
+        0
     }
 
     /// [`Kernels::matvec`] for a few more rows than a decode step has

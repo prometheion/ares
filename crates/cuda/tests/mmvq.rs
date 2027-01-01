@@ -450,10 +450,10 @@ fn a_row_gives_the_same_result_alone_and_in_a_batch() {
 }
 
 /// One launch for the rows of a step a little wider than a decode step (`Kernels::matvec_rows`)
-/// computes the same product: every type, 9 to 64 rows, matrices that end inside a thread block
+/// computes the same product: every type, 9 to 32 rows, matrices that end inside a thread block
 /// and rows that end inside a tile of 128 values.
 #[test]
-fn a_launch_of_9_to_64_rows_computes_the_dequantized_product() {
+fn a_launch_of_9_to_32_rows_computes_the_dequantized_product() {
     let Some(gpus) = gpus() else { return };
     let mut rng = Rng(0x3c6e_f372_fe94_f82b);
     for device in gpus {
@@ -466,8 +466,8 @@ fn a_launch_of_9_to_64_rows_computes_the_dequantized_product() {
                 (bv * 5, 37, 16),
                 (bv * 3, 64, 17),
                 (4096, 33, 32),
-                (bv * 9, 70, 40),
-                (2048, 300, 64),
+                (bv * 9, 70, 25),
+                (2048, 300, 32),
             ] {
                 if n_batch > Kernels::matvec_rows_most(ty) as usize {
                     continue;
@@ -541,7 +541,7 @@ fn bad_arguments_are_refused() {
         assert!(kernels.quantize_activations(&stream, p, p, 256, MAX_BATCH + 1).is_err());
         assert!(kernels.quantize_activations(&stream, p, p, 0, 1).is_err());
         let rows = |ty, rows| kernels.matvec_rows(&stream, ty, p, p, p, 256, 1, rows).is_err();
-        assert!(rows(GgmlType::Q4_K, 8) && rows(GgmlType::Q4_K, 65) && rows(GgmlType::F32, 17));
+        assert!(rows(GgmlType::Q4_K, 8) && rows(GgmlType::Q4_K, 33) && rows(GgmlType::F32, 17));
         // Alignment: Q4_K needs 16 bytes of the weights, IQ4_XS 8, Q8_0 2; the activations 16.
         assert!(kernels.matvec(&stream, GgmlType::Q4_K, p.offset(8), p, p, 256, 1, 1).is_err());
         assert!(kernels.matvec(&stream, GgmlType::IQ4_XS, p.offset(4), p, p, 256, 1, 1).is_err());
