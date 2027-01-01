@@ -300,7 +300,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.ahead.named.insert(key, (state, class));
         }
         if !read.is_empty() {
-            self.guesses.guess(&mut self.ram.sets, layer, &read, self.step);
+            self.queue_guesses(layer, &read, self.step);
         }
     }
 

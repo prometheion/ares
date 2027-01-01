@@ -99,7 +99,7 @@ use std::time::Instant;
 
 use ares_core::LedgerError;
 use ares_io::{Buffer, Class, Completion, ExpertMap, Read, Reader};
-use ares_weights::{ExpertHeat, GuessQueue, SlotSet, Start, Swap, Want};
+use ares_weights::{ExpertHeat, GuessQueue, SlotSet, Start, Swap, Verdict, Want};
 
 pub use balance::Balanced;
 pub use device::{CudaSlots, SlotDevice, SlotMemory, Slots, VRAM_PIECE};
@@ -785,6 +785,26 @@ fn ram_source(ram: &SlotSet, stats: &mut StoreStats, expert: u32) -> Source {
     } else {
         stats.miss_from_disk += 1;
         Source::Disk
+    }
+}
+
+/// [`ExpertStore::queue_guesses`] on the fields it takes, for code that holds a borrow of
+/// others.
+pub(super) fn guess_outside(
+    guesses: &mut GuessQueue,
+    vram: &[SlotSet],
+    ram: &mut [SlotSet],
+    layer: usize,
+    experts: &[u32],
+    step: u64,
+) {
+    let outside: Vec<u32> = experts
+        .iter()
+        .copied()
+        .filter(|expert| !vram[layer].contains(*expert) && !vram[layer].is_loading(*expert))
+        .collect();
+    if !outside.is_empty() {
+        guesses.guess(ram, layer, &outside, step);
     }
 }
 
@@ -1494,8 +1514,17 @@ impl<D: SlotDevice> ExpertStore<D> {
             && self.layers.get(layer).is_some_and(|layer| !layer.drafter)
             && !experts.is_empty()
         {
-            self.guesses.guess(&mut self.ram.sets, layer, experts, self.step);
+            self.queue_guesses(layer, experts, self.step);
         }
+    }
+
+    /// Queues `experts` of `layer` for a read into RAM in step `step`, likeliest first, less
+    /// what VRAM holds or is loading: a guess exists to bring an expert to where a step can
+    /// take it, and a step takes such an expert from VRAM. Without this the drive read them
+    /// for nothing (on the 35B IQ3, 7607 of 8202 reads on a guess), in front of the rows of
+    /// the token table that every round waits for.
+    pub(super) fn queue_guesses(&mut self, layer: usize, experts: &[u32], step: u64) {
+        guess_outside(&mut self.guesses, &self.vram.sets, &mut self.ram.sets, layer, experts, step);
     }
 
     /// The links of a step that only drafted picked `counts[e]` times expert `e` of the
@@ -1527,7 +1556,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         outside.sort_by_key(|(expert, n)| (std::cmp::Reverse(*n), *expert));
         let experts: Vec<u32> = outside.into_iter().map(|(expert, _)| expert).collect();
-        self.guesses.guess(&mut self.ram.sets, layer, &experts, self.step + 1);
+        self.queue_guesses(layer, &experts, self.step + 1);
     }
 
     /// Adds routing to the heat: `counts[e]` rows of `layer` went to expert
@@ -1761,11 +1790,19 @@ impl<D: SlotDevice> ExpertStore<D> {
                 self.refresh_worth(layer);
             }
             let ahead = &self.ahead;
+            let vram = &self.vram.sets;
             let Some(started) = self.guesses.start_where(
                 &mut self.ram.sets,
                 &self.ram_worth,
                 self.step,
-                &mut |layer, expert| ahead.may_start(layer, expert),
+                // An expert that VRAM took since it was guessed is not read, and is not kept.
+                &mut |layer, expert| {
+                    if vram[layer].contains(expert) || vram[layer].is_loading(expert) {
+                        Verdict::Drop
+                    } else {
+                        ahead.may_start(layer, expert).map_or(Verdict::Wait, Verdict::Start)
+                    }
+                },
             ) else {
                 break;
             };
