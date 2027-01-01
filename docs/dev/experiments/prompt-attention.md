@@ -57,7 +57,32 @@ much off a layer of a dense model (1334 to about 1240 us at 4K). Largest differe
 
 ## Whole runs
 
-TABLE-RUNS
+RTX 4070, before and after in turn.
+
+| Run | Before | After | |
+| --- | ---: | ---: | ---: |
+| Attention, device ms a step of 512 rows, 14K prompt (`qwen4exp_run`) | 22.0 | 10.1 | halved |
+| The whole step, device ms | 210.9 | 198.3 | -6 % |
+| 14K prompt, second reading, s (`qwen4exp_run`, shared, 2 rounds) | 5.95 | 5.60 | -6 % |
+| Cold prompts of 14K to 17K through the server, s (exclusive, 2 rounds of 3) | 5.46 | 5.10 | -7 % |
+| Cold prompt of 58K, s (the same, 2 rounds of 1) | 23.6 | 20.3 | -14 % |
+| Four agents, turns a minute (exclusive, 5 rounds of 32 turns, every pair better) | 38.64 | 39.33 | +1.8 % |
+
+The server's runs have both parts of this page. The prompts ran before the measured share was mended (29 % of
+the rows' cells, now 56), the agents after. The 58K prompts scatter: in another run the build of
+before took 20.2 to 20.7 s, so their gain is not certain.
+
+Accuracy, logits of 128 rows behind prompts of 4K and 16K in code, German, prose and tool output:
+
+| Mean KL | Code 4K, 16K | German | Prose | Tools | All | Same first choice | NLL of the text |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| Before to after, K and V in `q8` | 0.0041, 0.0101 | 0.0100, 0.0088 | 0.0118, 0.0116 | 0.0013, 0.0022 | **0.0075** | 97.3 % | +0.001 |
+| `f16` to `q8`, both before | 0.0052, 0.0090 | 0.0130, 0.0114 | 0.0136, 0.0113 | 0.0025, 0.0026 | 0.0086 | 96.3 % | +0.002 |
+| `f16` before to `q8` after | 0.0059, 0.0100 | 0.0158, 0.0137 | 0.0151, 0.0121 | 0.0018, 0.0034 | 0.0097 | 96.2 % | +0.003 |
+
+The change is a little above the 0.007 set as the bar for prompts, and below what `q8` itself moves this
+model. The likelihood of the texts does not change within its error (0.005 to 0.02 a text). A mixture
+answers a small rounding with other picks of experts, which is likely most of this KL (not tested).
 
 ## What fell
 
