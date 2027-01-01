@@ -78,7 +78,11 @@ fn world_with(name: &str, mtp_by_default: bool, dflash: Option<&[u8]>) -> World 
     let hub = Hub::at(&server.origin, pace);
     let model = synthetic();
     let (trunk, block) = (trunk(&model), model.draft_bytes_named(EXPERTS, true));
-    let single = |path: &str, data: &[u8]| Single { source: SOURCE, file: file_of(path, data) };
+    let single = |path: &str, data: &[u8]| Single {
+        source: SOURCE,
+        file: file_of(path, data),
+        target_layers: &[],
+    };
     let files: &'static [File] = Box::leak(Box::new([file_of("model.gguf", &trunk)]));
     let named: &'static Named = Box::leak(Box::new(Named {
         name: "tiny",
@@ -1137,8 +1141,11 @@ fn a_named_model_without_an_mtp_block_refuses_mtp_and_points_at_its_dflash() {
             mtp: None,
             mtp_by_default: false,
             older_mtp: &[],
-            dflash: dflash
-                .then(|| Single { source: SOURCE, file: file_of("dflash.gguf", b"not a drafter") }),
+            dflash: dflash.then(|| Single {
+                source: SOURCE,
+                file: file_of("dflash.gguf", b"not a drafter"),
+                target_layers: &[],
+            }),
             tables: &[],
             family: &[],
             shape: "",
@@ -1682,7 +1689,7 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: &[],
-        mtp: Some(Single { source: SOURCE, file }),
+        mtp: Some(Single { source: SOURCE, file, target_layers: &[] }),
         mtp_by_default: true,
         older_mtp: older_mtp.leak(),
         dflash: None,

@@ -1989,15 +1989,17 @@ pub(crate) struct Outlook {
 
 /// What a load with `options` would do with the model of `gguf` on `devices` (CUDA devices, of
 /// which two can write each other's memory or not: `peers`), by the same placement and the same
-/// rule for the context, with `drafter_bytes` for the drafters, and the layers where `--split
-/// layer --shares` puts them. Nothing is measured: where a load measures how two devices share
-/// the layers or where a split by layers puts its bounds, a nominal choice stands in.
+/// rule for the context, with `drafter_bytes` for the drafters, whose DFlash drafter reads
+/// `dflash_layers`, and the layers where `--split layer --shares` puts them. Nothing is measured:
+/// where a load measures how two devices share the layers or where a split by layers puts its
+/// bounds, a nominal choice stands in.
 pub(super) fn outlook(
     gguf: &Gguf,
     options: &LoadOptions,
     devices: &[DeviceFacts],
     peers: bool,
     drafter_bytes: u64,
+    dflash_layers: &[u32],
     backend: Backend,
 ) -> Result<Outlook, LoadError> {
     let failed = |e: OpenError| match e.is_no_room() {
@@ -2038,6 +2040,11 @@ pub(super) fn outlook(
         max_slots: parallel,
         drafter_bytes,
         trees: plan::SERVED_TREES,
+        dflash_layers: if drafter_bytes > 0 {
+            dflash_layers.iter().map(|layer| *layer as usize).collect()
+        } else {
+            Vec::new()
+        },
         ..Options::default()
     };
     let total: Vec<(u64, u64)> = devices
@@ -3112,7 +3119,7 @@ mod tests {
             largest_buffer: u64::MAX,
         };
         let options = LoadOptions::new(path.to_str().unwrap());
-        let found = outlook(&gguf, &options, &[card], false, 0, Backend::Cuda);
+        let found = outlook(&gguf, &options, &[card], false, 0, &[], Backend::Cuda);
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(found.unwrap().context, trained as u32);
     }

@@ -1086,7 +1086,7 @@ fn get(
 ) -> Result<(), Unfetched> {
     let failed = |why: String| Unfetched::Failed(why);
     let downloads = dir.below(DOWNLOADS);
-    let Single { source, file } = single;
+    let Single { source, file, .. } = single;
     let there = downloads.there(source, file);
     // The download, and what is written of it while it is there: less than it again.
     ares_hub::fetch::has_room(&downloads, (file.bytes - there).saturating_add(file.bytes))

@@ -548,8 +548,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 self.opts.part.pass_rows
             ));
         }
-        self.opts.part.dflash_layers =
+        let layers: Vec<usize> =
             file.config.target_layers.iter().map(|layer| *layer as usize).collect();
+        if let Err(why) =
+            dflash_layers_refusal(&self.placement, &self.opts.part.dflash_layers, &layers)
+        {
+            return choice(why);
+        }
         self.dflash = Some(file);
         self.dflash_tap = tap.tap;
         Ok(self)
@@ -1316,6 +1321,22 @@ fn part_on(ordinals: &[u32], uuids: &[[u8; 16]], ordinal: u32, uuid: [u8; 16]) -
     ordinals.iter().zip(uuids).position(|(o, u)| *o == ordinal || (known && *u == uuid))
 }
 
+/// Why a mixture split by layers cannot take a DFlash drafter whose target layers its options
+/// did not name, or `Ok(())` where they match or no layer split holds the taps.
+fn dflash_layers_refusal(
+    placement: &Placement,
+    named: &[usize],
+    target: &[usize],
+) -> Result<(), String> {
+    if placement.tensor.is_none() && placement.n_devices() > 1 && named != target {
+        return Err(format!(
+            "a mixture split by layers counts its DFlash drafter's taps when it is placed: the \
+             options must name the drafter's target layers {target:?}, not {named:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Why a mixture cannot run its DFlash drafter on a device of its own under `placement` or
 /// without that drafter, or `Ok(())` when its own device is allowed.
 fn draft_device_refusal(placement: &Placement, mtp: bool, dflash: bool) -> Result<(), String> {
@@ -1367,6 +1388,35 @@ mod tests {
         assert!(said.contains("output head"), "{said}");
         let one = Placement { devices: vec![plan(true)], tensor: None, trial: None, layers: None };
         assert!(draft_device_refusal(&one, false, true).is_ok());
+    }
+
+    /// A layer split refuses a DFlash drafter whose target layers its options did not name, as
+    /// placement counted its taps from them. Matching layers pass, and one device needs none.
+    #[test]
+    fn with_dflash_refuses_a_layer_split_without_the_drafters_target_layers() {
+        let plan = |head: bool| DevicePlan {
+            layers: 0..4,
+            head,
+            weights: 0,
+            state: 0,
+            pools: 0,
+            step: 0,
+            slots: 0,
+            experts: 0,
+        };
+        let layer = Placement {
+            devices: vec![plan(false), plan(true)],
+            tensor: None,
+            trial: None,
+            layers: None,
+        };
+        let said = dflash_layers_refusal(&layer, &[], &[1, 3]).unwrap_err();
+        assert!(said.contains("split by layers") && said.contains("target layers"), "{said}");
+        assert!(said.contains("[1, 3]"), "{said}");
+        assert!(dflash_layers_refusal(&layer, &[1, 3], &[1, 3]).is_ok());
+        assert!(dflash_layers_refusal(&layer, &[1, 5], &[1, 3]).is_err());
+        let one = Placement { devices: vec![plan(true)], tensor: None, trial: None, layers: None };
+        assert!(dflash_layers_refusal(&one, &[], &[1, 3]).is_ok());
     }
 
     /// The drafter's own device is refused where the model has a part on it, by its number or,

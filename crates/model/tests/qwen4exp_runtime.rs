@@ -2927,6 +2927,34 @@ fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
     assert!(said.contains("layer by layer") && said.contains("512"), "{said}");
 }
 
+/// A mixture split by layers counts the DFlash drafter's taps when it is placed, so a model
+/// whose options did not name the drafter's target layers refuses it by name; naming them lets
+/// it take the drafter.
+#[test]
+fn a_dflash_drafter_is_refused_by_a_layer_split_that_did_not_name_its_layers() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let path = gguf_path(41);
+    let devices = open_devices(Placement::Layers);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::Layers, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let file = small_dflash();
+    let Err(refused) = inner.with_dflash(file.clone()) else {
+        panic!("a layer split without the drafter's tap layers took the DFlash drafter");
+    };
+    let said = refused.to_string();
+    assert!(said.contains("split by layers") && said.contains("target layers"), "{said}");
+    let gguf = Gguf::open(&path).unwrap();
+    let mut opts = options(Placement::Layers, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    opts.part.dflash_layers =
+        file.config.target_layers.iter().map(|layer| *layer as usize).collect();
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    inner.with_dflash(file).expect("the drafter fits the layers it names");
+}
+
 /// A pause of a pass split by layers while the device before waits in `await_room` leaves
 /// no parcel of the pass in the link: the last part takes the parcels already sent into its
 /// chunks before it pauses, the short request that cuts in reads its own rows, and the pass
