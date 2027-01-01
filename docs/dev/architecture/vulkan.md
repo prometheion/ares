@@ -2,8 +2,9 @@
 
 `ares-vulkan` gives the same surface as `ares-cuda` (devices, buffers, ordered work, events,
 kernels) on Vulkan 1.2 or newer. Its kernels are GLSL compute shaders (`crates/vulkan/shaders/`)
-held to the same references and tests as CUDA's. It is the backend for every GPU that the CUDA
-build does not run ([overview.md, "Scope"](overview.md#scope)).
+held to the same references and tests as CUDA's. It is the backend for the GPUs CUDA and HIP do not
+run ([overview.md, "Scope"](overview.md#scope)). It follows CUDA no further than those GPUs need
+(owner, 2027-01-01).
 
 - The server takes Vulkan devices with `--backend vulkan`, or where the CUDA driver reports no
   device of a class the build runs, and where the driver is older than the build needs
@@ -116,22 +117,15 @@ its place that is up to 2.5 % faster (#533;
 
 - **Whom it meets.** Only NVIDIA cards that run through Vulkan: AMD's and Intel's drivers are
   others, and the NVIDIA classes the CUDA build runs go through CUDA, whose kernels keep their speed.
-- **When.** Once for each pipeline that runs much, from about 4 s of work on, so in the first
-  minutes after a load. When the driver begins varies from start to start.
-- **How to tell.** A line of `--step-profile 1` has a few kernels at about four times their usual
-  time and the others as ever, at full clocks; the process has a thread `[vkrt] Analysis` that is
-  busy while the card is. `vk_steady_bench` (`crates/vulkan/examples`) shows it without a model.
-- **What does not stop it.** `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`, capturing the
-  compiler's statistics, a pipeline cache of one's own, pipelines from binaries
-  (`VK_KHR_pipeline_binary`), `VK_NV_device_diagnostics_config`. The driver documents no switch.
-- **What does.** Shader objects (`VK_EXT_shader_object`) are not profiled: with every kernel made
-  as one, 18 of 18 prompts were within 1.1 %. That would be a second way to make and bind every
-  kernel, for one driver, so it is not built.
+- **The rest** (when it begins, how to tell it in a `--step-profile 1` line, what does not stop it,
+  and that shader objects would) is in the record, which also names the bench that showed it
+  without a model, `vk_steady_bench`, removed on 2027-01-01 with the NVIDIA cards that CUDA runs
+  (#42).
 
 Anything measured on a device can meet such a moment, on any vendor's (another program's work, a
 clock on its way up). So what is measured at load is measured in passes, not in rounds one after
-another (`ares_core::timing::Least` and `in_passes`): [the layouts](devices.md#weight-layouts-measured-at-load)
-and [the price of a step](speculation.md#the-price-of-a-step-is-a-table).
+another (`ares_core::timing::Least` and `in_passes`): [the price of a step](speculation.md#the-price-of-a-step-is-a-table)
+(and, on CUDA, [the layouts](devices.md#weight-layouts-measured-at-load)).
 
 ### Queues and devices
 
@@ -187,58 +181,54 @@ decode kernels, written for the 32 lanes of a cluster, spilled hundreds of them.
 - The load log names every Vulkan device's driver, the width its pipelines require, the range a
   pipeline may require, whether the tile kernels require 32 apart, and its cooperative matrices.
 
-**Test switches** (`ares_vulkan::test_devices`; the server takes the subgroup, plain and check switches too, with a warning):
+**Test switches** (`ares_vulkan::test_devices`; the server takes the subgroup and plain switches too, with a warning):
 
 | Switch | Effect |
 | --- | --- |
 | `ARES_TEST_VULKAN_SUBGROUP=<n>` | require width `n` in every pipeline where the device can run it (devices that cannot are skipped; 16 and 64 on NVIDIA); also on a one-width device, so the required-width path runs there. 16 or 8 on a device with narrow warps is the width of the kernels that have the form, whatever the statistics say; the others keep 32 |
 | `ARES_TEST_VULKAN_NO_DOUBLES=1` | hide `shaderFloat64`, so the sampler runs on its doubles made of 64-bit integers |
 | `ARES_TEST_VULKAN_PLAIN=1` | hide the cooperative matrices, so the paths without them run |
-| `ARES_TEST_VULKAN_CHECK_MATRICES=1` | check the cooperative matrices against the host at load on every device, also where the gate trusts the driver, so the check runs on the cards there are (`ares_vulkan::check_cooperative_matrices`) |
 | `ARES_TEST_VULKAN_DEVICE=<name>` | pick a device by name; also lists CPU devices, which the engine never uses (lavapipe: width 8 by default, 4 or 16 with `LP_NATIVE_VECTOR_WIDTH`, never 32, and 32 KiB of shared memory, so it runs only the first kernels; tests that need more skip it with the reason) |
 
 ### Cooperative matrices: which drivers
 
 A device's cooperative matrices (`VK_KHR_cooperative_matrix`) are used only where its driver and
-architecture are not known to fail with them, and are checked against the host where they are
-not known to be right. **The verdict comes from what the device reports** (`gate.rs`,
-`MatrixGate`), never from its name: the vendor id, `VkDriverId`, the subgroup range, and the
-properties each architecture shows in (`VK_AMD_shader_core_properties`,
-`VK_NV_shader_sm_builtins`, `VK_EXT_shader_float8`, the integer dot product's accelerated bits).
-The classes and the drivers' faults are llama.cpp's (`get_device_architecture`,
+architecture are not known to fail with them, and every device that has them is checked against
+the host at load: the gate trusts no driver, NVIDIA's included (since 2027-01-01). **The verdict
+comes from what the device reports** (`gate.rs`, `MatrixGate`), never from its name: the vendor
+id, `VkDriverId`, the subgroup range, and the properties each architecture shows in
+(`VK_AMD_shader_core_properties`, `VK_EXT_shader_float8`, the integer dot product's accelerated
+bits). The classes and the drivers' faults are llama.cpp's (`get_device_architecture`,
 `ggml_vk_khr_cooperative_matrix_support`, `ggml_vk_integer_dot_broken`; `THIRD-PARTY-NOTICES`);
-the split of the later NVIDIA cards from Turing and the check at load are Ares's.
+the check at load is Ares's.
 
 | Driver | Architecture | Verdict |
 | --- | --- | --- |
-| NVIDIA's proprietary driver | after Turing (`shaderWarpsPerSM` not 32): the RTX 30 and 40 cards, where the kernels ran; later cards by the same property | trusted |
-| NVIDIA's proprietary driver | Turing (32 warps per SM) | checked at load: NVIDIA's compiler has miscompiled coopmat1 attention there (llama.cpp avoids it) |
-| NVK, and NVIDIA's without the SM builtins | any | checked |
+| NVIDIA's proprietary driver, NVK | any (on Turing NVIDIA's compiler has miscompiled coopmat1 attention: llama.cpp avoids it there) | checked |
 | AMD's proprietary driver, AMDVLK | GCN, RDNA1, RDNA2, or not told | off: the driver reports them on every GPU; the units exist from RDNA3 |
 | AMD's proprietary driver, AMDVLK | RDNA3, RDNA4 | checked |
 | RADV and other AMD drivers | any | checked |
-| Intel's Windows driver | Xe1, discrete (Arc A-series) | off: it fails llama.cpp's backend tests with them (Ares is Linux-only; the fact stays in one place) |
-| Other Intel drivers (ANV) and Xe1 integrated | any | checked: Arc output corruption is reported against llama.cpp (#31828, #34341) |
+| Intel's drivers (ANV) | any | checked: Arc output corruption is reported against llama.cpp (#31828, #34341) |
 | Qualcomm | not Adreno with matrix units (`VK_QCOM_cooperative_matrix_conversion`) | off: only Gen 6 and later run them right and fast |
 | Qualcomm | Adreno with matrix units | checked |
 | Every other (Apple, ARM, lavapipe, ...) | any | checked |
 
 **Off** gives the device an empty list of shapes, as `ARES_TEST_VULKAN_PLAIN` does: the extension
-is not enabled, and every prompt kernel takes the tiles in shared memory. **Checked** and
-**trusted** use the shapes as reported; the log line of each device says which and why
+is not enabled, and every prompt kernel takes the tiles in shared memory. **Checked** uses the
+shapes as reported where the check passes; the log line of each device says which and why
 (`cooperative matrices 16x16x16 F16*F16+F32=F32 (...)`, or `cooperative matrices off: ...`).
 
 The architecture classes: AMD by the subgroup range (none: GCN; 64 only: GCN; 32 to 64 with 20
 wavefronts per SIMD: RDNA1, with float8: RDNA4, with the mixed signedness dot product
 accelerated: RDNA3, else RDNA2), Intel by the least subgroup width (16: Xe2, and Xe3; 8 with the
-signed dot product accelerated: Xe1), NVIDIA by the extension and the warps (no extension: before
-Turing; 32 warps per SM: Turing; more: after Turing), Qualcomm by the conversion extension.
+signed dot product accelerated: Xe1), Qualcomm by the conversion extension. NVIDIA's cards are
+told by no class: the check at load decides.
 
-**The check at load** (`prefill/check.rs`). On a checked device `Prefill::load` multiplies one
+**The check at load** (`prefill/check.rs`). On a device with matrices `Prefill::load` multiplies one
 problem on each matrix path the device has, before the family is chosen, and compares it with the
 host's product. A path that is wrong is not used; the load's probe then races the cooperative
-tiles against the tiles in shared memory as before, and on a checked device a probe that cannot
-run means the tiles (on a trusted one it keeps the matrices).
+tiles against the tiles in shared memory as before, and a probe that cannot run means the
+tiles.
 - *The problem* is fixed and the same on every device: a Q4_K matrix of 160 rows of 1024 values
   (rows scaled by 2^((row mod 7) - 3)) times 80 rows of activations (scaled by
   2^((row mod 5) - 2)), made by a xorshift generator. That is two whole tiles and a partial one
@@ -268,11 +258,8 @@ run means the tiles (on a trusted one it keeps the matrices).
   (`cooperative matrices checked at load against the host: f16 at 3 % of the limit, int8 at 1 %
   of the limit`), or that it failed and what serves instead (the f16 kernels are named only
   where the device has them, and as running on the tiles where the probe picked those).
-- *The device layouts' kernels* need no check of their own: they load only where
-  `check_register_operand` and `check_near_operands` pass, which already run real products
-  against an expected result, and only where the f16 path passed.
 - *Cost*: about 13 M multiply-adds on the host and three small launches at load; under 1 MiB
-  of transient buffers, freed before `load` returns. Nothing on a trusted device.
+  of transient buffers, freed before `load` returns.
 
 **The integer dot product** is refused for the weight kernels on Turnip (Mesa) on Adreno 6xx
 (the top byte of the device id is 6): it computes the packed 8-bit product wrong (Mesa work item
@@ -285,7 +272,8 @@ run means the tiles (on a trusted one it keeps the matrices).
 - Intel's Windows specialization constants and warptiles: Windows-only and tied to llama.cpp's
   shaders.
 - Turing's coopmat1 attention bug: Ares has no attention on cooperative matrices. A future one
-  must read `Physical::architecture` and stay off on Turing.
+  needs a check of its own at load: the prefill's check covers only the prefill's kernels, and
+  the gate no longer tells NVIDIA's architectures (Turing runs on CUDA).
 - Coopmat1 attention's need of full subgroups: no such kernel.
 
 ### Exact division
@@ -395,8 +383,8 @@ never a protected type or AMD's uncached one. The choice is the same on RADV wit
 resizable BAR (held by host tests on RADV's tables). That is no promise of video memory: RADV asks amdgpu
 for "video or system memory", amdgpu puts a new buffer that does not fit in the free video memory
 of that instant into GTT (whole, evicting nothing) and never moves it back; memory freed a moment
-earlier comes back from a worker after unmapping. (The layout chooser's probe freed just before
-the weights' arena could leave all weights in system memory for the life of the process.)
+earlier comes back from a worker after unmapping. (A probe that freed its memory just before the
+weights' arena could leave all weights in system memory for the life of the process.)
 
 So an allocation of fresh memory of 32 MiB or more:
 
@@ -455,8 +443,7 @@ buffer is refused by name before the driver is asked (#257).
   contiguous). A single tensor above the limit is refused by name. On CUDA, and under the limit,
   it is one buffer.
 - Both pipelines' weight arenas are `Arena`s (`dense/load.rs`, `mixture/load.rs`; the 27B's
-  6.4 GiB are two buffers on ANV). A matrix rearranged into the device layout takes its file form's
-  moment at the end of the arena only where that lies in one buffer, else in a scratch buffer.
+  6.4 GiB are two buffers on ANV).
 - K and V pages are one buffer per device: the plan holds the pool under the largest buffer
   (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold, and a named
   context past it is refused. The mixture's pool of K/V and the indexer's keys likewise
@@ -489,16 +476,20 @@ buffer is refused by name before the driver is asked (#257).
 No direct route between two cards works on this machine's driver: an exported allocation is
 imported by the other card without an error and carries no data. Worse, the import is memory the
 importer already holds for something else, so a probe that wrote through it corrupted that memory.
-**The owner writes and the importer reads** (`Shared::exported`). Sums go through host pages both
-cards import, at the speed of CUDA's host route. Direct routes are built and untested for lack of
-hardware.
+A route into another card's memory (`Route::Peer`, with the sum kernels and the push kernels that
+wrote into it) was built for a driver that might honour the import; it never ran on a card and was
+removed on 2027-01-01 (#42), with the tensor split's sum, which the server refuses on Vulkan. It
+was tried first, and on two AMD cards (RADV, which imports across cards) it might have worked; it
+never ran on one, and the owner accepted the loss: two AMD cards on RADV now take the staged route,
+slower than a direct one, as AMD's cards run through HIP. What a mesh has is the hand-over of a
+split by layers, through host pages both cards import (two NVIDIA cards), at the speed of CUDA's
+host route.
 
 A split by layers hands its rows over on the best route each pair of neighbours has; a mesh finds it
 by a real exchange when it is made, and the load log names it (`link 0 -> 1: rows go ...`):
 
 | Route | Needs | Which cards |
 | --- | --- | --- |
-| Straight into the other's memory (`Peer`) | memory exported by one driver and imported by the other | RADV between two AMD cards may have it; none here |
 | Host memory both reach (`Host`) | host pages both import, and semaphores one shares with the other (one driver) | two NVIDIA cards |
 | The host copies (`Staged`) | nothing | everything else: an AMD card beside any other (AMD's drivers take no host pages, #438), and cards of two vendors, whose drivers share no semaphore |
 
@@ -521,8 +512,8 @@ same care at shutdown.
 A device is opened with `VK_EXT_device_fault` where it lists the extension and its `deviceFault`
 feature (the vendor's binary dump, `deviceFaultVendorBinary`, is not asked for: nothing decodes
 it). Qualcomm's own driver is left out: its `vkGetDeviceFaultInfoEXT` crashed on an Adreno 840
-(llama.cpp #30649, `gate::fault_reports_safe`). The load log says per device whether it reports
-faults. Enabling it changes no kernel and no submission: the GPU tests run unchanged with it on.
+(llama.cpp #30649, `gate::fault_reports_safe`). The load log says per device whether it
+reports faults. Enabling it changes no kernel and no submission: the GPU tests run unchanged with it on.
 
 The device asks the driver (the counts, then the description, the address faults and the vendor
 faults) only after it has been found lost, because the specification allows
@@ -565,17 +556,19 @@ extension on the RTX cards:
 
 | Family | Shaders | Types | Rows |
 | --- | --- | --- | --- |
-| Decode kernels, file layout | `mmvq_<type>` (written by `build.rs` from a table), `mmvf_<type>.comp` (a shader per activation-row count 1 to 8, `-DARES_NB`) | all 28 | up to 8 |
-| Device layout | `mml_repack.glsl` (rearranges into `ares_quant::layout`'s bytes), `mml_near.glsl`, `mml_wide.glsl` (per type and shape) | the twelve of CUDA's device layout | every count, from one row |
-| Tiles on cooperative matrices, file layout | `mm_f_<type>`, `mm_h_<type>` (from a table of `build.rs` too; f16 paths with f32 / f16 sums: `mm_f16_core.glsl` and the decoders `mmd_<type>.glsl`); the int8 path for Q4_K only (`mm_q4_K.comp`) | every type | many |
-| Tiles in shared memory, file layout | `mm_tf_<type>`, `mm_th_<type>` (generated from `mm_tile_head.glsl` and `mm_tile_core.glsl`) | all with a decoder | many, devices without cooperative matrices |
+| Decode kernels | `mmvq_<type>` (written by `build.rs` from a table), `mmvf_<type>.comp` (a shader per activation-row count 1 to 8, `-DARES_NB`) | all 28 | up to 8 |
+| Tiles on cooperative matrices | `mm_f_<type>`, `mm_h_<type>` (from a table of `build.rs` too; f16 paths with f32 / f16 sums: `mm_f16_core.glsl` and the decoders `mmd_<type>.glsl`); the int8 path for Q4_K only (`mm_q4_K.comp`) | every type | many |
+| Tiles in shared memory | `mm_tf_<type>`, `mm_th_<type>` (generated from `mm_tile_head.glsl` and `mm_tile_core.glsl`) | all with a decoder | many, devices without cooperative matrices |
 | Exact products | `mmvx.glsl` with `weight_value.glsl` | all 28 | few (see below) |
 
-- **One upload format serves both backends**: the device layout is rearranged by a shader into the
-  same bytes as CUDA's, tested byte for byte against `ares_quant::layout`.
-- The device layout's kernels use a table per device from a measurement at load, with CUDA's API
-  (`coop_rate_*.comp` measures the matrices' own rate wherever the device has f16 cooperative
-  matrices).
+- **No device layout.** CUDA rearranges matrices into `ares_quant::layout`'s bytes for its tensor
+  cores; Vulkan does not (#42, 2027-01-01): every matrix lies as in the file, in every product. What
+  the rearranged layouts gave an NVIDIA card through Vulkan is gone on purpose (the cards CUDA runs
+  are to run through CUDA): a prompt and a batched decode read slower there (8 rows 24.0 ms with the
+  layout, 40.7 without; 16 rows 33.6 and 96.8; 64 rows 68.1 and 102.4; one row equal, 27B passes,
+  `experiments/vulkan-kernels.md`, 2026-11-11).
+- `coop_rate_*.comp` measures the matrices' own rate where they serve the f16 paths; where the
+  tiles won the probe, the rate of the tiles' sums is measured instead (`accumulation_ms`).
 
 ### Prompts without cooperative matrices
 
@@ -592,10 +585,12 @@ fused multiply-adds on f16 pairs).
 
 - **Choice**: a probe at load (a Q4_K matrix of 1024 x 4096 by 256 rows, best of three): f32 sums
   within a third of the f16 sums' time serve, as `tensor_cores_full_rate` decides on cooperative
-  matrices.
+  matrices. A card whose ratio lies near 1.3 takes either from one load to the next (an RTX 4070
+  on tiles measures 1.27 to 1.30): the rounding of every fast product follows, so the tests that
+  hold picks to a limit pin the sums (`ares_vulkan::pin_fast_sums`) and run both.
 - **A device with both families** takes the faster for the f16 paths by the same probe with f32
-  sums (`Kernels::prefill_family`, in the load log's line of products). The int8 kernel and the
-  device layouts stay on cooperative matrices. A device whose cooperative matrices do int8 but not
+  sums (`Kernels::prefill_family`, in the load log's line of products). The int8 kernel stays on
+  cooperative matrices. A device whose cooperative matrices do int8 but not
   f16 keeps int8 for `Precision::Fast` (Q4_K; its other types take the f16 tiles).
 - **Needs** f16 arithmetic (`shaderFloat16`, switched on wherever a device has it) and 38912 bytes
   of shared memory, no subgroup operation. So their pipelines require no width (`Lanes::Any` in
@@ -717,9 +712,8 @@ them, their bits.
   from an f16 value, in the normal and in the subnormal range, 7e-5 to 4e-4 from unrounded or
   cut ones) holds both kernels to it.
   The matrices are the attention's kernel where three things are so: the device has cooperative
-  matrices of f16 that the load trusts (`Kernels::f16_matrices`: the shapes are there and, on a
-  driver and architecture not known to compute them right, the prefill's check against the
-  host passed), the subgroup is 32 wide and the shared memory suffices (25 856 bytes, which a
+  matrices of f16 that the load trusts (`Kernels::f16_matrices`: the shapes are there and the
+  prefill's check against the host passed), the subgroup is 32 wide and the shared memory suffices (25 856 bytes, which a
   test holds to the compiled shader's workgroup variables); and the load ran both kernels on a
   made-up problem of 16 heads over 2001 patches and found the matrices within 5e-3 of the
   tiles (relative root of the summed squares) and faster on it (best of three launches each).
@@ -729,7 +723,7 @@ them, their bits.
   are faster. The log of each load names what was found, on the device that runs the tower:
   `device 0: the image tower: the attention runs on cooperative matrices (measured at load on
   2001 patches of 16 heads: 1.36 ms on matrices, 2.61 ms on tiles, 1.6e-5 apart)` (an RTX
-  4070), or `on tiles in shared memory (<why>)` with the reason (no trusted matrices, a
+  4070), or `on tiles in shared memory (<why>)` with the reason (no matrices that pass the check, a
   subgroup other than 32, too little shared memory, a result too far from the tiles', or
   matrices that are not faster, with both times). The check is eight launches of 1 to 4
   ms (a first of each kernel, which makes its pipeline, and three timed) and the pipelines the
@@ -753,7 +747,7 @@ them, their bits.
 - **Padding.** The weight kernels of this backend take inputs in steps of 64 values, CUDA's in
   steps of 32 (`Kernels::matmul_input_multiple`): `ffn_down` has 4304 inputs, so its rows are
   padded to 4352 here and 4320 there, and the plan of the tower's VRAM works the sizes out
-  per backend (`Layout`).
+  per backend.
 - **Streams.** One queue per device: the tower's copy stream and its compute stream are recording
   contexts, which the events order (a wait on an event not yet recorded returns at once, so the
   pass records the upload of a unit before the launches that read it, as on CUDA). The weights'
@@ -855,9 +849,8 @@ from the host), so the load needs `shaderFloat64` and refuses a device without i
 selector decodes every weight type `weight_value.glsl` takes.
 The draft tree (`dflash_tree.comp`) is CUDA's walk of one thread, on invocation 0 of a workgroup
 of 32 per sequence.
-The drafter's matrices lie in the device layout where their type has one and the device the kernels
-for it (`Kernels::layout_for`), as on CUDA. A product of more than 8 rows of a matrix in the file's
-layout (Muse Glimmer's BF16 ones, the draft head; every one on a device without cooperative
+The drafter's matrices lie in the file's layout, as all of Vulkan's do. A product of more than 8 rows
+of a matrix (Muse Glimmer's BF16 ones, the draft head; every one on a device without cooperative
 matrices) takes the tile kernels where the device has them for the weight's type, else the decode
 kernels 8 rows at a time (`Drafter::product_at`). The tile kernels of every type but Q4_K round the activations to f16
 where the decode kernels and CUDA's tiles of most types round them to int8, so the drafts of a wide
@@ -897,7 +890,7 @@ CUDA's arguments and is held to the same references.
 | Shared expert's gate | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA's pooled keys, block scores, picks handed to the attention plan | has |
 | N-gram rows | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows, gate, convolution and history | has, every type |
-| Two devices on every layer | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory | missing: needs a peer route ([the mesh](#two-devices-the-mesh)) |
+| Two devices on every layer | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory | missing: no route into a peer's memory ([the mesh](#two-devices-the-mesh)) |
 | MTP block | the families above | the draft block's layer | nothing beyond them |
 | Sampler and drafts | the chain, `draft_put`, `draft_rows` | the device-side draft chain | has |
 

@@ -8,7 +8,7 @@ its own where the kernels use what Turing lacks of Ampere (#26; how they work:
 | --- | --- |
 | Correct | held to the reference on an RTX 4070 and an RTX 3060, in a test build that compiles the Turing paths for those cards |
 | Built | all 20 modules, the server, the tests and the benches build for sm_75 |
-| Run on a Turing card | never |
+| Run on a Turing card | no suite or bench ever (a tester's RTX 2080 Ti served Flash-Next, [#26](https://github.com/prometheion/ares/issues/26); the report names no backend) |
 | Tuned | not at all |
 
 This page is for someone with a Turing card. One script does the work: whether the kernels compute

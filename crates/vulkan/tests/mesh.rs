@@ -1,5 +1,5 @@
-//! Tests of several devices working together: sums and lanes over every route
-//! that works on this machine.
+//! Tests of several devices working together: lanes over every route that works on this
+//! machine.
 //!
 //! They open every GPU, so they run only when `ARES_TEST_VULKAN=1` is set (and
 //! need at least two devices):
@@ -10,16 +10,14 @@
 //!
 //! Which routes exist depends on the driver; the tests run on all that the
 //! mesh builds and verifies, and say which in their output (`--nocapture`).
-//! The tests take a lock because collectives of different meshes over the same
-//! devices must be enqueued in one order on all of them: two test threads
-//! enqueuing sums on the same GPUs at once could leave each GPU spinning in
-//! the kernel of a different sum.
+//! The tests take a lock because the lanes of different meshes over the same devices must be
+//! enqueued in one order on all of them.
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ares_vulkan::{
-    Device, DeviceBuffer, DevicePtr, HostPages, Kernels, Lane, Mesh, Route, SharedTimeline, Stream,
-    Wait, device_count, device_groups,
+    Device, DeviceBuffer, HostPages, Kernels, Lane, Mesh, Route, SharedTimeline, Stream, Wait,
+    device_count,
 };
 
 /// Two devices, opened to spin while they wait, shared by all tests; `None`
@@ -43,27 +41,6 @@ fn pair() -> Option<(&'static [Device], MutexGuard<'static, ()>)> {
     Some((devices, LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
 }
 
-/// A small deterministic generator, so failures reproduce.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A value in [-1, 1).
-    fn unit(&mut self) -> f32 {
-        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-
-    fn values(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| self.unit() * scale).collect()
-    }
-}
-
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -81,11 +58,7 @@ fn upload_f32(device: &Device, values: &[f32]) -> DeviceBuffer {
 }
 
 /// The sets of devices the exchanges are tested on: both GPUs, and the first
-/// GPU twice (two logical devices of one GPU). The second set is what a direct
-/// route can be tested on where the GPUs of the machine cannot share memory:
-/// devices of one GPU can, and everything built on that (the memory exported by
-/// one and imported by the other, kernels that write into it and poll it) is
-/// the same code.
+/// GPU twice (two logical devices of one GPU).
 fn device_sets(gpus: &[Device]) -> Vec<(&'static str, Vec<Device>)> {
     vec![
         ("both GPUs", gpus.to_vec()),
@@ -103,18 +76,15 @@ fn routes_that_work(devices: &[Device]) -> Vec<Route> {
     // A device that takes no host pages (AMD's drivers, or any device under
     // `ARES_TEST_VULKAN_HOST_PAGES=allocated`, #438) has no host route.
     let refuses = devices.iter().any(|d| !d.imports_host_pages());
-    for route in [Route::Peer, Route::Host, Route::Staged] {
-        match Mesh::with_route(devices, 4096, route) {
+    for route in [Route::Host, Route::Staged] {
+        match Mesh::with_route(devices, route) {
             Ok(_) => {
                 assert!(!(refuses && route == Route::Host), "the host route needs host pages");
                 working.push(route)
             }
             Err(error) => {
                 eprintln!("  {route:?} does not work on these devices: {error}");
-                assert!(
-                    route == Route::Peer || (route == Route::Host && refuses),
-                    "the {route:?} route must work: {error}"
-                );
+                assert!(route == Route::Host && refuses, "the {route:?} route must work: {error}");
             }
         }
     }
@@ -124,15 +94,15 @@ fn routes_that_work(devices: &[Device]) -> Vec<Route> {
 #[test]
 fn a_mesh_takes_the_best_route_that_works_and_says_why_it_did_not_take_the_others() {
     let Some((gpus, _guard)) = pair() else { return };
-    let mesh = Mesh::new(gpus, 4096).unwrap();
-    eprintln!("mesh: {mesh:?}, peer kind {:?}, notes {:?}", mesh.peer_kind(), mesh.notes());
+    let mesh = Mesh::new(gpus).unwrap();
+    eprintln!("mesh: {mesh:?}");
     for (route, why) in mesh.rejected() {
         eprintln!("  not {route:?}: {why}");
     }
     let working = routes_that_work(gpus);
     eprintln!("routes that work: {working:?}");
     // The staged route needs nothing but host memory, and the mesh takes the
-    // first route in the order Peer, Host, Staged that works.
+    // first route in the order Host, Staged that works.
     assert!(working.contains(&Route::Staged));
     assert_eq!(mesh.route(), working[0]);
     // Where a device takes no host pages the mesh does not take the host route and says why.
@@ -144,8 +114,9 @@ fn a_mesh_takes_the_best_route_that_works_and_says_why_it_did_not_take_the_other
     }
     // What it did not take it rejected with a reason, and a rejected route is
     // refused when asked for, as an unsupported device and not as a mistake.
-    for route in [Route::Peer, Route::Host] {
-        let refused = Mesh::with_route(gpus, 4096, route);
+    let route = Route::Host;
+    {
+        let refused = Mesh::with_route(gpus, route);
         let listed = mesh.rejected().iter().any(|(r, why)| *r == route && !why.is_empty());
         assert_eq!(
             refused.is_err(),
@@ -159,257 +130,8 @@ fn a_mesh_takes_the_best_route_that_works_and_says_why_it_did_not_take_the_other
         }
     }
     // Wrong requests are mistakes.
-    assert!(Mesh::new(&[], 16).is_err());
-    assert!(Mesh::new(gpus, 0).is_err());
-    assert!(Mesh::new(&[gpus[0].clone(), gpus[0].clone()], 16).is_err());
-    for group in device_groups().unwrap() {
-        assert!(group.len() > 1);
-    }
-}
-
-/// The sum of `partials` on the CPU, in device order: what every device must
-/// hold, bit for bit.
-fn expected_sum(partials: &[Vec<f32>]) -> Vec<f32> {
-    (0..partials[0].len())
-        .map(|i| partials[1..].iter().fold(partials[0][i], |sum, p| sum + p[i]))
-        .collect()
-}
-
-/// Sums of random values, in place and into other buffers, for sizes from one
-/// value to several MiB, on one route; every device must hold the bitwise sum
-/// in device order.
-fn exact_sums(devices: &[Device], route: Route, sizes: &[u32]) {
-    let max = *sizes.iter().max().unwrap();
-    let mesh = Mesh::with_route(devices, max, route).unwrap();
-    let streams: Vec<Stream> = devices.iter().map(|d| Stream::new(d).unwrap()).collect();
-    let stream_refs: Vec<&Stream> = streams.iter().collect();
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for &n in sizes {
-        let partials: Vec<Vec<f32>> =
-            (0..devices.len()).map(|_| rng.values(n as usize, 3.0)).collect();
-        let want = expected_sum(&partials);
-
-        // In place.
-        let buffers: Vec<DeviceBuffer> =
-            devices.iter().zip(&partials).map(|(d, p)| upload_f32(d, p)).collect();
-        let pointers: Vec<DevicePtr> = buffers.iter().map(DeviceBuffer::ptr).collect();
-        // SAFETY: whole buffers of `n` values on their devices, alive past the
-        // synchronisation below.
-        unsafe { mesh.sum_f32(&stream_refs, &pointers, n).unwrap() };
-        // The sum into other buffers, the partials left alone.
-        let outs: Vec<DeviceBuffer> =
-            devices.iter().map(|d| DeviceBuffer::new(d, u64::from(n) * 4).unwrap()).collect();
-        let out_pointers: Vec<DevicePtr> = outs.iter().map(DeviceBuffer::ptr).collect();
-        let fresh: Vec<DeviceBuffer> =
-            devices.iter().zip(&partials).map(|(d, p)| upload_f32(d, p)).collect();
-        let fresh_pointers: Vec<DevicePtr> = fresh.iter().map(DeviceBuffer::ptr).collect();
-        // SAFETY: as above; the output buffers do not overlap the partials.
-        unsafe { mesh.sum_f32_to(&stream_refs, &fresh_pointers, &out_pointers, n).unwrap() };
-        for stream in &streams {
-            stream.synchronize().unwrap();
-        }
-        for (d, buffer) in buffers.iter().enumerate() {
-            let got = read_f32(buffer, n as usize);
-            let wrong = got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
-            assert_eq!(wrong, 0, "{route:?}, {n} values, in place on device {d}: {wrong} differ");
-        }
-        for (d, (out, partial)) in outs.iter().zip(&fresh).enumerate() {
-            let got = read_f32(out, n as usize);
-            let wrong = got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
-            assert_eq!(
-                wrong, 0,
-                "{route:?}, {n} values, into another buffer on device {d}: {wrong} differ"
-            );
-            // The partial was left as it was.
-            let kept = read_f32(partial, n as usize);
-            assert_eq!(kept, partials[d], "{route:?}: the partial of device {d} changed");
-        }
-    }
-}
-
-#[test]
-fn every_device_gets_the_bitwise_same_sum_from_one_value_to_several_mib() {
-    let Some((gpus, _guard)) = pair() else { return };
-    // A single value; sizes around the push kernels' limit; and several MiB.
-    let sizes = [1, 7, 255, 2560, 65_537, 131_072, 131_073, 400_000, 2_097_152 + 5];
-    for (label, devices) in device_sets(gpus) {
-        for route in routes_that_work(&devices) {
-            eprintln!("exact sums over {route:?} on {label}");
-            exact_sums(&devices, route, &sizes);
-        }
-    }
-}
-
-#[test]
-fn three_devices_get_the_same_bits_as_two() {
-    let Some((gpus, _guard)) = pair() else { return };
-    // A third logical device on the first GPU: the copy path takes any number
-    // of devices, and the order in which partials are added must not depend
-    // on which device does the adding.
-    let mut devices = gpus.to_vec();
-    devices.push(Device::open_with(0, Wait::Spin).unwrap());
-    for route in [Route::Host, Route::Staged] {
-        if Mesh::with_route(&devices, 1024, route).is_err() {
-            eprintln!("{route:?} does not work for three devices here");
-            assert_eq!(route, Route::Host, "the staged route works with any devices");
-            continue;
-        }
-        eprintln!("three devices over {route:?}");
-        exact_sums(&devices, route, &[1, 1000, 70_000, 300_000]);
-    }
-}
-
-/// A chain of sums across the devices, enqueued in one go: each round adds the
-/// sum of all partials into every device's, and the next round builds on that.
-/// After `rounds` rounds each device must hold the initial sum times
-/// `devices ^ (rounds - 1)` in every value, which only comes out right if every
-/// exchange saw exactly the values of its own round (no device read a partial
-/// too early or too late).
-fn sums_chain(devices: &[Device], route: Route, n: u32, rounds: u32) {
-    let mesh = Mesh::with_route(devices, n, route).unwrap();
-    let streams: Vec<Stream> = devices.iter().map(|d| Stream::new(d).unwrap()).collect();
-    let stream_refs: Vec<&Stream> = streams.iter().collect();
-    // Device i starts with i + 1 everywhere.
-    let partials: Vec<DeviceBuffer> = devices
-        .iter()
-        .enumerate()
-        .map(|(i, d)| upload_f32(d, &vec![(i + 1) as f32; n as usize]))
-        .collect();
-    let pointers: Vec<DevicePtr> = partials.iter().map(DeviceBuffer::ptr).collect();
-    // Busy work for one device at a time before its part of a sum, so that the
-    // other device is ahead of it by about a millisecond and has to wait: a
-    // device that did not wait for its partner's partial would add a stale one.
-    let lag: Vec<(DeviceBuffer, DeviceBuffer)> = devices
-        .iter()
-        .map(|d| (DeviceBuffer::new(d, 16 << 20).unwrap(), DeviceBuffer::new(d, 16 << 20).unwrap()))
-        .collect();
-    for round in 0..rounds {
-        let slow = round as usize % devices.len();
-        for _ in 0..8 {
-            // SAFETY: two separate buffers of 16 MiB on the slow device.
-            unsafe { streams[slow].copy(lag[slow].1.ptr(), lag[slow].0.ptr(), 16 << 20).unwrap() };
-        }
-        // SAFETY: each buffer holds `n` values on its device and outlives the
-        // synchronisation below; the streams belong to the devices.
-        unsafe { mesh.sum_f32(&stream_refs, &pointers, n).unwrap() };
-    }
-    // Waiting for the first stream first must not hang because the second
-    // has not been submitted.
-    for stream in &streams {
-        stream.synchronize().unwrap();
-    }
-    let count = devices.len() as f32;
-    let initial: f32 = (1..=devices.len()).map(|i| i as f32).sum();
-    let want = initial * count.powi(rounds as i32 - 1);
-    for (d, partial) in partials.iter().enumerate() {
-        let got = read_f32(partial, n as usize);
-        let wrong = got.iter().filter(|v| **v != want).count();
-        assert_eq!(
-            wrong, 0,
-            "{route:?}, device {d}: {wrong} values differ from {want} (first {})",
-            got[0]
-        );
-    }
-
-    // The same chain in the form that writes the sum elsewhere, going back and
-    // forth between two sets of buffers.
-    let others: Vec<DeviceBuffer> =
-        devices.iter().map(|d| DeviceBuffer::new(d, u64::from(n) * 4).unwrap()).collect();
-    let other_pointers: Vec<DevicePtr> = others.iter().map(DeviceBuffer::ptr).collect();
-    for (i, partial) in partials.iter().enumerate() {
-        partial.write(0, &f32_bytes(&vec![(i + 1) as f32; n as usize])).unwrap();
-    }
-    for round in 0..rounds {
-        let (from, to) = if round % 2 == 0 {
-            (&pointers, &other_pointers)
-        } else {
-            (&other_pointers, &pointers)
-        };
-        // SAFETY: as above; the two sets of buffers do not overlap.
-        unsafe { mesh.sum_f32_to(&stream_refs, from, to, n).unwrap() };
-    }
-    for stream in &streams {
-        stream.synchronize().unwrap();
-    }
-    // `rounds` is even, so the last sums were written to the first set.
-    for (d, partial) in partials.iter().enumerate() {
-        let got = read_f32(partial, n as usize);
-        let wrong = got.iter().filter(|v| **v != want).count();
-        assert_eq!(wrong, 0, "{route:?} to, device {d}: {wrong} values differ from {want}");
-    }
-
-    // Sizes the mesh was not built for, and mismatched arguments, are refused.
-    // SAFETY: refused before anything is enqueued.
-    unsafe {
-        assert!(mesh.sum_f32(&stream_refs, &pointers, n + 1).is_err());
-        assert!(mesh.sum_f32(&stream_refs[..1], &pointers, n).is_err());
-        assert!(mesh.sum_f32_to(&stream_refs, &pointers, &other_pointers[..1], n).is_err());
-        // Streams in the wrong order are on the wrong devices.
-        assert!(mesh.sum_f32(&[stream_refs[1], stream_refs[0]], &pointers, n).is_err());
-    }
-}
-
-#[test]
-fn sums_across_devices_stay_in_order_without_host_waits() {
-    let Some((gpus, _guard)) = pair() else { return };
-    // A size the push kernels take where the route has them, and one that
-    // goes to the copy engine.
-    for (label, devices) in device_sets(gpus) {
-        for route in routes_that_work(&devices) {
-            for n in [40_960u32, 200_000] {
-                eprintln!("chain of sums over {route:?} on {label}, {n} values");
-                sums_chain(&devices, route, n, 12);
-            }
-        }
-    }
-}
-
-#[test]
-fn a_chain_that_mixes_push_and_copy_sums_stays_in_order() {
-    let Some((gpus, _guard)) = pair() else { return };
-    for (label, devices) in device_sets(gpus) {
-        for route in routes_that_work(&devices) {
-            eprintln!("mixed sizes over {route:?} on {label}");
-            let mesh = Mesh::with_route(&devices, 300_000, route).unwrap();
-            let streams: Vec<Stream> = devices.iter().map(|d| Stream::new(d).unwrap()).collect();
-            let stream_refs: Vec<&Stream> = streams.iter().collect();
-            let n = 300_000u32;
-            let partials: Vec<DeviceBuffer> = devices
-                .iter()
-                .enumerate()
-                .map(|(i, d)| upload_f32(d, &vec![(i + 1) as f32; n as usize]))
-                .collect();
-            let pointers: Vec<DevicePtr> = partials.iter().map(DeviceBuffer::ptr).collect();
-            let sizes = [100u32, 300_000, 5000, 140_000, 1, 131_072, 131_073, 64];
-            for round in 0..24 {
-                // SAFETY: as in `sums_chain`.
-                unsafe {
-                    mesh.sum_f32(&stream_refs, &pointers, sizes[round % sizes.len()]).unwrap()
-                };
-            }
-            for stream in &streams {
-                stream.synchronize().unwrap();
-            }
-            // Only the first `size` values of a round take part; the others keep
-            // their values. The reference is the same rounds on the CPU.
-            let mut cpu = [vec![1.0f32; n as usize], vec![2.0f32; n as usize]];
-            for round in 0..24 {
-                let size = sizes[round % sizes.len()] as usize;
-                let [first, second] = &mut cpu;
-                for (a, b) in first[..size].iter_mut().zip(&mut second[..size]) {
-                    *a += *b;
-                    *b = *a;
-                }
-            }
-            for (d, partial) in partials.iter().enumerate() {
-                let got = read_f32(partial, n as usize);
-                assert_eq!(
-                    got, cpu[d],
-                    "{route:?} on {label}: device {d} differs after mixed sums"
-                );
-            }
-        }
-    }
+    assert!(Mesh::new(&[]).is_err());
+    assert!(Mesh::new(&[gpus[0].clone(), gpus[0].clone()]).is_err());
 }
 
 /// A pipeline across the devices, enqueued in one go: in each step the sender
@@ -424,7 +146,7 @@ fn lane_pipeline(devices: &[Device], route: Route, slow: bool) {
     const N: u32 = 81_920;
     const STEPS: u32 = 64;
     const SLOTS: u32 = 3;
-    let mesh = Mesh::with_route(devices, N, route).unwrap();
+    let mesh = Mesh::with_route(devices, route).unwrap();
     for (from, to) in [(0usize, 1usize), (1, 0)] {
         let lane = Lane::new(&mesh, from, to, SLOTS, N).unwrap();
         let (sender_dev, receiver_dev) = (&devices[from], &devices[to]);
@@ -582,24 +304,4 @@ fn a_shared_timeline_orders_work_between_devices() {
     let stream = Stream::new(&third).unwrap();
     assert!(timeline.signal(&stream, 99).is_err());
     assert!(timeline.wait(&stream, 99).is_err());
-}
-
-#[test]
-fn devices_of_one_gpu_share_memory_directly() {
-    let Some((gpus, _guard)) = pair() else { return };
-    let twice = vec![gpus[0].clone(), Device::open_with(0, Wait::Spin).unwrap()];
-    let mesh = Mesh::new(&twice, 1 << 17).unwrap();
-    eprintln!("{mesh:?}: rejected {:?}, notes {:?}", mesh.rejected(), mesh.notes());
-    // Memory exported by one logical device is the same memory in the other
-    // (unlike memory of a different GPU, whose import the driver accepts and does not
-    // honour), so the direct route works.
-    assert_eq!(mesh.route(), Route::Peer);
-    assert!(mesh.peer_kind().is_some());
-    assert!(mesh.rejected().is_empty());
-    exact_sums(&twice, Route::Peer, &[1, 255, 4096, 131_072]);
-    // Two contexts of one GPU are time-sliced and a kernel that spins is not
-    // preempted, so the push kernels, which need both partners to run at once,
-    // cannot be tested here: the mesh finds out and sends every sum through the copy
-    // engine.
-    eprintln!("push kernels: {} values", mesh.push_values());
 }

@@ -1,6 +1,6 @@
 //! The check of a device's cooperative matrices against the host, at load.
 //!
-//! On a device whose driver and architecture are not known to compute them right
+//! On every device that has matrices and whose gate did not turn them off
 //! ([`crate::MatrixGate::Checked`]), the load multiplies one known problem on each matrix path
 //! it would use and compares the result with the host's. A path that fails is not used. The
 //! reference is the host's, not the tile kernels': a driver whose compiler is wrong may be wrong

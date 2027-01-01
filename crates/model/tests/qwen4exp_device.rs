@@ -330,8 +330,8 @@ fn every_layer_matches_the_reference_on_vulkan() {
 /// `ARES_TEST_DEVICES` naming them), split by layers. Until chunk F2 the RTX 4070 before the
 /// RTX 3060 differed in the second device's layers: the mesh's probe of an import of the other
 /// card's memory wrote through an import that the driver backed with memory the importer
-/// already held, here 256 bytes of the dense weights of the second part (`ares_vulkan`'s
-/// `Shared::exported` now reads through it).
+/// already held, here 256 bytes of the dense weights of the second part. The route that
+/// exported memory is gone (#42); a mesh proves its routes by an exchange of bytes.
 #[test]
 fn every_layer_matches_the_reference_on_vulkan_devices_split_by_layers() {
     let Some(devices) = common::gpu::vulkan_list().filter(|d| d.len() >= 2) else { return };

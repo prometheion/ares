@@ -9,16 +9,11 @@
 //! - [`Stream`] and [`Event`] order work on a device, by recording commands
 //!   into batches (see the [`Stream`] docs for the design).
 //! - [`Kernels`] holds the engine's weight kernels on a device, behind one call
-//!   ([`Kernels::product`]) for a matrix in either [`Layout`]. In the file's layout:
-//!   the decode kernels for every type a GGUF file can carry (integer dot products
-//!   on the quantized data, one pipeline per number of activation rows) and the
-//!   tile kernels on the tensor cores (`VK_KHR_cooperative_matrix`), or on tiles in shared
-//!   memory where the device has none or they measured faster. In the device
-//!   layout (twelve types, the bytes `ares_quant::layout` specifies and CUDA makes
-//!   too): one family on the tensor cores for every number of rows, from one copy
-//!   of the matrix, where the device's cooperative matrices allow it
-//!   ([`Kernels::layout_for`]). A device without cooperative matrices keeps the
-//!   file's layout.
+//!   ([`Kernels::product`]) for a matrix as the model file holds it: the decode kernels for
+//!   every type a GGUF file can carry (integer dot products on the quantized data, one
+//!   pipeline per number of activation rows) and the tile kernels on the tensor cores
+//!   (`VK_KHR_cooperative_matrix`), or on tiles in shared memory where the device has none or
+//!   they measured faster. CUDA's rearranged device layouts are not built here (#42).
 //! - [`TowerKernels`] holds what the image tower of a vision projector computes besides its
 //!   products: norms and GELU as f16 activations, the residual, the position table, the rotation
 //!   of query and key, and the attention over the patches of an image.
@@ -42,9 +37,8 @@
 //! `copy`, `fill`), `Event` (`new`, `timed`, `record`, `is_done`,
 //! `synchronize`, `elapsed_ms_since`), `Module`, `Function`, `Args`, `Kernels`
 //! with the same first four kernels, arguments, limits and results, the weight
-//! layouts ([`Layout`], [`ActivationForm`], `layout_for`, `layout_bytes`,
-//! `rearrange`, `measure_layout`, `activation_form`, `prepare_activations`,
-//! `product`) and [`LayerKernels`] with CUDA's step record.
+//! products ([`ActivationForm`], `activation_form`, `prepare_activations`, `product`, without
+//! CUDA's device layouts) and [`LayerKernels`] with CUDA's step record.
 //!
 //! Different, because Vulkan is:
 //!
@@ -85,19 +79,18 @@
 //! - Dropping a [`DeviceBuffer`], [`StagingBuffer`] or [`Function`] waits for
 //!   the whole device (the way `cuMemFree` does), after flushing every stream.
 //!
-//! Several devices: [`Mesh`] sums partial results across devices and [`Lane`]
-//! hands activations from one to the next, in the way of the CUDA layer's
-//! `Mesh` and `Lane`, over whichever route the drivers allow (see the `mesh`
-//! module's docs for what each route needs and what this machine's driver
-//! does). What the layers below provide: [`SharedTimeline`] (a timeline
+//! Several devices: [`Mesh`] is the devices of a layer split and the route between them,
+//! and [`Lane`] hands activations from one to the next, in the way of the CUDA layer's `Lane`,
+//! over whichever route the drivers allow (see the `mesh` module's docs for what each route
+//! needs and what this machine's driver does). There is no tensor split here: no sum of
+//! partial results across devices. What the layers below provide: [`SharedTimeline`] (a timeline
 //! semaphore several devices share, the one cross-device event Vulkan has),
 //! [`DeviceBuffer::import_host`] and [`HostPages`] (page-aligned host memory
-//! imported by several devices), [`DeviceBuffer::new_exportable`],
-//! [`DeviceBuffer::export`] and [`DeviceBuffer::import`] (video memory of one
-//! device used by another, where the driver honours it). There is still no
+//! imported by several devices). Video memory of one device is not imported by another: what
+//! one NVIDIA card exported the other imported without data (see the `mesh` module), and the
+//! API for it was removed (#42). There is no
 //! `peer_access`, `enable_peer_access` or `Stream::copy_peer`: Vulkan has no
-//! peer copy between logical devices (device groups would, see
-//! [`device_groups`]; they are not built).
+//! peer copy between logical devices.
 
 mod attention;
 mod device;
@@ -170,19 +163,16 @@ pub use fault::{DeviceFault, FaultAddress, FaultReport, VendorFault};
 pub use gate::{Architecture, MatrixGate};
 pub use host::{HostRegistration, PinnedBuffer, reaches};
 pub use instance::{
-    AllocateWhy, HostRule, check_cooperative_matrices, require_subgroup_size,
-    with_processor_devices, without_cooperative_matrices, without_doubles,
+    AllocateWhy, HostRule, require_subgroup_size, with_processor_devices,
+    without_cooperative_matrices, without_doubles,
 };
-pub use kernels::{
-    ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
-    PrefillChoice,
-};
+pub use kernels::{ActivationForm, Kernels, MAX_BATCH, PrefillChoice};
 pub use layers::{LayerKernels, MAX_MERGE_WIDTH, MergeNorm};
 pub use memory::{
-    DeviceBuffer, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
-    WeightPtr, host_bytes_outside_rss,
+    DeviceBuffer, ExpertTable, HostFill, HostPages, StagingBuffer, WeightPtr,
+    host_bytes_outside_rss,
 };
-pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
+pub use mesh::{Lane, Mesh, Parcel, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use multiprocessors::Multiprocessors;
 pub use placement::{
@@ -191,7 +181,7 @@ pub use placement::{
 };
 pub use prefill::{
     MatrixCheck, Outcome, PROBE_IN, PROBE_OUT, PROBE_ROWS, Precision, PrefillFamily,
-    PrefillKernels, PrefillPath,
+    PrefillKernels, PrefillPath, Sums, pin_fast_sums,
 };
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
