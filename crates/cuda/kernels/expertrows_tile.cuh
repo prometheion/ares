@@ -18,7 +18,7 @@
 //   scale for every chunk. The weights get one too: the file's codes and the scales and minimums
 //   of its blocks become bytes of the largest value the chunk's four blocks can hold, so a minimum
 //   costs nothing and no sum needs a scale of its own before the chunk ends. That rounds a weight by
-//   0.75 of a step of the bytes at most, one part in 169 of the largest value. A chunk with a value that is no number has a scale that is none.
+//   0.75 of a step of the bytes at most, one part in 169 of the largest value. A NaN in a chunk makes its scale NaN.
 // - ARES_ERT_HALVES: `mma.m16n8k16` on f16 with f16 sums, added to f32 every 64 values.
 #pragma once
 
