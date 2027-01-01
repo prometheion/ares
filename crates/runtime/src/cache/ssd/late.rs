@@ -160,9 +160,14 @@ impl LateWriters {
     /// others are still written, it begins after theirs, and they have until then too: together
     /// the drive has the time it has when one engine stops after the other.
     pub(crate) fn stop_ends(limit: Duration) -> Instant {
-        let (at_work, now) = (at_work(), Instant::now());
+        let (mut at_work, now) = (at_work(), Instant::now());
         let others = at_work.ends.filter(|_| !at_work.stores.is_empty());
-        others.map_or(now, |ends| ends.max(now)) + limit
+        let ends = others.map_or(now, |ends| ends.max(now)) + limit;
+        if others.is_some() {
+            // From now on: this stop may hold its devices, and the drive with them, for long.
+            at_work.ends = Some(ends);
+        }
+        ends
     }
 
     /// The store in `dir` is about to be opened: waits for the late writer that still has it. One

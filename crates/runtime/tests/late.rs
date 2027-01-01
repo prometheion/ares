@@ -224,6 +224,51 @@ fn late_writers_that_share_the_drive_have_the_time_of_all_of_them() {
     assert!(!short.load(Ordering::SeqCst), "a stop ran out of time");
 }
 
+/// A stop that holds its devices, for want of host memory, shares the drive with a late writer from
+/// its beginning: the late writer has the time of both from then on, not only once the second stop
+/// leaves its rest to a writer as well.
+#[test]
+fn a_late_writer_has_more_time_as_soon_as_another_stop_begins() {
+    let _serial = serial();
+    const LIMIT: Duration = Duration::from_secs(3);
+    let pace = Arc::new(Mutex::new(Duration::ZERO));
+    let start = |tag: &str, prompts: u64, cache_ram: u64| {
+        let (dir, short, pace) =
+            (TempDir::new(tag), Arc::new(AtomicBool::new(false)), pace.clone());
+        // One drive for both: a record at a time.
+        let drive = SsdGate(Arc::new(move || {
+            let pace = pace.lock().unwrap();
+            std::thread::sleep(*pace);
+        }));
+        let cut = short.clone();
+        let at = SsdConfig {
+            before_write: Some(drive),
+            stop_limit: LIMIT,
+            log: Some(SsdLog(Arc::new(move |_, _| cut.store(true, Ordering::SeqCst)))),
+            ..store(&dir.0)
+        };
+        let e = engine(&model(1), RuntimeConfig { cache_ram, ..config(at) });
+        for seed in 0..prompts {
+            let _ = e.ask(&Rng(20 + seed).prompt(200), 20);
+        }
+        (e, short, dir)
+    };
+    let (first, cut, _a) = start("first", 1, 8 * CHECKPOINT + FLOOR);
+    let (second, _, _b) = start("second", 12, CHECKPOINT);
+    // The first alone takes about two thirds of its time.
+    *pace.lock().unwrap() = Duration::from_millis(100);
+    first.rt.shutdown();
+    let began = std::time::Instant::now();
+    second.rt.shutdown();
+    let held = began.elapsed();
+    assert!(held > LIMIT, "the second stop did not hold its devices: {held:?}");
+    assert!(LateWriters::finish(|| false));
+    assert!(
+        !cut.load(Ordering::SeqCst),
+        "the first was cut while the second stop shared its drive"
+    );
+}
+
 /// A late writer that panics counts as ended: nobody waits for it, and its store opens.
 #[test]
 fn a_late_writer_that_panics_is_not_waited_for() {
