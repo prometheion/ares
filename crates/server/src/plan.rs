@@ -314,8 +314,9 @@ pub struct LoadOptions {
     pub split: Option<SplitKind>,
     /// Each device's share of the weights under a split.
     pub shares: Option<Vec<f64>>,
-    /// Where copies of the model's files lie on other drives (`--model-copy`): directories, or
-    /// files. What the model reads while it runs is read from every drive that holds it.
+    /// Directories on other drives, in which Ares copies what the model reads while it runs, or
+    /// where copies of its files lie (`--model-copy`), and the paths of such copies. What the model
+    /// reads while it runs is read from every drive that holds it.
     pub model_copies: Vec<PathBuf>,
     /// Where a tensor split puts the KV heads of the attention blocks, with
     /// their K and V and their attention work; the rest of the model follows

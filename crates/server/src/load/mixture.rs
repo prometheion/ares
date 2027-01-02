@@ -35,11 +35,11 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::mixture::{
-    BlockPlan, DRAFTER_MARGIN, DeviceMemory, Mixture, MixtureGpu, ModelCopies, ModelOptions,
-    OpenError, Options, Placement, PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes,
-    away_bytes_of, batch_rows, drafter_bytes, indexer_of, memory_of, near_price, page_parts,
-    page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors, step_growth,
-    step_rows, step_rows_for, tier_want,
+    BlockPlan, CopierConfig, CopyNews, DRAFTER_MARGIN, DeviceMemory, Mixture, MixtureGpu,
+    ModelCopies, ModelOptions, NoOwnCopy, OpenError, Options, Placement, PruneSetup, RoleMemory,
+    Spread, TensorChoice, away_bytes, away_bytes_of, batch_rows, drafter_bytes, indexer_of,
+    memory_of, near_price, page_parts, page_parts_for, place, place_for, profile_key,
+    reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
 };
 use ares_model::pipeline::Shape;
 use ares_model::vision::Projector;
@@ -176,7 +176,7 @@ impl Pipeline for MixtureLoad<'_> {
             config.n_ctx,
         );
         let mut asked = Asked::read(&self.gguf, &config, self.options, false)?;
-        use_copies(&self.gguf, &mut asked.copies)?;
+        use_copies(&self.gguf, &config, &mut asked.copies)?;
         // The tiers of experts of every mixture the server loads are one pool: the log says who
         // holds what of it.
         ares_runtime::expert_store::ExpertPool::system()
@@ -576,8 +576,9 @@ fn experts_file(gguf: &Gguf) -> (PathBuf, usize) {
 }
 
 /// Takes the copies of the model's files that lie on drives of their own, and says in the log
-/// what is read from where: a copy on a drive that is read already is left out.
-fn use_copies(gguf: &Gguf, copies: &mut ModelCopies) -> Result<(), LoadError> {
+/// what is read from where: a copy on a drive that is read already is left out. In the directories
+/// without a copy Ares's own are opened, which are made once the model serves ([`make_copies`]).
+fn use_copies(gguf: &Gguf, config: &Shape, copies: &mut ModelCopies) -> Result<(), LoadError> {
     let name = |part: usize| {
         let name = gguf.path(part as u16).file_name().unwrap_or_default();
         name.to_string_lossy().into_owned()
@@ -592,6 +593,31 @@ fn use_copies(gguf: &Gguf, copies: &mut ModelCopies) -> Result<(), LoadError> {
             copy.beside.display()
         );
     }
+    let wanted = read_while_it_runs(gguf, config);
+    for left_out in copies.make_own(gguf, &wanted).map_err(model_error)? {
+        match left_out {
+            NoOwnCopy::SameDrive(dir) => tracing::warn!(
+                "--model-copy: no copy is made in {}: it is on the same drive ({}) as {}, and two \
+                 files on one drive are no faster than one",
+                dir.path.display(),
+                dir.drive,
+                dir.beside.display()
+            ),
+            NoOwnCopy::Refused { dir, why } => {
+                tracing::warn!("--model-copy: no copy is made in {}: {why}", dir.display());
+            }
+        }
+    }
+    for (part, own) in copies.own() {
+        tracing::info!(
+            "{} is read from drive {} too where Ares has copied it: {} of {} are ready at {}",
+            name(part),
+            own.drive().name,
+            Bytes(own.ready()),
+            Bytes(own.wanted()),
+            own.path().display()
+        );
+    }
     for part in (0..gguf.n_parts()).filter(|part| !copies.of_part(*part).is_empty()) {
         tracing::info!(
             "{} is read from {} drives: it has a copy at {}",
@@ -600,7 +626,8 @@ fn use_copies(gguf: &Gguf, copies: &mut ModelCopies) -> Result<(), LoadError> {
             join(copies.of_part(part).iter().map(|copy| copy.display().to_string()), ", ")
         );
     }
-    let missing = copies.missing();
+    let mut missing = copies.missing();
+    missing.retain(|part| wanted.iter().any(|(of, _)| of == part));
     if !missing.is_empty() {
         tracing::warn!(
             "--model-copy: no copy on another drive of {}: read where the model is",
@@ -608,6 +635,74 @@ fn use_copies(gguf: &Gguf, copies: &mut ModelCopies) -> Result<(), LoadError> {
         );
     }
     Ok(())
+}
+
+/// What a mixture reads of its files while it runs, as byte ranges of its parts: its experts and the
+/// table of its n-gram lookup.
+fn read_while_it_runs(gguf: &Gguf, config: &Shape) -> Vec<(usize, std::ops::Range<u64>)> {
+    let table = |name: &str| config.lookup.is_some() && name == ares_model::pipeline::Lookup::TABLE;
+    let tensors = gguf.tensors().iter().filter(|t| t.name.contains("_exps.") || table(&t.name));
+    tensors.map(|t| (usize::from(t.part), t.offset..t.offset + t.size)).collect()
+}
+
+/// Starts to make Ares's own copies of the model in the background, and says in the log how far
+/// they are.
+fn make_copies<B: MixtureGpu>(model: &Arc<Mixture<B>>) {
+    let share = CopierConfig::default().share;
+    let news = move |news| match news {
+        CopyNews::Begun { path, drive, wanted, ready, recorded, free, margin } => tracing::info!(
+            "copying what the model reads while it runs to {} on drive {drive}, in the background \
+             (at most {:.0} % of the time while the model works): {} in all, {} are ready{}; the \
+             drive has {} free, of which {} stay free",
+            path.display(),
+            share * 100.0,
+            Bytes(wanted),
+            Bytes(ready),
+            match recorded {
+                0 => String::new(),
+                // The times of the copy are not those of its record.
+                bytes => format!(
+                    ", {} were copied before and are compared first (the copy was not left in \
+                     order)",
+                    Bytes(bytes)
+                ),
+            },
+            Bytes(free),
+            Bytes(margin)
+        ),
+        CopyNews::Compared { path, right, wrong: 0 } => tracing::info!(
+            "{}: {} copied before are right and are read from there",
+            path.display(),
+            Bytes(right)
+        ),
+        CopyNews::Compared { path, right, wrong } => tracing::warn!(
+            "{}: {} copied before are not what was written and are copied again; {} are right",
+            path.display(),
+            Bytes(wrong),
+            Bytes(right)
+        ),
+        CopyNews::Progress { path, wanted, ready } => tracing::info!(
+            "{}: {} of {} are there and read from there",
+            path.display(),
+            Bytes(ready),
+            Bytes(wanted)
+        ),
+        CopyNews::Done { path, wanted, took } => tracing::info!(
+            "{} is done: {} ({:.0} s in this load); the next load finds it",
+            path.display(),
+            Bytes(wanted),
+            took.as_secs_f64()
+        ),
+        CopyNews::Stopped { path, wanted, ready, why } => tracing::warn!(
+            "{}: nothing more is copied there: {why}. The model goes on with {} of {} there",
+            path.display(),
+            Bytes(ready),
+            Bytes(wanted)
+        ),
+    };
+    if let Err(e) = model.start_copies(Box::new(news)) {
+        tracing::warn!("--model-copy: no copy is made: {e}");
+    }
 }
 
 /// Why `--draft-device <DEVICE>` is refused for the MTP block.
@@ -1520,9 +1615,22 @@ impl<B: MixtureGpu> Planning<'_, B> {
             true => self.asked.copies.of_part(*part),
             false => &[],
         };
+        // One that Ares makes itself counts once it is whole: before that the experts that are
+        // read the least may be those that are there.
+        let own = self.asked.copies.own_of_part(*part).iter();
+        let own: Vec<_> = own.filter(|copy| held < 1.0 && copy.is_complete()).collect();
         let more: Vec<f64> = copies
             .iter()
             .filter_map(|copy| Some(rate_of(copy).ok()?.fastest.bytes_per_second))
+            .chain(own.iter().filter_map(|copy| {
+                let rate = crate::selfcheck::drive::random_rate_in(
+                    copy.path(),
+                    copy.longest_ready(),
+                    NEAR_DRIVE_READ,
+                    NEAR_DRIVE_ROUNDS,
+                );
+                Some(rate.ok()?.fastest.bytes_per_second)
+            }))
             .collect();
         let (drive_rate, drive_said) = match drive {
             None => {
@@ -2647,6 +2755,7 @@ fn log_taken<B: MixtureGpu>(
         log_on_the_drive(outside, ram_slots, ram_bytes, asked_ram);
     }
     watch_reads(Arc::downgrade(model));
+    make_copies(model);
     if let Some(report) = model.mtp_report() {
         watch_drafts(Arc::downgrade(model));
         let (vram, ram_slots) = model.mtp_slots().unwrap_or((0, 0));
@@ -3365,7 +3474,8 @@ mod tests {
     }
 
     /// `--model-copy`: a copy is found beside the model's name, one on the model's own drive is
-    /// left out, and a place without one is refused with the option's name.
+    /// left out, none is made there either, and a place that is not there is refused with the
+    /// option's name.
     #[test]
     fn copies_of_the_model_are_checked_and_those_on_its_own_drive_left_out() {
         use ares_model::qwen4exp::synthetic::Synthetic;
@@ -3384,15 +3494,28 @@ mod tests {
             Asked::read(&gguf, &config, &options, false)
         };
         let found = read(&[&place]).map(|asked| asked.copies);
-        let refused = read(&[&place, &empty]).err().map(|e| e.to_string());
+        let refused = read(&[&place, &dir.join("gone")]).err().map(|e| e.to_string());
         let mut copies = found.unwrap();
         let of_part = copies.of_part(0).to_vec();
-        use_copies(&gguf, &mut copies).unwrap();
+        use_copies(&gguf, &config, &mut copies).unwrap();
+        // A directory without a copy is where Ares makes its own, but not on the model's drive.
+        let mut own = read(&[&place, &empty]).unwrap().copies;
+        use_copies(&gguf, &config, &mut own).unwrap();
+        let left = std::fs::read_dir(&empty).unwrap().count();
+        let wanted = read_while_it_runs(&gguf, &config);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(of_part, [place.join("model.gguf")]);
         assert!(copies.is_empty(), "both are on one drive");
-        let refused = refused.expect("a place without a copy is refused");
-        assert!(refused.contains("--model-copy") && refused.contains("empty"), "{refused}");
+        assert!(own.is_empty() && left == 0, "{left} files were made on the model's drive");
+        let refused = refused.expect("a place that is not there is refused");
+        assert!(refused.contains("--model-copy") && refused.contains("gone"), "{refused}");
+        // What Ares copies: the experts and the n-gram table, whole, and nothing else.
+        let bytes: u64 = wanted.iter().map(|(_, range)| range.end - range.start).sum();
+        let of = |what: &str| -> u64 {
+            gguf.tensors().iter().filter(|t| t.name.contains(what)).map(|t| t.size).sum()
+        };
+        assert_eq!(bytes, of("_exps.") + of(ares_model::pipeline::Lookup::TABLE));
+        assert!(of("_exps.") > 0 && of(ares_model::pipeline::Lookup::TABLE) > 0);
     }
 
     /// A made-up mixture placed on one device with far more memory than its experts need: a pool

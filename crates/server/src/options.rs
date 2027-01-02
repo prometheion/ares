@@ -1640,10 +1640,15 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.mmproj = Some(PathBuf::from(value));
         }
         "--model-copy" => {
-            if value.trim().is_empty() {
-                return Err(invalid("--model-copy", value, "a directory or a file"));
+            let places = value.split(',');
+            if places.clone().any(|place| place.trim().is_empty()) {
+                return Err(invalid(
+                    "--model-copy",
+                    value,
+                    "directories or files, with commas between",
+                ));
             }
-            load.model_copies.push(PathBuf::from(value));
+            load.model_copies.extend(places.map(|place| PathBuf::from(place.trim())));
         }
         "--ngram-table" => {
             if value.trim().is_empty() {

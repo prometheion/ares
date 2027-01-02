@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ares_api::{ExpertCounts, ExpertStats};
@@ -137,6 +137,9 @@ pub struct Mixture<B: MixtureGpu = Cuda> {
     /// The model's name, tokenizer and chat, and the projector images are
     /// read through.
     text: ModelText,
+    /// The thread that makes Ares's own copies of the files ([`Mixture::start_copies`]): it ends
+    /// before what it asks goes.
+    copier: Mutex<Option<ares_io::Copier>>,
     meeting: Meeting<Build<B>>,
     flow: OnceLock<Arc<Flow<B>>>,
     reports: Mutex<Vec<PartReport>>,
@@ -403,6 +406,7 @@ impl<B: MixtureGpu> Mixture<B> {
             placement,
             layout,
             text,
+            copier: Mutex::new(None),
             meeting: parts::meeting::<B>(n),
             flow: OnceLock::new(),
             reports: Mutex::new(Vec::new()),
@@ -796,6 +800,39 @@ impl<B: MixtureGpu> Mixture<B> {
         said
     }
 
+    /// Starts to make the copies of the model's files that
+    /// [`ModelCopies::make_own`](ares_io::ModelCopies::make_own) opened in the background, in the
+    /// order the model uses them: the experts no tier holds, by their heat, then the rest of them,
+    /// then the n-gram table. It ends with the model. `news` gets what there is to say. Nothing
+    /// without such copies, or before the parts are open.
+    pub fn start_copies(
+        self: &Arc<Self>,
+        news: Box<dyn Fn(ares_io::CopyNews) + Send>,
+    ) -> Result<(), ares_io::Error> {
+        let Some(flow) = self.flow.get() else { return Ok(()) };
+        let mut readers = vec![flow.lock_feed().store.reader().activity()];
+        readers.extend(flow.lock_ngram().reader().map(ares_io::Reader::activity));
+        let of = |model: &std::sync::Weak<Self>| model.upgrade()?.flow.get().map(Arc::clone);
+        let (order, steps) = (Arc::downgrade(self), Arc::downgrade(self));
+        let parts = self.gguf.n_parts();
+        let order = ares_io::CopyOrder {
+            ranges: Box::new(move || {
+                let mut ranges =
+                    of(&order).map_or_else(Vec::new, |flow| flow.lock_feed().store.drive_order());
+                // The file of an MTP block lies behind the model's own and has no copy.
+                ranges.retain(|range| usize::from(range.file.0) < parts);
+                ranges
+            }),
+            steps: Box::new(move || {
+                of(&steps).map_or(0, |flow| flow.begun.load(Ordering::Relaxed))
+            }),
+        };
+        let config = ares_io::CopierConfig::default();
+        let copier = ares_io::Copier::start(&self.opts.copies, readers, order, config, news)?;
+        *self.copier.lock().unwrap_or_else(PoisonError::into_inner) = copier;
+        Ok(())
+    }
+
     /// How often the predictions of steps of up to eight rows named an expert that no tier
     /// held and that was then picked, by kind of step, distance and place (see
     /// `ExpertStore::ahead_odds`); `None` before the parts are open.
@@ -1154,6 +1191,16 @@ impl<B: MixtureGpu> Model for Mixture<B> {
 
     fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
         self.flow.get().map(|flow| flow.drive_reads()).unwrap_or_default()
+    }
+
+    fn model_copies(&self) -> Vec<ares_api::ModelCopy> {
+        let of = |(_, own): (usize, Arc<ares_io::OwnCopy>)| ares_api::ModelCopy {
+            drive: own.drive().name.clone(),
+            file: own.path().file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            wanted: own.wanted(),
+            ready: own.ready(),
+        };
+        self.opts.copies.own().map(of).collect()
     }
 
     fn expert_counts(&self) -> Option<ExpertCounts> {

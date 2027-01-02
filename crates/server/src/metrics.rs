@@ -5,7 +5,7 @@
 
 pub(crate) mod latency;
 
-use ares_api::DriveReads;
+use ares_api::{DriveReads, ModelCopy};
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -49,9 +49,9 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
     let drafting = drafting_gauges(lease.drafting()) + &load_gauges(&lease);
     let read = move || {
         let engine = lease.engine();
-        (engine.stats(), engine.vram_held(), engine.drive_reads())
+        (engine.stats(), engine.vram_held(), engine.drive_reads(), engine.model_copies())
     };
-    let (stats, vram, drives) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
+    let (stats, vram, drives, copies) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     let latency = &flight.latency;
     match stats {
         Some(stats) => {
@@ -62,6 +62,7 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
                     + &drafting
                     + &vram_gauges(&vram)
                     + &drive_counters(&drives)
+                    + &copy_gauges(&copies)
                     + &stats_text(&stats)
                     + &flight
                     + &latency.render()
@@ -123,6 +124,36 @@ fn drive_counters(drives: &[DriveReads]) -> String {
                 drive.drive,
                 drive.reads,
                 count(drive)
+            ));
+        }
+    }
+    text
+}
+
+/// How much of the copies that the engine makes of its model on other drives (`--model-copy`) is
+/// there.
+fn copy_gauges(copies: &[ModelCopy]) -> String {
+    if copies.is_empty() {
+        return String::new();
+    }
+    type Bytes = fn(&ModelCopy) -> u64;
+    let rows: [(&str, &str, Bytes); 2] = [
+        ("model_copy_bytes", "Bytes the copy of a model's file on the drive is to hold", |c| {
+            c.wanted
+        }),
+        ("model_copy_ready_bytes", "Bytes of that copy that are there and read from it", |c| {
+            c.ready
+        }),
+    ];
+    let mut text = String::new();
+    for (name, help, bytes) in rows {
+        text.push_str(&format!("# HELP ares_{name} {help}\n# TYPE ares_{name} gauge\n"));
+        for copy in copies {
+            let file = copy.file.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+            text.push_str(&format!(
+                "ares_{name}{{drive=\"{}\",file=\"{file}\"}} {}\n",
+                copy.drive,
+                bytes(copy)
             ));
         }
     }

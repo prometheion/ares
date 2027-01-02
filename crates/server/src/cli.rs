@@ -943,6 +943,11 @@ mod tests {
             run(&copies).model.load.model_copies,
             [PathBuf::from("/a"), PathBuf::from("/b/m.gguf")]
         );
+        let copies = ["--model=m", "--model-copy=/a,/b, /c", "--model-copy=/d"];
+        assert_eq!(
+            run(&copies).model.load.model_copies,
+            ["/a", "/b", "/c", "/d"].map(PathBuf::from)
+        );
         // The prompt cache on SSD: off without a directory, and a size of its own.
         let load = run(&["--model=m"]).model.load;
         assert_eq!((load.cache, load.cache_size), (None, None));
@@ -1320,6 +1325,7 @@ mod tests {
             (&["--cache", ""], "--cache"),
             (&["--cache-size", "plenty"], "--cache-size"),
             (&["--model-copy", ""], "--model-copy"),
+            (&["--model-copy", "/a,,/b"], "--model-copy"),
             (&["--cache-size", "100M"], "--cache-size"),
             (&["--cache-write-budget", "100M"], "--cache-write-budget"),
             (&["--drafters", "none,mtp"], "--drafters"),
