@@ -778,21 +778,6 @@ fn set_len(file: &File, size: u64) -> io::Result<()> {
     file.set_len(size)
 }
 
-/// Whether the filesystem of this thread's test has no sparse files.
-#[cfg(test)]
-pub(crate) mod tests_take_the_room {
-    use std::cell::Cell;
-    thread_local!(static ON: Cell<bool> = const { Cell::new(false) });
-
-    pub(crate) fn get() -> bool {
-        ON.get()
-    }
-
-    pub(crate) fn set(on: bool) {
-        ON.set(on);
-    }
-}
-
 /// Takes the lock of a copy, by `deadline` at the latest.
 fn lock(file: &File, deadline: Instant) -> Result<(), String> {
     loop {
@@ -820,5 +805,20 @@ fn no_cow(file: &File) {
             flags |= NO_COW;
             libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags);
         }
+    }
+}
+
+/// Whether the filesystem of this thread's test has no sparse files.
+#[cfg(test)]
+pub(crate) mod tests_take_the_room {
+    use std::cell::Cell;
+    thread_local!(static ON: Cell<bool> = const { Cell::new(false) });
+
+    pub(crate) fn get() -> bool {
+        ON.get()
+    }
+
+    pub(crate) fn set(on: bool) {
+        ON.set(on);
     }
 }
