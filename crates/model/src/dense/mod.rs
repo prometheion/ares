@@ -47,6 +47,8 @@ pub use crate::blocks::rows::EmbeddingReport;
 pub use ares_runtime::GraphCounts;
 pub use choose::{Balance, LayoutProbe, LayoutReport, Layouts};
 pub use harness::{GraphProbe, Harness};
+#[cfg(test)]
+pub(crate) use part::GRAPH_ROWS;
 pub use part::{
     CopyTimes, Exchange, MTP_KV, MtpBytes, MtpChain, MtpStep, MtpTimes, Options, PAGE_ENTRY,
     PHASES, Part, PartSetup, Phase, Profile, StepEnv, TAILS_PER_SLOT, attention_state_bytes,

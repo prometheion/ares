@@ -16,6 +16,9 @@ use std::cmp::Reverse;
 
 use super::*;
 
+#[cfg(test)]
+mod before;
+
 /// How soon a checkpoint goes to the drive at the stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
@@ -50,9 +53,32 @@ struct Plan {
     segments: HashSet<u32>,
 }
 
+/// Whether every page of the text up to `hash` is where `follows` looks. `known` keeps the
+/// answers.
+pub(super) fn is_whole(
+    hash: ChainHash,
+    known: &mut HashMap<ChainHash, bool>,
+    follows: impl Fn(ChainHash) -> Option<Follows>,
+) -> bool {
+    let (mut way, mut at) = (Vec::new(), hash);
+    let whole = loop {
+        if let Some(whole) = known.get(&at) {
+            break *whole;
+        }
+        way.push(at);
+        match follows(at) {
+            Some((_, 0 | 1)) => break true,
+            Some((before, _)) => at = before,
+            None => break false,
+        }
+    };
+    known.extend(way.into_iter().map(|hash| (hash, whole)));
+    whole
+}
+
 impl Cache {
-    /// Writes what is worth writing and the drive does not have, when the engine
-    /// ends, in this order:
+    /// Puts what is worth writing and the drive does not have into host memory and into the
+    /// writer's queue, when the engine ends, in this order:
     ///
     /// 1. for each request, the newest first, the last anchor and then the state
     ///    at its end, as far as no later turn replaced them, each after the pages
@@ -62,14 +88,23 @@ impl Cache {
     /// 3. the other pages, those used last first;
     /// 4. the checkpoints that a later turn replaced.
     ///
-    /// The order is the same whether or not the drive kept up before. After
-    /// [`SsdConfig::stop_limit`] nothing more goes to the writer, and what it has
-    /// not begun is dropped. Then the threads stop. Of what the directory cannot
-    /// hold, the end of this order is not written ([`Cache::plan_stop`]).
-    pub(crate) fn drain(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
+    /// The order is the same whether or not the drive kept up before. Of what the directory
+    /// cannot hold, the end of this order is not written ([`Cache::plan_stop`]).
+    ///
+    /// The devices can go when this returns: [`Late`] writes the queue without them, until `ends`
+    /// ([`LateWriters::stop_ends`]). So what lies in RAM costs no wait, and what lies on the devices
+    /// alone waits only for a buffer, as long as the stop has for the drive.
+    ///
+    /// [`Late`]: late::Late
+    pub(crate) fn drain(
+        &mut self,
+        pool: &mut PagePool,
+        exec: &mut dyn Executor,
+        ends: Instant,
+    ) -> Option<late::Late> {
         self.release_landed(pool);
         self.settle_leaving(pool, exec);
-        let Some(ssd) = &mut self.ssd else { return };
+        let ssd = self.ssd.as_mut()?;
         // Runs that come back are for requests that are gone. A checkpoint one of
         // them took back from the writer goes there again.
         let mut taken_back = Vec::new();
@@ -77,7 +112,7 @@ impl Cache {
             job.failed = true;
             taken_back.extend(job.state_parts.take().map(|parts| (job.unwritten(), parts)));
         }
-        self.draining = Some(Instant::now() + ssd.stop_limit);
+        self.draining = Some(ends);
         ssd.hold(false);
         for (unwritten, parts) in taken_back {
             self.let_go(unwritten, parts, false);
@@ -91,6 +126,9 @@ impl Cache {
         let replaced = states.partition_point(|(rank, _)| *rank < Rank::Replaced);
         let plan = self.plan_stop(&states, replaced, &left_behind);
         self.used_in_order(&plan);
+        self.keep_planned(&plan);
+        let books = self.books.as_ref();
+        let spare = books.and_then(crate::ram::PinnedRam::spare_of_the_machine).unwrap_or(0);
         let mut run = Vec::new();
         for record in &plan {
             match *record {
@@ -98,22 +136,43 @@ impl Cache {
                 (Kind::State, hash) => {
                     self.stop_pages(pool, exec, &std::mem::take(&mut run));
                     if !self.stop_is_over() {
-                        self.stop_state(pool, exec, hash, &left_behind);
+                        self.stop_state(pool, exec, hash, &left_behind, spare);
                     }
                 }
             }
         }
         self.stop_pages(pool, exec, &run);
-        self.stop_writer(&states[..replaced]);
 
-        let Some(ssd) = &mut self.ssd else { return };
+        let mut ssd = self.ssd.take()?;
         for job in &mut ssd.jobs {
             std::mem::take(&mut job.held).release(pool);
         }
         ssd.jobs.clear();
-        ssd.close();
-        // What was written first is what the next engine gives up last.
-        self.used_in_order(&plan);
+        let dropped = plan.iter().filter(|(kind, hash)| !ssd.has_or_queued(*kind, *hash)).count();
+        let wanted = states[..replaced].iter().map(|(_, hash)| *hash).collect();
+        Some(late::Late { ssd, plan, wanted, dropped, ends })
+    }
+
+    /// [`Cache::drain`] and all that follows, for a test that looks at the level afterwards.
+    #[cfg(test)]
+    pub(crate) fn drain_all(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
+        let limit = self.ssd.as_ref().expect("a level on SSD").stop_limit;
+        let late = self.drain(pool, exec, Instant::now() + limit);
+        self.ssd = late.map(|late| late.write(|ends| ends));
+    }
+
+    /// Of the pages in RAM those of `plan` are kept until they are written, also where the devices,
+    /// which go now, hold them too. The others go for nothing.
+    fn keep_planned(&mut self, plan: &[(Kind, ChainHash)]) {
+        let Some(ram) = &mut self.in_ram else { return };
+        let pages: HashSet<ChainHash> =
+            plan.iter().filter(|(kind, _)| *kind == Kind::Page).map(|(_, hash)| *hash).collect();
+        for hash in ram.in_order() {
+            ram.update(hash, |entry| {
+                entry.worth = pages.contains(&hash);
+                entry.on_cards = false;
+            });
+        }
     }
 
     /// The store counts the records of `plan` as used last, the first of them most.
@@ -240,45 +299,6 @@ impl Cache {
         true
     }
 
-    /// Waits until the writer has written what it was given, or the stop's time
-    /// is over: then it drops what it has not begun, and the log says how much of
-    /// `wanted` a next start finds.
-    fn stop_writer(&mut self, wanted: &[(Rank, ChainHash)]) {
-        while self.wait_for_writer(None) == Wait::Done {}
-        if !self.stop_is_over() {
-            return;
-        }
-        let Some(ssd) = &mut self.ssd else { return };
-        for job in ssd.shared.queue.take_all() {
-            let job = ssd.taken_back(job);
-            match (job.kind, &mut self.in_ram) {
-                (Kind::State, _) => ssd.counters.states_skipped += 1,
-                (Kind::Page, Some(ram)) => ram.counters.pages_dropped += 1,
-                (Kind::Page, None) => {}
-            }
-        }
-        let mut known = HashMap::new();
-        let found = wanted.iter().filter(|(_, hash)| {
-            self.ssd.as_ref().is_some_and(|ssd| ssd.stored(Kind::State, *hash))
-                && self.is_whole(*hash, &mut known, Self::follows_on_drive)
-        });
-        let found = found.count();
-        let ssd = self.ssd.as_ref().expect("checked above");
-        let (all, missing) = match wanted.len() {
-            all if found == all => (all, "only what later turns replaced is not written"),
-            all => (all, "the others are computed again"),
-        };
-        ssd.tell(
-            found < all,
-            format!(
-                "the prompt cache's drive did not take everything in the {} s a stop gives it: \
-                 {found} of the {all} checkpoints that conversations go on from are there with \
-                 their pages, the newest first; {missing}",
-                ssd.stop_limit.as_secs(),
-            ),
-        );
-    }
-
     /// Whether the time the stop has for the drive is over.
     pub(super) fn stop_is_over(&self) -> bool {
         #[cfg(test)]
@@ -306,7 +326,7 @@ impl Cache {
         let mut states = Vec::with_capacity(names.len());
         let mut known = HashMap::new();
         for hash in names {
-            let replaced = !self.is_whole(hash, &mut known, Self::follows_at_stop)
+            let replaced = !is_whole(hash, &mut known, |at| self.follows_at_stop(at))
                 || left_behind.contains(&hash)
                 || self.spared(hash);
             let by = self.taken_by.request(hash);
@@ -361,30 +381,6 @@ impl Cache {
         self.ssd.as_ref()?.shared.store().follows(hash)
     }
 
-    /// Whether every page of the text up to `hash` is where `follows` looks. `known` keeps the
-    /// answers.
-    fn is_whole(
-        &self,
-        hash: ChainHash,
-        known: &mut HashMap<ChainHash, bool>,
-        follows: impl Fn(&Self, ChainHash) -> Option<Follows>,
-    ) -> bool {
-        let (mut way, mut at) = (Vec::new(), hash);
-        let whole = loop {
-            if let Some(whole) = known.get(&at) {
-                break *whole;
-            }
-            way.push(at);
-            match follows(self, at) {
-                Some((_, 0 | 1)) => break true,
-                Some((before, _)) => at = before,
-                None => break false,
-            }
-        };
-        known.extend(way.into_iter().map(|hash| (hash, whole)));
-        whole
-    }
-
     /// Whether the checkpoint `hash`, which the drive lacks, is written at the
     /// stop: as [`Cache::stop_out`] says of one in the index, unless it is among
     /// `left_behind`, and as was decided when it left the devices of one in RAM.
@@ -431,9 +427,11 @@ impl Cache {
         exec: &mut dyn Executor,
         hash: ChainHash,
         left_behind: &HashSet<ChainHash>,
+        spare: u64,
     ) {
         if self.ssd.as_ref().is_none_or(|ssd| ssd.has_or_queued(Kind::State, hash))
             || !self.due_at_stop(hash, left_behind)
+            || !self.stop_state_room(spare)
         {
             return;
         }
@@ -459,6 +457,32 @@ impl Cache {
             }
         }
         self.settle_leaving(pool, exec);
+    }
+
+    /// Waits until a buffer for a checkpoint is there ([`Cache::state_room`] takes it). Past the
+    /// buffers the plan of the RAM counts ([`SsdConfig::transit_ram`]) more are made, as far as
+    /// the engine's limit has room for them and a page, and the machine for them: it had `spare`
+    /// when the stop began. `false` when none is to be had.
+    fn stop_state_room(&mut self, spare: u64) -> bool {
+        loop {
+            let Some(ssd) = &mut self.ssd else { return false };
+            if ssd.spare_state_buffers() > 0 {
+                return true;
+            }
+            let (one, page) = (ssd.durable.state_room(), ssd.durable.page_room());
+            let more = ssd.more_state_bytes() + one;
+            if let Some(books) = &self.books
+                && books.unbooked() >= more + page
+                && spare >= more
+                && books.spare_of_the_machine().is_some_and(|spare| spare >= one)
+            {
+                ssd.state_buffers += 1;
+                return true;
+            }
+            if self.wait_for_writer(Some(Kind::State)) != Wait::Done {
+                return false;
+            }
+        }
     }
 
     /// The pages and tails `names` go to the drive in this order, unless it has

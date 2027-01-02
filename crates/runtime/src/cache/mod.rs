@@ -119,7 +119,7 @@ pub struct TransferCounters {
     pub ns: u64,
 }
 use ram::{Class, Entry, Held, Item, RamLevel};
-pub use ssd::{SsdConfig, SsdCounters, SsdGate, SsdLog};
+pub use ssd::{LateWriters, SsdConfig, SsdCounters, SsdGate, SsdLog};
 
 /// The pages RAM keeps room for at any time: when it is full, the coldest of
 /// what only it holds is written ahead, so that this many pages can come in
@@ -690,6 +690,18 @@ impl Cache {
         }
         self.books = books;
         self
+    }
+
+    /// When the time of a stop that begins now is over ([`LateWriters::stop_ends`]).
+    pub(crate) fn stop_ends(&self) -> Instant {
+        self.ssd.as_ref().map_or_else(Instant::now, ssd::Ssd::stop_ends)
+    }
+
+    /// The engine has gone: only what its late writer still holds is in its books.
+    pub(crate) fn retire(&self) {
+        if let Some(books) = &self.books {
+            books.retire();
+        }
     }
 
     /// What the books let the prompt cache hold now, places and pages.

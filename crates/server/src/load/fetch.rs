@@ -320,7 +320,8 @@ mod tests {
                 Quant { name, files: kept, table: false }
             })
             .collect();
-        let drafter = || Single { source: SOURCE, file: file("mtp.gguf", 10, 9).0 };
+        let drafter =
+            || Single { source: SOURCE, file: file("mtp.gguf", 10, 9).0, target_layers: &[] };
         let named = Named {
             name: "tiny",
             title: "Tiny",
@@ -332,7 +333,11 @@ mod tests {
             mtp_by_default: true,
             older_mtp: &[],
             dflash: Some(drafter()),
-            mmproj: Some(Single { source: SOURCE, file: file("mmproj.gguf", 40, 10).0 }),
+            mmproj: Some(Single {
+                source: SOURCE,
+                file: file("mmproj.gguf", 40, 10).0,
+                target_layers: &[],
+            }),
             tables: &[],
             family: real.family,
             shape: real.shape,

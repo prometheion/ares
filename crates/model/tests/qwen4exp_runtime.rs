@@ -25,11 +25,11 @@ use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
-use ares_model::mixture::{HandOver, StageReport};
 use ares_model::mixture::{
-    Mixture, MixtureGpu, ModelOptions, MtpDrafted, Options, Rows, Session, SessionOptions, Spread,
-    Wanted, WorkerLag,
+    DflashFused, Mixture, MixtureGpu, ModelOptions, MtpDrafted, Options, Rows, Session,
+    SessionOptions, Spread, Wanted, WorkerLag,
 };
+use ares_model::mixture::{HandOver, StageReport};
 use ares_model::qwen4exp::reference::Observer;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_model::qwen4exp::{
@@ -2955,6 +2955,34 @@ fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
     };
     let said = refused.to_string();
     assert!(said.contains("layer by layer") && said.contains("512"), "{said}");
+}
+
+/// A mixture split by layers counts the DFlash drafter's taps when it is placed, so a model
+/// whose options did not name the drafter's target layers refuses it by name; naming them lets
+/// it take the drafter.
+#[test]
+fn a_dflash_drafter_is_refused_by_a_layer_split_that_did_not_name_its_layers() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let path = gguf_path(41);
+    let devices = open_devices(Placement::Layers);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::Layers, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let file = small_dflash();
+    let Err(refused) = inner.with_dflash(file.clone()) else {
+        panic!("a layer split without the drafter's tap layers took the DFlash drafter");
+    };
+    let said = refused.to_string();
+    assert!(said.contains("split by layers") && said.contains("target layers"), "{said}");
+    let gguf = Gguf::open(&path).unwrap();
+    let mut opts = options(Placement::Layers, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    opts.part.dflash_layers =
+        file.config.target_layers.iter().map(|layer| *layer as usize).collect();
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    inner.with_dflash(file).expect("the drafter fits the layers it names");
 }
 
 /// A pause of a pass split by layers while the device before waits in `await_room` leaves
@@ -6434,6 +6462,119 @@ where
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
+/// What [`start_dflash_spec_with`] opens.
+struct DflashStart<'a> {
+    path: &'a std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    rows: u32,
+    cells: u32,
+    window_rows: u32,
+    mtp: Option<&'a std::path::Path>,
+    trees: bool,
+}
+
+/// Opens the made-up model on `devices` as `placement` with the DFlash drafter `file`, recording
+/// the fused rows of every step on the head device. Steps of up to `rows` rows, sequences of up
+/// to `cells` cells, windows of `window_rows` rows.
+fn start_dflash_place_with<D: GpuDevice>(
+    devices: Vec<D>,
+    placement: Placement,
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    (rows, cells): (u32, u32),
+    window_rows: u32,
+) -> (Runtime, Arc<Mixture<D::Gpu>>, DflashFused)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    start_dflash_spec_with(
+        devices,
+        placement,
+        &DflashStart { path, file, rows, cells, window_rows, mtp: None, trees: true },
+    )
+}
+
+fn start_dflash_spec_with<D: GpuDevice>(
+    devices: Vec<D>,
+    placement: Placement,
+    spec: &DflashStart<'_>,
+) -> (Runtime, Arc<Mixture<D::Gpu>>, DflashFused)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let gguf = Gguf::open(spec.path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, 16, spec.window_rows, spec.rows);
+    opts.part.cells = spec.cells;
+    opts.part.logit_rows = MAX_ROWS.min(spec.rows);
+    opts.part.trees = spec.trees;
+    if placement == Placement::Layers {
+        let parts = devices.len();
+        opts.bounds = Some((0..=parts).map(|p| p * n_layer / parts).collect());
+    }
+    opts.part.dflash_layers =
+        spec.file.config.target_layers.iter().map(|layer| *layer as usize).collect();
+    let inner = open_mixture(gguf, spec.mtp, &devices, opts, spec.cells);
+    let mut inner = inner.with_dflash(spec.file.clone()).expect("the drafter fits the model");
+    let watch = inner.watch_dflash_fused();
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: spec.window_rows,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner, watch)
+}
+
+fn take_fused(watch: &DflashFused) -> Vec<(u32, Vec<f32>)> {
+    std::mem::take(&mut *watch.lock().unwrap())
+}
+
+/// The fused rows of every step of a run, compared bit for bit with those of the one-card
+/// run, step by step and value by value.
+fn assert_fused_same(one: &[(u32, Vec<f32>)], two: &[(u32, Vec<f32>)], what: &str) {
+    assert!(!one.is_empty(), "no steps recorded for {what}");
+    assert_eq!(two.len(), one.len(), "steps of {what}");
+    for (i, ((rows_one, a), (rows_two, b))) in one.iter().zip(two).enumerate() {
+        assert_eq!(rows_one, rows_two, "step {i} rows of {what}");
+        assert_eq!(a.len(), b.len(), "step {i} width of {what}");
+        for (j, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "step {i} value {j} of the fused rows of {what}");
+        }
+    }
+}
+
+/// A made-up DFlash drafter whose target layers are `target_layers` and whose file names `tap`
+/// when some, written under `name`.
+fn dflash_file_with(
+    name: &str,
+    target_layers: &[u32],
+    tap: Option<&str>,
+) -> Arc<ares_model::dflash::File> {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("q4rt-{name}.gguf"));
+    std::fs::write(&path, common::dflash::on_device_taps(false, target_layers, tap).build())
+        .expect("the test directory is writable");
+    Arc::new(ares_model::dflash::File::open(&path).expect("the made-up drafter opens"))
+}
+
+/// The synthetic model of `seed` whose indexer budget (`top_k`) is `top_k`, in a file of its
+/// own.
+fn gguf_path_top_k(seed: u64, top_k: usize) -> PathBuf {
+    let mut synth = model(seed);
+    synth.shape.top_k = top_k;
+    let path =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("q4rt-{seed}-top-{top_k}.gguf"));
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    path
+}
+
 /// The model's reports have what the load of its made-up drafter measured, once: a mixture
 /// measures no table of the device layout itself, so the drafter's Q8_0 is its own.
 fn assert_drafter_layouts_reported<B: MixtureGpu>(model: &Mixture<B>) {
@@ -7312,6 +7453,460 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
         runs.push((lone.drafts_tested_at[2], lone.drafts_accepted_at[2]));
     }
     assert_eq!(runs[0], runs[1], "the drafter on its own Vulkan device drafted otherwise");
+}
+
+/// A mixture split by layers over two devices, with a DFlash drafter on the last one: the text
+/// with its drafts is the text without, the fused rows on the last device equal the one-card
+/// run's step by step, and the taps lie all on the first device and on both devices, for both
+/// tap forms.
+#[test]
+fn a_mixture_dflash_reads_taps_of_layers_split_over_two_cuda_devices() {
+    if !enabled() {
+        return;
+    }
+    layer_split_dflash_on::<Device>("CUDA");
+}
+
+/// [`a_mixture_dflash_reads_taps_of_layers_split_over_two_cuda_devices`] on Vulkan.
+#[test]
+fn a_mixture_dflash_reads_taps_of_layers_split_over_two_vulkan_devices() {
+    if !common::gpu::vulkan_enabled() {
+        return;
+    }
+    layer_split_dflash_on::<ares_vulkan::Device>("Vulkan");
+}
+
+fn layer_split_dflash_on<D: common::gpu::TestDevice>(backend: &str)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    if D::count() < 2 {
+        eprintln!("skipped: a layer split needs two {backend} devices");
+        return;
+    }
+    let path = gguf_path_top_k(43, 128);
+    let prompts = [prompt(40, 3), prompt(29, 8)];
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    for tap in [None, Some("attn_input")] {
+        for (layers_where, layers) in
+            [("on the first device", &[1u32, 3][..]), ("on both devices", &[1, 5][..])]
+        {
+            let name = format!(
+                "layers-{}-{}",
+                tap.unwrap_or("layer_input"),
+                layers.iter().map(u32::to_string).collect::<Vec<_>>().join("-")
+            );
+            let file = dflash_file_with(&name, layers, tap);
+            let one = || {
+                let (runtime, model, watch) = start_dflash_place_with(
+                    vec![D::open(0)],
+                    Placement::One,
+                    &path,
+                    file.clone(),
+                    (MAX_ROWS, CELLS),
+                    8,
+                );
+                warm(&model);
+                (runtime, model, watch)
+            };
+            let two = || {
+                let (runtime, model, watch) = start_dflash_place_with(
+                    vec![D::open(0), D::open(1)],
+                    Placement::Layers,
+                    &path,
+                    file.clone(),
+                    (MAX_ROWS, CELLS),
+                    8,
+                );
+                warm(&model);
+                (runtime, model, watch)
+            };
+            // The fused state of every step, with no drafter taking part: one device against a
+            // layer split, the same prompt and the same steps.
+            let (runtime, _model, watch) = one();
+            runtime.measure_drafts(None);
+            let plain_one = ask_sampled(&runtime, 1, &prompts[0], 12, greedy.clone(), false).0;
+            let fused_one = std::mem::take(&mut *watch.lock().unwrap());
+            runtime.shutdown();
+            let (runtime, _model, watch) = two();
+            runtime.measure_drafts(None);
+            let plain_two = ask_sampled(&runtime, 1, &prompts[0], 12, greedy.clone(), false).0;
+            let fused_two = std::mem::take(&mut *watch.lock().unwrap());
+            runtime.shutdown();
+            assert_eq!(
+                plain_two, plain_one,
+                "the text of a layer split, {backend}, {layers_where}"
+            );
+            assert_fused_same(
+                &fused_one,
+                &fused_two,
+                &format!("{backend}, {layers_where}, tap case {tap:?}"),
+            );
+            // With its drafts: the text is the text without, and drafts are accepted.
+            let (runtime, _model, _watch) = two();
+            runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+            let drafted: Vec<Vec<u32>> = prompts
+                .iter()
+                .enumerate()
+                .map(|(i, prompt)| ask(&runtime, 10 + i as u64, prompt, 24))
+                .collect();
+            let counters = runtime.snapshot().expect("the runtime is running").counters;
+            runtime.measure_drafts(None);
+            let plain: Vec<Vec<u32>> = prompts
+                .iter()
+                .enumerate()
+                .map(|(i, prompt)| {
+                    ask_sampled(&runtime, 20 + i as u64, prompt, 24, greedy.clone(), false).0
+                })
+                .collect();
+            runtime.shutdown();
+            let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+            eprintln!(
+                "RES {backend}, DFlash taps {layers_where}, {tap:?}: {} tested, {} accepted; \
+                 {} steps match one device",
+                tested[..7].iter().sum::<u64>(),
+                accepted[..7].iter().sum::<u64>(),
+                fused_one.len(),
+            );
+            assert_eq!(drafted, plain, "drafts changed the text, {backend}, {layers_where}");
+            assert!(tested[0] >= 20, "the drafter drafted: {tested:?}");
+        }
+    }
+    // A prefix hit, two sequences at once and a cancellation in a draft window, with the taps
+    // on both devices.
+    let file = dflash_file_with(&format!("layers-scenarios-{backend}"), &[1, 5], None);
+    let (runtime, model, _watch) = start_dflash_place_with(
+        vec![D::open(0), D::open(1)],
+        Placement::Layers,
+        &path,
+        file.clone(),
+        (MAX_ROWS, CELLS),
+        8,
+    );
+    warm(&model);
+    runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+    let first = ask(&runtime, 30, &prompts[0], 16);
+    let before = runtime.snapshot().expect("the runtime is running").counters;
+    let again = ask(&runtime, 31, &prompts[0], 16);
+    let after = runtime.snapshot().expect("the runtime is running").counters;
+    assert_eq!(again, first, "a prefix hit changed the text, {backend}");
+    assert!(after.prefix_hits > before.prefix_hits, "no prefix hit, {backend}: {after:?}");
+    assert!(after.replay_rows > before.replay_rows, "no replayed rows, {backend}: {after:?}");
+    let (rx_a, rx_b) =
+        (submit(&runtime, 32, &prompts[0], 20), submit(&runtime, 33, &prompts[1], 20));
+    let together = [
+        rx_a.recv_timeout(Duration::from_secs(300)).expect("an answer").unwrap(),
+        rx_b.recv_timeout(Duration::from_secs(300)).expect("an answer").unwrap(),
+    ];
+    runtime.measure_drafts(None);
+    let plain: Vec<Vec<u32>> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, prompt)| {
+            ask_sampled(&runtime, 40 + i as u64, prompt, 20, greedy.clone(), false).0
+        })
+        .collect();
+    assert_eq!(together[0], plain[0], "two sequences at once changed the first answer, {backend}");
+    assert_eq!(together[1], plain[1], "two sequences at once changed the second answer, {backend}");
+    runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+    let want = ask(&runtime, 50, &prompts[1], 16);
+    let (tx, rx) = mpsc::channel();
+    let sink = EventSink::new(move |event| {
+        if let Event::Done { finish, .. } = event {
+            let _ = tx.send(finish);
+        }
+        true
+    });
+    let words: Vec<String> = prompts[0].iter().map(|t| format!("t{t}")).collect();
+    runtime
+        .submit(
+            GenerateRequest {
+                lora: None,
+                model: "made".into(),
+                prompt: Prompt::Text(words.join(" ")),
+                sampling: Sampling::default(),
+                max_tokens: Some(400),
+                stop: Vec::new(),
+                draft: true,
+                cache: true,
+                structure: None,
+                priority: 0,
+                id: RequestId(51),
+            },
+            sink,
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    runtime.cancel(RequestId(51));
+    let finish = rx.recv_timeout(Duration::from_secs(60)).expect("the cancelled request ends");
+    assert_eq!(format!("{finish:?}"), "Cancelled", "{backend}");
+    assert_eq!(ask(&runtime, 52, &prompts[1], 16), want, "after a cancel, {backend}");
+    runtime.shutdown();
+
+    // A step of 4 rows in a step of up to 5 rows with two taps of the first device: a parcel
+    // of 5 rows ends inside the second tap.
+    {
+        let file = dflash_file_with(&format!("layers-pack-{backend}"), &[1, 3], None);
+        let pack_prompt = prompt(9, 3);
+        let mut runs = Vec::new();
+        for (name, devices, placement) in [
+            ("one card", vec![D::open(0)], Placement::One),
+            ("layer split", vec![D::open(0), D::open(1)], Placement::Layers),
+        ] {
+            let (runtime, model, watch) =
+                start_dflash_place_with(devices, placement, &path, file.clone(), (5, CELLS), 5);
+            warm(&model);
+            runtime.measure_drafts(None);
+            let text = ask_sampled(&runtime, 1, &pack_prompt, 6, greedy.clone(), false).0;
+            let fused = take_fused(&watch);
+            runtime.shutdown();
+            runs.push((name, text, fused));
+        }
+        assert_eq!(runs[0].1, runs[1].1, "the text of a 5-row step, {backend}");
+        assert!(
+            runs[1].2.iter().any(|(rows, _)| *rows == 4),
+            "no 4-row step in {backend}: {:?}",
+            runs[1].2.iter().map(|(rows, _)| *rows).collect::<Vec<_>>()
+        );
+        assert_fused_same(&runs[0].2, &runs[1].2, &format!("{backend}, 5-row step"));
+    }
+
+    // Decode windows with drafts, chains only and trees, and the steps after a cancelled
+    // window.
+    let tree_prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
+    {
+        let file = dflash_file_with(&format!("layers-chain-{backend}"), &[1, 5], None);
+        let mut runs = Vec::new();
+        for (name, devices, placement) in [
+            ("one card", vec![D::open(0)], Placement::One),
+            ("layer split", vec![D::open(0), D::open(1)], Placement::Layers),
+        ] {
+            let (runtime, model, watch) = start_dflash_spec_with(
+                devices,
+                placement,
+                &DflashStart {
+                    path: &path,
+                    file: file.clone(),
+                    rows: MAX_ROWS,
+                    cells: CELLS,
+                    window_rows: 8,
+                    mtp: None,
+                    trees: false,
+                },
+            );
+            warm(&model);
+            runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+            let texts: Vec<Vec<u32>> = tree_prompts
+                .iter()
+                .enumerate()
+                .map(|(i, prompt)| ask(&runtime, 100 + i as u64, prompt, 18))
+                .collect();
+            let counters = runtime.snapshot().expect("the runtime is running").counters;
+            let fused = take_fused(&watch);
+            runtime.shutdown();
+            runs.push((name, texts, counters, fused));
+        }
+        assert_eq!(runs[0].1, runs[1].1, "drafted window text, {backend}");
+        assert_eq!(runs[1].2.tree_windows, 0, "trees ran in {backend}");
+        assert!(runs[1].2.draft_rows > 0, "no draft rows in {backend}: {:?}", runs[1].2);
+        assert!(
+            runs[1].2.drafts_tested_at[2][0] >= 20,
+            "the chain drafter did not draft in {backend}: {:?}",
+            runs[1].2
+        );
+        assert!(
+            runs[1].2.drafts_accepted_at[2][0] > 0,
+            "no chain draft accepted in {backend}: {:?}",
+            runs[1].2
+        );
+        assert_fused_same(
+            &runs[0].3,
+            &runs[1].3,
+            &format!("{backend}, decode windows with drafts"),
+        );
+    }
+    {
+        let file = dflash_file_with(&format!("layers-tree-{backend}"), &[1, 5], None);
+        let mut runs = Vec::new();
+        for (name, devices, placement) in [
+            ("one card", vec![D::open(0)], Placement::One),
+            ("layer split", vec![D::open(0), D::open(1)], Placement::Layers),
+        ] {
+            let (runtime, model, watch) = start_dflash_place_with(
+                devices,
+                placement,
+                &path,
+                file.clone(),
+                (MAX_ROWS, CELLS),
+                8,
+            );
+            warm(&model);
+            runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+            let texts: Vec<Vec<u32>> = tree_prompts
+                .iter()
+                .enumerate()
+                .map(|(i, prompt)| ask(&runtime, 200 + i as u64, prompt, 18))
+                .collect();
+            let counters = runtime.snapshot().expect("the runtime is running").counters;
+            let fused = take_fused(&watch);
+            runtime.shutdown();
+            runs.push((name, texts, counters, fused));
+        }
+        assert_eq!(runs[0].1, runs[1].1, "draft tree text, {backend}");
+        assert!(runs[1].2.tree_windows > 0, "no tree windows in {backend}: {:?}", runs[1].2);
+        assert!(
+            runs[1].2.drafts_accepted_at[2][0] > 0,
+            "no tree draft accepted in {backend}: {:?}",
+            runs[1].2
+        );
+        assert_fused_same(&runs[0].3, &runs[1].3, &format!("{backend}, draft tree"));
+    }
+    {
+        let file = dflash_file_with(&format!("layers-cancel-{backend}"), &[1, 5], None);
+        let cancel_run =
+            |devices: Vec<D>, placement: Placement| -> (Vec<u32>, Vec<(u32, Vec<f32>)>) {
+                let (runtime, model, watch) = start_dflash_place_with(
+                    devices,
+                    placement,
+                    &path,
+                    file.clone(),
+                    (MAX_ROWS, CELLS),
+                    8,
+                );
+                warm(&model);
+                runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+                let before = runtime.snapshot().expect("the runtime is running").counters;
+                let (tx, rx) = mpsc::channel();
+                let sink = EventSink::new(move |event| {
+                    if let Event::Done { finish, .. } = event {
+                        let _ = tx.send(finish);
+                    }
+                    true
+                });
+                let words: Vec<String> = prompts[0].iter().map(|t| format!("t{t}")).collect();
+                runtime
+                    .submit(
+                        GenerateRequest {
+                            lora: None,
+                            model: "made".into(),
+                            prompt: Prompt::Text(words.join(" ")),
+                            sampling: greedy.clone(),
+                            max_tokens: Some(2000),
+                            stop: Vec::new(),
+                            draft: true,
+                            cache: true,
+                            structure: None,
+                            priority: 0,
+                            id: RequestId(51),
+                        },
+                        sink,
+                    )
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                runtime.cancel(RequestId(51));
+                let finish =
+                    rx.recv_timeout(Duration::from_secs(60)).expect("the cancelled request ends");
+                assert_eq!(format!("{finish:?}"), "Cancelled", "{backend}");
+                let after = runtime.snapshot().expect("the runtime is running").counters;
+                assert!(
+                    after.draft_rows > before.draft_rows,
+                    "the cancelled request ran no draft window in {backend}: {:?} against {:?}",
+                    before,
+                    after
+                );
+                let _ = take_fused(&watch);
+                let text = ask_sampled(&runtime, 52, &prompts[1], 12, greedy.clone(), true).0;
+                let fused = take_fused(&watch);
+                runtime.shutdown();
+                (text, fused)
+            };
+        let one = cancel_run(vec![D::open(0)], Placement::One);
+        let two = cancel_run(vec![D::open(0), D::open(1)], Placement::Layers);
+        assert_eq!(one.0, two.0, "the text after a cancelled window, {backend}");
+        assert_fused_same(&one.1, &two.1, &format!("{backend}, steps after a cancelled window"));
+    }
+    {
+        let file = dflash_file_with(&format!("layers-both-{backend}"), &[1, 5], None);
+        let (model_path, mtp_path) = tree_files(43);
+        let mut runs = Vec::new();
+        for (name, devices, placement) in [
+            ("one card", vec![D::open(0)], Placement::One),
+            ("layer split", vec![D::open(0), D::open(1)], Placement::Layers),
+        ] {
+            let (runtime, model, watch) = start_dflash_spec_with(
+                devices,
+                placement,
+                &DflashStart {
+                    path: &model_path,
+                    file: file.clone(),
+                    rows: MAX_ROWS,
+                    cells: CELLS,
+                    window_rows: 8,
+                    mtp: Some(&mtp_path),
+                    trees: true,
+                },
+            );
+            warm(&model);
+            assert!(model.mtp_report().is_some(), "the MTP block did not open in {backend}");
+            runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+            let mut texts: Vec<Vec<u32>> = tree_prompts
+                .iter()
+                .enumerate()
+                .map(|(i, prompt)| ask(&runtime, 300 + i as u64, prompt, 18))
+                .collect();
+            runtime.measure_drafts(Some((DrafterKind::Mtp, 3)));
+            texts.extend(
+                tree_prompts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, prompt)| ask(&runtime, 320 + i as u64, prompt, 18)),
+            );
+            let counters = runtime.snapshot().expect("the runtime is running").counters;
+            let fused = take_fused(&watch);
+            runtime.shutdown();
+            runs.push((name, texts, counters, fused));
+        }
+        assert_eq!(runs[0].1, runs[1].1, "the text with DFlash and MTP together, {backend}");
+        assert!(
+            runs[1].2.drafts_accepted_at[2][0] > 0,
+            "no DFlash draft accepted beside the MTP block in {backend}: {:?}",
+            runs[1].2
+        );
+        assert!(
+            runs[1].2.drafts_tested_at[1][0] > 0 && runs[1].2.drafts_accepted_at[1][0] > 0,
+            "the MTP block drafted nothing beside DFlash in {backend}: {:?}",
+            runs[1].2
+        );
+        assert_fused_same(&runs[0].3, &runs[1].3, &format!("{backend}, DFlash and MTP together"));
+    }
+    {
+        // Three parts of 8 layers are 0..2, 2..5 and 5..8: layer 1 is on the first part,
+        // layer 5 on the last, and the middle part has no target layer.
+        let file = dflash_file_with(&format!("layers-three-{backend}"), &[1, 5], None);
+        let three = vec![D::open(0), D::open(1), D::open(0)];
+        let mut runs = Vec::new();
+        for (name, devices, placement) in [
+            ("one card", vec![D::open(0)], Placement::One),
+            ("three parts", three, Placement::Layers),
+        ] {
+            let (runtime, model, watch) = start_dflash_place_with(
+                devices,
+                placement,
+                &path,
+                file.clone(),
+                (MAX_ROWS, CELLS),
+                8,
+            );
+            warm(&model);
+            runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+            let text = ask(&runtime, 400, &prompts[0], 18);
+            let fused = take_fused(&watch);
+            runtime.shutdown();
+            runs.push((name, text, fused));
+        }
+        assert_eq!(runs[0].1, runs[1].1, "the text on three parts, {backend}");
+        assert_fused_same(&runs[0].2, &runs[1].2, &format!("{backend}, three parts"));
+    }
 }
 
 /// The tier of experts says every 64 steps what its RAM slots spare, on the thread that ended the

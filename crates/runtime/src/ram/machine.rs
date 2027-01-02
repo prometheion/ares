@@ -527,6 +527,9 @@ impl Machine {
         for member in members.iter().filter(|m| m.shares()) {
             member.cap_limit(cap);
         }
+        // The cap has the part of an engine that has gone again, and what its late writer still
+        // holds of it lies under the cap.
+        members.iter().filter(|m| m.is_retired()).for_each(|m| m.joins_the_cap());
         self.look();
     }
 
@@ -551,6 +554,11 @@ impl Machine {
             let members: Vec<Arc<Shared>> =
                 state.members.iter().filter_map(Weak::upgrade).collect();
             state.members.retain(|member| member.strong_count() > 0);
+            // An engine that has gone wants nothing and gives nothing back; what its late writer
+            // still holds is under the cap like the others' memory.
+            let (gone, members): (Vec<_>, Vec<_>) =
+                members.into_iter().partition(|member| member.is_retired());
+            let late: u64 = gone.iter().filter(|m| m.shares()).map(|m| m.wants().locked).sum();
             let wants: Vec<super::Wants> = members.iter().map(|m| m.wants()).collect();
             let locked: u64 = wants.iter().map(|w| w.locked).sum();
             let held: u64 = wants.iter().map(|w| w.experts_held + w.cache_held).sum();
@@ -577,7 +585,7 @@ impl Machine {
                     .iter()
                     .filter(|w| w.shares)
                     .fold((0, 0), |(h, l), w| (h + w.experts_held + w.cache_held, l + w.locked));
-                ((held + cap).saturating_sub(locked), marks.as_slice())
+                ((held + cap).saturating_sub(locked + late), marks.as_slice())
             });
             let (experts, caches) = divide_engines(
                 state.target,

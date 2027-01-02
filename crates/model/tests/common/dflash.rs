@@ -24,11 +24,28 @@ pub fn on_device(causal: bool) -> GgufBuilder {
     shaped(causal, 2, 128)
 }
 
+/// [`on_device`] with the target layers `target_layers` and the tap `tap` (`None`: the key is
+/// absent, the model's default).
+pub fn on_device_taps(causal: bool, target_layers: &[u32], tap: Option<&str>) -> GgufBuilder {
+    shaped_full(causal, 2, 128, 1, target_layers, tap)
+}
+
 fn shaped(causal: bool, heads: u64, head: u64) -> GgufBuilder {
     shaped_with_block_count(causal, heads, head, 1)
 }
 
 fn shaped_with_block_count(causal: bool, heads: u64, head: u64, block_count: u64) -> GgufBuilder {
+    shaped_full(causal, heads, head, block_count, &[1, 3], None)
+}
+
+fn shaped_full(
+    causal: bool,
+    heads: u64,
+    head: u64,
+    block_count: u64,
+    target_layers: &[u32],
+    tap: Option<&str>,
+) -> GgufBuilder {
     let (d, ff, rank, vocab) = (256u64, 512u64, 256u64, VOCAB);
     let key = |what: &str| format!("dflash.{what}");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -65,16 +82,19 @@ fn shaped_with_block_count(causal: bool, heads: u64, head: u64, block_count: u64
         .u32(&key("conv_group_size"), 16)
         .u32(&key("selector_rank"), rank as u32)
         .u32(&key("selector_top_k"), 4)
-        .u32_array(&key("target_layers"), &[1, 3])
+        .u32_array(&key("target_layers"), target_layers)
         .u32(&key("attention.sliding_window"), 64)
         .bool_array(&key("attention.sliding_window_pattern"), &[true])
         .str_array("tokenizer.ggml.tokens", &words)
         .str_array("tokenizer.ggml.merges", &["a b", "c d"])
         .str("tokenizer.chat_template", "{{ messages }}")
         .u32("tokenizer.ggml.mask_token_id", 3);
+    if let Some(tap) = tap {
+        file = file.str(&key("target_feature_tap"), tap);
+    }
     let conv = d / 16 * 2 * 2;
     for (name, columns, rows) in [
-        ("fc.weight", 2 * d, d),
+        ("fc.weight", target_layers.len() as u64 * d, d),
         ("selector_hidden.weight", d, rank),
         ("selector_successor.weight", rank, vocab),
         ("selector_predecessor.weight", rank, vocab),

@@ -1070,7 +1070,7 @@ impl<B: Gpu> Part<B> {
             }
         };
         let streams = streams_of(c, &w, dflash.is_some(), device)?;
-        let taps = handover::Taps::open(placement, opts, index, c.n_embd as u32, device, ledger)?;
+        let taps = handover::open_taps(placement, opts, index, c.n_embd as u32, device, ledger)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
             crate::pipeline::LayerKind::Attention { indexer: Some(ix) } => {
                 Some(ix.dense_limit() as u32)

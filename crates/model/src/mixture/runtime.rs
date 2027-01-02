@@ -78,8 +78,9 @@ pub use near::{NearPrice, near_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
-    TierWant, away_bytes, batch_rows, drafter_bytes, memory_of, page_parts, page_parts_for, place,
-    place_for, reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
+    DRAFTER_MARGIN, TierWant, away_bytes, away_bytes_of, batch_rows, drafter_bytes, memory_of,
+    page_parts, page_parts_for, place, place_for, reads_layer_by_layer, slot_floors, step_growth,
+    step_rows, step_rows_for, tier_want,
 };
 use plan::{place_in, widest_rows};
 
@@ -121,6 +122,9 @@ impl OpenError {
     }
 }
 
+/// For tests: the fused rows of a DFlash drafter's steps, each with its step's rows.
+pub type DflashFused = Arc<Mutex<Vec<(u32, Vec<f32>)>>>;
+
 /// The model file of a mixture, placed.
 pub struct Mixture<B: MixtureGpu = Cuda> {
     gguf: Arc<Gguf>,
@@ -151,6 +155,8 @@ pub struct Mixture<B: MixtureGpu = Cuda> {
     dflash: Option<Arc<crate::dflash::File>>,
     /// The tap the DFlash drafter reads of this model.
     dflash_tap: crate::dflash::Tap,
+    /// For tests: the fused rows of the drafter's last steps, with their rows.
+    dflash_fused: Option<DflashFused>,
     mtp_report: Mutex<Option<MtpReport>>,
     mtp_watch: Arc<Mutex<Watch>>,
     /// The device the drafter runs on when it is not the head's (`pipeline::away`), and
@@ -407,6 +413,7 @@ impl<B: MixtureGpu> Mixture<B> {
             mtp: None,
             dflash: None,
             dflash_tap: crate::dflash::Tap::LayerInput,
+            dflash_fused: None,
             mtp_report: Mutex::new(None),
             mtp_watch: Arc::default(),
             draft_device: None,
@@ -568,9 +575,10 @@ impl<B: MixtureGpu> Mixture<B> {
     /// runtime opens the parts.
     /// Takes a DFlash drafter: windows then take its drafts as well, as many
     /// rows as `opts.part.window_rows` allows. It runs on the device that
-    /// holds the streams of every layer it reads and the output head: one
-    /// device, or the mixer of two devices on every layer. Before the runtime
-    /// opens the parts.
+    /// holds the output head: one device, the mixer of two devices on every
+    /// layer, or the last device of a split by layers, to which the devices
+    /// before send the taps of their layers (`opts.part.dflash_layers` names
+    /// them before the placement). Before the runtime opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
         if self.opts.part.window_rows < 2 {
@@ -598,12 +606,12 @@ impl<B: MixtureGpu> Mixture<B> {
                 self.opts.part.pass_rows
             ));
         }
-        if self.placement.tensor.is_none() && self.placement.n_devices() > 1 {
-            return choice(
-                "the DFlash drafter is not built for a split by layers: its taps would have to \
-                 cross to the device of the head"
-                    .into(),
-            );
+        let layers: Vec<usize> =
+            file.config.target_layers.iter().map(|layer| *layer as usize).collect();
+        if let Err(why) =
+            dflash_layers_refusal(&self.placement, &self.opts.part.dflash_layers, &layers)
+        {
+            return choice(why);
         }
         self.dflash = Some(file);
         self.dflash_tap = tap.tap;
@@ -672,15 +680,10 @@ impl<B: MixtureGpu> Mixture<B> {
     ) -> Result<Self, OpenError> {
         let device = ares_gpu::device_of(device).clone();
         let choice = |why: String| Err(OpenError::Choice(why));
-        if self.mtp.is_some() {
-            return choice(
-                "--draft-device: the MTP block on a device of its own is not built yet; the \
-                 DFlash drafter goes there"
-                    .into(),
-            );
-        }
-        if self.dflash.is_none() {
-            return choice("--draft-device without a model drafter does nothing".into());
+        if let Err(why) =
+            draft_device_refusal(&self.placement, self.mtp.is_some(), self.dflash.is_some())
+        {
+            return choice(why);
         }
         let (_, uuid) = B::identity(&device);
         if let Some(index) = part_on(&self.ordinals, &self.uuids, device.ordinal(), uuid) {
@@ -729,6 +732,15 @@ impl<B: MixtureGpu> Mixture<B> {
     /// with the reference's.
     pub fn take_mtp_chains(&self) -> Vec<MtpDrafted> {
         self.mtp_watch.lock().unwrap_or_else(|e| e.into_inner()).recent.drain(..).collect()
+    }
+
+    /// For tests: records on the head device the fused rows of every DFlash step, with the
+    /// step's rows, for a comparison of the taps across placements. Before the runtime opens
+    /// the parts.
+    pub fn watch_dflash_fused(&mut self) -> DflashFused {
+        let watch = Arc::new(Mutex::new(Vec::new()));
+        self.dflash_fused = Some(watch.clone());
+        watch
     }
 
     /// Renders chat prompts with `options`: whether the model thinks, and the
@@ -1408,8 +1420,106 @@ fn part_on(ordinals: &[u32], uuids: &[[u8; 16]], ordinal: u32, uuid: [u8; 16]) -
     ordinals.iter().zip(uuids).position(|(o, u)| *o == ordinal || (known && *u == uuid))
 }
 
+/// Why a mixture split by layers cannot take a DFlash drafter whose target layers its options
+/// did not name, or `Ok(())` where they match or no layer split holds the taps.
+fn dflash_layers_refusal(
+    placement: &Placement,
+    named: &[usize],
+    target: &[usize],
+) -> Result<(), String> {
+    if placement.tensor.is_none() && placement.n_devices() > 1 && named != target {
+        return Err(format!(
+            "a mixture split by layers counts its DFlash drafter's taps when it is placed: the \
+             options must name the drafter's target layers {target:?}, not {named:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Why a mixture cannot run its DFlash drafter on a device of its own under `placement` or
+/// without that drafter, or `Ok(())` when its own device is allowed.
+fn draft_device_refusal(placement: &Placement, mtp: bool, dflash: bool) -> Result<(), String> {
+    if mtp {
+        return Err("--draft-device: the MTP block on a device of its own is not built yet; the \
+                    DFlash drafter goes there"
+            .into());
+    }
+    if !dflash {
+        return Err("--draft-device without a model drafter does nothing".into());
+    }
+    if placement.tensor.is_none() && placement.n_devices() > 1 {
+        return Err(
+            "--draft-device: a mixture split by layers keeps its DFlash drafter on the device \
+             with the output head, not on a card of its own"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::mixture::placement::DevicePlan;
+
+    /// A mixture split by layers keeps its DFlash drafter on the device with the head; a
+    /// `--draft-device` is refused in plain words. One device still allows a drafter of its own.
+    #[test]
+    fn with_draft_device_refuses_a_layer_split() {
+        let plan = |head: bool| DevicePlan {
+            layers: 0..4,
+            head,
+            weights: 0,
+            state: 0,
+            pools: 0,
+            step: 0,
+            slots: 0,
+            room: 0,
+            experts: 0,
+        };
+        let layer = Placement {
+            devices: vec![plan(false), plan(true)],
+            tensor: None,
+            trial: None,
+            layers: None,
+        };
+        let said = draft_device_refusal(&layer, false, true).unwrap_err();
+        assert!(said.contains("split by layers") && said.contains("card of its own"), "{said}");
+        assert!(said.contains("output head"), "{said}");
+        let one = Placement { devices: vec![plan(true)], tensor: None, trial: None, layers: None };
+        assert!(draft_device_refusal(&one, false, true).is_ok());
+    }
+
+    /// A layer split refuses a DFlash drafter whose target layers its options did not name, as
+    /// placement counted its taps from them. Matching layers pass, and one device needs none.
+    #[test]
+    fn with_dflash_refuses_a_layer_split_without_the_drafters_target_layers() {
+        let plan = |head: bool| DevicePlan {
+            layers: 0..4,
+            head,
+            weights: 0,
+            state: 0,
+            pools: 0,
+            step: 0,
+            slots: 0,
+            room: 0,
+            experts: 0,
+        };
+        let layer = Placement {
+            devices: vec![plan(false), plan(true)],
+            tensor: None,
+            trial: None,
+            layers: None,
+        };
+        let said = dflash_layers_refusal(&layer, &[], &[1, 3]).unwrap_err();
+        assert!(said.contains("split by layers") && said.contains("target layers"), "{said}");
+        assert!(said.contains("[1, 3]"), "{said}");
+        assert!(dflash_layers_refusal(&layer, &[1, 3], &[1, 3]).is_ok());
+        assert!(dflash_layers_refusal(&layer, &[1, 5], &[1, 3]).is_err());
+        let one = Placement { devices: vec![plan(true)], tensor: None, trial: None, layers: None };
+        assert!(dflash_layers_refusal(&one, &[], &[1, 3]).is_ok());
+    }
+
     /// The drafter's own device is refused where the model has a part on it, by its number or,
     /// on Vulkan, by its GPU: one card listed once for each of two drivers (RADV and AMDVLK)
     /// is one GPU under two numbers.

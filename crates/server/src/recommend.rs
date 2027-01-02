@@ -245,7 +245,7 @@ fn view_of(
         Gguf::hollow(&header, bytes).map_err(|e| e.to_string())
     };
     let said = |e: LoadError| e.to_string();
-    let (block, dflash) = drafters_of(named, options);
+    let (block, dflash, dflash_layers) = drafters_of(named, options);
     // A dense model goes to the dense pipeline's plan, as the load decides by the file.
     if crate::load::is_dense(&hollow(false)?).map_err(said)? {
         // With the block of a fetched drafter where the file has none.
@@ -298,6 +298,13 @@ fn view_of(
         let gguf = hollow(false)?;
         let drafter =
             if block { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
+        let drafter = match dflash {
+            0 => drafter,
+            bytes => {
+                drafter
+                    + outlook::dflash_bytes(&gguf, options, bytes, dflash_layers).map_err(said)?
+            }
+        };
         // The context follows the RAM: the plan is made with the RAM the engine would have.
         let options = LoadOptions { ram: Some(engine_ram(options, machine)), ..options.clone() };
         // Vulkan devices that take no host pages (AMD's drivers) share no RAM tier, which only an
@@ -307,8 +314,15 @@ fn view_of(
             (Backend::Vulkan, Some(largest)) => std::slice::from_ref(largest),
             _ => &machine.devices,
         };
-        let found =
-            outlook::experts(&gguf, &options, devices, machine.peers, drafter, machine.backend);
+        let found = outlook::experts(
+            &gguf,
+            &options,
+            devices,
+            machine.peers,
+            drafter,
+            dflash_layers,
+            machine.backend,
+        );
         Ok(match found {
             Ok(found) => expert_view(quant, &found, &options, machine),
             Err(LoadError::NoRoom(why)) => without(quant, None, format!("does not fit: {why}")),
@@ -320,18 +334,24 @@ fn view_of(
     }
 }
 
-/// The drafters a quant of `named` is planned with: whether its MTP block, and the bytes of its
-/// DFlash drafter. Without `--drafters` a model that has both is planned with the block, which
-/// drafts where nothing is measured; its first load measures whether the DFlash drafter joins it
-/// or takes its place, and takes it only where it leaves a useful context.
-fn drafters_of(named: &Named, options: &LoadOptions) -> (bool, u64) {
-    let bytes = named.dflash.as_ref().map_or(0, |dflash| dflash.file.bytes);
+/// The drafters a quant of `named` is planned with: whether its MTP block, the bytes of its
+/// DFlash drafter and the layers it reads. Without `--drafters` a model that has both is planned
+/// with the block, which drafts where nothing is measured; its first load measures whether the
+/// DFlash drafter joins it or takes its place, and takes it only where it leaves a useful
+/// context.
+fn drafters_of(named: &Named, options: &LoadOptions) -> (bool, u64, &'static [u32]) {
+    let (bytes, layers) = match &named.dflash {
+        Some(dflash) => (dflash.file.bytes, dflash.target_layers),
+        None => (0, &[][..]),
+    };
     match &options.drafters {
         Some(list) => {
             let dflash = list.contains(&Drafter::Dflash);
-            (list.iter().any(|drafter| *drafter != Drafter::Dflash), if dflash { bytes } else { 0 })
+            let mtp = list.iter().any(|drafter| *drafter != Drafter::Dflash);
+            (mtp, if dflash { bytes } else { 0 }, if dflash { layers } else { &[] })
         }
-        None => (named.mtp_by_default, if named.mtp_by_default { 0 } else { bytes }),
+        None if named.mtp_by_default => (true, 0, &[]),
+        None => (false, bytes, layers),
     }
 }
 
@@ -1019,6 +1039,57 @@ mod tests {
         let large = of_with(QWEN4, &machine, &LoadOptions { ubatch: Some(8192), ..options() });
         assert_eq!(large.quant, default.quant);
         assert_eq!(large.quants, default.quants);
+    }
+
+    /// A mixture under a layer split counts the held taps of its DFlash drafter on the devices
+    /// before the head, from the target layers the table names.
+    #[test]
+    fn a_mixture_counts_the_held_taps_of_a_dflash_drafter_under_a_layer_split() {
+        use ares_hub::table::{File, Licence, Single};
+        const FLASH: &str = "qwen3.8-flash-next";
+        let machine = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], false, 31);
+        let asked = LoadOptions {
+            split: Some(SplitKind::Layer),
+            drafters: Some(vec![Drafter::Dflash]),
+            ..options()
+        };
+        let named = ares_hub::table::named(FLASH).unwrap();
+        let quant = named.quant("UD-IQ2_XS").unwrap();
+        let copy = |single: &Single, layers: &'static [u32]| Single {
+            source: single.source,
+            file: File {
+                path: single.file.path,
+                bytes: single.file.bytes,
+                sha256: single.file.sha256,
+                older: single.file.older,
+            },
+            target_layers: layers,
+        };
+        let dflash = named.dflash.as_ref().expect("Flash-Next has a DFlash drafter");
+        let without = Box::leak(Box::new(Named {
+            name: named.name,
+            title: named.title,
+            architecture: named.architecture,
+            licence: Licence { name: named.licence.name, link: named.licence.link },
+            source: named.source,
+            quants: named.quants,
+            mtp: named.mtp.as_ref().map(|mtp| copy(mtp, &[])),
+            mtp_by_default: named.mtp_by_default,
+            older_mtp: named.older_mtp,
+            dflash: Some(copy(dflash, &[])),
+            mmproj: named.mmproj.as_ref().map(|mmproj| copy(mmproj, &[])),
+            tables: named.tables,
+            family: named.family,
+            shape: named.shape,
+            types: named.types,
+        }));
+        let with_taps = view_of(named, quant, &asked, &machine).unwrap();
+        let without_taps = view_of(without, quant, &asked, &machine).unwrap();
+        assert!(with_taps.fits && without_taps.fits, "{with_taps:?} {without_taps:?}");
+        assert!(
+            with_taps.vram_share.unwrap() < without_taps.vram_share.unwrap(),
+            "{with_taps:?} {without_taps:?}"
+        );
     }
 
     /// The outlook of a mixture under `--split layer --shares` places the layers at the bounds

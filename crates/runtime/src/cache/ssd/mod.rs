@@ -103,10 +103,13 @@ use crate::exec::{Executor, HostBytes, Transfer, TransferKind, TransitPart};
 use crate::model::Durable;
 
 mod day;
+pub(crate) mod late;
 mod pace;
 mod pump;
 mod queue;
 mod stop;
+
+pub use late::LateWriters;
 
 /// The longest tail under `prior` with the state at its end that `rest`
 /// starts with, of `store`, of those `wanted` takes: its name and its cells.
@@ -691,6 +694,8 @@ pub(crate) struct Ssd {
     pub(super) writing: usize,
     /// How many of those are checkpoints.
     writing_states: usize,
+    /// The most buffers for checkpoints the level makes: [`STATE_BUFFERS`], and more as it stops.
+    state_buffers: usize,
     /// What was written in the last day, and the most a day may take.
     pub(super) day: WrittenDay,
     budget: Option<u64>,
@@ -823,6 +828,7 @@ impl Ssd {
             ares_store::Config { max_bytes: config.max_bytes, segment_bytes: config.segment_bytes };
         std::fs::create_dir_all(&config.dir)
             .map_err(|e| format!("{}: {e}", config.dir.display()))?;
+        LateWriters::wait_for_store(&config.dir.join(fingerprint.hex()));
         let begun = Instant::now();
         let store = loop {
             match PageStore::open(&config.dir, fingerprint, limits) {
@@ -878,6 +884,7 @@ impl Ssd {
             from_day,
             writing: 0,
             writing_states: 0,
+            state_buffers: STATE_BUFFERS,
             day: WrittenDay::new(Some(config.dir.join(day::FILE)), day::now()),
             budget: config.write_budget,
             log: config.log.clone(),
@@ -958,6 +965,55 @@ impl Ssd {
         self.writing -= 1;
         self.writing_states -= usize::from(kind == Kind::State);
         self.queued.remove(&(kind, hash));
+    }
+
+    /// The writer is done with a record, which counts.
+    fn count(&mut self, done: &WriteDone) {
+        self.not_with_writer(done.kind, done.hash);
+        self.counters.write_ns += done.ns;
+        match (done.bytes, done.kind) {
+            (None, _) if done.over_budget => self.counters.writes_over_budget += 1,
+            (None, _) => self.counters.write_errors += 1,
+            (Some(0), _) => {}
+            (Some(bytes), Kind::Page) => {
+                self.counters.pages_written += 1;
+                self.counters.bytes_written += bytes;
+            }
+            (Some(bytes), Kind::State) => {
+                self.counters.states_written += 1;
+                self.counters.bytes_written += bytes;
+            }
+        }
+        if let Some(bytes) = done.bytes {
+            self.day.add(bytes, day::now());
+        }
+    }
+
+    /// Drops what the writer has not begun: how many records that were.
+    fn drop_queue(&mut self) -> usize {
+        let jobs = self.shared.queue.take_all();
+        let dropped = jobs.len();
+        for job in jobs {
+            let job = self.taken_back(job);
+            self.counters.states_skipped += u64::from(job.kind == Kind::State);
+        }
+        dropped
+    }
+
+    /// When the time of a stop that begins now is over ([`LateWriters::stop_ends`]).
+    pub(super) fn stop_ends(&self) -> Instant {
+        LateWriters::stop_ends(self.stop_limit)
+    }
+
+    /// The bytes of the buffers for checkpoints past those the engine's plan counts
+    /// ([`SsdConfig::transit_ram`]).
+    pub(super) fn more_state_bytes(&self) -> u64 {
+        (self.state_buffers - STATE_BUFFERS) as u64 * self.durable.state_room()
+    }
+
+    /// The directory of the store.
+    fn store_dir(&self) -> PathBuf {
+        self.shared.root.join(self.shared.fingerprint.hex())
     }
 
     /// What the level has done and holds.
@@ -1111,7 +1167,7 @@ impl Ssd {
     /// made, without waiting for the writer.
     pub(super) fn spare_state_buffers(&self) -> usize {
         self.free_states.len()
-            + STATE_BUFFERS.saturating_sub(self.made_states)
+            + self.state_buffers.saturating_sub(self.made_states)
             + usize::from(self.kept.is_some())
             + usize::from(self.parked.as_ref().is_some_and(|parked| !parked.due))
     }
@@ -1140,7 +1196,7 @@ impl Ssd {
     /// new one, or the one of the checkpoint that waits now. Never the
     /// buffer of one that is with the writer or was written last.
     pub(super) fn park_buffer(&mut self) -> Option<Vec<TransitPart>> {
-        if self.free_states.is_empty() && self.made_states >= STATE_BUFFERS {
+        if self.free_states.is_empty() && self.made_states >= self.state_buffers {
             return self.take_parked();
         }
         self.state_buffer()
@@ -1180,7 +1236,7 @@ impl Ssd {
     /// checkpoint written last stays in goes last.
     fn state_buffer(&mut self) -> Option<Vec<TransitPart>> {
         let made = self.free_states.pop().or_else(|| {
-            (self.made_states < STATE_BUFFERS).then(|| {
+            (self.made_states < self.state_buffers).then(|| {
                 self.made_states += 1;
                 self.durable
                     .state_bytes
