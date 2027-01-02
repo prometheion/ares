@@ -828,15 +828,9 @@ impl<B: MixtureGpu> Mixture<B> {
         ares_io::Copier::start(&self.opts.copies, readers, order, config, news)
     }
 
-    /// Whether the dropped copy `path` is one that Ares made. Its record says so then: the next load
-    /// compares the copy and writes again what cannot be read.
-    pub fn own_copy_failed(&self, path: &std::path::Path) -> bool {
-        let Some((_, own)) = self.opts.copies.own().find(|(_, own)| own.path() == path) else {
-            return false;
-        };
-        // A drive that takes no record either is found out by the next load.
-        let _ = own.save();
-        true
+    /// The copy `path` if it is one that Ares made. It holds nothing of the model.
+    pub fn own_copy(&self, path: &std::path::Path) -> Option<Arc<ares_io::OwnCopy>> {
+        self.opts.copies.own().map(|(_, own)| own).find(|own| own.path() == path)
     }
 
     /// How often the predictions of steps of up to eight rows named an expert that no tier

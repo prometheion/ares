@@ -116,9 +116,15 @@ impl Source {
 
 impl Source {
     /// Whether the file has the bytes of `pieces`, as far as some of them spread over it say: size,
-    /// time and header do not prove it.
-    fn has(&self, pieces: &[(u32, u64)]) -> io::Result<bool> {
-        let file = Opened::new(&self.path, false)?;
+    /// time and header do not prove it. A piece that cannot be read says nothing: a copy is wanted
+    /// most where the model's own drive fails. Only where none can be read it is an error.
+    fn has(&self, pieces: &[(u32, u64)]) -> Result<bool, String> {
+        let text =
+            |e: io::Error| format!("the model's file {} cannot be read: {e}", self.path.display());
+        let file = Opened::new(&self.path, false).map_err(text)?;
+        file.write_back().map_err(text)?;
+        let mut failed = None;
+        let mut compared = pieces.is_empty();
         let mut buffer = Buffer::aligned(PIECE as usize, BLOCK);
         let picked =
             (0..SAMPLES.min(pieces.len())).map(|n| n * pieces.len() / SAMPLES.min(pieces.len()));
@@ -127,12 +133,24 @@ impl Source {
                 return Ok(false);
             }
             let into = &mut buffer.as_mut_slice()[..piece_len(self.size, piece as usize)];
-            file.read(into, u64::from(piece) * PIECE)?;
-            if sum(into) != want {
-                return Ok(false);
+            match self.sample(&file, into, piece) {
+                Ok(()) if sum(into) != want => return Ok(false),
+                Ok(()) => compared = true,
+                Err(e) => failed = Some(e),
             }
         }
-        Ok(true)
+        match failed {
+            Some(e) if !compared => Err(text(e)),
+            _ => Ok(true),
+        }
+    }
+
+    fn sample(&self, file: &Opened, into: &mut [u8], piece: u32) -> io::Result<()> {
+        #[cfg(test)]
+        if faults::UNREADABLE.get().contains(&piece) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        file.read(into, u64::from(piece) * PIECE)
     }
 }
 
@@ -348,6 +366,9 @@ pub struct OwnCopy {
     pub(crate) file: Opened,
     pieces: Box<[AtomicU8]>,
     sums: Mutex<Vec<u64>>,
+    /// Held while the record is written, which takes as long as the drive does. Not `sums`, which a
+    /// load takes.
+    saving: Mutex<()>,
     /// The bytes of all pieces that are or are to be copied, and of those that are ready.
     wanted: u64,
     ready: AtomicU64,
@@ -359,8 +380,10 @@ pub struct OwnCopy {
     taken: AtomicBool,
     /// What the copy held before and why it was thrown away at this load.
     voided: Mutex<Option<(u64, String)>>,
-    /// The room of what was thrown away may not be back yet ([`OwnCopy::settle`]).
-    emptied: AtomicBool,
+    /// The record says that a read failed: the next load compares the copy.
+    noted: AtomicBool,
+    #[cfg(test)]
+    pub(crate) slow_save: Mutex<Duration>,
     /// Who may read and write the copy and its record: who may read the model, and we.
     mode: u32,
 }
@@ -413,11 +436,12 @@ impl OwnCopy {
                 pieces[(range.start / PIECE) as usize..=((end - 1) / PIECE) as usize].fill(MISSING);
             }
         }
-        if let Some(copy) = open_here(&path).filter(|copy| copy.serves(&source, &pieces)) {
-            let sums = copy.sums.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let ready = (0..n).filter(|piece| copy.state(*piece) == READY);
-            let ready: Vec<_> = ready.map(|piece| (piece as u32, sums[piece])).collect();
-            return match source.has(&ready).map_err(text)? {
+        if let Some(copy) = open_here(&path) {
+            // This process holds its lock: to wait for that would be to wait for itself.
+            if let Some(why) = copy.refuses(&source, &pieces) {
+                return Err(why);
+            }
+            return match source.has(&copy.in_state(|state| state == READY))? {
                 true => Ok(copy),
                 false => Err("the model's file changed while another load uses the copy".into()),
             };
@@ -440,6 +464,10 @@ impl OwnCopy {
                     path.display()
                 ));
             }
+            // Before the lock, which a server that has that model loaded keeps.
+            Found::Record(found) if of_another_model(&found.source, &source) => {
+                return Err(another_model(&path, &found.source));
+            }
             _ => {}
         }
         if there.is_none() {
@@ -454,7 +482,7 @@ impl OwnCopy {
         let mut voided = None;
         let keep = match Record::read(&record).map_err(text)? {
             Found::Record(found) if found.source.same_bytes(&source) => {
-                let why = match source.has(&found.pieces).map_err(text)? {
+                let why = match source.has(&found.pieces)? {
                     _ if !whole => Some("the copy itself was cut"),
                     true => None,
                     false => Some("the model's file has other bytes"),
@@ -468,11 +496,7 @@ impl OwnCopy {
                 }
             }
             Found::Record(found) if of_another_model(&found.source, &source) => {
-                return Err(format!(
-                    "{} is the copy of {}, a model of the same file name: name another directory",
-                    path.display(),
-                    found.source.path.display()
-                ));
+                return Err(another_model(&path, &found.source));
             }
             Found::Record(found) => {
                 let why = found.source.differs_by(&source);
@@ -508,23 +532,31 @@ impl OwnCopy {
             file,
             pieces: pieces.into_iter().map(AtomicU8::new).collect(),
             sums: Mutex::new(sums),
+            saving: Mutex::new(()),
             writing: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             voided: Mutex::new(voided.filter(|(bytes, _)| *bytes > 0)),
-            emptied: AtomicBool::new(false),
+            noted: AtomicBool::new(false),
+            #[cfg(test)]
+            slow_save: Mutex::default(),
             mode,
         };
         if keep.is_none() {
             // The record first: from here on the file is known as ours and as empty.
             copy.save().map_err(text)?;
-            if !copy.start_empty().map_err(text)? {
+            let started = copy.start_empty();
+            if !matches!(started, Ok(true)) {
                 let _ = std::fs::remove_file(&copy.path);
                 let _ = std::fs::remove_file(&copy.record);
-                return Err("its filesystem has no sparse files (exFAT has none): the copy would \
-                            take the room of the whole model; name a directory on another \
-                            filesystem, or copy the model's files there yourself"
-                    .into());
+                started.map_err(text)?;
+                return Err(
+                    "its filesystem does not take a sparse file of the model's size (exFAT \
+                            and FAT have none): the copy would take the room of the whole model; \
+                            name a directory on another filesystem, or copy the model's files \
+                            there yourself"
+                        .into(),
+                );
             }
         }
         let copy = Arc::new(copy);
@@ -532,12 +564,30 @@ impl OwnCopy {
         Ok(copy)
     }
 
-    /// Whether the copy, which this process has open, serves a load of `source` that wants `pieces`.
-    fn serves(&self, source: &Source, pieces: &[u8]) -> bool {
-        let wanted = || pieces.iter().enumerate().filter(|(_, state)| **state != UNUSED);
-        !self.is_gone()
-            && self.source == *source
-            && wanted().all(|(piece, _)| self.state(piece) != UNUSED)
+    /// Why the copy, which this process has open, does not serve a load of `source` that wants
+    /// `pieces`; `None` where it does.
+    fn refuses(&self, source: &Source, pieces: &[u8]) -> Option<String> {
+        let mut wanted = pieces.iter().enumerate().filter(|(_, state)| **state != UNUSED);
+        if self.source.path != source.path {
+            Some(another_model(&self.path, &self.source))
+        } else if self.source != *source {
+            Some("the model's file changed while another load of this server uses its copy".into())
+        } else if self.is_gone() {
+            Some("a read of the copy failed, and a load of this server still has it open".into())
+        } else if wanted.any(|(piece, _)| self.state(piece) == UNUSED) {
+            Some("another load of this server has the copy open for other tensors".into())
+        } else {
+            None
+        }
+    }
+
+    /// The pieces in a state for which `take` holds, each with its sum. The state is read first: a
+    /// piece has its sum before it is ready.
+    fn in_state(&self, take: impl Fn(u8) -> bool) -> Vec<(u32, u64)> {
+        let state = |piece: &usize| take(self.pieces[*piece].load(Ordering::Acquire));
+        let pieces: Vec<usize> = (0..self.pieces.len()).filter(state).collect();
+        let sums = self.sums.lock().unwrap_or_else(PoisonError::into_inner);
+        pieces.into_iter().map(|piece| (piece as u32, sums[piece])).collect()
     }
 
     /// The turn to write the copy, if no other copier has it: one that was left behind at an unload
@@ -552,27 +602,28 @@ impl OwnCopy {
         self.voided.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Waits until the room of what was thrown away is back, which is looked at next: btrfs gives it
-    /// with its next commit. This can take seconds and is not for a load.
+    /// Waits until the room of what was deleted or thrown away is back: btrfs gives it with its next
+    /// commit. This can take seconds and is not for a load.
     pub(crate) fn settle(&self) {
-        if self.emptied.swap(false, Ordering::Relaxed) {
-            // SAFETY: a call on an open descriptor.
-            unsafe { libc::syncfs(self.file.buffered.as_raw_fd()) };
-        }
+        // SAFETY: a call on an open descriptor.
+        unsafe { libc::syncfs(self.file.buffered.as_raw_fd()) };
     }
 
     /// Empties the file and gives it the size of the model's. False where the filesystem took the
     /// room of that size at once: the file is empty then.
     fn start_empty(&self) -> io::Result<bool> {
         let file = &self.file.buffered;
-        self.emptied.store(file.metadata()?.blocks() > 0, Ordering::Relaxed);
         file.set_len(0)?;
         // Without copy on write btrfs neither compresses the file (it would read it through the
         // page cache) nor keeps sums of its own. Other filesystems do not know the flag.
         no_cow(file);
         if let Err(e) = set_len(file, self.source.size) {
             file.set_len(0)?;
-            return Err(e);
+            // A file of holes takes no room, so this filesystem would fill them.
+            return match e.raw_os_error() {
+                Some(libc::ENOSPC | libc::EFBIG) => Ok(false),
+                _ => Err(e),
+            };
         }
         let sparse = file.metadata()?.blocks() * 512 <= self.source.size / 2;
         if !sparse {
@@ -706,18 +757,19 @@ impl OwnCopy {
     /// Writes the record: the pieces that are on the drive now. What was written to the copy must
     /// be synced before, and nothing may write to it meanwhile.
     pub fn save(&self) -> io::Result<()> {
-        let sums = self.sums.lock().unwrap_or_else(PoisonError::into_inner);
-        let states = || (0..self.pieces.len()).map(|piece| (piece, self.state(piece)));
-        let pieces = states()
-            .filter(|(_, state)| matches!(*state, RECORDED | READY))
-            .map(|(piece, _)| (piece as u32, sums[piece]))
-            .collect();
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        {
+            let slow = *self.slow_save.lock().unwrap();
+            std::thread::sleep(slow);
+        }
+        let pieces = self.in_state(|state| matches!(state, RECORDED | READY));
         // The times vouch for every piece of the record, so only when each was compared.
         // Nor for a copy of which a read failed: the next load compares it and writes the piece that
         // cannot be read once more.
-        let compared = states().all(|(_, state)| state != RECORDED);
-        let left =
-            if compared && !self.is_gone() { Some(stamp(&self.file.buffered)?) } else { None };
+        let compared = (0..self.pieces.len()).all(|piece| self.state(piece) != RECORDED);
+        let gone = self.is_gone();
+        let left = if compared && !gone { Some(stamp(&self.file.buffered)?) } else { None };
         let bytes = Record { source: self.source.clone(), left, pieces }.encode();
         let mut new = self.record.clone().into_os_string();
         new.push(".new");
@@ -729,7 +781,19 @@ impl OwnCopy {
         file.write_all(&bytes)?;
         file.sync_data()?;
         std::fs::rename(&new, &self.record)?;
-        File::open(self.record.parent().unwrap_or(Path::new(".")))?.sync_all()
+        File::open(self.record.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+        self.noted.fetch_or(gone, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether a read of it failed and its record does not say so yet.
+    pub(crate) fn is_to_be_noted(&self) -> bool {
+        self.is_gone() && !self.noted.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_saving(&self) -> bool {
+        self.saving.try_lock().is_err()
     }
 
     /// The bytes free for this process on the copy's filesystem, and its size.
@@ -758,6 +822,15 @@ fn of_another_model(recorded: &Source, now: &Source) -> bool {
     recorded.path != now.path && recorded.path.metadata().is_ok_and(|meta| recorded.is_still(&meta))
 }
 
+/// That the copy `path` is of the model `recorded`.
+fn another_model(path: &Path, recorded: &Source) -> String {
+    format!(
+        "{} is the copy of {}, a model of the same file name: name another directory",
+        path.display(),
+        recorded.path.display()
+    )
+}
+
 /// The copy `path` if this process has it open.
 fn open_here(path: &Path) -> Option<Arc<OwnCopy>> {
     let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -768,12 +841,15 @@ fn open_here(path: &Path) -> Option<Arc<OwnCopy>> {
 /// Gives `file` the size `size`. A test may have it take the room at once, as exFAT does.
 fn set_len(file: &File, size: u64) -> io::Result<()> {
     #[cfg(test)]
-    if tests_take_the_room::get() {
+    match faults::NO_HOLES.get() {
         // SAFETY: a call on an open descriptor with plain integers.
-        return match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) } {
-            0 => Ok(()),
-            errno => Err(io::Error::from_raw_os_error(errno)),
-        };
+        Some(0) => match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) }
+        {
+            0 => return Ok(()),
+            errno => return Err(io::Error::from_raw_os_error(errno)),
+        },
+        Some(errno) => return Err(io::Error::from_raw_os_error(errno)),
+        None => {}
     }
     file.set_len(size)
 }
@@ -808,17 +884,16 @@ fn no_cow(file: &File) {
     }
 }
 
-/// Whether the filesystem of this thread's test has no sparse files.
+/// What goes wrong in the opens of this thread's test.
 #[cfg(test)]
-pub(crate) mod tests_take_the_room {
+pub(crate) mod faults {
     use std::cell::Cell;
-    thread_local!(static ON: Cell<bool> = const { Cell::new(false) });
 
-    pub(crate) fn get() -> bool {
-        ON.get()
-    }
-
-    pub(crate) fn set(on: bool) {
-        ON.set(on);
+    thread_local! {
+        /// The filesystem has no sparse files: a file takes its room at once (0), or has none for it
+        /// (the error).
+        pub(crate) static NO_HOLES: Cell<Option<i32>> = const { Cell::new(None) };
+        /// The pieces of the model that cannot be read.
+        pub(crate) static UNREADABLE: Cell<&'static [u32]> = const { Cell::new(&[]) };
     }
 }

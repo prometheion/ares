@@ -537,8 +537,8 @@ from there as soon as it is there. The next load finds it.
   it, the next load compares all of it first, in the background. A model file that changed (its size,
   its time, its header, or one of 64 samples of its data) makes the copy void, and it is made anew;
   the log says why.
-- **Filesystem:** one with sparse files (btrfs, ext4, xfs). exFAT has none, and a directory there gets
-  no copy.
+- **Filesystem:** one with sparse files (btrfs, ext4, xfs). exFAT and FAT have none, and a
+  directory there gets no copy.
 - **Room:** a twentieth of the drive, and 10 GiB at least, stays free. Where not everything fits, Ares
   copies what does, the most used first, and says so. A full drive ends the copying, not the server.
 - **One directory for several models** is fine if their files have different names. One server at a

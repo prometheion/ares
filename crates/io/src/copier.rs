@@ -87,8 +87,11 @@ pub(crate) struct Faults {
     /// The thread ends as in a crash, without a further word to the record, once this many bytes
     /// were written, half of the last write among them.
     pub die_after: Option<u64>,
-    /// A sync of the copy takes this long.
+    /// A sync of the copy takes this long, and a write of its record.
     pub slow_sync: Option<Duration>,
+    pub slow_save: Option<Duration>,
+    /// The drive shows no free room until its filesystem was synced.
+    pub unsettled: bool,
     /// The first byte of each such piece turns over on its way to the drive, this many times.
     pub wrong: Vec<(usize, u32)>,
 }
@@ -165,6 +168,8 @@ impl std::fmt::Debug for CopyOrder {
 /// only and then leaves it to itself: nothing of the model hangs on it, the copy is safe at every
 /// moment, and a load of the same model takes the copy over from it.
 pub struct Copier {
+    /// Every copy of Ares's own that the model has, also those that are whole.
+    copies: Vec<Arc<OwnCopy>>,
     stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
 }
@@ -176,7 +181,8 @@ impl std::fmt::Debug for Copier {
 }
 
 impl Copier {
-    /// Starts the thread for the own copies among `copies`; `None` where there is nothing to do.
+    /// Starts the thread for the own copies among `copies`, if anything is missing there; `None`
+    /// where there are none.
     /// It keeps out of the way of `readers`, the readers of the model.
     pub fn start(
         copies: &ModelCopies,
@@ -185,12 +191,19 @@ impl Copier {
         config: CopierConfig,
         news: Box<dyn Fn(CopyNews) + Send>,
     ) -> Result<Option<Self>> {
-        let own: Vec<(usize, Arc<OwnCopy>)> =
-            copies.own().filter(|(_, copy)| !copy.is_complete()).collect();
-        if own.is_empty() {
+        let all: Vec<Arc<OwnCopy>> = copies.own().map(|(_, copy)| copy).collect();
+        if all.is_empty() {
             return Ok(None);
         }
         let stop = Arc::new(Stop::default());
+        let own: Vec<_> = copies.own().filter(|(_, copy)| !copy.is_complete()).collect();
+        if own.is_empty() {
+            return Ok(Some(Self { copies: all, stop, thread: None }));
+        }
+        #[cfg(test)]
+        for (_, copy) in &own {
+            *copy.slow_save.lock().unwrap() = config.faults.slow_save.unwrap_or_default();
+        }
         let work = Work {
             copies: own.into_iter().map(|(part, own)| Making::new(part, own)).collect(),
             models: HashMap::new(),
@@ -208,7 +221,7 @@ impl Copier {
             .name("ares-copy".into())
             .spawn(move || work.run())
             .map_err(Error::Thread)?;
-        Ok(Some(Self { stop, thread: Some(thread) }))
+        Ok(Some(Self { copies: all, stop, thread: Some(thread) }))
     }
 
     /// Asks the copying to end and does not wait for it: at the beginning of an unload.
@@ -225,7 +238,13 @@ impl Copier {
 impl Drop for Copier {
     fn drop(&mut self) {
         let asked = self.stop.ask();
-        while !self.is_finished() && asked.elapsed() < LET_GO {
+        // A copy of which a read failed since anybody looked: its record still vouches for it.
+        let mut failed = std::mem::take(&mut self.copies);
+        failed.retain(|copy| copy.is_to_be_noted());
+        let note = move || failed.iter().for_each(|copy| drop(copy.save()));
+        let noting = std::thread::Builder::new().name("ares-copy-note".into()).spawn(note);
+        let noted = || noting.as_ref().map_or(true, JoinHandle::is_finished);
+        while !(self.is_finished() && noted()) && asked.elapsed() < LET_GO {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -389,7 +408,6 @@ impl Work {
         let begun = Instant::now();
         for making in &self.copies {
             let own = &making.own;
-            own.settle();
             let (free, size) = own.room().unwrap_or((0, 0));
             let recorded = (0..own.n_pieces()).filter(|piece| own.is_recorded(*piece));
             (self.news)(CopyNews::Begun {
@@ -679,9 +697,15 @@ impl Work {
         runs: &[Run],
     ) -> std::result::Result<std::result::Result<(), String>, End> {
         let bytes: u64 = runs.iter().map(|run| run_bytes(own, *run) as u64).sum();
-        if let Some((free, size)) = own.room() {
-            let margin = self.margin(size);
-            if free < margin.saturating_add(bytes) {
+        let short = |work: &Self| {
+            let (free, size) = work.room(own)?;
+            let margin = work.margin(size);
+            (free < margin.saturating_add(bytes)).then_some((free, margin))
+        };
+        if short(self).is_some() {
+            // What was deleted may not be free yet.
+            self.step(|work| work.settle(own))?;
+            if let Some((free, margin)) = short(self) {
                 return Ok(Err(format!(
                     "the drive has {} MiB left, and {} MiB of them stay free",
                     free / MIB,
@@ -705,6 +729,23 @@ impl Work {
         #[cfg(test)]
         std::thread::sleep(self.config.faults.slow_sync.unwrap_or_default());
         Ok(self.step(|_| own.file.sync())?.map_err(failed))
+    }
+
+    fn room(&self, own: &OwnCopy) -> Option<(u64, u64)> {
+        let room = own.room();
+        #[cfg(test)]
+        if self.config.faults.unsettled {
+            return room.map(|(_, size)| (0, size));
+        }
+        room
+    }
+
+    fn settle(&mut self, own: &OwnCopy) {
+        own.settle();
+        #[cfg(test)]
+        {
+            self.config.faults.unsettled = false;
+        }
     }
 
     fn write_run(&mut self, own: &OwnCopy, run: Run) -> std::io::Result<()> {

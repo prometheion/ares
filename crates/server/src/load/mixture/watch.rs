@@ -80,9 +80,10 @@ pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Mixture<B>>) {
                     Bytes(bytes)
                 );
             }
+            let mut failed = Vec::new();
             for (path, why) in model.dropped_copies() {
                 if !dropped.contains(&path) {
-                    if model.own_copy_failed(&path) {
+                    if let Some(own) = model.own_copy(&path) {
                         tracing::warn!(
                             "{} gives no reads any more ({why}) and is left out until the next \
                              load, which compares it with its record and writes again what \
@@ -90,6 +91,7 @@ pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Mixture<B>>) {
                             path.display()
                         );
                         dropped.push(path);
+                        failed.push(own);
                         continue;
                     }
                     tracing::warn!(
@@ -181,6 +183,13 @@ pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Mixture<B>>) {
                         join(odds[1..].iter().map(|o| named(*o)), ", "),
                     );
                 }
+            }
+            // The records say it, so that the next load compares those copies. Their drive may take
+            // as long as it likes: nothing of the model is held meanwhile.
+            drop(model);
+            for own in failed {
+                // A drive that takes no record either is found out by the next load.
+                let _ = own.save();
             }
         }
     };

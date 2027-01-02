@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ares_gguf::{Gguf, GgufBuilder};
 
 use crate::copier::Faults;
-use crate::own::{LOCK_WAIT, OwnCopy, PIECE, tests_take_the_room};
+use crate::own::{LOCK_WAIT, OwnCopy, PIECE, faults};
 use crate::{
     Buffer, Class, Config, Copier, CopierConfig, CopyNews, CopyOrder, ExpertRange, FileId,
     ModelCopies, Read, Reader,
@@ -156,7 +156,7 @@ fn a_copy_holds_what_is_read_and_is_found_again() {
     let config = CopierConfig::default();
     let copier =
         Copier::start(&copies_of(&own), Vec::new(), nothing, config, Box::new(|_| ())).unwrap();
-    assert!(copier.is_none());
+    assert!(copier.expect("it watches the copy").is_finished());
 }
 
 #[test]
@@ -342,7 +342,18 @@ fn only_files_ares_made_are_overwritten() {
     std::fs::create_dir(dir.0.join("second")).unwrap();
     let second = dir.0.join("second/model.gguf");
     let other = write_model(&second, 10);
+    // At once, whether the first model is loaded in this server, in another or not at all.
+    let begun = Instant::now();
+    let own = open(&gguf, &dir.copy()).unwrap();
+    assert!(own.is_complete());
     assert!(open(&other, &dir.copy()).unwrap_err().contains("name another directory"));
+    drop(own);
+    let server = std::fs::File::open(&copy).unwrap();
+    server.lock().unwrap();
+    assert!(open(&other, &dir.copy()).unwrap_err().contains("name another directory"));
+    drop(server);
+    assert!(open(&other, &dir.copy()).unwrap_err().contains("name another directory"));
+    assert!(begun.elapsed() < LOCK_WAIT / 2, "{:?}", begun.elapsed());
     assert!(open(&gguf, &dir.copy()).unwrap().is_complete());
     std::fs::remove_file(&model).unwrap();
     assert_eq!(open(&other, &dir.copy()).unwrap().ready(), 0);
@@ -424,8 +435,29 @@ fn a_slow_drive_holds_up_neither_the_end_nor_the_next_load() {
     let dir = Scratch::new("slow");
     let model = dir.0.join("model.gguf");
     let gguf = write_model(&model, 13);
-    let own = open(&gguf, &dir.copy()).unwrap();
     let slow = Duration::from_secs(3);
+    // While the record is written: after the last piece.
+    let own = open(&gguf, &dir.copy()).unwrap();
+    let faults = Faults { slow_save: Some(slow), ..Faults::default() };
+    let (copier, _) = start(&own, experts(&gguf), faults);
+    while !own.is_saving() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let begun = Instant::now();
+    copier.stop();
+    drop((copier, own));
+    let own = open(&gguf, &dir.copy()).unwrap();
+    assert!(begun.elapsed() < slow / 2, "{:?}", begun.elapsed());
+    assert!(own.is_saving() && own.ready() > 0);
+    while own.is_saving() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(own);
+    std::fs::remove_dir_all(dir.copy()).unwrap();
+    std::fs::create_dir(dir.copy()).unwrap();
+
+    // While a batch is synced.
+    let own = open(&gguf, &dir.copy()).unwrap();
     let faults = Faults { slow_sync: Some(slow), ..Faults::default() };
     let (copier, _) = start(&own, experts(&gguf), faults);
     while !own.is_written() {
@@ -488,10 +520,25 @@ fn a_copy_of_which_a_read_failed_is_compared_at_the_next_load() {
     let gguf = write_model(&dir.0.join("model.gguf"), 18);
     let own = open(&gguf, &dir.copy()).unwrap();
     copy_all(&own, experts(&gguf));
+    // Nobody looked between the failure and the unload.
+    let order = CopyOrder { ranges: Box::new(Vec::new), steps: Box::new(|| 0) };
+    let config = CopierConfig::default();
+    let copier = Copier::start(&copies_of(&own), Vec::new(), order, config, Box::new(|_| ()));
     own.give_up();
-    own.save().unwrap();
+    // A load meanwhile is told at once why it has no copy.
+    let begun = Instant::now();
+    assert!(open(&gguf, &dir.copy()).unwrap_err().contains("a read of the copy failed"));
+    assert!(begun.elapsed() < LOCK_WAIT / 2);
+    drop(copier.unwrap().expect("a whole copy is watched too"));
     drop(own);
-    let own = open(&gguf, &dir.copy()).unwrap();
+    // The end leaves a drive that takes its time with the record to itself.
+    let own = loop {
+        match open(&gguf, &dir.copy()) {
+            Ok(own) => break own,
+            Err(why) => assert!(begun.elapsed() < Duration::from_secs(30), "{why}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(own.ready(), 0);
     let said = copy_all(&own, experts(&gguf));
     assert!(said.iter().any(|s| matches!(s, CopyNews::Compared { wrong: 0, .. })), "{said:?}");
@@ -501,11 +548,14 @@ fn a_copy_of_which_a_read_failed_is_compared_at_the_next_load() {
 fn a_filesystem_without_sparse_files_is_refused_and_left_as_it_was() {
     let dir = Scratch::new("no-holes");
     let gguf = write_model(&dir.0.join("model.gguf"), 19);
-    tests_take_the_room::set(true);
-    let refused = open(&gguf, &dir.copy());
-    tests_take_the_room::set(false);
-    assert!(refused.unwrap_err().contains("no sparse files"));
-    assert_eq!(std::fs::read_dir(dir.copy()).unwrap().count(), 0);
+    // With room for the whole size, and without.
+    for errno in [0, libc::ENOSPC, libc::EFBIG] {
+        faults::NO_HOLES.set(Some(errno));
+        let refused = open(&gguf, &dir.copy());
+        faults::NO_HOLES.set(None);
+        assert!(refused.unwrap_err().contains("sparse"), "{errno}");
+        assert_eq!(std::fs::read_dir(dir.copy()).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -519,4 +569,36 @@ fn the_copy_of_a_private_model_is_private() {
     for file in std::fs::read_dir(dir.copy()).unwrap() {
         assert_eq!(file.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
+}
+
+#[test]
+fn a_piece_of_the_model_that_cannot_be_read_does_not_cost_the_copy() {
+    let dir = Scratch::new("bad-sector");
+    let gguf = write_model(&dir.0.join("model.gguf"), 21);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    copy_all(&own, experts(&gguf));
+    drop(own);
+    let all: Vec<u32> = (0..100).collect();
+    faults::UNREADABLE.set(&all.leak()[..30]);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    assert!(own.is_complete());
+    drop(own);
+    faults::UNREADABLE.set((0..100).collect::<Vec<_>>().leak());
+    let refused = open(&gguf, &dir.copy()).unwrap_err();
+    assert!(
+        refused.contains("the model's file") && refused.contains("cannot be read"),
+        "{refused}"
+    );
+}
+
+/// btrfs gives the room of a deleted file back with its next commit.
+#[test]
+fn room_that_is_not_back_yet_is_waited_for() {
+    let dir = Scratch::new("unsettled");
+    let gguf = write_model(&dir.0.join("model.gguf"), 22);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    let (copier, said) =
+        start(&own, experts(&gguf), Faults { unsettled: true, ..Faults::default() });
+    finish(&copier);
+    assert!(own.is_complete(), "{said:?}");
 }

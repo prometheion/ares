@@ -351,7 +351,7 @@ impl Reader {
             file::check_copies(&opened)?;
             own.resize(fds.len() + opened.len(), None);
             for copy in *made {
-                opened.push(file::open(copy.path(), config.direct)?);
+                opened.push(file::open_as_it_is(copy.path(), config.direct)?);
                 own.push(Some(Arc::clone(copy)));
             }
             file::check_sizes(&opened)?;
@@ -454,7 +454,7 @@ impl Reader {
     /// it reads through the page cache), found without a reader, so that memory laid out by
     /// it can be planned before one is opened.
     pub fn block_of(path: &Path, config: &Config) -> Result<u64> {
-        Ok(file::open(path, config.direct)?.block)
+        Ok(file::open_as_it_is(path, config.direct)?.block)
     }
 
     /// Opens every part of a GGUF model. [`FileId`] `n` is part `n`, which is

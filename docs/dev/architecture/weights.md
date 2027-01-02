@@ -247,7 +247,13 @@ of the experts and of the n-gram table spread their reads over them.
     behind ends by itself, and a load of the same file in the process takes the open copy over
     (`OwnCopy::take_turn`): its copying begins when that thread is done.
   - 64 of the recorded pieces are compared with the model at every load, as size, time and header do
-    not prove its bytes. Why a copy is thrown away is a warning.
+    not prove its bytes. Why a copy is thrown away is a warning. A piece that the model's file does not
+    give is passed over.
+  - A copy of which a read failed is left out, and its record says so: the watch over the reads writes
+    it within 20 s, else the end of the copying at the unload, each without holding the model. The next
+    load then compares the copy and writes again what cannot be read.
+  - A copy that another model of this server has open is refused at once; only another server's lock is
+    waited for, 5 s for all copies of a load.
 - What each drive gave, and how long its reads took, is in `/metrics` (`ares_drive_*`) and in the
   step profile.
 

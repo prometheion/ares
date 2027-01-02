@@ -1377,6 +1377,29 @@ mod tests {
         assert!(lines[0]["fields"]["message"].as_str().unwrap().contains("YaRN"), "{lines:?}");
     }
 
+    /// Loads that are only compared with each other, of the drafters and the ways to spread a model,
+    /// copy nothing to other drives (`--model-copy`): only the load that is served does.
+    #[test]
+    fn only_the_load_that_is_served_starts_the_copying() {
+        let path = std::env::temp_dir().join(format!("ares-copying-{}.gguf", std::process::id()));
+        let model = ares_gguf::GgufBuilder::new().str("general.architecture", host::ARCHITECTURE);
+        std::fs::write(&path, model.build()).unwrap();
+        let options = LoadOptions::new(&path);
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let compared = load_until(&options, &site, &Arc::default()).map(Loaded::unload);
+        let before = host::COPYING.get();
+        let preset = crate::preset::Presets::single(crate::options::ModelOptions {
+            load: options,
+            ..Default::default()
+        });
+        let served =
+            DeviceLoader::default().load(&preset.models[0], &site).map(|unit| unit.unload());
+        std::fs::remove_file(&path).unwrap();
+        assert!(compared.is_ok() && served.is_ok(), "{compared:?} {served:?}");
+        assert_eq!((before, host::COPYING.get()), (0, 1));
+    }
+
     /// Memory of a model that another thread holds a moment after the runtime's last handle:
     /// set to freed by its drop, before its latch says it is gone.
     struct Tier {
