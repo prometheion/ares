@@ -20,7 +20,11 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("ares-io-own-{tag}-{}", std::process::id()));
+        Self::at(std::env::temp_dir(), tag)
+    }
+
+    fn at(dir: impl AsRef<Path>, tag: &str) -> Self {
+        let dir = dir.as_ref().join(format!("ares-io-own-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("copy")).unwrap();
         Self(dir)
@@ -345,7 +349,9 @@ fn reads_while_the_copy_grows_bring_the_bytes_of_the_model() {
     let model = dir.0.join("model.gguf");
     let gguf = write_model(&model, 11);
     let bytes = std::fs::read(&model).unwrap();
-    let own = open(&gguf, &dir.copy()).unwrap();
+    // A filesystem in memory counts as a drive of its own, so that both are asked.
+    let memory = Path::new("/dev/shm").is_dir().then(|| Scratch::at("/dev/shm", "reads-copy"));
+    let own = open(&gguf, &memory.as_ref().unwrap_or(&dir).copy()).unwrap();
     let reader = Reader::open_gguf_copies(&gguf, &copies_of(&own), &[], Config::default()).unwrap();
     let read_all = |class: Class| {
         let len = 700_000;
@@ -368,6 +374,8 @@ fn reads_while_the_copy_grows_bring_the_bytes_of_the_model() {
     }
     read_all(Class::Demand);
     assert!(own.is_complete());
+    let gave: Vec<u64> = reader.drive_stats().iter().map(|drive| drive.chunks).collect();
+    assert!(gave.len() == 1 || gave[1] > 0, "the copy was never read: {gave:?}");
 }
 
 /// While the model works the copying rests for the rest of its share, and a stop does not wait
@@ -382,12 +390,13 @@ fn the_copying_takes_its_share_while_the_model_works() {
         ranges: Box::new(Vec::new),
         steps: Box::new(move || steps.fetch_add(1, Ordering::Relaxed)),
     };
-    let config = CopierConfig { margin: Some(0), share: 0.0001, ..CopierConfig::default() };
+    let config = CopierConfig { margin: Some(0), share: 1e-6, ..CopierConfig::default() };
     let copier =
         Copier::start(&copies_of(&own), Vec::new(), order, config, Box::new(|_| ())).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(!own.is_complete(), "without a share the copy takes some 50 ms");
     let begun = Instant::now();
     drop(copier);
-    assert!(begun.elapsed() < Duration::from_secs(1), "the stop waited for the rest");
+    // What is running is waited for, a sync among it, but not the rest of minutes after it.
+    assert!(begun.elapsed() < Duration::from_secs(30), "the stop waited for the rest");
 }

@@ -360,7 +360,7 @@ impl Work {
         let done = action(self);
         let took = begun.elapsed();
         if self.pace.is_busy((self.order.steps)()) {
-            let share = self.pace.share.clamp(0.001, 1.0);
+            let share = self.pace.share.clamp(1e-6, 1.0);
             self.stop.sleep(took.mul_f64(1.0 / share - 1.0));
         }
         Ok(done)
