@@ -3,9 +3,10 @@
 //! It first compares the pieces a copy held before, where the record alone does not vouch for
 //! them, and then copies what is missing, in the order the model uses it. Everything goes in
 //! batches: read the model's file, write the copy, sync it, read it back from the drive, compare,
-//! and only then may reads use it. While the model works it takes a share of the time only
+//! and only then may reads use it. While the model works it takes a share of its drive only
 //! ([`CopierConfig::share`]), so the gain of a second drive is not paid for by the replies that are
-//! written meanwhile. The comparing takes what it can: it asks only the copy's drive.
+//! written meanwhile. What the copy's own drive does for it is not bounded: without the copy that
+//! drive gives the model nothing, and the reads go to it less while it is slow.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -40,7 +41,7 @@ const TRIES: u8 = 3;
 /// How the copies are made.
 #[derive(Clone, Debug)]
 pub struct CopierConfig {
-    /// The share of the time the copying may use while the model works.
+    /// The share of the time of the model's drive that the copying may take while the model works.
     pub share: f64,
     /// The bytes that stay free on a copy's drive; `None`: [`CopierConfig::margin_of`].
     pub margin: Option<u64>,
@@ -207,7 +208,7 @@ impl Drop for Copier {
     }
 }
 
-/// Keeps the copying to its share of the time while the model works.
+/// Says when the model works, and what the copying may take then.
 struct Pace {
     readers: Vec<Activity>,
     /// The chunks the readers had started and the steps the model had made when they were last
@@ -351,19 +352,27 @@ impl Work {
         self.config.margin.unwrap_or_else(|| CopierConfig::margin_of(size))
     }
 
-    /// Runs one read or write, and then rests as long as the share asks while the model works.
-    fn paced<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> std::result::Result<T, End> {
-        if self.stop.asked() {
-            return Err(End::Stopped);
+    /// Runs one read or write, unless the copier is to end.
+    fn step<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> std::result::Result<T, End> {
+        match self.stop.asked() {
+            true => Err(End::Stopped),
+            false => Ok(action(self)),
         }
-        let begun = Instant::now();
-        let done = action(self);
-        let took = begun.elapsed();
-        if self.pace.is_busy((self.order.steps)()) {
-            let share = self.pace.share.clamp(1e-6, 1.0);
-            self.stop.sleep(took.mul_f64(1.0 / share - 1.0));
+    }
+
+    /// Rests after a batch that began at `begun` while the model works, so long that reading it
+    /// takes its share at most of the time of the model's drive: of `part`, which was asked for
+    /// `bytes` of it and gave them in `took`.
+    fn rest(&mut self, begun: Instant, part: usize, bytes: u64, took: Duration) {
+        if !self.pace.is_busy((self.order.steps)()) {
+            return;
         }
-        Ok(done)
+        // By the drive's own pace under load: a read waits behind those of the model there, and
+        // that time is not what it costs them.
+        let paces = self.pace.readers.iter().filter_map(|reader| reader.time_for_a_mib(part));
+        let cost = paces.min().map_or(took, |mib| mib.mul_f64(bytes as f64 / MIB as f64).min(took));
+        let whole = cost.div_f64(self.pace.share.clamp(1e-6, 1.0));
+        self.stop.sleep(whole.saturating_sub(begun.elapsed()));
     }
 
     /// The pieces for which `take` holds, as (part, piece), in the order of use.
@@ -412,10 +421,7 @@ impl Work {
                     break;
                 }
                 // Without a rest: only the copy's drive is asked, which gives the model nothing yet.
-                if self.stop.asked() {
-                    return Err(End::Stopped);
-                }
-                let sums = self.read_back(&own, run);
+                let sums = self.step(|work| work.read_back(&own, run))?;
                 for (piece, found) in (run.first..).zip(sums) {
                     let len = own.piece_len(piece) as u64;
                     match found == Some(own.sum_of(piece)) {
@@ -474,14 +480,16 @@ impl Work {
         let mut batch = batch.to_vec();
         batch.sort_unstable();
         let mut sums = vec![0; batch.len()];
+        let (begun, mut bytes) = (Instant::now(), 0);
         let wanted = |part, piece| {
             self.copies.iter().any(|m| m.goes_on() && m.part == part && m.own.is_missing(piece))
         };
         for run in runs_of(&batch, wanted) {
-            match self.paced(|work| work.read_model(run))? {
+            match self.step(|work| work.read_model(run))? {
                 Ok(of_run) => {
                     let slot = run.at / PIECE as usize;
                     sums[slot..slot + of_run.len()].copy_from_slice(&of_run);
+                    bytes += run.n as u64 * PIECE;
                 }
                 Err(why) => {
                     self.stop_part(run.part, &why);
@@ -489,6 +497,7 @@ impl Work {
                 }
             }
         }
+        let took = begun.elapsed();
         for at in 0..self.copies.len() {
             let (part, own) = (self.copies[at].part, Arc::clone(&self.copies[at].own));
             if !self.copies[at].goes_on() {
@@ -503,7 +512,7 @@ impl Work {
                 continue;
             }
             for run in runs {
-                let back = self.paced(|work| work.read_back(&own, run))?;
+                let back = self.step(|work| work.read_back(&own, run))?;
                 for (n, found) in back.into_iter().enumerate() {
                     let (piece, want) = (run.first + n, sums[run.at / PIECE as usize + n]);
                     if found == Some(want) {
@@ -528,6 +537,7 @@ impl Work {
             self.save(at, false);
             self.say_progress(at);
         }
+        self.rest(begun, batch[0].0, bytes, took);
         Ok(())
     }
 
@@ -583,11 +593,11 @@ impl Work {
             if self.dies_in(own, *run) {
                 return Err(End::Crashed);
             }
-            if let Err(e) = self.paced(|work| work.write_run(own, *run))? {
+            if let Err(e) = self.step(|work| work.write_run(own, *run))? {
                 return Ok(Err(failed(e)));
             }
         }
-        Ok(self.paced(|_| own.file.sync())?.map_err(failed))
+        Ok(self.step(|_| own.file.sync())?.map_err(failed))
     }
 
     fn write_run(&mut self, own: &OwnCopy, run: Run) -> std::io::Result<()> {

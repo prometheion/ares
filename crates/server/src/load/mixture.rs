@@ -658,7 +658,7 @@ fn make_copies<B: MixtureGpu>(model: &Arc<Mixture<B>>) {
     let news = move |news| match news {
         CopyNews::Begun { path, drive, wanted, ready, recorded, free, margin } => tracing::info!(
             "copying what the model reads while it runs to {} on drive {drive}, in the background \
-             (at most {:.0} % of the time while the model works): {} in all, {} are ready{}; the \
+             (at most {:.0} % of the time of the model's drive while the model works): {} in all, {} are ready{}; the \
              drive has {} free, of which {} stay free",
             path.display(),
             share * 100.0,

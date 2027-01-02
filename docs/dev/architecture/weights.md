@@ -234,8 +234,10 @@ of the experts and of the n-gram table spread their reads over them.
   - `ares_io::Copier` fills it, one thread at the lowest priority, once the model is loaded: batches of
     16 MiB, in the order of `ExpertStore::drive_order` (experts no tier holds by heat, then the rest),
     asked again every 20 s, then the table. While the readers or the steps move (and 250 ms after) it
-    rests after each read and write of at most 512 KiB for as long as its share asks
-    (`CopierConfig::share`).
+    rests after each batch for so long that reading it takes at most its share (`CopierConfig::share`)
+    of the time of the model's drive, by the pace the readers measured of that drive under load. Its
+    own read there waits behind those of the model, so the time it took says nothing of what it costs
+    them. The copy's drive is not spared: without the copy it gives the model nothing.
   - It takes the place of a model's file that fails reads only when it is complete.
 - What each drive gave, and how long its reads took, is in `/metrics` (`ares_drive_*`) and in the
   step profile.

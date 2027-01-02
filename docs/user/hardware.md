@@ -519,7 +519,8 @@ from there as soon as it is there. The next load finds it.
 - **What:** the experts and the n-gram table, whole. The other weights stay where they are. The log
   says how much that is, and how far it is; `ares_model_copy_ready_bytes` in `/metrics` too.
 - **When:** once the model serves, so the load does not wait for it. While the model works, the
-  copying takes @@SHARE@@ of the time at most; between requests it goes as fast as the drives.
+  copying takes @@SHARE@@ of the time of the model's drive at most; between requests it goes as fast
+  as the drives. How long it takes is mostly how fast the new drive writes: @@TIME@@
   The experts that neither VRAM nor RAM holds come first, those used most before the others.
 - **Files:** `<the model's file>.ares-copy` and `<the model's file>.ares-copy.record`. The copy has
   the size of the model's file but takes the room of what is in it (`du` says it). To have the room

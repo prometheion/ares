@@ -220,6 +220,14 @@ impl Activity {
     pub fn is_waiting(&self) -> bool {
         self.0.waiting.load(Ordering::Relaxed)
     }
+
+    /// How long the drive of the first copy of `file`, the model's own, lately took for a MiB while
+    /// it was busy; `None` until that was measured. This one takes the lock of the queues.
+    pub(crate) fn time_for_a_mib(&self, file: usize) -> Option<Duration> {
+        let drive = usize::from(self.0.infos.get(file)?.copies.first()?.drive.0);
+        let ns = self.0.lock().drive_stats(Instant::now()).get(drive)?.shared_ns_per_mib;
+        (ns > 0).then(|| Duration::from_nanos(ns))
+    }
 }
 
 /// The SSD reader: queues reads, runs them on one I/O thread through
