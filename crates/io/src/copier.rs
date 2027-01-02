@@ -5,7 +5,7 @@
 //! batches: read the model's file, write the copy, sync it, read it back from the drive, compare,
 //! and only then may reads use it. While the model works it takes a share of the time only
 //! ([`CopierConfig::share`]), so the gain of a second drive is not paid for by the replies that are
-//! written meanwhile.
+//! written meanwhile. The comparing takes what it can: it asks only the copy's drive.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -411,7 +411,11 @@ impl Work {
                 if own.is_gone() {
                     break;
                 }
-                let sums = self.paced(|work| work.read_back(&own, run))?;
+                // Without a rest: only the copy's drive is asked, which gives the model nothing yet.
+                if self.stop.asked() {
+                    return Err(End::Stopped);
+                }
+                let sums = self.read_back(&own, run);
                 for (piece, found) in (run.first..).zip(sums) {
                     let len = own.piece_len(piece) as u64;
                     match found == Some(own.sum_of(piece)) {

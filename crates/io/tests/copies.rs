@@ -483,7 +483,9 @@ fn a_copy_ares_makes_on_a_second_drive_carries_reads_once_it_is_there() {
     };
     let second = TestDir::new(Path::new(&second), "second drive", "own-second");
     let dir = scratch("own-second");
-    let values: Vec<f32> = (0..16 << 20).map(|i| i as f32 + 0.5).collect();
+    // Bits that no filesystem compresses: it would read them through the page cache.
+    let bits = |i: u32| i.wrapping_mul(0x9E37_79B9).rotate_left(i % 31) ^ i.wrapping_mul(i);
+    let values: Vec<f32> = (0..16 << 20).map(|i| f32::from_bits(bits(i))).collect();
     let model = GgufBuilder::new()
         .str("general.architecture", "test")
         .tensor_f32("a.weight", &[1024, 16384], &values)
