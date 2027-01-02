@@ -27,8 +27,10 @@ use crate::reader::Activity;
 
 /// What is written before it is synced, read back and counted. Less for the tests' small models.
 const BATCH: usize = (if cfg!(test) { 4 * MIB } else { 16 * MIB }) as usize;
-/// The most one read or write has: what a read of the model that comes meanwhile waits behind.
+/// The most one read has, and how many are at a drive at once: what a read of the model that comes
+/// meanwhile waits behind.
 const RUN: usize = (512 * KIB) as usize;
+const READS: usize = 4;
 /// The most one write has: a drive takes long writes faster.
 const WRITE: usize = (4 * MIB) as usize;
 /// How long after its last read or step the model counts as working.
@@ -165,8 +167,9 @@ impl Copier {
         config: CopierConfig,
         news: Box<dyn Fn(CopyNews) + Send>,
     ) -> Result<Option<Self>> {
-        let own: Vec<(usize, Arc<OwnCopy>)> = copies.own().collect();
-        if own.iter().all(|(_, copy)| copy.is_complete()) {
+        let own: Vec<(usize, Arc<OwnCopy>)> =
+            copies.own().filter(|(_, copy)| !copy.is_complete()).collect();
+        if own.is_empty() {
             return Ok(None);
         }
         let stop = Arc::new(Stop::default());
@@ -174,7 +177,7 @@ impl Copier {
             copies: own.into_iter().map(|(part, own)| Making::new(part, own)).collect(),
             models: HashMap::new(),
             buffer: Buffer::aligned(BATCH, BLOCK),
-            back: Buffer::aligned(RUN, BLOCK),
+            back: Buffer::aligned(BATCH, BLOCK),
             pace: Pace { readers, seen: Vec::new(), busy: None, share: config.share },
             order,
             news,
@@ -298,6 +301,43 @@ fn runs_of(
     runs
 }
 
+/// Does `read` for each of `runs`, which lie in `buffer` in their order, with its part of the buffer,
+/// [`READS`] at once; what it gave, in the order of the runs.
+fn read_runs<T: Send>(
+    buffer: &mut [u8],
+    runs: &[Run],
+    len: impl Fn(Run) -> usize,
+    read: impl Fn(Run, &mut [u8]) -> T + Sync,
+) -> Vec<T> {
+    let (mut rest, mut from) = (buffer, 0);
+    let mut work = Vec::with_capacity(runs.len());
+    for (n, run) in runs.iter().enumerate() {
+        let (_, tail) = rest.split_at_mut(run.at - from);
+        let (mine, tail) = tail.split_at_mut(len(*run));
+        from = run.at + mine.len();
+        rest = tail;
+        work.push((n, *run, mine));
+    }
+    let (work, done) = (Mutex::new(work.into_iter()), Mutex::new(Vec::with_capacity(runs.len())));
+    let all = || {
+        let next = || work.lock().unwrap_or_else(PoisonError::into_inner).next();
+        while let Some((n, run, into)) = next() {
+            let gave = read(run, into);
+            done.lock().unwrap_or_else(PoisonError::into_inner).push((n, gave));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..READS.min(runs.len()) {
+            // A thread that the system does not give is one read less at once.
+            let _ = std::thread::Builder::new().name("ares-copy".into()).spawn_scoped(scope, all);
+        }
+        all();
+    });
+    let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
+    done.sort_unstable_by_key(|(n, _)| *n);
+    done.into_iter().map(|(_, gave)| gave).collect()
+}
+
 /// Why the thread ends before it is done.
 enum End {
     /// The model goes.
@@ -310,7 +350,7 @@ enum End {
 struct Work {
     copies: Vec<Making>,
     /// The model's own files, by part.
-    models: HashMap<usize, Opened>,
+    models: HashMap<usize, std::io::Result<Opened>>,
     buffer: Buffer,
     back: Buffer,
     pace: Pace,
@@ -421,13 +461,13 @@ impl Work {
                 continue;
             }
             let (mut right, mut wrong) = (0, 0);
-            for run in runs_of(&queue, RUN, |of, _| of == part) {
+            for batch in queue.chunks(BATCH / PIECE as usize) {
                 if own.is_gone() {
                     break;
                 }
                 // Without a rest: only the copy's drive is asked, which gives the model nothing yet.
-                let sums = self.step(|work| work.read_back(&own, run))?;
-                for (piece, found) in (run.first..).zip(sums) {
+                let runs = runs_of(batch, RUN, |of, _| of == part);
+                for (piece, found) in self.step(|work| work.read_back(&own, &runs))? {
                     let len = own.piece_len(piece) as u64;
                     match found == Some(own.sum_of(piece)) {
                         true => {
@@ -450,12 +490,16 @@ impl Work {
         Ok(())
     }
 
-    /// The sums of the pieces of `run` as the drive gives them; `None` where it gives none.
-    fn read_back(&mut self, own: &OwnCopy, run: Run) -> Vec<Option<u64>> {
-        let bytes = run_bytes(own, run);
-        let into = &mut self.back.as_mut_slice()[..bytes];
-        let read = own.file.read(into, run.first as u64 * PIECE).is_ok();
-        into.chunks(PIECE as usize).map(|piece| read.then(|| sum(piece))).collect()
+    /// The sums of the pieces of `runs` as the drive gives them, each with its piece; `None` where
+    /// it gives none.
+    fn read_back(&mut self, own: &OwnCopy, runs: &[Run]) -> Vec<(usize, Option<u64>)> {
+        let of_run = |run: Run, into: &mut [u8]| -> Vec<(usize, Option<u64>)> {
+            let read = own.file.read(into, run.first as u64 * PIECE).is_ok();
+            let sums = into.chunks(PIECE as usize).map(|piece| read.then(|| sum(piece)));
+            (run.first..).zip(sums).collect()
+        };
+        let len = |run| run_bytes(own, run);
+        read_runs(self.back.as_mut_slice(), runs, len, of_run).into_iter().flatten().collect()
     }
 
     /// Copies what is missing.
@@ -489,8 +533,9 @@ impl Work {
         let wanted = |part, piece| {
             self.copies.iter().any(|m| m.goes_on() && m.part == part && m.own.is_missing(piece))
         };
-        for run in runs_of(&batch, RUN, wanted) {
-            match self.step(|work| work.read_model(run))? {
+        let runs = runs_of(&batch, RUN, wanted);
+        for (run, read) in runs.iter().zip(self.step(|work| work.read_model(&runs))?) {
+            match read {
                 Ok(of_run) => {
                     let slot = run.at / PIECE as usize;
                     sums[slot..slot + of_run.len()].copy_from_slice(&of_run);
@@ -517,27 +562,30 @@ impl Work {
                 self.stop_copy(at, why);
                 continue;
             }
-            for run in runs_of(&batch, RUN, missing) {
-                let back = self.step(|work| work.read_back(&own, run))?;
-                for (n, found) in back.into_iter().enumerate() {
-                    let (piece, want) = (run.first + n, sums[run.at / PIECE as usize + n]);
-                    if found == Some(want) {
-                        own.set_ready(piece, want);
-                        self.copies[at].unsaved = true;
-                        continue;
-                    }
-                    let tries = self.copies[at].wrong.entry(piece).or_default();
-                    *tries += 1;
-                    if *tries == TRIES && !self.copies[at].stopped {
-                        self.stop_copy(
-                            at,
-                            format!(
-                                "the drive does not give back what was written to it (at {} of \
-                                 the file, {TRIES} times)",
-                                piece as u64 * PIECE
-                            ),
-                        );
-                    }
+            let runs = runs_of(&batch, RUN, missing);
+            let want: HashMap<usize, u64> = batch
+                .iter()
+                .zip(&sums)
+                .filter(|((of, _), _)| *of == part)
+                .map(|((_, piece), sum)| (*piece, *sum))
+                .collect();
+            for (piece, found) in self.step(|work| work.read_back(&own, &runs))? {
+                if found == Some(want[&piece]) {
+                    own.set_ready(piece, want[&piece]);
+                    self.copies[at].unsaved = true;
+                    continue;
+                }
+                let tries = self.copies[at].wrong.entry(piece).or_default();
+                *tries += 1;
+                if *tries == TRIES && !self.copies[at].stopped {
+                    self.stop_copy(
+                        at,
+                        format!(
+                            "the drive does not give back what was written to it (at {} of \
+                             the file, {TRIES} times)",
+                            piece as u64 * PIECE
+                        ),
+                    );
                 }
             }
             self.save(at, false);
@@ -547,29 +595,34 @@ impl Work {
         Ok(())
     }
 
-    /// Reads `run` of the model's file into the batch's buffer; the sums of its pieces.
-    fn read_model(&mut self, run: Run) -> std::result::Result<Vec<u64>, String> {
-        let making = self.copies.iter().find(|m| m.part == run.part).expect("a part with a copy");
-        let own = &making.own;
-        let file = match self.models.entry(run.part) {
-            Entry::Occupied(file) => file.into_mut(),
-            Entry::Vacant(place) => {
+    /// Reads `runs` of the model's files into the batch's buffer; the sums of the pieces of each, or
+    /// why its part cannot be copied.
+    fn read_model(&mut self, runs: &[Run]) -> Vec<std::result::Result<Vec<u64>, String>> {
+        let of = |part: usize| {
+            &self.copies.iter().find(|m| m.part == part).expect("a part with a copy").own
+        };
+        for run in runs {
+            if let Entry::Vacant(place) = self.models.entry(run.part) {
                 // Synced as before any direct read: pages that are in the page cache alone.
-                let open =
-                    || Opened::new(own.source(), false).and_then(|file| file.sync().map(|()| file));
-                let failed = |e| format!("the model's file cannot be opened: {e}");
-                place.insert(open().map_err(failed)?)
+                let file = Opened::new(of(run.part).source(), false);
+                place.insert(file.and_then(|file| file.sync().map(|()| file)));
+            }
+        }
+        let read = |run: Run, into: &mut [u8]| {
+            let file = match &self.models[&run.part] {
+                Ok(file) => file,
+                Err(e) => return Err(format!("the model's file cannot be opened: {e}")),
+            };
+            file.read(into, run.first as u64 * PIECE)
+                .map_err(|e| format!("the model's file cannot be read: {e}"))?;
+            // After the read: what came before a change is of the file the copy is of.
+            match of(run.part).is_of(file) {
+                true => Ok(into.chunks(PIECE as usize).map(sum).collect()),
+                false => Err("the model's file changed while it was copied".into()),
             }
         };
-        let bytes = run_bytes(own, run);
-        let into = &mut self.buffer.as_mut_slice()[run.at..][..bytes];
-        file.read(into, run.first as u64 * PIECE)
-            .map_err(|e| format!("the model's file cannot be read: {e}"))?;
-        // After the read: what came before a change is of the file the copy is of.
-        if !own.is_of(file) {
-            return Err("the model's file changed while it was copied".into());
-        }
-        Ok(into.chunks(PIECE as usize).map(sum).collect())
+        let len = |run: Run| run_bytes(of(run.part), run);
+        read_runs(self.buffer.as_mut_slice(), runs, len, read)
     }
 
     /// Writes `runs` from the batch's buffer and syncs them; why nothing more can be written.

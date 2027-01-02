@@ -827,7 +827,10 @@ impl<B: MixtureGpu> Mixture<B> {
                 of(&steps).map_or(0, |flow| flow.begun.load(Ordering::Relaxed))
             }),
         };
-        let config = ares_io::CopierConfig::default();
+        let mut config = ares_io::CopierConfig::default();
+        if let Some(share) = std::env::var("ARES_COPY_SHARE").ok().and_then(|s| s.parse().ok()) {
+            config.share = share;
+        }
         let copier = ares_io::Copier::start(&self.opts.copies, readers, order, config, news)?;
         *self.copier.lock().unwrap_or_else(PoisonError::into_inner) = copier;
         Ok(())
