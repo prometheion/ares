@@ -6514,11 +6514,7 @@ where
     }
     opts.part.dflash_layers =
         spec.file.config.target_layers.iter().map(|layer| *layer as usize).collect();
-    let mut inner =
-        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, spec.cells).unwrap();
-    if let Some(mtp) = spec.mtp {
-        inner = inner.with_mtp(Gguf::open(mtp).unwrap()).expect("the MTP block fits");
-    }
+    let inner = open_mixture(gguf, spec.mtp, &devices, opts, spec.cells);
     let mut inner = inner.with_dflash(spec.file.clone()).expect("the drafter fits the model");
     let watch = inner.watch_dflash_fused();
     let inner = Arc::new(inner);
