@@ -57,6 +57,30 @@ impl Rig {
     }
 }
 
+/// A copy of the model on another drive is made in this order (#542).
+#[test]
+fn the_experts_no_tier_holds_are_copied_first_the_hottest_before_the_others() {
+    let mut rig = rig(3, 2, None);
+    rig.heat(0, &[(1, 9.0), (2, 5.0)]);
+    rig.heat(1, &[(0, 7.0)]);
+    let mut fill = rig.store.plan_listed_fill(&[(0, vec![1])], FillOrder::File);
+    rig.fill(&mut fill, FillPace::START);
+    assert!(rig.store.holds(0, 1));
+    let order = rig.store.drive_order();
+    let model = ares_gguf::Gguf::open(&rig.store.reader().files()[0].path).unwrap();
+    let names = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+    let map = ares_io::ExpertMap::discover(&model, &names).unwrap();
+    let experts = || (0..LAYERS).flat_map(|l| (0..EXPERTS).map(move |e| (l, e)));
+    let place = |layer: usize, expert: u32| {
+        let first = map.ranges(layer, expert as usize).unwrap().next().unwrap();
+        order.iter().position(|range| *range == first).expect("every expert is in the order")
+    };
+    let mut sorted: Vec<(usize, u32)> = experts().collect();
+    sorted.sort_by_key(|(l, e)| place(*l, *e));
+    assert_eq!(sorted[..2], [(1, 0), (0, 2)], "by heat, whatever the layer");
+    assert_eq!(*sorted.last().unwrap(), (0, 1), "what a tier holds comes last, hot as it is");
+}
+
 fn set(experts: &[u32]) -> BTreeSet<u32> {
     experts.iter().copied().collect()
 }

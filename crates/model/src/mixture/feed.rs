@@ -130,7 +130,9 @@ pub(super) fn read_block(
             block = block.max(Reader::block_of(file.path(part as u16), &config)?);
         }
     }
-    for copy in (0..gguf.n_parts()).flat_map(|part| copies.of_part(part)) {
+    let own: Vec<_> = copies.own().map(|(_, own)| own.path().to_owned()).collect();
+    let whole = (0..gguf.n_parts()).flat_map(|part| copies.of_part(part));
+    for copy in whole.chain(&own) {
         block = block.max(Reader::block_of(copy, &config)?);
     }
     Ok(block)

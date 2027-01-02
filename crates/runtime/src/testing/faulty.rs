@@ -218,6 +218,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.drive_reads()
     }
 
+    fn model_copies(&self) -> Vec<ares_api::ModelCopy> {
+        self.inner.model_copies()
+    }
+
     fn far_pages(&self) -> Option<FarPages> {
         self.inner.far_pages()
     }

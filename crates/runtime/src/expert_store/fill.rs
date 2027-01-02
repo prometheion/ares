@@ -35,6 +35,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use ares_io::ExpertRange;
 use ares_weights::{Start, Want};
 
 use super::{ExpertStore, Serve, SlotDevice, StoreError};
@@ -213,6 +214,23 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// drive, #248).
     pub fn holds(&self, layer: usize, expert: u32) -> bool {
         self.vram.sets[layer].contains(expert) || self.ram.sets[layer].contains(expert)
+    }
+
+    /// Where every expert lies in the files, in the order a copy on another drive is worth most
+    /// (#542): those that no tier holds, which a pick reads from the drive, by their heat, then the
+    /// others by theirs; of equals the first in the files. An expert that two devices share comes
+    /// once for each.
+    pub fn drive_order(&self) -> Vec<ExpertRange> {
+        let mut experts: Vec<(bool, f32, usize, u32)> = Vec::new();
+        for layer in 0..self.layers.len() {
+            let heat = self.heat.layer(layer).iter().zip(0..);
+            experts.extend(heat.map(|(heat, e)| (self.holds(layer, e), *heat, layer, e)));
+        }
+        experts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        let ranges = |(_, _, layer, e): &(bool, f32, usize, u32)| {
+            self.map.ranges(*layer, *e as usize).into_iter().flatten().collect::<Vec<_>>()
+        };
+        experts.iter().flat_map(ranges).collect()
     }
 
     /// Whether no read from the file and no copy to or from a device is on

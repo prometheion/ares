@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ChatFormat, DecisionRequest, DecisionSink, DriveReads, EngineError, EngineStats, EventSink,
-    GenerateRequest, Prompt, RequestId,
+    GenerateRequest, ModelCopy, Prompt, RequestId,
 };
 
 /// A LoRA adapter the engine holds, as `GET /lora-adapters` lists it.
@@ -193,6 +193,11 @@ pub trait Engine: Send + Sync + 'static {
     /// What each drive has given the model while it ran, for a model that reads from its files
     /// then; empty for any other.
     fn drive_reads(&self) -> Vec<DriveReads> {
+        Vec::new()
+    }
+
+    /// The copies of the model's files that the engine makes on other drives; empty without any.
+    fn model_copies(&self) -> Vec<ModelCopy> {
         Vec::new()
     }
 
