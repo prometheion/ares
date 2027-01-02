@@ -594,15 +594,21 @@ fn use_copies(gguf: &Gguf, config: &Shape, copies: &mut ModelCopies) -> Result<(
         );
     }
     let wanted = read_while_it_runs(gguf, config);
+    // One line for a directory, however many parts the model has.
+    let mut said = Vec::new();
     for left_out in copies.make_own(gguf, &wanted).map_err(model_error)? {
         match left_out {
-            NoOwnCopy::SameDrive(dir) => tracing::warn!(
-                "--model-copy: no copy is made in {}: it is on the same drive ({}) as {}, and two \
-                 files on one drive are no faster than one",
-                dir.path.display(),
-                dir.drive,
-                dir.beside.display()
-            ),
+            NoOwnCopy::SameDrive(dir) if said.contains(&dir.path) => {}
+            NoOwnCopy::SameDrive(dir) => {
+                tracing::warn!(
+                    "--model-copy: no copy is made in {}: it is on the same drive ({}) as {}, and \
+                     two files on one drive are no faster than one",
+                    dir.path.display(),
+                    dir.drive,
+                    dir.beside.display()
+                );
+                said.push(dir.path);
+            }
             NoOwnCopy::Refused { dir, why } => {
                 tracing::warn!("--model-copy: no copy is made in {}: {why}", dir.display());
             }

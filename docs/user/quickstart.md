@@ -110,6 +110,7 @@ takes the default each time. What it does:
 | --- | --- |
 | Options it takes | only `--models-dir`, `--devices`, `--ram`, `--vram`, `--log-format` and `--log-file` |
 | The engine's log | `ares-setup.log` |
+| A second SSD | add `model-copy = <a directory on it>` to the model's section of the preset, for a mixture that reads experts from the drive ([hardware.md](hardware.md#a-model-on-several-drives)) |
 | A terminal | needed (`ssh -t`, `docker run -it`; in Docker add `--gpus all` for NVIDIA cards, and `--security-opt seccomp=unconfined` for mixtures of experts, since Docker's default blocks io_uring); a script writes the preset itself ([options.md](options.md#the-preset-file)) |
 | Ctrl-C during the download | keeps what came; the next `ares setup` offers to go on with it |
 

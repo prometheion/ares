@@ -211,7 +211,7 @@ of the experts and of the n-gram table spread their reads over them.
 - Where the best drive is at its depth, another takes the chunk only if it has it before all
   drives together are done with what waits: a slow drive does not hold up the end of a burst.
 - Demand goes before prefetches on every drive, as with one.
-- A copy is checked at the load: its size, its GGUF header (every byte before the first tensor)
+- A copy made by hand is checked at the load: its size, its GGUF header (every byte before the first tensor)
   and samples (64 KiB at 16 places, 4 KiB at 1024). A copy on a drive that is read already is left out with a warning; a
   file without a copy is read where the model is.
 - A copy that fails a read, or is found cut, is dropped for the rest of the load and the read is
@@ -219,6 +219,24 @@ of the experts and of the n-gram table spread their reads over them.
   is one of the copies here. Only the last copy's errors reach a step. A drive that never answers
   holds the reads it has until the kernel gives up on them (30 s for NVMe, and then a reset): the
   step's own limit of 30 s comes first and ends the running replies.
+- In a directory without a copy Ares makes its own (`ares_io::OwnCopy`): a sparse file with the
+  offsets of the model's, which holds the experts and the n-gram table, and a record beside it.
+  - It is made in pieces of 256 KiB on a fixed grid of the file. The scheduler asks a copy only for
+    a read whose pieces are all ready, so the gain grows with the copy.
+  - A piece is ready once it was written, synced, read back from the drive and found to have the sum
+    of what was read from the model. The record keeps the sums, what the copy is of (path, size, time
+    and a sum of the header) and the copy's own times when it was last left. Only if the copy still
+    has those times do its pieces count at once at the next load: nobody wrote to it since. Otherwise
+    each is read and compared first. Damage of the medium that leaves the times as they are is not
+    found, as in the model's own file.
+  - On btrfs the file is made without copy on write: compressed, it would be read through the page
+    cache.
+  - `ares_io::Copier` fills it, one thread at the lowest priority, once the model is loaded: batches of
+    16 MiB, in the order of `ExpertStore::drive_order` (experts no tier holds by heat, then the rest),
+    asked again every 20 s, then the table. While the readers or the steps move (and 250 ms after) it
+    rests after each read and write of at most 512 KiB for as long as its share asks
+    (`CopierConfig::share`).
+  - It takes the place of a model's file that fails reads only when it is complete.
 - What each drive gave, and how long its reads took, is in `/metrics` (`ares_drive_*`) and in the
   step profile.
 
