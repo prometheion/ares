@@ -546,7 +546,11 @@ against the experts in RAM, and how far reads go ahead of their router. The 35B 
 `--ram 8G`, no drafter), which hardly reads the drive, is level, `dev/0.2` against this change, A B B A: the first prompt of
 15 232 tokens 5.78 and 5.82 s before, 5.61 and 5.76 s after, the next three 4.42 to 4.54 and 4.40 to 4.47 s; in an earlier
 A B B A four agents 33.6 and 34.0 turns a minute before, 34.8 and 35.0 after.
-@@NANO@@
+Nano, which reads 300 GB in such a run, does not get slower either (the setup of the table above without the copy, three turns an
+agent, B A and A B, `dev/0.2` with #652): a cold prompt of 14 270 tokens 24.0 and 24.1 s before, 24.1 and 24.1 after; four
+agents 2.43 and 2.43 turns a minute before, 2.46 and 2.51 after, with a median first token of 75.5 and 76.3 s before, 76.3 and
+74.3 after. The tier in RAM (7.65 GB) and the cells from the prompt cache are the same. What changed is the reading ahead: 20 GB
+of 309 instead of 9 of 314.
 
 **What the first tries taught about measuring a drive.** The reader sends a read to the drive that will have it first, by
 what it measured of each. Two builds left the second drive with 0.3 and 3 % of the bytes. A chunk of 4 to 28 KiB (an
