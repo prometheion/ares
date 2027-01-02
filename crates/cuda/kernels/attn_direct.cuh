@@ -295,6 +295,7 @@ static __device__ ARES_HIP_INLINE void attn_direct_body(
     extern __shared__ __align__(16) uint8_t smem[];
 
     const AttnItem it = items[blockIdx.x];
+    if (it.flags & ITEM_SKIP) return;
     const AttnGeo g = attn_geo(cfg);
     const int tid = threadIdx.x, warp = ARES_WARP_UNIFORM(tid >> 5), lane = tid & 31;
     const int kf = g.kf, vf = g.vf;  // every item of this kernel is in converted entries

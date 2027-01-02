@@ -66,7 +66,7 @@ template <int D, bool SLIDING>
 static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
     const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids,
     const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,
-    const uint8_t* far_pool, const float* q, const float* gate, float* out, float* st_acc,
+    const uint8_t* far_pool, const uint8_t* /*far_blocks*/, const float* q, const float* gate, float* out, float* st_acc,
     float* st_lse, uint64_t cfg, float scale_log2) {
     constexpr int VECS = 16 * prompt_warps<D>(), NT = prompt_warps<D>() * 32;
     constexpr int C = PROMPT_CHUNK, GROUPS = D / 32, TILES = D / 16, N = ATTN_TILES_IN_FLIGHT(D);

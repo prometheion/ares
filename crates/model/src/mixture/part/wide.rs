@@ -19,6 +19,9 @@
 //!   a few rows), on CUDA those of [`Part::wide_read`]. A mixer that shares the layer pushes the
 //!   mixed input to its worker as f32 rows with a flag per row, and the worker prepares it
 //!   ([`Part::prepare_arrival`]).
+//! - **Steps of 9 to 32 rows** multiply each dense matrix that gains by it in one launch of
+//!   kernels that read and decode it once, as it streams (`Kernels::matvec_rows`): the tile
+//!   kernels take as long for 9 rows as for 64 ([`Part::in_one_launch`]).
 //! - **The router** is such a float product and picks for every row
 //!   ([`ExpertKernels::pick_rows`]): it leaves the ids and weights of the picks, not the
 //!   groups of the decode kernels, which hold eight rows.
@@ -137,6 +140,9 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     forms: Vec<(GgmlType, ActivationForm)>,
     f16: bool,
     int8: bool,
+    /// Up to how many rows a quantized matrix may be multiplied in one launch of the kernels for
+    /// a few more rows than a decode step's, which read int8 rows.
+    few_int8: u32,
     /// The widest input of a float product the scratch for its f16 form holds.
     float_width: u32,
     /// The address tables of a layer as the host wrote them: per layer
@@ -277,6 +283,9 @@ impl<B: MixtureGpu> State<B> {
             .collect::<Result<Vec<_>, _>>()?;
         let f16 = forms.iter().any(|(_, form)| *form == ActivationForm::F16);
         let int8 = forms.iter().any(|(_, form)| *form == ActivationForm::Int8);
+        kernels.prepare_rows()?;
+        let few = types.iter().map(|ty| kernels.rows_in_one_launch(*ty, 1)).max();
+        let few_int8 = few.filter(|_| opts.precision == Precision::Fast).unwrap_or(0);
         let layers = shapes.len();
         // The widths the frame sized the scratch of the float products with
         // ([`float_f16_bytes`]): the streams' where the part has the mixers.
@@ -296,6 +305,7 @@ impl<B: MixtureGpu> State<B> {
             forms,
             f16,
             int8,
+            few_int8,
             cpu_rows,
             host_act: B::PinnedBuffer::new(device, act_bytes.max(16))?,
             sums_rows,
@@ -347,7 +357,17 @@ impl<B: MixtureGpu> Part<B> {
     /// Whether a product of a step of `rows` rows reads those outputs as int8 rows: every
     /// product of a decode step does, a product of a wide step where its type's form is int8.
     pub(super) fn wide_int8(&self, rows: u32) -> bool {
-        !Self::is_wide(rows) || self.wide_state.as_ref().is_none_or(|w| w.int8 || !w.f16)
+        !Self::is_wide(rows)
+            || self.wide_state.as_ref().is_none_or(|w| w.int8 || !w.f16 || rows <= w.few_int8)
+    }
+
+    /// Whether the product of a wide step of `rows` rows with `m` is one launch of the kernels for
+    /// a few more rows than a decode step's (`ares_gpu::Kernels::matvec_rows`): the tile kernels
+    /// take as long for 9 rows as for 64.
+    fn in_one_launch(&self, m: &Mat, rows: u32) -> bool {
+        let fast = self.wide_state.as_ref().is_some_and(|w| w.precision == Precision::Fast);
+        let whole = m.n_in.is_multiple_of(m.ty.block_values().max(32));
+        fast && whole && rows <= self.kernels.rows_in_one_launch(m.ty, m.n_out)
     }
 
     /// Whether a product of a step of `rows` rows with `m` reads its rows in the int8 layout: for
@@ -375,6 +395,13 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let wide =
             self.wide_state.as_ref().ok_or_else(|| invalid("a wide step without wide state"))?;
+        if self.in_one_launch(m, rows) {
+            let (w, k) = (self.w.mat(m), &self.kernels);
+            // SAFETY: the caller's guarantee: `act` holds the int8 layout of the rows with their
+            // f32 values ([`Part::reads_int8`]).
+            unsafe { k.matvec_rows(stream, m.ty, w, act, y, m.n_in, m.n_out, rows)? };
+            return Ok(());
+        }
         if is_float(m.ty) {
             // SAFETY: the caller's guarantee.
             return unsafe { self.wide_float(stream, m, act, y, rows) };
@@ -427,6 +454,12 @@ impl<B: MixtureGpu> Part<B> {
         y: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
+        if is_float(m.ty) && self.in_one_launch(m, rows) {
+            let (w, k) = (self.w.mat(m), &self.kernels);
+            // SAFETY: the caller's guarantee; it reads the rows' f32 values.
+            unsafe { k.matvec_rows(stream, m.ty, w, act, y, m.n_in, m.n_out, rows)? };
+            return Ok(());
+        }
         let Some(path) = self.float_tiles(m)? else {
             // SAFETY: the caller's.
             return unsafe { self.float_chunks(stream, m, act, y, rows) };

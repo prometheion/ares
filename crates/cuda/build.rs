@@ -117,6 +117,8 @@ const MODULES: &[&str] = &[
     "q4_read_tiles",
     "mmv_exact",
     "mmvq_two",
+    "mmvq_wide",
+    "mm_stream",
     "tower",
     "sampler",
     "dflash",
@@ -125,8 +127,15 @@ const MODULES: &[&str] = &[
 ];
 
 /// The modules that AMD's cards have no form of: their images are empty there.
-const NVIDIA_ONLY: &[&str] =
-    &[FP4, "expertrows_t1", "expertrows_t2", "expertrows_t3", "expertrows_t4"];
+const NVIDIA_ONLY: &[&str] = &[
+    FP4,
+    "expertrows_t1",
+    "expertrows_t2",
+    "expertrows_t3",
+    "expertrows_t4",
+    "mmvq_wide",
+    "mm_stream",
+];
 
 /// The module of the FP4 products, whose instruction only the machine code of [`FP4_CODE`] can
 /// hold: it is built for that alone, and is empty in a build without the class.

@@ -79,6 +79,8 @@ pub(crate) struct Scratch {
     pub(super) logit_parts: u64,
     pub(super) attn_state: u64,
     pub(super) attn_state_bytes: u64,
+    /// The bytes at `scores`.
+    pub(super) scores_bytes: u64,
     pub(super) status: u64,
     /// The low-rank temporary of the LoRA kernels: `max_rows * max_rank` f32 values.
     pub(super) lora: u64,
@@ -384,7 +386,8 @@ impl Scratch {
             if weighted {
                 s.iw = take(rows * heads * 4);
             }
-            s.scores = take(ix.scores_bytes(rows, 1, survey.cells));
+            s.scores_bytes = ix.scores_bytes(rows, 1, survey.cells);
+            s.scores = take(s.scores_bytes);
             s.counts = take(rows * 16);
         }
         s.len = carve.len;

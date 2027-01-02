@@ -74,7 +74,7 @@ pub use ares_sampler::{SampleBatch, SamplePlan};
 pub use attention::{
     AttendBuffers, AttentionKernels, AttnShape, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY,
     FAR_MIN_SLOTS, FarBlocks, FarCounters, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan,
-    PlanBuffers, PlanConfig, Planner,
+    PlanBuffers, PlanConfig, Planner, UnionTiles,
 };
 pub use calls::{HipCalls, count_hip_calls, take_hip_calls};
 pub use device::{

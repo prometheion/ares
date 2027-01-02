@@ -172,7 +172,7 @@ struct AresUnroll<T, std::void_t<decltype(T::UNROLL)>> {
 // shared expert of qwen4exp, scaled by its scalar gate as its down product is written
 // (mmvq_two.cu). The plain kernels pass a null constant, which the compiler folds away. Every
 // output is multiplied by the matrix's `factor` where the type has one (fp4_scales.cuh).
-template <class T, int WARPS, int ROWS>
+template <class T, int WARPS, int ROWS, int BATCH = ARES_MAX_BATCH>
 static __device__ __forceinline__ void ares_mmvq_tile(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, const float2* __restrict__ ad,
     float* __restrict__ y, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t tile,
@@ -196,11 +196,11 @@ static __device__ __forceinline__ void ares_mmvq_tile(
             wrow[r] = w + static_cast<size_t>(min(row0 + r, n_out - 1)) * row_bytes;
         }
 
-        float acc[ROWS][ARES_MAX_BATCH];
+        float acc[ROWS][BATCH];
     #pragma unroll
         for (int r = 0; r < ROWS; r++) {
     #pragma unroll
-            for (int b = 0; b < ARES_MAX_BATCH; b++) {
+            for (int b = 0; b < BATCH; b++) {
                 acc[r][b] = 0.0f;
             }
         }
@@ -218,7 +218,7 @@ static __device__ __forceinline__ void ares_mmvq_tile(
                     }
                 }
 #pragma unroll
-                for (int b = 0; b < ARES_MAX_BATCH; b++) {
+                for (int b = 0; b < BATCH; b++) {
                     if (b < static_cast<int>(n_batch)) {
 #pragma unroll
                         for (int u = 0; u < U; u++) {
@@ -244,7 +244,7 @@ static __device__ __forceinline__ void ares_mmvq_tile(
                 wr[r] = T::load_w(wrow[r] + static_cast<size_t>(kb) * T::BLOCK_BYTES, slot, smem);
             }
     #pragma unroll
-            for (int b = 0; b < ARES_MAX_BATCH; b++) {
+            for (int b = 0; b < BATCH; b++) {
                 if (b < static_cast<int>(n_batch)) {
                     const typename T::A a = T::load_a(
                         aq + static_cast<size_t>(b) * n_in + static_cast<size_t>(kb) * T::BLOCK_VALUES,
@@ -262,7 +262,7 @@ static __device__ __forceinline__ void ares_mmvq_tile(
     #pragma unroll
         for (int r = 0; r < ROWS; r++) {
     #pragma unroll
-            for (int b = 0; b < ARES_MAX_BATCH; b++) {
+            for (int b = 0; b < BATCH; b++) {
                 if (b < static_cast<int>(n_batch)) {
                     float total = ares_warp_sum(acc[r][b]);
                     if constexpr (AresFactor<T>::value) {
@@ -287,7 +287,7 @@ static __device__ __forceinline__ void ares_mmvq_tile(
 //
 // Grid: ceil(n_out / (WARPS * ROWS)) blocks of WARPS * 32 threads; for a type that walks
 // (ARES_MMVQ_WALK_TABLE_BYTES) up to that many, each block taking several tiles of rows.
-template <class T, int WARPS, int ROWS>
+template <class T, int WARPS, int ROWS, int BATCH = ARES_MAX_BATCH>
 static __device__ __forceinline__ void ares_mmvq(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
     uint32_t n_in, uint32_t n_out, uint32_t n_batch, float factor) {
@@ -307,7 +307,7 @@ static __device__ __forceinline__ void ares_mmvq(
     // grid, so that a grid smaller than the matrix amortises the codebook copy.
     const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
     const auto rows_of_tile = [&](const uint32_t tile) {
-        ares_mmvq_tile<T, WARPS, ROWS>(w, aq, ad, y, n_in, n_out, n_batch, tile, smem, nullptr, factor);
+        ares_mmvq_tile<T, WARPS, ROWS, BATCH>(w, aq, ad, y, n_in, n_out, n_batch, tile, smem, nullptr, factor);
     };
     // Only the types with a large codebook walk several tiles per block (the launch of
     // the others has a block for every tile, and the loop would cost them registers).

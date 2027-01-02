@@ -21,6 +21,8 @@ pub const ITEM_FINAL: u32 = 4;
 pub const ITEM_TENSOR: u32 = 8;
 /// The item's rows see only their newest `window` cells up to their position (a sliding window).
 pub const ITEM_SLIDING: u32 = 16;
+/// The rows of the item read their cells in a tile with others (set on the device).
+pub const ITEM_SKIP: u32 = 32;
 
 /// A storage format of K or V rows: the ladder of `ares_quant::KvFormat`, in the
 /// same order.
@@ -222,6 +224,12 @@ impl CacheGeometry {
     /// Bytes of a converted slot.
     pub const fn converted_entry_bytes(&self) -> u64 {
         self.kv_heads as u64 * self.converted_head_bytes()
+    }
+
+    /// Bytes of a state slot, a row's partial result: per query head of the pools the weighted V
+    /// and the log of the sum, in f32.
+    pub const fn state_slot_bytes(&self) -> u64 {
+        (self.kv_heads * self.q_per_kv) as u64 * (self.head_dim as u64 + 1) * 4
     }
 
     /// The 64-bit configuration word the kernels take.

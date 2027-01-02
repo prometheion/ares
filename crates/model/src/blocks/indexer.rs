@@ -89,6 +89,12 @@ pub(crate) fn listed_rows(
     rows
 }
 
+/// The rows of a step that belong to prompts, a range for each segment ([`listed_rows`]).
+pub(crate) fn prompt_rows(segments: &[Segment]) -> Vec<std::ops::Range<u32>> {
+    let prompts = segments.iter().filter(|s| s.direct && s.n_rows > 1);
+    prompts.map(|s| s.row0..s.row0 + s.n_rows).collect()
+}
+
 /// The most partial states a plan of device-made lists takes ([`listed_rows`]): a row of a
 /// prompt has the step's pieces of converted entries (the plan's blocks over the rows, at least
 /// one) and one of exact entries, a row alone (a generated row, a row of a draft window; at

@@ -2205,8 +2205,14 @@ impl<B: MixtureGpu> Part<B> {
             config.target_blocks(),
             geo.kv_heads,
         );
-        let (plan, hands) =
+        let (mut plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        // The rows of a wide step's prompts may read the cells they picked together.
+        if n_rows > MAX_BATCH {
+            let prompts = indexer::prompt_rows(env.segments);
+            let slots = self.f.s.attn_state_bytes / geo.state_slot_bytes();
+            plan.read_together(&geo, &config, &prompts, slots);
+        }
         self.check_states(&plan)?;
         Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows, far })
     }
@@ -2327,10 +2333,10 @@ impl<B: MixtureGpu> Part<B> {
     /// Whether the partial states of `plan` fit the scratch.
     fn check_states(&self, plan: &B::Plan) -> Result<(), ModelError> {
         let state = plan.state_bytes(&self.f.geo);
-        if state > self.f.attn_state_bytes {
+        if state > self.f.s.attn_state_bytes {
             return Err(invalid(format!(
                 "the attention plan needs {state} bytes of partial states, {} are reserved",
-                self.f.attn_state_bytes
+                self.f.s.attn_state_bytes
             )));
         }
         Ok(())
