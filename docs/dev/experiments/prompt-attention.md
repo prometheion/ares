@@ -137,6 +137,10 @@ In the server, both builds in turn (exclusive, 4 rounds), a step of 16 rows take
 | 24 | 10.4 | 8.3 | 35.1 | 32.7 |
 | 32 | 10.1 | 8.5 | 37.0 | 35.1 |
 
+Past the dense limit (`--prefill 8000`, exclusive, dev/0.2 with #654 and the final build in turn, two rounds), device ms
+of the attention a step, before to after: 1.39 to 1.33 at 9 rows, 1.64 to 1.59 at 16, 2.04 to 1.99 at 24, 2.20 to
+2.15 at 32, where rows read alone, and 3.23 to 2.08 at 64, in tiles. No part of a step got slower.
+
 What is left between 8 and 9 rows: the experts (7.1 to some 12 ms) and the stream mixers (2.0 to 3.4).
 
 What fell here:
