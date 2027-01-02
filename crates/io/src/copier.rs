@@ -5,8 +5,8 @@
 //! batches: read the model's file, write the copy, sync it, read it back from the drive, compare,
 //! and only then may reads use it. While the model works it takes a share of its drive only
 //! ([`CopierConfig::share`]), so the gain of a second drive is not paid for by the replies that are
-//! written meanwhile. What the copy's own drive does for it is not bounded: without the copy that
-//! drive gives the model nothing, and the reads go to it less while it is slow.
+//! written meanwhile. The copy's own drive is not bounded: without the copy it gives the model
+//! nothing. But no read goes to it while it writes, as the read could wait for a slow drive's write.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -35,6 +35,8 @@ const READS: usize = 4;
 const WRITE: usize = (4 * MIB) as usize;
 /// How long after its last read or step the model counts as working.
 const QUIET: Duration = Duration::from_millis(250);
+/// How long a write waits at most for the reads that are at the copy's drive.
+const READS_LEFT: Duration = Duration::from_millis(200);
 /// How often the order of what is left is asked for again, as the use of the experts moves.
 const ORDER_LIFE: Duration = Duration::from_secs(20);
 /// How often the record is written while pieces are added: what a crash costs at most.
@@ -420,6 +422,18 @@ impl Work {
         self.stop.sleep(whole.saturating_sub(begun.elapsed()));
     }
 
+    /// Keeps reads away from `own`, which is to be written, and waits for those that are at its
+    /// drive: they would wait for the writes, and a step for them.
+    fn wait_for_reads_of(&self, own: &OwnCopy) {
+        own.set_writing(true);
+        let begun = Instant::now();
+        while begun.elapsed() < READS_LEFT
+            && self.pace.readers.iter().any(|reader| reader.is_at_the_drive_of(own.path()))
+        {
+            self.stop.sleep(Duration::from_micros(500));
+        }
+    }
+
     /// The pieces for which `take` holds, as (part, piece), in the order of use.
     fn queue(&mut self, take: impl Fn(&OwnCopy, usize) -> bool) -> Vec<(usize, usize)> {
         let mut open: HashMap<usize, Vec<bool>> = HashMap::new();
@@ -558,7 +572,10 @@ impl Work {
             if runs.is_empty() {
                 continue;
             }
-            if let Err(why) = self.write_runs(&own, &runs)? {
+            self.wait_for_reads_of(&own);
+            let written = self.write_runs(&own, &runs);
+            own.set_writing(false);
+            if let Err(why) = written? {
                 self.stop_copy(at, why);
                 continue;
             }

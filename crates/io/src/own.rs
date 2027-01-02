@@ -299,6 +299,8 @@ pub struct OwnCopy {
     /// The bytes of all pieces that are or are to be copied, and of those that are ready.
     wanted: u64,
     ready: AtomicU64,
+    /// It is being written to: no read uses it meanwhile ([`OwnCopy::set_writing`]).
+    writing: AtomicBool,
     /// It failed: no read uses it and nothing more is copied.
     gone: AtomicBool,
 }
@@ -399,6 +401,7 @@ impl OwnCopy {
             file,
             pieces: pieces.into_iter().map(AtomicU8::new).collect(),
             sums: Mutex::new(sums),
+            writing: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         if keep.is_none() {
@@ -475,11 +478,18 @@ impl OwnCopy {
     pub(crate) fn covers(&self, offset: u64, len: usize) -> bool {
         // A read widened to blocks may run past the end of the file.
         let end = (offset + len.max(1) as u64).min(self.source.size);
-        if self.is_gone() || offset >= end {
+        if self.is_gone() || self.writing.load(Ordering::Relaxed) || offset >= end {
             return false;
         }
         let mut pieces = (offset / PIECE) as usize..=((end - 1) / PIECE) as usize;
         pieces.all(|piece| self.pieces[piece].load(Ordering::Acquire) == READY)
+    }
+
+    /// Whether the copy is being written to. Many drives let a read wait for what they write, for a
+    /// tenth of a second and more, and every step would wait with it: the reads go where the model
+    /// is meanwhile.
+    pub(crate) fn set_writing(&self, writing: bool) {
+        self.writing.store(writing, Ordering::Relaxed);
     }
 
     /// No read uses the copy from now on, and nothing more is copied to it: a read of it failed.

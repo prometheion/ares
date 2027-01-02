@@ -228,6 +228,14 @@ impl Activity {
         let ns = self.0.lock().drive_stats(Instant::now()).get(drive)?.shared_ns_per_mib;
         (ns > 0).then(|| Duration::from_nanos(ns))
     }
+
+    /// Whether a chunk is at the drive of the copy `path`. This one takes the lock of the queues.
+    pub(crate) fn is_at_the_drive_of(&self, path: &Path) -> bool {
+        let copies = self.0.infos.iter().flat_map(|file| &file.copies);
+        let Some(copy) = copies.into_iter().find(|copy| copy.path == path) else { return false };
+        let drives = self.0.lock().drive_stats(Instant::now());
+        drives.get(usize::from(copy.drive.0)).is_some_and(|drive| drive.in_flight > 0)
+    }
 }
 
 /// The SSD reader: queues reads, runs them on one I/O thread through
