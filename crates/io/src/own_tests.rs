@@ -382,7 +382,9 @@ fn reads_while_the_copy_grows_bring_the_bytes_of_the_model() {
 /// for that.
 #[test]
 fn the_copying_takes_its_share_while_the_model_works() {
-    let dir = Scratch::new("share");
+    // In memory where there is such a filesystem: a busy drive is slow without any rest.
+    let memory = Path::new("/dev/shm").is_dir();
+    let dir = if memory { Scratch::at("/dev/shm", "share") } else { Scratch::new("share") };
     let gguf = write_model(&dir.0.join("model.gguf"), 12);
     let own = open(&gguf, &dir.copy()).unwrap();
     let steps = AtomicU64::new(0);
@@ -393,8 +395,8 @@ fn the_copying_takes_its_share_while_the_model_works() {
     let config = CopierConfig { margin: Some(0), share: 1e-6, ..CopierConfig::default() };
     let copier =
         Copier::start(&copies_of(&own), Vec::new(), order, config, Box::new(|_| ())).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(!own.is_complete(), "without a share the copy takes some 50 ms");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!own.is_complete(), "without the rest the copy takes some 50 ms");
     let begun = Instant::now();
     drop(copier);
     // What is running is waited for, a sync among it, but not the rest of minutes after it.

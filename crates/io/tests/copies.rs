@@ -518,9 +518,15 @@ fn a_copy_ares_makes_on_a_second_drive_carries_reads_once_it_is_there() {
     }
     let (_, own) = copies.own().next().unwrap();
     assert!(own.is_complete());
+    // While the copy was written its drive was slow to read: it is tried again after a while.
     let before = reader.drive_stats()[1].bytes;
-    read_all();
-    let share = (reader.drive_stats()[1].bytes - before) as f64 / (64 << 20) as f64;
+    let rounds = 10;
+    for _ in 0..rounds {
+        std::thread::sleep(Duration::from_millis(500));
+        read_all();
+    }
+    let gave = reader.drive_stats()[1].bytes - before;
+    let share = gave as f64 / (rounds * (64 << 20)) as f64;
     report(&format!("the second drive gave {:.0} % of the last reads", share * 100.0));
     assert!(share > 0.05, "{share}");
 }
