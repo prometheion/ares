@@ -360,7 +360,7 @@ fn set_direct(file: &File) -> std::result::Result<(), i32> {
 /// read as zeros. `fdatasync` writes back and waits on every filesystem (on btrfs for the
 /// compression too); on a file without dirty pages it returns at once (0.008 ms on a 37 GiB
 /// model). It works on a descriptor opened for reading.
-fn write_back(file: &File) -> std::io::Result<()> {
+pub(crate) fn write_back(file: &File) -> std::io::Result<()> {
     // SAFETY: `fdatasync` takes a descriptor, which `file` owns and keeps open.
     if unsafe { libc::fdatasync(file.as_raw_fd()) } == 0 {
         return Ok(());

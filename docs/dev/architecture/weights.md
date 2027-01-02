@@ -241,6 +241,13 @@ of the experts and of the n-gram table spread their reads over them.
     read goes to it while a batch is written, and the writer waits for those that are there: a QLC
     drive lets reads wait for its writes, and the steps with them.
   - It takes the place of a model's file that fails reads only when it is complete.
+  - It starts once the load that is served is chosen (`Loaded::start_copying`), not in the loads that
+    compare drafters or ways to spread the model. An unload asks it to stop first and waits 200 ms for
+    it at most, after the model's memory is free: the drive may take seconds to answer. A thread left
+    behind ends by itself, and a load of the same file in the process takes the open copy over
+    (`OwnCopy::take_turn`): its copying begins when that thread is done.
+  - 64 of the recorded pieces are compared with the model at every load, as size, time and header do
+    not prove its bytes. Why a copy is thrown away is a warning.
 - What each drive gave, and how long its reads took, is in `/metrics` (`ares_drive_*`) and in the
   step profile.
 

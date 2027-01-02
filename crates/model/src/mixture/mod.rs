@@ -56,7 +56,7 @@ mod usage;
 mod yielding;
 
 pub use crate::pipeline::away::AwayReport;
-pub use ares_io::{CopierConfig, CopyNews, ModelCopies, NoOwnCopy};
+pub use ares_io::{Copier, CopierConfig, CopyNews, ModelCopies, NoOwnCopy};
 pub use backend::MixtureGpu;
 pub use board::Board;
 pub use feed::Fill;

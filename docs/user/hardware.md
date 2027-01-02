@@ -520,20 +520,25 @@ from there as soon as it is there. The next load finds it.
   says how much that is, and how far it is; `ares_model_copy_ready_bytes` in `/metrics` too.
 - **When:** once the model serves, so the load does not wait for it. The experts that neither VRAM nor
   RAM holds come first, those used most before the others, and the n-gram table last. While the model
-  works, the copying takes a quarter of the time of the model's drive at most.
+  works, the copying takes a quarter of the time of the model's drive at most. It does not see what
+  else uses the drives: another model, or the prompt cache of `--cache`.
 - **How long:** mostly as long as the new drive writes. The 45 GiB of Mistral 5 Nano took 6 minutes to a
   TLC drive while four agents ran for half of them, and some 20 minutes to a QLC drive that was 80 %
   full.
 - **Meanwhile** a model that waits for its drive gets faster as the copy grows, sooner where the new
-  drive writes fast. A model that hardly reads its drive loses 1 to 5 % of its speed until the copy is
-  done.
+  drive writes fast. A model that hardly reads its drive finishes up to 6 % fewer turns until the copy
+  is done, and a cold prompt takes up to 10 % longer.
 - **Files:** `<the model's file>.ares-copy` and `<the model's file>.ares-copy.record`. The copy has
   the size of the model's file but takes the room of what is in it (`du` says it). To have the room
-  back, stop the server and delete both. Ares removes or overwrites nothing else there.
+  back, stop the server and delete both. Ares removes or overwrites nothing else there. A model that you
+  rename or delete leaves its copy behind: delete it yourself.
 - **Checked:** each piece is read back from the drive and compared before it is used, with a checksum
-  that the record keeps. After a crash, or when something else wrote to the copy, the next load
-  compares all of it first, in the background. A model file that changed (its size, its time or its
-  header) makes the copy void, and it is made anew.
+  that the record keeps. After a crash, or when something else wrote to the copy while no server used
+  it, the next load compares all of it first, in the background. A model file that changed (its size,
+  its time, its header, or one of 64 samples of its data) makes the copy void, and it is made anew;
+  the log says why.
+- **Filesystem:** one with sparse files (btrfs, ext4, xfs). exFAT has none, and a directory there gets
+  no copy.
 - **Room:** a twentieth of the drive, and 10 GiB at least, stays free. Where not everything fits, Ares
   copies what does, the most used first, and says so. A full drive ends the copying, not the server.
 - **One directory for several models** is fine if their files have different names. One server at a
@@ -554,8 +559,10 @@ instead of 23.5, and the load takes 28 s instead of 42.
 - A drive that returns errors while the model serves is left out with a warning, and the model goes
   on from the others. A drive that stops answering without an error is not: a step that waits for it
   gives up after 30 s and ends the running replies.
-- A load refuses a directory that is not there, as when its drive is not mounted. Take a drive that
-  is gone out of `--model-copy` before the next load.
+- Name a directory inside the mount (`/ssd2/ares`), not the mount point (`/ssd2`). When the drive is not
+  mounted, the directory is not there and the load refuses it. The mount point is still there, and
+  Ares would copy to the drive under it, mostly the system's. Take a drive that is gone out of
+  `--model-copy` before the next load.
 - Do not write to a copy while the model is loaded: its new bytes would be read among the old.
   Unload first, or write a new file and rename it.
 - The experts that a load puts into RAM and VRAM come from all of the drives too.

@@ -35,7 +35,7 @@ use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::mixture::{
-    BlockPlan, CopierConfig, CopyNews, DRAFTER_MARGIN, DeviceMemory, Mixture, MixtureGpu,
+    BlockPlan, Copier, CopierConfig, CopyNews, DRAFTER_MARGIN, DeviceMemory, Mixture, MixtureGpu,
     ModelCopies, ModelOptions, NoOwnCopy, OpenError, Options, Placement, PruneSetup, RoleMemory,
     Spread, TensorChoice, away_bytes, away_bytes_of, batch_rows, drafter_bytes, indexer_of,
     memory_of, near_price, page_parts, page_parts_for, place, place_for, profile_key,
@@ -532,8 +532,10 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let gone = model.gone();
         let booking = Booking::of(&self.held, budget.page_locked());
         let loaded = Loaded::new(runtime, self.name, self.held, budget.takes(self.site));
+        let copied = Arc::downgrade(model);
         Ok(loaded
             .waiting_for(gone)
+            .copying_with(Box::new(move || make_copies(&copied.upgrade()?)))
             .booking(booking)
             .on_every_layer(self.every_layer)
             .reading_the_drive(model.passes_read_the_drive()))
@@ -623,6 +625,13 @@ fn use_copies(gguf: &Gguf, config: &Shape, copies: &mut ModelCopies) -> Result<(
             Bytes(own.wanted()),
             own.path().display()
         );
+        if let Some((bytes, why)) = own.take_voided() {
+            tracing::warn!(
+                "{}: the {} copied there before are thrown away and copied anew: {why}",
+                own.path().display(),
+                Bytes(bytes)
+            );
+        }
     }
     for part in (0..gguf.n_parts()).filter(|part| !copies.of_part(*part).is_empty()) {
         tracing::info!(
@@ -652,8 +661,8 @@ fn read_while_it_runs(gguf: &Gguf, config: &Shape) -> Vec<(usize, std::ops::Rang
 }
 
 /// Starts to make Ares's own copies of the model in the background, and says in the log how far
-/// they are.
-fn make_copies<B: MixtureGpu>(model: &Arc<Mixture<B>>) {
+/// they are ([`Loaded::copying_with`]).
+fn make_copies<B: MixtureGpu>(model: &Arc<Mixture<B>>) -> Option<Copier> {
     let share = CopierConfig::default().share;
     let news = move |news| match news {
         CopyNews::Begun { path, drive, wanted, ready, recorded, free, margin } => tracing::info!(
@@ -706,9 +715,10 @@ fn make_copies<B: MixtureGpu>(model: &Arc<Mixture<B>>) {
             Bytes(wanted)
         ),
     };
-    if let Err(e) = model.start_copies(Box::new(news)) {
+    model.start_copies(Box::new(news)).unwrap_or_else(|e| {
         tracing::warn!("--model-copy: no copy is made: {e}");
-    }
+        None
+    })
 }
 
 /// Why `--draft-device <DEVICE>` is refused for the MTP block.
@@ -2761,7 +2771,6 @@ fn log_taken<B: MixtureGpu>(
         log_on_the_drive(outside, ram_slots, ram_bytes, asked_ram);
     }
     watch_reads(Arc::downgrade(model));
-    make_copies(model);
     if let Some(report) = model.mtp_report() {
         watch_drafts(Arc::downgrade(model));
         let (vram, ram_slots) = model.mtp_slots().unwrap_or((0, 0));

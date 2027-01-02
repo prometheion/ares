@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ares_api::{ExpertCounts, ExpertStats};
@@ -137,9 +137,6 @@ pub struct Mixture<B: MixtureGpu = Cuda> {
     /// The model's name, tokenizer and chat, and the projector images are
     /// read through.
     text: ModelText,
-    /// The thread that makes Ares's own copies of the files ([`Mixture::start_copies`]): it ends
-    /// before what it asks goes.
-    copier: Mutex<Option<ares_io::Copier>>,
     meeting: Meeting<Build<B>>,
     flow: OnceLock<Arc<Flow<B>>>,
     reports: Mutex<Vec<PartReport>>,
@@ -406,7 +403,6 @@ impl<B: MixtureGpu> Mixture<B> {
             placement,
             layout,
             text,
-            copier: Mutex::new(None),
             meeting: parts::meeting::<B>(n),
             flow: OnceLock::new(),
             reports: Mutex::new(Vec::new()),
@@ -803,13 +799,14 @@ impl<B: MixtureGpu> Mixture<B> {
     /// Starts to make the copies of the model's files that
     /// [`ModelCopies::make_own`](ares_io::ModelCopies::make_own) opened in the background, in the
     /// order the model uses them: the experts no tier holds, by their heat, then the rest of them,
-    /// then the n-gram table. It ends with the model. `news` gets what there is to say. Nothing
-    /// without such copies, or before the parts are open.
+    /// then the n-gram table. `news` gets what there is to say. It ends when what this returns is
+    /// dropped, and holds nothing of the model: an unload need not wait for it. `None` without such
+    /// copies, or before the parts are open.
     pub fn start_copies(
         self: &Arc<Self>,
         news: Box<dyn Fn(ares_io::CopyNews) + Send>,
-    ) -> Result<(), ares_io::Error> {
-        let Some(flow) = self.flow.get() else { return Ok(()) };
+    ) -> Result<Option<ares_io::Copier>, ares_io::Error> {
+        let Some(flow) = self.flow.get() else { return Ok(None) };
         let mut readers = vec![flow.lock_feed().store.reader().activity()];
         readers.extend(flow.lock_ngram().reader().map(ares_io::Reader::activity));
         let of = |model: &std::sync::Weak<Self>| model.upgrade()?.flow.get().map(Arc::clone);
@@ -828,9 +825,18 @@ impl<B: MixtureGpu> Mixture<B> {
             }),
         };
         let config = ares_io::CopierConfig::default();
-        let copier = ares_io::Copier::start(&self.opts.copies, readers, order, config, news)?;
-        *self.copier.lock().unwrap_or_else(PoisonError::into_inner) = copier;
-        Ok(())
+        ares_io::Copier::start(&self.opts.copies, readers, order, config, news)
+    }
+
+    /// Whether the dropped copy `path` is one that Ares made. Its record says so then: the next load
+    /// compares the copy and writes again what cannot be read.
+    pub fn own_copy_failed(&self, path: &std::path::Path) -> bool {
+        let Some((_, own)) = self.opts.copies.own().find(|(_, own)| own.path() == path) else {
+            return false;
+        };
+        // A drive that takes no record either is found out by the next load.
+        let _ = own.save();
+        true
     }
 
     /// How often the predictions of steps of up to eight rows named an expert that no tier

@@ -255,6 +255,11 @@ pub struct Loaded {
     /// What says when the parts of the model that hold memory beside the runtime have been
     /// dropped, by name ([`Loaded::waiting_for`]).
     gone: Vec<(&'static str, DropWatch)>,
+    /// Starts the copying of what the model reads to other drives (`--model-copy`), and the copying
+    /// once it runs. Not started in the load: loads that are only compared with each other (the
+    /// drafters, the ways to spread the model) must find the drives alike.
+    start_copying: Mutex<Option<StartCopying>>,
+    copier: Option<ares_model::mixture::Copier>,
     /// What it drafts with, and what its load left out ([`drafters::load`]).
     drafting: crate::models::Drafting,
     /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
@@ -265,6 +270,9 @@ pub struct Loaded {
     /// Whether some experts have no place in VRAM or RAM (`Model::passes_read_the_drive`).
     reads_drive: bool,
 }
+
+/// See [`Loaded::copying_with`].
+type StartCopying = Box<dyn FnOnce() -> Option<ares_model::mixture::Copier> + Send>;
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
 /// other threads still hold ([`Loaded::waiting_for`]): its memory comes back when they let go,
@@ -362,6 +370,8 @@ impl Loaded {
             ordinary,
             free_loaded,
             gone: Vec::new(),
+            start_copying: Mutex::new(None),
+            copier: None,
             drafting: crate::models::Drafting::default(),
             booking: None,
             every_layer: false,
@@ -397,6 +407,19 @@ impl Loaded {
         self
     }
 
+    /// The model with what starts the copying of its files, which [`Loaded::start_copying`] calls.
+    /// It must not keep the model.
+    pub(crate) fn copying_with(mut self, start: StartCopying) -> Self {
+        self.start_copying = Mutex::new(Some(start));
+        self
+    }
+
+    /// Starts the copying of what the model reads to other drives: of the load that is served.
+    fn start_copying(&mut self) {
+        let start = self.start_copying.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        self.copier = start.and_then(|start| start());
+    }
+
     /// What the model drafts with, and what its load left out.
     pub fn drafting(&self) -> &crate::models::Drafting {
         &self.drafting
@@ -424,6 +447,10 @@ impl Loaded {
     /// back, and warns when it is less than the model took.
     pub fn unload(self) -> Released {
         let begun = Instant::now();
+        // Long before it is waited for: its drive may take a while to answer.
+        if let Some(copier) = &self.copier {
+            copier.stop();
+        }
         let rss_before = resident();
         let free_before: Vec<_> = self.held.iter().map(|h| h.device.mem_info().ok()).collect();
         self.runtime.shutdown();
@@ -433,7 +460,7 @@ impl Loaded {
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, gone, booking, .. } = self;
+        let Self { mut runtime, held, name, free_loaded, gone, booking, copier, .. } = self;
         // The page-locked buffers of a prompt cache keep the devices' contexts open until they are
         // written.
         let late_writer = LateWriters::busy();
@@ -482,6 +509,8 @@ impl Loaded {
                 ),
             }
         }
+        // After everything that holds memory: what it waits for is the drive of a copy.
+        drop(copier);
         let mut devices = Vec::new();
         let mut checks = Vec::new();
         for ((held, before), loaded) in held.iter().zip(free_before).zip(free_loaded) {
@@ -699,8 +728,9 @@ impl Loader for DeviceLoader {
             cards::load(&options, site, mode, &self.stop, &mut plain, &mut rest)
         });
         match loaded {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
                 log_end(&loaded, &self.stop);
+                loaded.start_copying();
                 Ok(Box::new(loaded))
             }
             // A kernel of the load (a measurement, the experts' upload) left an

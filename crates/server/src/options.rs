@@ -729,7 +729,9 @@ pub const OPTIONS: &[Opt] = &[
         "For a mixture of experts: directories on other drives, for any number of drives. In \
          each Ares makes its own copy of what the model reads while it runs (the experts and the \
          n-gram table), in the background while it serves, and reads each part from the drive \
-         that will have it first as soon as the copy has it; the next load goes on with it. A \
+         that will have it first as soon as the copy has it; the next load goes on with it. Name a \
+         directory inside the drive's mount, not the mount point, which is there without the \
+         drive too. A \
          directory that holds copies of the model's files made by hand, or the path of such a \
          copy, is used as it is; one of another size, another GGUF header or other bytes in \
          samples of it is refused. What is on a drive that is read already is left out with a \

@@ -22,7 +22,7 @@ use crate::buffer::Buffer;
 use crate::copies::ModelCopies;
 use crate::error::{Error, Result};
 use crate::expert::ExpertRange;
-use crate::own::{BLOCK, Opened, OwnCopy, PIECE, sum};
+use crate::own::{BLOCK, Opened, OwnCopy, PIECE, Turn, sum};
 use crate::reader::Activity;
 
 /// What is written before it is synced, read back and counted. Less for the tests' small models.
@@ -41,6 +41,8 @@ const READS_LEFT: Duration = Duration::from_millis(200);
 const ORDER_LIFE: Duration = Duration::from_secs(20);
 /// How often the record is written while pieces are added: what a crash costs at most.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How long the end of the copying waits for the thread, from when it was asked to stop.
+const LET_GO: Duration = Duration::from_millis(200);
 /// How often a piece that reads back other than it was written is tried.
 const TRIES: u8 = 3;
 
@@ -85,6 +87,8 @@ pub(crate) struct Faults {
     /// The thread ends as in a crash, without a further word to the record, once this many bytes
     /// were written, half of the last write among them.
     pub die_after: Option<u64>,
+    /// A sync of the copy takes this long.
+    pub slow_sync: Option<Duration>,
     /// The first byte of each such piece turns over on its way to the drive, this many times.
     pub wrong: Vec<(usize, u32)>,
 }
@@ -126,7 +130,7 @@ pub struct CopyOrder {
 #[derive(Default)]
 struct Stop {
     asked: AtomicBool,
-    lock: Mutex<()>,
+    lock: Mutex<Option<Instant>>,
     bell: Condvar,
 }
 
@@ -135,10 +139,18 @@ impl Stop {
         self.asked.load(Ordering::Acquire)
     }
 
+    /// Asks the copier to end; when it was first asked.
+    fn ask(&self) -> Instant {
+        let mut since = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.asked.store(true, Ordering::Release);
+        self.bell.notify_all();
+        *since.get_or_insert_with(Instant::now)
+    }
+
     /// Sleeps for `time`, or until the copier is to end.
     fn sleep(&self, time: Duration) {
         let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = self.bell.wait_timeout_while(guard, time, |()| !self.asked());
+        let _ = self.bell.wait_timeout_while(guard, time, |since| since.is_none());
     }
 }
 
@@ -149,7 +161,9 @@ impl std::fmt::Debug for CopyOrder {
 }
 
 /// The copying, which ends when this is dropped: the record is written then, and the next load
-/// goes on from there.
+/// goes on from there. The drive may take seconds to answer, so the end waits for the thread a moment
+/// only and then leaves it to itself: nothing of the model hangs on it, the copy is safe at every
+/// moment, and a load of the same model takes the copy over from it.
 pub struct Copier {
     stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
@@ -197,6 +211,11 @@ impl Copier {
         Ok(Some(Self { stop, thread: Some(thread) }))
     }
 
+    /// Asks the copying to end and does not wait for it: at the beginning of an unload.
+    pub fn stop(&self) {
+        self.stop.ask();
+    }
+
     /// Whether the thread has ended: everything was copied, or nothing more can be.
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
@@ -205,14 +224,9 @@ impl Copier {
 
 impl Drop for Copier {
     fn drop(&mut self) {
-        self.stop.asked.store(true, Ordering::Release);
-        drop(self.stop.lock.lock().unwrap_or_else(PoisonError::into_inner));
-        self.stop.bell.notify_all();
-        // The thread itself may be the last to hold the model, and so this.
-        if let Some(thread) = self.thread.take()
-            && thread.thread().id() != std::thread::current().id()
-        {
-            let _ = thread.join();
+        let asked = self.stop.ask();
+        while !self.is_finished() && asked.elapsed() < LET_GO {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -371,9 +385,11 @@ impl Work {
         // The thread gives way to every other of the server.
         // SAFETY: plain integers; 0 names the calling thread on Linux. A refusal changes nothing.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+        let Some(_turns) = self.take_turns() else { return };
         let begun = Instant::now();
         for making in &self.copies {
             let own = &making.own;
+            own.settle();
             let (free, size) = own.room().unwrap_or((0, 0));
             let recorded = (0..own.n_pieces()).filter(|piece| own.is_recorded(*piece));
             (self.news)(CopyNews::Begun {
@@ -395,6 +411,18 @@ impl Work {
         for at in 0..self.copies.len() {
             self.save(at, true);
         }
+    }
+
+    /// Waits until no copier of a model before has one of the copies any more; `None` at a stop.
+    fn take_turns(&self) -> Option<Vec<Turn>> {
+        while !self.stop.asked() {
+            let turns: Option<Vec<Turn>> = self.copies.iter().map(|m| m.own.take_turn()).collect();
+            if turns.is_some() {
+                return turns;
+            }
+            self.stop.sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     fn margin(&self, size: u64) -> u64 {
@@ -622,9 +650,8 @@ impl Work {
         };
         for run in runs {
             if let Entry::Vacant(place) = self.models.entry(run.part) {
-                // Synced as before any direct read: pages that are in the page cache alone.
                 let file = Opened::new(of(run.part).source(), false);
-                place.insert(file.and_then(|file| file.sync().map(|()| file)));
+                place.insert(file.and_then(|file| file.write_back().map(|()| file)));
             }
         }
         let read = |run: Run, into: &mut [u8]| {
@@ -675,6 +702,8 @@ impl Work {
                 return Ok(Err(failed(e)));
             }
         }
+        #[cfg(test)]
+        std::thread::sleep(self.config.faults.slow_sync.unwrap_or_default());
         Ok(self.step(|_| own.file.sync())?.map_err(failed))
     }
 

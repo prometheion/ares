@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ares_gguf::{Gguf, GgufBuilder};
 
 use crate::copier::Faults;
-use crate::own::{OwnCopy, PIECE};
+use crate::own::{LOCK_WAIT, OwnCopy, PIECE, tests_take_the_room};
 use crate::{
     Buffer, Class, Config, Copier, CopierConfig, CopyNews, CopyOrder, ExpertRange, FileId,
     ModelCopies, Read, Reader,
@@ -64,7 +64,11 @@ fn experts(gguf: &Gguf) -> Range<u64> {
 }
 
 fn open(gguf: &Gguf, dir: &Path) -> Result<Arc<OwnCopy>, String> {
-    OwnCopy::open(gguf, 0, dir, &[experts(gguf)]).map(Arc::new)
+    open_by(gguf, dir, Instant::now() + LOCK_WAIT)
+}
+
+fn open_by(gguf: &Gguf, dir: &Path, deadline: Instant) -> Result<Arc<OwnCopy>, String> {
+    OwnCopy::open(gguf, 0, dir, &[experts(gguf)], deadline)
 }
 
 fn copies_of(own: &Arc<OwnCopy>) -> ModelCopies {
@@ -322,9 +326,19 @@ fn only_files_ares_made_are_overwritten() {
     // The copy of another model of the same name stays while that model is there.
     let own = open(&gguf, &dir.copy()).unwrap();
     copy_all(&own, experts(&gguf));
-    // One server at a time has a copy.
-    assert!(open(&gguf, &dir.copy()).unwrap_err().contains("another load"));
+    // Loads of one process share it, and one server at a time has it: another is waited for until
+    // the deadline of all copies.
+    assert!(Arc::ptr_eq(&own, &open(&gguf, &dir.copy()).unwrap()));
     drop(own);
+    let other = std::fs::File::open(&copy).unwrap();
+    other.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    for _ in 0..3 {
+        let refused = open_by(&gguf, &dir.copy(), deadline).unwrap_err();
+        assert!(refused.contains("another server"), "{refused}");
+    }
+    assert!(deadline.elapsed() < LOCK_WAIT, "each waited by itself");
+    drop(other);
     std::fs::create_dir(dir.0.join("second")).unwrap();
     let second = dir.0.join("second/model.gguf");
     let other = write_model(&second, 10);
@@ -401,4 +415,108 @@ fn the_copying_takes_its_share_while_the_model_works() {
     drop(copier);
     // What is running is waited for, a sync among it, but not the rest of minutes after it.
     assert!(begun.elapsed() < Duration::from_secs(30), "the stop waited for the rest");
+}
+
+/// An unload does not wait for a drive that takes long to answer, and the load after it finds its
+/// copy, does not wait either, and goes on with it.
+#[test]
+fn a_slow_drive_holds_up_neither_the_end_nor_the_next_load() {
+    let dir = Scratch::new("slow");
+    let model = dir.0.join("model.gguf");
+    let gguf = write_model(&model, 13);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    let slow = Duration::from_secs(3);
+    let faults = Faults { slow_sync: Some(slow), ..Faults::default() };
+    let (copier, _) = start(&own, experts(&gguf), faults);
+    while !own.is_written() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let begun = Instant::now();
+    copier.stop();
+    drop((copier, own));
+    let own = open(&gguf, &dir.copy()).unwrap();
+    assert!(begun.elapsed() < slow / 2, "{:?}", begun.elapsed());
+    let (copier, _) = start(&own, experts(&gguf), Faults::default());
+    finish(&copier);
+    assert!(begun.elapsed() > slow / 2, "two threads wrote the copy at once");
+    assert!(own.is_complete());
+    check_ready(&own, &model);
+}
+
+#[test]
+fn a_model_of_the_same_size_header_and_time_is_found_by_its_bytes() {
+    let dir = Scratch::new("same-time");
+    let model = dir.0.join("model.gguf");
+    let gguf = write_model(&model, 14);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    copy_all(&own, experts(&gguf));
+    let all = own.ready();
+    drop((own, gguf));
+    let time = model.metadata().unwrap().modified().unwrap();
+    let gguf = write_model(&model, 30);
+    std::fs::File::options().write(true).open(&model).unwrap().set_modified(time).unwrap();
+    let own = open(&gguf, &dir.copy()).unwrap();
+    assert_eq!(own.ready(), 0);
+    let (bytes, why) = own.take_voided().expect("it is said");
+    assert!(bytes == all && why.contains("other bytes"), "{bytes} {why}");
+}
+
+#[test]
+fn a_link_switched_between_two_models_leaves_the_copy_of_the_first() {
+    let dir = Scratch::new("link");
+    for (name, seed) in [("q4", 16), ("q8", 17)] {
+        std::fs::create_dir(dir.0.join(name)).unwrap();
+        write_model(&dir.0.join(name).join("model.gguf"), seed);
+    }
+    let link = dir.0.join("current");
+    let at = |name: &str| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.0.join(name), &link).unwrap();
+        Gguf::open(link.join("model.gguf")).unwrap()
+    };
+    let gguf = at("q4");
+    let own = open(&gguf, &dir.copy()).unwrap();
+    copy_all(&own, experts(&gguf));
+    drop(own);
+    assert!(open(&at("q8"), &dir.copy()).unwrap_err().contains("name another directory"));
+    assert!(open(&at("q4"), &dir.copy()).unwrap().is_complete());
+}
+
+#[test]
+fn a_copy_of_which_a_read_failed_is_compared_at_the_next_load() {
+    let dir = Scratch::new("failed");
+    let gguf = write_model(&dir.0.join("model.gguf"), 18);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    copy_all(&own, experts(&gguf));
+    own.give_up();
+    own.save().unwrap();
+    drop(own);
+    let own = open(&gguf, &dir.copy()).unwrap();
+    assert_eq!(own.ready(), 0);
+    let said = copy_all(&own, experts(&gguf));
+    assert!(said.iter().any(|s| matches!(s, CopyNews::Compared { wrong: 0, .. })), "{said:?}");
+}
+
+#[test]
+fn a_filesystem_without_sparse_files_is_refused_and_left_as_it_was() {
+    let dir = Scratch::new("no-holes");
+    let gguf = write_model(&dir.0.join("model.gguf"), 19);
+    tests_take_the_room::set(true);
+    let refused = open(&gguf, &dir.copy());
+    tests_take_the_room::set(false);
+    assert!(refused.unwrap_err().contains("no sparse files"));
+    assert_eq!(std::fs::read_dir(dir.copy()).unwrap().count(), 0);
+}
+
+#[test]
+fn the_copy_of_a_private_model_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("private");
+    let model = dir.0.join("model.gguf");
+    let gguf = write_model(&model, 20);
+    std::fs::set_permissions(&model, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let _own = open(&gguf, &dir.copy()).unwrap();
+    for file in std::fs::read_dir(dir.copy()).unwrap() {
+        assert_eq!(file.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }

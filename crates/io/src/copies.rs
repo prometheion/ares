@@ -6,12 +6,13 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ares_gguf::Gguf;
 
 use crate::error::{Error, Result};
 use crate::file::{self, OpenCopy};
-use crate::own::OwnCopy;
+use crate::own::{LOCK_WAIT, OwnCopy};
 
 /// The copies of the files of a model ([`ModelCopies::find`]); none by default.
 #[derive(Clone, Debug, Default)]
@@ -140,6 +141,7 @@ impl ModelCopies {
         wanted: &[(usize, Range<u64>)],
     ) -> Result<Vec<NoOwnCopy>> {
         let mut left_out = Vec::new();
+        let deadline = Instant::now() + LOCK_WAIT;
         let n_parts = self.parts.len();
         self.own = vec![Vec::new(); n_parts];
         for part in 0..n_parts {
@@ -164,10 +166,10 @@ impl ModelCopies {
                     }));
                     continue;
                 }
-                match OwnCopy::open(gguf, part as u16, &dir, &ranges) {
+                match OwnCopy::open(gguf, part as u16, &dir, &ranges, deadline) {
                     Ok(own) => {
                         held.push((disk, own.path().to_owned()));
-                        self.own[part].push(Arc::new(own));
+                        self.own[part].push(own);
                     }
                     Err(why) => left_out.push(NoOwnCopy::Refused { dir, why }),
                 }
