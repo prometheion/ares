@@ -69,6 +69,11 @@ impl PartShape {
 /// Offsets of the step scratch.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Scratch {
+    /// Bytes of partial attention states it holds for a plan, and of the block scores, which the
+    /// rows of a prompt that read together use after them: a step's own scratch has fewer than a
+    /// lent one.
+    pub(super) attn_state_bytes: u64,
+    pub(super) scores_bytes: u64,
     pub(super) r: u64,
     /// The second buffer of the residual: a read that writes goes from one
     /// to the other.
@@ -429,8 +434,6 @@ pub(crate) struct Frame {
     pub(super) exact_slots: u32,
     pub(super) exact_device: u64,
     pub(super) exact_host: u64,
-    /// Bytes of partial attention states the scratch holds for a plan.
-    pub(super) attn_state_bytes: u64,
     pub(super) recurrent: Vec<Option<RecurrentAt>>,
     pub(super) attention: Vec<Option<AttentionAt>>,
     pub(super) ngram_history: Option<u64>,
@@ -751,7 +754,8 @@ impl Frame {
         // (256 KiB a row at 262 144 cells): a step scores and selects its rows
         // a few hundred at a time (`blocks/indexer.rs`), so the scratch does not
         // grow with the rows.
-        s.scores = take!(indexer.scores_bytes(whole, att, opts.cells));
+        s.scores_bytes = indexer.scores_bytes(whole, att, opts.cells);
+        s.scores = take!(s.scores_bytes);
         s.counts = take!(whole * 16);
         // The most partial states a plan makes: the planner's bound for dense
         // rows (`PlanConfig::state_slots_bound`, as the 27B: a row that reads its
@@ -775,8 +779,8 @@ impl Frame {
         let state_slots = dense.max(lists);
         // A state is, per query head, the weighted V and the log of the sum.
         let state = c.attention.n_head as u64 * (u64::from(geo.head_dim) + 1) * 4;
-        let attn_state_bytes = att * state_slots * state;
-        s.attn_state = take!(attn_state_bytes);
+        s.attn_state_bytes = att * state_slots * state;
+        s.attn_state = take!(s.attn_state_bytes);
         let gram = u64::from(any_ngram);
         if overlay {
             shared_end = shared_end.max(carve.len);
@@ -893,7 +897,6 @@ impl Frame {
             exact_slots,
             exact_device,
             exact_host,
-            attn_state_bytes,
             recurrent,
             attention,
             ngram_history,
@@ -1203,7 +1206,7 @@ mod tests {
         assert!(s.k - s.o >= 8 * hq * 4 && s.k - s.o < 64 * hq * 4);
         assert!(w.k - w.o >= 64 * hq * 4);
         // The attention's partial states: those of eight rows.
-        assert_eq!(lean.attn_state_bytes, eight.attn_state_bytes);
+        assert_eq!(lean.s.attn_state_bytes, eight.s.attn_state_bytes);
         // A plan of 64 rows that only write keys fits the step's inputs.
         assert!(lean.inbox.plan_cap >= 96 * 64 && lean.inbox.plan_cap < whole.inbox.plan_cap);
     }
@@ -1239,6 +1242,16 @@ mod tests {
         let passed =
             Frame::new(&config, &Options { pass_rows: 512, ..opts.clone() }, &shape, 28).unwrap();
         assert_eq!(passed.s.far_stage_len, 0);
+        // A step on the part's own scratch has that scratch's sizes, and not the lent one's.
+        let small = Options { max_rows: 16, own_rows: 0, ..opts.clone() };
+        let small = Frame::new(&config, &small, &shape, 28).unwrap().s;
+        for (own, lent, small) in [
+            (lent.own.scores_bytes, lent.s.scores_bytes, small.scores_bytes),
+            (lent.own.attn_state_bytes, lent.s.attn_state_bytes, small.attn_state_bytes),
+        ] {
+            assert!(own == small && own < lent, "{own} of {small}, {lent} lent");
+        }
+        assert!(lent.own.counts - lent.own.scores >= lent.own.scores_bytes);
         assert!(lent.wide_logits_bytes > passed.wide_logits_bytes);
         assert!(lent.wide_input_bytes > passed.wide_input_bytes);
     }

@@ -44,6 +44,12 @@ ARES_ATTN_PROMPT(ares_attn_d256_p128, 256, false, false)
 ARES_ATTN_PROMPT(ares_attn_d256_p128i, 256, true, false)
 ARES_ATTN_PROMPT(ares_attn_d256_p128s, 256, false, true)
 ARES_ATTN_PROMPT(ares_attn_d256_p128is, 256, true, true)
+// The same over the union of the cells the rows of a tile picked (kernels/attn_union.cuh), for
+// converted entries in formats without a mean: K in q8 (integer scores) or in f16.
+ARES_ATTN_UNION(ares_attn_d256_u128, 256, false)
+ARES_ATTN_UNION(ares_attn_d256_u128i, 256, true)
+ARES_ATTN_UNION(ares_attn_d128_u128, 128, false)
+ARES_ATTN_UNION(ares_attn_d128_u128i, 128, true)
 ARES_ATTN_PROMPT(ares_attn_d128_p128, 128, false, false)
 ARES_ATTN_PROMPT(ares_attn_d128_p128i, 128, true, false)
 ARES_ATTN_PROMPT(ares_attn_d128_p128s, 128, false, true)

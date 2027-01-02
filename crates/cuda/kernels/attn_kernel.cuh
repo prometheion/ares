@@ -29,6 +29,7 @@
 #define ITEM_FINAL 4u
 #define ITEM_TENSOR 8u
 #define ITEM_SLIDING 16u
+#define ITEM_SKIP 32u  // the rows of the item read their cells in a tile (attn_union.cuh)
 #define CELL_NONE 0xffffffffu
 
 #if ARES_HIP
@@ -90,6 +91,7 @@ static __device__ ARES_HIP_INLINE void attn_body(
     extern __shared__ __align__(16) uint8_t smem[];
 
     const AttnItem it = items[blockIdx.x];
+    if (it.flags & ITEM_SKIP) return;
     const AttnGeo g = attn_geo(cfg);
     const int tid = threadIdx.x, warp = ARES_WARP_UNIFORM(tid >> 5), lane = tid & 31;
     const bool mma_warp = warp < W;

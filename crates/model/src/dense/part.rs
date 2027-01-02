@@ -1590,8 +1590,14 @@ impl<B: Gpu> Part<B> {
             geo.kv_heads,
         );
         let cap = index.indexer.list_cap();
-        let (plan, hands) =
+        let (mut plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        // The rows of a wide step's prompts may read the cells they picked together.
+        if n_rows > ares_gpu::MAX_BATCH {
+            let prompts = indexer::prompt_rows(&group.segments);
+            let slots = self.s.attn_state_bytes / geo.state_slot_bytes();
+            plan.read_together(&geo, &self.plan_config, &prompts, slots);
+        }
         let state = plan.state_bytes(&geo);
         if state > self.s.attn_state_bytes {
             return Err(invalid(format!(

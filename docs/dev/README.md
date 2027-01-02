@@ -98,6 +98,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 | [`release-0-1-0.md`](experiments/release-0-1-0.md) | The runs behind the results of 0.1.0: Ares against Strata and llama.cpp, one request and four agents |
 | [`muse-glimmer-strata.md`](experiments/muse-glimmer-strata.md) | Muse Glimmer against Strata: why a tester's Blackwell card reads faster there, what held Ares's drafts back, why the texts of two loads part and what each path rounds, four chats at once, the changes ranked |
+| [`prompt-attention.md`](experiments/prompt-attention.md) | the mixtures' attention in prompts: rows that read the cells they picked together, whole runs, what fell; steps of 9 to 32 rows by their parts |
 
 ## Studies
 
@@ -373,6 +374,7 @@ watchdog's test).
 | `tools/hub-table.py` | writes `crates/hub/src/table/sources.rs` and `crates/hub/data` from Hugging Face's answers; no value of the table is typed by hand |
 | `crates/io/examples/ngram_rows.rs` | plays recorded texts against the cache of the 35B's n-gram table rows at several sizes, without a device ([measured](experiments/qwen4-35b.md#what-a-larger-cache-of-n-gram-rows-would-save-2026-12-31-541)) |
 | `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
+| `crates/cuda/examples/picked_attention_bench.rs` | the attention of a prompt's rows past the dense limit, a row a block against tiles of rows over the union of their picks ([measured](experiments/prompt-attention.md)) |
 | `python3 tools/check-doc-links.py` | checks links between documents, every mention of one, and every citation of a paragraph in the code (`<file>.md, "<name>"` or `"<name>" in <file>.md`); run it after moving or renaming a paragraph |
 | `tools/release.py` | checks and prepares `CHANGELOG.md` and the version in `Cargo.toml`, and prints a release's notes; its tests are `tools/test_release.py` |
 | `tools/rocm-compiler.sh` | puts ROCm's compiler (AMD's clang, the device libraries and HIP's headers) into a directory without installing ROCm; the release workflow and the AMD kernels' check use it |
