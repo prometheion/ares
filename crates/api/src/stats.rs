@@ -109,6 +109,17 @@ impl DriveReads {
     }
 }
 
+/// A copy of a file of the model on another drive that the engine makes itself (#542).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCopy {
+    /// The system's name of the drive, and the name of the file there.
+    pub drive: String,
+    pub file: String,
+    /// The bytes the copy is to hold, and those of them that are read from it now.
+    pub wanted: u64,
+    pub ready: u64,
+}
+
 /// How the experts the routers picked were found, counted over steps: the model's counts since
 /// the engine started ([`ExpertStats`] has them with the rest), or a request's, which are those
 /// of the steps it ran in. A step's experts serve all of its rows, so requests that ran in one

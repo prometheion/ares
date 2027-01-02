@@ -46,7 +46,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Experts on the CPU | a mixture computes a missed expert from RAM on the CPU (AVX2, AVX-VNNI) or uploads it, whichever costs less |
 | Experts read where they lie in RAM | on CUDA a card reads missed experts in page-locked RAM where the load measures that faster than an upload or the CPU (log: `experts in RAM on CUDA0: ...`; the RTX 4070 measures uploads faster) |
 | Expert read-ahead | the routers of the next two layers predict picks; the store reads ahead from the SSD what pays |
-| Model on several drives | `--model-copy <DIR>`, as often as there are drives: a mixture's experts and its n-gram table are read from every drive that holds a copy, each read from the one that has it first ([hardware.md](hardware.md#a-model-on-several-drives)) |
+| Model on several drives | `--model-copy <DIR>[,<DIR>]`: Ares copies a mixture's experts and its n-gram table to the other drives itself while it serves, and reads each from the drive that has it first ([hardware.md](hardware.md#a-model-on-several-drives)) |
 | Expert pruning | `--expert-prune` (off by default) lets a step skip or replace a weak pick only the SSD holds; it changes the output ([options.md](options.md#drafts-and-steps)) |
 | Parallel requests | `--parallel` sequences at once (4 by default), each with its own place |
 | Priorities | `priority` or `x-ares-priority`: a better priority goes first, and a running request gives way to one better by more than 10 ([api.md](api.md#priorities)) |

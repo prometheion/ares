@@ -239,6 +239,10 @@ impl Model for Wrapped {
     fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
         self.inner.drive_reads()
     }
+
+    fn model_copies(&self) -> Vec<ares_api::ModelCopy> {
+        self.inner.model_copies()
+    }
     fn saves_inside_steps(&self) -> u32 {
         self.inner.saves_inside_steps()
     }

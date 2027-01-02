@@ -63,7 +63,8 @@ pub use sampling::{
 };
 pub use sink::{DecisionSink, EventSink};
 pub use stats::{
-    DriveReads, EngineStats, ExpertCounts, ExpertStats, FarBlockStats, RamCacheStats, SsdStats,
+    DriveReads, EngineStats, ExpertCounts, ExpertStats, FarBlockStats, ModelCopy, RamCacheStats,
+    SsdStats,
 };
 pub use structure::{Interrupt, Shape, Start, Structure};
 pub use tool::{Tool, ToolCall};

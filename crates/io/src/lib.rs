@@ -21,7 +21,8 @@
 //!   ([`Reader::promote`]). A file may have copies on several drives
 //!   ([`Reader::open_copies`], [`Reader::open_gguf_copies`]); the reads are
 //!   then spread over the drives, which adds their throughput. [`ModelCopies`]
-//!   finds and checks the copies of a model's files.
+//!   finds and checks the copies of a model's files, and [`Copier`] makes them where there are
+//!   none ([`OwnCopy`]), while the model runs.
 //! - [`ExpertMap`] turns `(layer, expert)` into the byte ranges to read from
 //!   the stacked expert tensors of a GGUF model, split files included.
 //! - [`RowTable`], [`RowCache`] and [`RowReader`] read rows of a big 2-D
@@ -89,10 +90,14 @@
 //! ```
 
 mod buffer;
+mod copier;
 mod copies;
 mod error;
 mod expert;
 mod file;
+mod own;
+#[cfg(test)]
+mod own_tests;
 mod reader;
 mod request;
 mod rows;
@@ -101,14 +106,16 @@ mod stats;
 mod worker;
 
 pub use buffer::Buffer;
-pub use copies::{ModelCopies, SameDrive};
+pub use copier::{Copier, CopierConfig, CopyNews, CopyOrder};
+pub use copies::{ModelCopies, NoOwnCopy, SameDrive};
 pub use error::{Error, LayoutError, Result};
 pub use expert::{ExpertMap, ExpertRange, ExpertSpan};
 pub use file::{
     AlignSource, BufferedReason, CopyInfo, DirectAlign, DriveId, DriveInfo, DroppedCopy, FileId,
     FileInfo, IoMode, Span,
 };
-pub use reader::{Config, FixedRegion, Hold, Reader};
+pub use own::OwnCopy;
+pub use reader::{Activity, Config, FixedRegion, Hold, Reader};
 pub use request::{Cancel, Class, Completion, Key, Promote, Read, Rejected};
 pub use rows::{
     CacheStats, GATHER_ROW_OVERHEAD, PlannedRead, READ_WINDOW, RowCache, RowGather, RowPlan,

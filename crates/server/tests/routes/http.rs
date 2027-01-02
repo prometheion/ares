@@ -1071,6 +1071,29 @@ async fn the_metrics_say_what_each_drive_gave() {
     }
 }
 
+#[tokio::test]
+async fn the_metrics_say_how_much_of_a_models_copies_is_there() {
+    let engine = instant();
+    engine.set_stats(EngineStats::default());
+    let app = app(&engine).await;
+    let text = body_text(get(&app, "/metrics").await).await;
+    assert!(!text.contains("ares_model_copy"), "a model without copies:\n{text}");
+    engine.set_copies(vec![ares_api::ModelCopy {
+        drive: "nvme1n1".into(),
+        file: "a \"b\".gguf.ares-copy".into(),
+        wanted: 8192,
+        ready: 4096,
+    }]);
+    let text = body_text(get(&app, "/metrics").await).await;
+    let labels = r#"{drive="nvme1n1",file="a \"b\".gguf.ares-copy"}"#;
+    for line in [
+        format!("ares_model_copy_bytes{labels} 8192"),
+        format!("ares_model_copy_ready_bytes{labels} 4096"),
+    ] {
+        assert!(text.lines().any(|l| l == line), "'{line}' is missing:\n{text}");
+    }
+}
+
 // --- cancellation ------------------------------------------------------------
 
 #[tokio::test]

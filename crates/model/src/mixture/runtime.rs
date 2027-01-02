@@ -796,6 +796,43 @@ impl<B: MixtureGpu> Mixture<B> {
         said
     }
 
+    /// Starts to make the copies of the model's files that
+    /// [`ModelCopies::make_own`](ares_io::ModelCopies::make_own) opened in the background, in the
+    /// order the model uses them: the experts no tier holds, by their heat, then the rest of them,
+    /// then the n-gram table. `news` gets what there is to say. It ends when what this returns is
+    /// dropped, and holds nothing of the model: an unload need not wait for it. `None` without such
+    /// copies, or before the parts are open.
+    pub fn start_copies(
+        self: &Arc<Self>,
+        news: Box<dyn Fn(ares_io::CopyNews) + Send>,
+    ) -> Result<Option<ares_io::Copier>, ares_io::Error> {
+        let Some(flow) = self.flow.get() else { return Ok(None) };
+        let mut readers = vec![flow.lock_feed().store.reader().activity()];
+        readers.extend(flow.lock_ngram().reader().map(ares_io::Reader::activity));
+        let of = |model: &std::sync::Weak<Self>| model.upgrade()?.flow.get().map(Arc::clone);
+        let (order, steps) = (Arc::downgrade(self), Arc::downgrade(self));
+        let parts = self.gguf.n_parts();
+        let order = ares_io::CopyOrder {
+            ranges: Box::new(move || {
+                let mut ranges =
+                    of(&order).map_or_else(Vec::new, |flow| flow.lock_feed().store.drive_order());
+                // The file of an MTP block lies behind the model's own and has no copy.
+                ranges.retain(|range| usize::from(range.file.0) < parts);
+                ranges
+            }),
+            steps: Box::new(move || {
+                of(&steps).map_or(0, |flow| flow.begun.load(Ordering::Relaxed))
+            }),
+        };
+        let config = ares_io::CopierConfig::default();
+        ares_io::Copier::start(&self.opts.copies, readers, order, config, news)
+    }
+
+    /// The copy `path` if it is one that Ares made. It holds nothing of the model.
+    pub fn own_copy(&self, path: &std::path::Path) -> Option<Arc<ares_io::OwnCopy>> {
+        self.opts.copies.own().map(|(_, own)| own).find(|own| own.path() == path)
+    }
+
     /// How often the predictions of steps of up to eight rows named an expert that no tier
     /// held and that was then picked, by kind of step, distance and place (see
     /// `ExpertStore::ahead_odds`); `None` before the parts are open.
@@ -1154,6 +1191,16 @@ impl<B: MixtureGpu> Model for Mixture<B> {
 
     fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
         self.flow.get().map(|flow| flow.drive_reads()).unwrap_or_default()
+    }
+
+    fn model_copies(&self) -> Vec<ares_api::ModelCopy> {
+        let of = |(_, own): (usize, Arc<ares_io::OwnCopy>)| ares_api::ModelCopy {
+            drive: own.drive().name.clone(),
+            file: own.path().file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            wanted: own.wanted(),
+            ready: own.ready(),
+        };
+        self.opts.copies.own().map(of).collect()
     }
 
     fn expert_counts(&self) -> Option<ExpertCounts> {

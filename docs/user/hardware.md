@@ -484,7 +484,7 @@ What UD-Q4_K_XL held on one and on two 12 GiB cards is in
 | Experts of a mixture | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
 | Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next, 20 to 105 GiB for Qwen4 35B-A3B and 25 to 54 GiB for Mistral 5 Nano; the free space is checked before a download, with 1 GiB to spare |
 | The n-gram table of Flash-Next and Qwen4 35B-A3B | read row by row from the model file as tokens need them, through a cache of 16 MiB; it never takes VRAM, and RAM only as the system's page cache keeps it |
-| Copies of the model on other drives | `--model-copy <DIR>`, for a mixture, as often as there are drives: the experts and the rows of the n-gram table come from all of them ([below](#a-model-on-several-drives)) |
+| Copies of the model on other drives | `--model-copy <DIR>[,<DIR>]`, for a mixture, a directory on each further drive: Ares copies what it reads while it serves there itself, and the experts and the rows of the n-gram table come from all of them ([below](#a-model-on-several-drives)) |
 | Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart; segments are preallocated, on btrfs without copy on write, and `--cache-write-budget` caps what it writes in a day |
 
 The 35B's n-gram table is the second part of every quant:
@@ -507,28 +507,63 @@ model file` counts many GiB, and `ares_expert_wait_file_microseconds_total` in `
 Where VRAM and RAM hold every expert it changes nothing, and a dense model refuses it. RAM for the
 experts helps more than another drive, where there is some to give.
 
-Copy the model's files to a directory on each further drive, under their names, and name it:
+Make a directory on each further drive and name them, with commas between:
 
 ```sh
-ares --model /fast/Nano/model-00001-of-00002.gguf --model-copy /mnt/second/Nano --ram 8G
+ares --model /fast/Nano/model-00001-of-00002.gguf --model-copy /ssd2/ares,/ssd3/ares --ram 8G
 ```
 
-Measured with Mistral 5 Nano UD-Q4_K_XL at `--ram 8G` on an RTX 4070 and an RTX 3060, from one NVMe drive and from two of
+Ares copies there what the model reads while it runs, in the background, and reads each part of it
+from there as soon as it is there. The next load finds it.
+
+- **What:** the experts and the n-gram table, whole. The other weights stay where they are. The log
+  says how much that is, and how far it is; `ares_model_copy_ready_bytes` in `/metrics` too.
+- **When:** once the model serves, so the load does not wait for it. The experts that neither VRAM nor
+  RAM holds come first, those used most before the others, and the n-gram table last. While the model
+  works, the copying takes a quarter of the time of the model's drive at most. It does not see what
+  else uses the drives: another model, or the prompt cache of `--cache`.
+- **How long:** mostly as long as the new drive writes. The 45 GiB of Mistral 5 Nano took 6 minutes to a
+  TLC drive while four agents ran for half of them, and some 20 minutes to a QLC drive that was 80 %
+  full.
+- **Meanwhile** a model that waits for its drive gets faster as the copy grows, sooner where the new
+  drive writes fast. A model that hardly reads its drive finishes up to 6 % fewer turns until the copy
+  is done, and a cold prompt takes up to 10 % longer.
+- **Files:** `<the model's file>.ares-copy` and `<the model's file>.ares-copy.record`. The copy has
+  the size of the model's file but takes the room of what is in it (`du` says it). To have the room
+  back, stop the server and delete both. Ares removes or overwrites nothing else there. A model that you
+  rename or delete leaves its copy behind: delete it yourself.
+- **Checked:** each piece is read back from the drive and compared before it is used, with a checksum
+  that the record keeps. After a crash, or when something else wrote to the copy while no server used
+  it, the next load compares all of it first, in the background. A model file that changed (its size,
+  its time, its header, or one of 64 samples of its data) makes the copy void, and it is made anew;
+  the log says why.
+- **Filesystem:** one with sparse files (btrfs, ext4, xfs). exFAT and FAT have none, and a
+  directory there gets no copy.
+- **Room:** a twentieth of the drive, and 10 GiB at least, stays free. Where not everything fits, Ares
+  copies what does, the most used first, and says so. A full drive ends the copying, not the server.
+- **One directory for several models** is fine if their files have different names. One server at a
+  time uses a copy.
+
+You can also copy the model's files there yourself, under their names, before the start: then they
+are used from the first read on, for the load too, and Ares writes nothing for them.
+
+Measured with Mistral 5 Nano UD-Q4_K_XL and a complete copy at `--ram 8G` on an RTX 4070 and an RTX 3060, from one NVMe drive and from two of
 1.2 GB/s each: four agents finish 4.0 turns a minute instead of 2.5, a cold prompt of 14K tokens is answered after 14.5 s
 instead of 23.5, and the load takes 28 s instead of 42.
 
 - The drives may be of any speed: each read goes to the drive that will have it first, so a slower
   one takes what it can and does not hold up the faster. After a pause a slower drive is tried with
   one read.
-- A directory may hold some of the files. The one with the experts matters most.
-- A file that is not the same as the model's is refused, by its size, its header and samples of its
-  data. Compare the whole files once yourself (`cmp`) after copying.
+- A file you copied that is not the same as the model's is refused, by its size, its header and
+  samples of its data. Compare the whole files once yourself (`cmp`) after copying.
 - A drive that returns errors while the model serves is left out with a warning, and the model goes
   on from the others. A drive that stops answering without an error is not: a step that waits for it
   gives up after 30 s and ends the running replies.
-- A load refuses a place it cannot read or that holds no copy. Take a drive that is gone out of
+- Name a directory inside the mount (`/ssd2/ares`), not the mount point (`/ssd2`). When the drive is not
+  mounted, the directory is not there and the load refuses it. The mount point is still there, and
+  Ares would copy to the drive under it, mostly the system's. Take a drive that is gone out of
   `--model-copy` before the next load.
-- Do not overwrite a copy while the model is loaded: its new bytes would be read among the old.
+- Do not write to a copy while the model is loaded: its new bytes would be read among the old.
   Unload first, or write a new file and rename it.
 - The experts that a load puts into RAM and VRAM come from all of the drives too.
 - `ares_drive_read_bytes_total{drive="nvme1n1",reads="experts"}` and its neighbours in `/metrics`
@@ -538,8 +573,8 @@ instead of 23.5, and the load takes 28 s instead of 42.
 | --- | --- | --- |
 | Drives of different speed | each gives what it can | every drive runs at the pace of the slowest |
 | Drives of the same speed | as fast as the RAID | the better way: nothing is stored twice |
-| Room | the model once on each drive | the model once over all |
-| Setting it up | copy files, nothing else changes | the drives are made anew and lose what they hold |
+| Room | the experts and the n-gram table once on each further drive | the model once over all |
+| Setting it up | name a directory, nothing else changes | the drives are made anew and lose what they hold |
 | A drive fails with errors | the model goes on | everything on the RAID is lost |
 
 Ares sees a RAID as one drive. Two partitions of a disk are one drive as well: a copy there is left

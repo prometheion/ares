@@ -725,15 +725,17 @@ pub const OPTIONS: &[Opt] = &[
     ),
     Opt::model(
         "--model-copy",
-        "<DIR or FILE>",
-        "For a mixture of experts: a place on another drive that holds copies of the model's \
-         files, as a directory or as one of the files. May be given several times, for any \
-         number of drives. The experts and the rows of the n-gram table that are read while \
-         the model runs then come from all of the drives, each read from the one that will \
-         have it first. The files are found by their names; a file without a copy is read \
-         where the model is. A file of another size, another GGUF header or other bytes \
-         in samples of it is refused; a copy on a drive that is read already is left out with a \
-         warning, and so is one that stops giving reads while the model serves [default: \
+        "<DIR or FILE>[,...]",
+        "For a mixture of experts: directories on other drives, for any number of drives. In \
+         each Ares makes its own copy of what the model reads while it runs (the experts and the \
+         n-gram table), in the background while it serves, and reads each part from the drive \
+         that will have it first as soon as the copy has it; the next load goes on with it. Name a \
+         directory inside the drive's mount, not the mount point, which is there without the \
+         drive too. A \
+         directory that holds copies of the model's files made by hand, or the path of such a \
+         copy, is used as it is; one of another size, another GGUF header or other bytes in \
+         samples of it is refused. What is on a drive that is read already is left out with a \
+         warning, and so is a copy that stops giving reads while the model serves [default: \
          none]",
     )
     .repeats(),
@@ -1640,10 +1642,15 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.mmproj = Some(PathBuf::from(value));
         }
         "--model-copy" => {
-            if value.trim().is_empty() {
-                return Err(invalid("--model-copy", value, "a directory or a file"));
+            let places = value.split(',');
+            if places.clone().any(|place| place.trim().is_empty()) {
+                return Err(invalid(
+                    "--model-copy",
+                    value,
+                    "directories or files, with commas between",
+                ));
             }
-            load.model_copies.push(PathBuf::from(value));
+            load.model_copies.extend(places.map(|place| PathBuf::from(place.trim())));
         }
         "--ngram-table" => {
             if value.trim().is_empty() {

@@ -218,6 +218,17 @@ pub(crate) struct OpenCopy {
 
 /// Opens `path`, with `O_DIRECT` where the filesystem supports it.
 pub(crate) fn open(path: &Path, direct: bool) -> Result<OpenCopy> {
+    let copy = open_as_it_is(path, direct)?;
+    if copy.mode == IoMode::Direct {
+        write_back(&copy.file).map_err(|source| Error::Open { path: path.to_owned(), source })?;
+    }
+    Ok(copy)
+}
+
+/// [`open`] without [`write_back`]: for a copy that Ares made, of which nothing is read that was not
+/// synced and read back before, and for a look at a file that reads nothing of it. The write back
+/// waits for the drive, and a load must not wait for the drive of a copy.
+pub(crate) fn open_as_it_is(path: &Path, direct: bool) -> Result<OpenCopy> {
     let open_err = |source| Error::Open { path: path.to_owned(), source };
     let file = File::open(path).map_err(open_err)?;
     let size = file.metadata().map_err(open_err)?.len();
@@ -243,7 +254,6 @@ pub(crate) fn open(path: &Path, direct: bool) -> Result<OpenCopy> {
     // keeps the file and its alignment report the same object.
     match set_direct(&copy.file) {
         Ok(()) => {
-            write_back(&copy.file).map_err(open_err)?;
             copy.mode = IoMode::Direct;
             // One granule for everything keeps the arithmetic simple; the
             // two numbers are equal on every device seen so far (the memory
@@ -360,7 +370,7 @@ fn set_direct(file: &File) -> std::result::Result<(), i32> {
 /// read as zeros. `fdatasync` writes back and waits on every filesystem (on btrfs for the
 /// compression too); on a file without dirty pages it returns at once (0.008 ms on a 37 GiB
 /// model). It works on a descriptor opened for reading.
-fn write_back(file: &File) -> std::io::Result<()> {
+pub(crate) fn write_back(file: &File) -> std::io::Result<()> {
     // SAFETY: `fdatasync` takes a descriptor, which `file` owns and keeps open.
     if unsafe { libc::fdatasync(file.as_raw_fd()) } == 0 {
         return Ok(());

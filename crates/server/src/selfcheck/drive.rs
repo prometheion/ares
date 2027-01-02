@@ -371,7 +371,7 @@ fn read_test(file: &Path, amount: Amount) -> std::io::Result<(bool, Rate, Rate)>
     }
     let sequential = rate(read, SEQUENTIAL_BLOCK, 1, begun.elapsed().as_secs_f64());
 
-    let random = random_reads(&opened, usable, amount.random, 0)?;
+    let random = random_reads((&opened, 0), usable, amount.random, 0)?;
     Ok((direct, sequential, random))
 }
 
@@ -384,15 +384,27 @@ fn read_test(file: &Path, amount: Amount) -> std::io::Result<(bool, Rate, Rate)>
 /// 0.79 to 1.17 GiB/s from start to start on one machine, and the plan of the near pages of K
 /// and V followed it (#363).
 pub(crate) fn random_rate(file: &Path, bytes: u64, rounds: u32) -> std::io::Result<RandomRate> {
+    random_rate_in(file, 0..file.metadata()?.len(), bytes, rounds)
+}
+
+/// [`random_rate`] with the reads inside `range` of the file, which begins on a block: for a file
+/// that is not all there.
+pub(crate) fn random_rate_in(
+    file: &Path,
+    range: std::ops::Range<u64>,
+    bytes: u64,
+    rounds: u32,
+) -> std::io::Result<RandomRate> {
     let (direct, opened) = open(file)?;
-    let usable = opened.metadata()?.len() / ALIGN as u64 * ALIGN as u64;
+    let usable = (range.end - range.start) / ALIGN as u64 * ALIGN as u64;
+    let opened = (&opened, range.start);
     if usable < RANDOM_BLOCK as u64 {
         return Err(std::io::Error::other("the file is smaller than one read"));
     }
-    let mut fastest = random_reads(&opened, usable, bytes, 0)?;
+    let mut fastest = random_reads(opened, usable, bytes, 0)?;
     let mut slowest = fastest.bytes_per_second;
     for round in 1..rounds {
-        let rate = random_reads(&opened, usable, bytes, round)?;
+        let rate = random_reads(opened, usable, bytes, round)?;
         slowest = slowest.min(rate.bytes_per_second);
         if rate.bytes_per_second > fastest.bytes_per_second {
             fastest = rate;
@@ -413,9 +425,14 @@ pub(crate) struct RandomRate {
     pub rounds: u32,
 }
 
-/// Reads `amount` bytes of the first `usable` of `opened` at random places, from
+/// Reads `amount` bytes of the `usable` from `first` on of `opened` at random places, from
 /// [`RANDOM_THREADS`] threads at once; `round` draws other places than the rounds before.
-fn random_reads(opened: &File, usable: u64, amount: u64, round: u32) -> std::io::Result<Rate> {
+fn random_reads(
+    (opened, first): (&File, u64),
+    usable: u64,
+    amount: u64,
+    round: u32,
+) -> std::io::Result<Rate> {
     let blocks = usable / RANDOM_BLOCK as u64;
     let per_thread = amount.div_ceil(u64::from(RANDOM_THREADS) * RANDOM_BLOCK as u64);
     let begun = Instant::now();
@@ -433,7 +450,7 @@ fn random_reads(opened: &File, usable: u64, amount: u64, round: u32) -> std::io:
                         draw ^= draw << 13;
                         draw ^= draw >> 7;
                         draw ^= draw << 17;
-                        let at = (draw >> 8) % blocks * RANDOM_BLOCK as u64;
+                        let at = first + (draw >> 8) % blocks * RANDOM_BLOCK as u64;
                         read += opened.read_at(buffer.slice(RANDOM_BLOCK), at)? as u64;
                     }
                     Ok(read)

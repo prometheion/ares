@@ -2,19 +2,37 @@
 //! a byte of one is used.
 
 use std::fs::File;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use ares_gguf::Gguf;
 
 use crate::error::{Error, Result};
 use crate::file::{self, OpenCopy};
+use crate::own::{LOCK_WAIT, OwnCopy};
 
 /// The copies of the files of a model ([`ModelCopies::find`]); none by default.
 #[derive(Clone, Debug, Default)]
 pub struct ModelCopies {
     /// The copies of each part of the model, without the model's own file.
     parts: Vec<Vec<PathBuf>>,
+    /// The directories that have no copy of each part: Ares makes its own there
+    /// ([`ModelCopies::make_own`]).
+    dirs: Vec<Vec<PathBuf>>,
+    /// The copies that Ares makes itself, of each part.
+    own: Vec<Vec<Arc<OwnCopy>>>,
+}
+
+/// A directory in which [`ModelCopies::make_own`] makes no copy of a part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoOwnCopy {
+    /// It is on a drive that is read already.
+    SameDrive(SameDrive),
+    /// It cannot be used: why.
+    Refused { dir: PathBuf, why: String },
 }
 
 /// A copy that [`ModelCopies::on_other_drives`] left out.
@@ -32,11 +50,13 @@ impl ModelCopies {
     /// A place is a directory that holds copies under the parts' file names, or such a copy
     /// itself, whose directory is then searched (as the path of a split model names one of its
     /// files). For a model of one file it may be a copy under any name. A place need not hold
-    /// every part: the others are read where the model is ([`ModelCopies::missing`]).
+    /// every part: in a directory Ares can make its own copy of the others
+    /// ([`ModelCopies::make_own`]), and without one they are read where the model is
+    /// ([`ModelCopies::missing`]).
     ///
     /// # Errors
     ///
-    /// A place without a copy of any part, and a copy that is not the part: another size,
+    /// A place that is not there, a file that is no copy of a part, and a copy that is not the part: another size,
     /// another header (the metadata, and the names, shapes, types and offsets of the tensors),
     /// or other bytes at one of some thousand places spread over the file. That catches another
     /// quant, another version and a copy with missing stretches; it does not prove the copies
@@ -47,6 +67,7 @@ impl ModelCopies {
         // the model.
         let own = n_parts - usize::from(gguf.replacing().is_some());
         let mut parts = vec![Vec::new(); n_parts];
+        let mut dirs = vec![Vec::new(); n_parts];
         for place in places {
             let place = place.as_ref();
             let refuse = |reason: String| Error::Copies { place: place.to_owned(), reason };
@@ -66,19 +87,15 @@ impl ModelCopies {
                     )));
                 }
             };
-            let mut any = false;
             for (part, copies) in parts.iter_mut().enumerate() {
                 let Some(name) = gguf.path(part as u16).file_name() else { continue };
                 let copy = dir.join(name);
                 // What is there and cannot be read is an error of its own, below.
                 if copy.symlink_metadata().is_ok() {
-                    any = true;
                     copies.push(copy);
+                } else if found.is_dir() {
+                    dirs[part].push(dir.to_owned());
                 }
-            }
-            if !any {
-                let first = gguf.path(0).file_name().unwrap_or_default().to_string_lossy();
-                return Err(refuse(format!("no copy of a file of the model there (no {first})")));
             }
         }
         for (part, copies) in parts.iter().enumerate() {
@@ -86,7 +103,7 @@ impl ModelCopies {
                 check(gguf, part as u16, copy)?;
             }
         }
-        Ok(Self { parts })
+        Ok(Self { parts, dirs, own: Vec::new() })
     }
 
     /// Leaves out every copy on a drive that is read already, by the model's own file or by a
@@ -114,21 +131,88 @@ impl ModelCopies {
         Ok(left_out)
     }
 
-    /// The copies of part `part` of the model.
+    /// Opens the copies that Ares makes itself, or starts empty ones, in the directories that have
+    /// no other: of each part that `wanted` names byte ranges of, which are what the model reads
+    /// while it runs. Only files are opened here; a [`Copier`](crate::Copier) fills them. Returns
+    /// the directories left out. To be called after [`ModelCopies::on_other_drives`].
+    pub fn make_own(
+        &mut self,
+        gguf: &Gguf,
+        wanted: &[(usize, Range<u64>)],
+    ) -> Result<Vec<NoOwnCopy>> {
+        let mut left_out = Vec::new();
+        let deadline = Instant::now() + LOCK_WAIT;
+        let n_parts = self.parts.len();
+        self.own = vec![Vec::new(); n_parts];
+        for part in 0..n_parts {
+            let ranges: Vec<Range<u64>> =
+                wanted.iter().filter(|(of, _)| *of == part).map(|(_, r)| r.clone()).collect();
+            if ranges.is_empty() {
+                continue;
+            }
+            let mut held = Vec::new();
+            for path in std::iter::once(gguf.path(part as u16))
+                .chain(self.parts[part].iter().map(PathBuf::as_path))
+            {
+                held.push((file::disk_of(path)?, path.to_owned()));
+            }
+            for dir in std::mem::take(&mut self.dirs[part]) {
+                let disk = file::disk_of(&dir)?;
+                if let Some((_, beside)) = held.iter().find(|(held, _)| *held == disk) {
+                    left_out.push(NoOwnCopy::SameDrive(SameDrive {
+                        path: dir,
+                        beside: beside.clone(),
+                        drive: disk.info().name,
+                    }));
+                    continue;
+                }
+                match OwnCopy::open(gguf, part as u16, &dir, &ranges, deadline) {
+                    Ok(own) => {
+                        held.push((disk, own.path().to_owned()));
+                        self.own[part].push(own);
+                    }
+                    Err(why) => left_out.push(NoOwnCopy::Refused { dir, why }),
+                }
+            }
+        }
+        Ok(left_out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_own(own: Vec<Vec<Arc<OwnCopy>>>) -> Self {
+        Self { own, ..Self::default() }
+    }
+
+    /// The copies of part `part` that Ares makes itself.
+    pub fn own_of_part(&self, part: usize) -> &[Arc<OwnCopy>] {
+        self.own.get(part).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every copy that Ares makes itself, with its part.
+    pub fn own(&self) -> impl Iterator<Item = (usize, Arc<OwnCopy>)> + '_ {
+        let of = |(part, own): (usize, &Vec<Arc<OwnCopy>>)| {
+            own.iter().map(move |own| (part, Arc::clone(own))).collect::<Vec<_>>()
+        };
+        self.own.iter().enumerate().flat_map(of)
+    }
+
+    /// The copies of part `part` of the model that were there, made by hand.
     pub fn of_part(&self, part: usize) -> &[PathBuf] {
         self.parts.get(part).map_or(&[], Vec::as_slice)
     }
 
     /// Whether no part has a copy.
     pub fn is_empty(&self) -> bool {
-        self.parts.iter().all(Vec::is_empty)
+        self.parts.iter().all(Vec::is_empty) && self.own.iter().all(Vec::is_empty)
     }
 
     /// The parts without a copy, if any part has one.
     pub fn missing(&self) -> Vec<usize> {
         match self.is_empty() {
             true => Vec::new(),
-            false => (0..self.parts.len()).filter(|part| self.parts[*part].is_empty()).collect(),
+            false => (0..self.parts.len())
+                .filter(|part| self.parts[*part].is_empty() && self.own_of_part(*part).is_empty())
+                .collect(),
         }
     }
 }

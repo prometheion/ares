@@ -127,8 +127,18 @@ pub fn run(
         preset::quoted(&path),
         vram.unwrap_or_default()
     ));
+    if let Ok(false) = recommend::is_dense(named) {
+        terminal.write(SECOND_DRIVE);
+    }
     Ok(path)
 }
+
+/// What a machine with another drive can do for a mixture, which setup does not ask for.
+const SECOND_DRIVE: &str = "\
+Another SSD in this machine makes it faster where experts are read from the drive: add
+  model-copy = <a directory on that SSD>
+to the model's section, and Ares copies there itself what it reads while it runs.
+";
 
 /// One answer of a list: a download that was begun, or a model.
 enum Entry<'a> {

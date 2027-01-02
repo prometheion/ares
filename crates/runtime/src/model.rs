@@ -827,6 +827,11 @@ pub trait Model: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The copies of the model's files that it makes on other drives; empty without any.
+    fn model_copies(&self) -> Vec<ares_api::ModelCopy> {
+        Vec::new()
+    }
+
     /// What the copies in VRAM of the far blocks of K and V did since the engine started, for
     /// a model that keeps such copies; `None` for any other.
     fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {

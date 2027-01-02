@@ -97,8 +97,9 @@ the first that loads with the check's context is measured.
    For an NVMe drive, how worn it is from its SMART / health log (the share of its rated
    endurance used, what was written over its life, its spare blocks), when the check runs as
    root: Linux gives that log to root alone, and the summary says so otherwise.
-   With `--model-copy <DIR>`, as often as there are drives, the same of the drive of each place, and
-   what all of them give at random places when they are read at once: whether their rates add up.
+   With `--model-copy <DIR>[,<DIR>]` the same of the drive of each place, and what all of them give at
+   random places when they are read at once: whether their rates add up. A model file (`.gguf`) must
+   lie there: the copies Ares makes itself have holes and are not read for this.
    The models of the check are loaded without the copies.
    From the machine and the drive it also says, for each model by name, which quant Ares
    recommends here and what every quant would mean ([models.md](models.md#models-by-name));

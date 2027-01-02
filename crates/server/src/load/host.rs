@@ -17,6 +17,12 @@ use super::{LoadError, LoadOptions, Loaded};
 /// The architecture of the host's model.
 pub(crate) const ARCHITECTURE: &str = "ares-host";
 
+#[cfg(test)]
+thread_local! {
+    /// How often the copying of a host's model that this thread loaded was started.
+    pub(super) static COPYING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Starts the runtime of the host's model for `options`.
 pub(super) fn load(options: &LoadOptions, begun: Instant) -> Result<Loaded, LoadError> {
     let name = options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
@@ -49,5 +55,11 @@ pub(super) fn load(options: &LoadOptions, begun: Instant) -> Result<Loaded, Load
         "the host's model (its text means nothing) started in {:.1} s",
         begun.elapsed().as_secs_f64()
     );
-    Ok(Loaded::new(runtime, name, Vec::new(), (0, 0)))
+    let loaded = Loaded::new(runtime, name, Vec::new(), (0, 0));
+    #[cfg(test)]
+    let loaded = loaded.copying_with(Box::new(|| {
+        COPYING.set(COPYING.get() + 1);
+        None
+    }));
+    Ok(loaded)
 }

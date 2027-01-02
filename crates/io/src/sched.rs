@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::buffer::Buffer;
 use crate::error::Error;
 use crate::file::{DriveId, DroppedCopy, FileInfo};
+use crate::own::OwnCopy;
 use crate::request::{Cancel, Class, Completion, Key, Promote, Read, Rejected};
 use crate::stats::{ClassStats, DriveStats, LatencyRing, Stats, summarize};
 
@@ -391,6 +392,8 @@ pub(crate) struct Sched {
     files: Arc<[FileInfo]>,
     /// The copies of each file.
     copies: Vec<Vec<CopyRef>>,
+    /// By descriptor: the copies that Ares makes itself, which hold a part of their file only.
+    own: Vec<Option<Arc<OwnCopy>>>,
     drives: Vec<Drive>,
     slab: Vec<Option<Req>>,
     free: Vec<u32>,
@@ -405,6 +408,7 @@ pub(crate) struct Sched {
     pub(crate) done: VecDeque<Completion>,
     in_flight: usize,
     peak_in_flight: usize,
+    started: u64,
     pub(crate) held: u32,
     pub(crate) shutdown: bool,
     failed: Option<String>,
@@ -424,8 +428,14 @@ pub(crate) struct Sched {
 
 impl Sched {
     /// `files` name the drive of each copy; the descriptors of the copies are
-    /// numbered in the order of the files and, within a file, of its copies.
-    pub(crate) fn new(limits: Limits, files: Arc<[FileInfo]>, trace: bool) -> Self {
+    /// numbered in the order of the files and, within a file, of its copies. `own` has the
+    /// copies that Ares makes itself at their descriptors' places.
+    pub(crate) fn new(
+        limits: Limits,
+        files: Arc<[FileInfo]>,
+        own: Vec<Option<Arc<OwnCopy>>>,
+        trace: bool,
+    ) -> Self {
         let mut fd = 0u16;
         let mut n_drives = 0;
         let copies = files
@@ -445,6 +455,7 @@ impl Sched {
             limits,
             files,
             copies,
+            own,
             drives: (0..n_drives).map(|_| Drive::default()).collect(),
             slab: Vec::new(),
             free: Vec::new(),
@@ -457,6 +468,7 @@ impl Sched {
             done: VecDeque::new(),
             in_flight: 0,
             peak_in_flight: 0,
+            started: 0,
             held: 0,
             shutdown: false,
             failed: None,
@@ -646,14 +658,67 @@ impl Sched {
         self.next_startable(Instant::now()).is_some()
     }
 
-    /// The copy of `file` to read its next chunk, of `len` bytes, from: on the drive that is
+    /// The chunks started so far.
+    pub(crate) fn started(&self) -> u64 {
+        self.started
+    }
+
+    /// Whether a chunk is at a drive or waits for one.
+    pub(crate) fn has_work(&self) -> bool {
+        self.in_flight > 0
+            || !(self.demand.is_empty() && self.prefetch.is_empty() && self.again.is_empty())
+    }
+
+    /// Whether `copy` has the `len` bytes at `offset` of its file.
+    fn has(&self, copy: &CopyRef, offset: u64, len: usize) -> bool {
+        match self.own.get(usize::from(copy.fd)) {
+            Some(Some(own)) => own.covers(offset, len),
+            _ => true,
+        }
+    }
+
+    /// Whether `copy` has everything that is read of its file, now and later.
+    fn is_whole(&self, copy: &CopyRef) -> bool {
+        match self.own.get(usize::from(copy.fd)) {
+            Some(Some(own)) => own.is_complete(),
+            _ => true,
+        }
+    }
+
+    /// Which copies of `file` may be read for the `len` bytes at `offset`, a bit for each: those
+    /// that give reads and have the bytes. Where none is left (a copy of Ares's own took the place
+    /// of a file that failed and lacks these bytes), the whole ones are asked all the same: their
+    /// error is the read's.
+    fn able(&self, file: u16, offset: u64, len: usize) -> u64 {
+        let copies = &self.copies[usize::from(file)];
+        if copies.len() == 1 {
+            return 1;
+        }
+        let bits = |able: &dyn Fn(&CopyRef) -> bool| {
+            let able = copies.iter().filter(|copy| able(copy));
+            able.fold(0u64, |bits, copy| bits | 1 << copy.index.min(63))
+        };
+        match bits(&|copy| !copy.dropped && self.has(copy, offset, len)) {
+            0 => bits(&|copy| self.is_whole(copy)),
+            able => able,
+        }
+    }
+
+    /// The copy of `file` to read its next chunk, of `len` bytes, from, of those in `able`
+    /// ([`Sched::able`]): on the drive that is
     /// expected to deliver it soonest; of equals the one with fewer chunks, then the first.
     ///
     /// Where that drive has no room for the class, the best of those with room takes the chunk
     /// if it is done with it before all drives together are done with what is there and what
     /// waits: while much waits, every drive is kept busy to its depth, and the last reads are
     /// not left to a slow one. `None` when the chunk is to wait for a place.
-    fn pick_copy(&self, file: u16, len: usize, class: Class, now: Instant) -> Option<CopyRef> {
+    fn pick_copy(
+        &self,
+        (file, able): (u16, u64),
+        len: usize,
+        class: Class,
+        now: Instant,
+    ) -> Option<CopyRef> {
         let copies = &self.copies[usize::from(file)];
         let room =
             |copy: &CopyRef| self.drives[usize::from(copy.drive)].has_room(class, &self.limits);
@@ -661,7 +726,7 @@ impl Sched {
             return room(only).then_some(*only);
         }
         let live = || {
-            let live = copies.iter().filter(|copy| !copy.dropped);
+            let live = copies.iter().filter(|copy| able & 1 << copy.index.min(63) != 0);
             live.map(|copy| (&self.drives[usize::from(copy.drive)], copy))
         };
         let fastest = live()
@@ -715,7 +780,8 @@ impl Sched {
             for (pos, again) in self.again.iter().enumerate() {
                 let req = of(again.req);
                 if req.class == class
-                    && let Some(copy) = self.pick_copy(req.file, again.len, class, now)
+                    && let able = self.able(req.file, req.start + again.rel as u64, again.len)
+                    && let Some(copy) = self.pick_copy((req.file, able), again.len, class, now)
                 {
                     return Some((Place::Again(pos), again.req, class, copy));
                 }
@@ -726,13 +792,14 @@ impl Sched {
             for (pos, idx) in queue.iter().enumerate() {
                 let req = of(*idx);
                 let len = req.chunk.min(req.total - req.next);
-                if refused == Some((req.file, len)) {
+                let able = self.able(req.file, req.start + req.next as u64, len);
+                if refused == Some((req.file, able, len)) {
                     continue;
                 }
-                if let Some(copy) = self.pick_copy(req.file, len, class, now) {
+                if let Some(copy) = self.pick_copy((req.file, able), len, class, now) {
                     return Some((Place::Queue(pos), *idx, class, copy));
                 }
-                refused = Some((req.file, len));
+                refused = Some((req.file, able, len));
             }
         }
         None
@@ -770,6 +837,7 @@ impl Sched {
         // so the pointer stays inside the buffer.
         let ptr = unsafe { buffer.as_mut_ptr().add(rel) };
         self.in_flight += 1;
+        self.started += 1;
         self.peak_in_flight = self.peak_in_flight.max(self.in_flight);
         self.drives[usize::from(copy.drive)].started(class, len, now);
         if let Some(trace) = &mut self.trace {
@@ -812,11 +880,16 @@ impl Sched {
         };
         let req = self.slab[chunk.req as usize].as_ref().expect("an indexed request exists");
         let (file, cancelled) = (usize::from(req.file), req.cancelled || req.error.is_some());
-        let copies = &mut self.copies[file];
-        if !copies.iter().any(|copy| copy.index != chunk.copy && !copy.dropped) {
+        // A copy of Ares's own stands in for a file only when it has all of it that is read.
+        let another =
+            |copy: &CopyRef| copy.index != chunk.copy && !copy.dropped && self.is_whole(copy);
+        if !self.copies[file].iter().any(another) {
             return false;
         }
-        let copy = &mut copies[usize::from(chunk.copy)];
+        if let Some(Some(own)) = self.own.get(usize::from(chunk.fd)) {
+            own.give_up();
+        }
+        let copy = &mut self.copies[file][usize::from(chunk.copy)];
         if !std::mem::replace(&mut copy.dropped, true) {
             self.dropped.push(DroppedCopy {
                 path: self.files[file].copies[usize::from(chunk.copy)].path.clone(),
@@ -1125,7 +1198,7 @@ mod tests {
 
     fn sched_of(files: Vec<FileInfo>, depth: usize, prefetch_depth: usize) -> Sched {
         let limits = Limits { depth, prefetch_depth, prefetch_chunk: 1024, demand_chunk: 1 << 20 };
-        Sched::new(limits, files.into(), true)
+        Sched::new(limits, files.into(), Vec::new(), true)
     }
 
     /// One file on one drive.

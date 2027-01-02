@@ -252,6 +252,8 @@ fn the_35b_gets_a_preset_that_drafts_by_default() {
     assert!(out.contains("Loading it once to choose what drafts"), "{out}");
     assert!(out.contains("measures its drafters, for at most 8 minutes"), "{out}");
     assert!(!out.contains("no drafter"), "{out}");
+    // A mixture reads experts from the drive: another one is named.
+    assert!(out.contains("model-copy = "), "{out}");
     let presets = read(&path);
     assert_eq!(presets.models[0].id, "qwen4-35b-a3b");
     assert_eq!(presets.models[0].options.load.drafters, None);
@@ -271,6 +273,7 @@ fn muse_glimmer_gets_a_preset_that_drafts_by_default() {
     let out = terminal.out;
     assert!(out.contains("Loading it once to choose what drafts"), "{out}");
     assert!(out.contains(&format!("  drafter {kept}")), "{out}");
+    assert!(!out.contains("model-copy"), "a dense model reads nothing while it runs: {out}");
     let presets = read(&path);
     assert_eq!(presets.models[0].id, "muse-glimmer");
     assert_eq!(presets.models[0].options.load.drafters, None);

@@ -28,7 +28,7 @@ pub(crate) mod step;
 pub mod tensors;
 pub(crate) mod weights;
 
-pub use shape::{LayerKind, Shape};
+pub use shape::{LayerKind, Lookup, Shape};
 pub use tensors::{
     AttentionTensors, BlockResidual, Columns, DraftBlock, ExpertTensors, FeedForwardTensors,
     FfnTensors, FixedMixer, FixedRead, GateTensors, InboundTensors, IndexerTensors, LatentTensors,

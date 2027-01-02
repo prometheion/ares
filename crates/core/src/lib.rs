@@ -9,6 +9,7 @@
 //! loop of the measurements at load ([`timing`]).
 
 pub mod attention;
+pub mod checksum;
 pub mod dflash;
 pub mod error;
 pub mod experts;

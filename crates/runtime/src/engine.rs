@@ -852,6 +852,10 @@ impl Engine for Runtime {
         self.model.drive_reads()
     }
 
+    fn model_copies(&self) -> Vec<ares_api::ModelCopy> {
+        self.model.model_copies()
+    }
+
     fn stats(&self) -> Option<EngineStats> {
         let snapshot = self.snapshot_quick()?;
         let c = &snapshot.counters;

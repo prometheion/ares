@@ -27,6 +27,7 @@ the release's notes.
 - Mistral 5 Nano reads images with `--mmproj mistral-5-nano`, which fetches its projector, on CUDA and Vulkan (#614)
 - `ares_vram_bytes` in `/metrics` follows a mixture's expert slots while the model serves, by the engine's own books, without the driver's own memory (#625)
 - A mixture reads its experts and its n-gram table from copies of the model on any number of drives with `--model-copy <DIR>`, each read from the drive that has it first; `/metrics` and the step profile say what each drive gave (#657)
+- `--model-copy` takes a list of directories, and Ares copies a mixture's experts and its n-gram table there itself while it serves, each part used as soon as it is there and found again at the next load (#658)
 
 ### Performance
 
