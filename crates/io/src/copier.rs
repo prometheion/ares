@@ -48,6 +48,8 @@ const TRIES: u8 = 3;
 #[derive(Clone, Debug)]
 pub struct CopierConfig {
     /// The share of the time of the model's drive that the copying may take while the model works.
+    /// With Nano, which waits for its drive, half of it finished more turns than 15 % while the
+    /// copy grew, and the 35B, which hardly reads, lost the same 2 to 5 % for a minute with both.
     pub share: f64,
     /// The bytes that stay free on a copy's drive; `None`: [`CopierConfig::margin_of`].
     pub margin: Option<u64>,
@@ -58,7 +60,7 @@ pub struct CopierConfig {
 impl Default for CopierConfig {
     fn default() -> Self {
         Self {
-            share: 0.15,
+            share: 0.25,
             margin: None,
             #[cfg(test)]
             faults: Faults::default(),
