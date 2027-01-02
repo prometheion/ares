@@ -129,6 +129,41 @@ pub fn test(dir: &Path, file: Option<&Path>, amount: Amount) -> Drive {
     drive
 }
 
+/// The directory of a place `--model-copy` names, as an absolute path, and the largest model
+/// file there: the file itself where it names one.
+pub(crate) fn place_of_copy(place: &Path) -> (PathBuf, Option<PathBuf>) {
+    let absolute = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if !place.is_dir() {
+        let file = absolute(place);
+        let dir = file.parent().unwrap_or(Path::new("/")).to_owned();
+        return (dir, Some(file));
+    }
+    let dir = absolute(place);
+    let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
+    let largest = files
+        .filter(|path| path.extension().is_some_and(|e| e == "gguf"))
+        .max_by_key(|path| path.metadata().map_or(0, |m| m.len()));
+    (dir, largest)
+}
+
+/// The rate at which `files` give `bytes` each at random places, all at once, each as
+/// [`random_rate`] reads one: what drives give together while all have work.
+pub(crate) fn together(files: &[PathBuf], bytes: u64) -> std::io::Result<Rate> {
+    let begun = Instant::now();
+    let rates = std::thread::scope(|scope| {
+        let reads: Vec<_> =
+            files.iter().map(|file| scope.spawn(move || random_rate(file, bytes, 1))).collect();
+        reads.into_iter().map(|t| t.join().expect("a read thread")).collect::<Vec<_>>()
+    });
+    let rates = rates.into_iter().collect::<std::io::Result<Vec<_>>>()?;
+    let seconds = begun.elapsed().as_secs_f64();
+    let read = rates.iter().map(|rate| rate.fastest.bytes).sum();
+    // A faster drive is done before a slower one: each counts for the time it read.
+    let bytes_per_second = rates.iter().map(|rate| rate.fastest.bytes_per_second).sum();
+    let threads = RANDOM_THREADS * files.len() as u32;
+    Ok(Rate { bytes_per_second, ..rate(read, RANDOM_BLOCK, threads, seconds) })
+}
+
 /// Whether the drive under `dir`, or under the nearest directory above it that is there, turns, as
 /// Linux says it.
 pub(crate) fn rotational(dir: &Path) -> Option<bool> {
@@ -485,6 +520,25 @@ mod tests {
         let random = drive.random.unwrap();
         assert_eq!(random.bytes, 4 << 20);
         assert!(random.bytes_per_second > 0.0);
+    }
+
+    #[test]
+    fn a_place_of_copies_is_read_through_its_largest_file_and_drives_together() {
+        let dir = std::env::temp_dir().join(format!("ares-drive-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let (small, large) = (dir.join("a.gguf"), dir.join("b.gguf"));
+        std::fs::write(&small, vec![1u8; 1 << 20]).unwrap();
+        std::fs::write(&large, vec![2u8; 4 << 20]).unwrap();
+        std::fs::write(dir.join("c.txt"), vec![3u8; 5 << 20]).unwrap();
+        let (by_dir, by_file) = (place_of_copy(&dir), place_of_copy(&small));
+        let both = together(&[small.clone(), large.clone()], 4 << 20);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(by_dir, (dir.clone(), Some(large)));
+        assert_eq!(by_file, (dir, Some(small)));
+        let both = both.unwrap();
+        assert_eq!((both.bytes, both.threads), (8 << 20, 2 * RANDOM_THREADS));
+        assert!(both.bytes_per_second > 0.0);
     }
 
     #[test]

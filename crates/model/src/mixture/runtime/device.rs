@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use ares_api::DriveReads;
 use ares_gpu::{DevicePtr, MAX_BATCH, StepRecord};
 use ares_runtime::{
     DeviceModel, DeviceTransfer, Logits, ModelDrafts, ModelError, Pick, SequenceFault, StepContext,
     TowerJob, TransferContext,
 };
 
-use super::super::flow::{Flow, Routing, Served, Turn, profile_line, wide_layer};
+use super::super::flow::{Flow, Routing, Served, Turn, drives_line, profile_line, wide_layer};
 use super::super::invalid;
 use super::super::misses::SpanPicks;
 use super::super::mtp::MtpBlock;
@@ -97,6 +98,8 @@ pub(super) struct MixtureDevice<B: MixtureGpu = Cuda> {
     began: Instant,
     drafting: (u32, Duration),
     noted: Option<Served>,
+    /// What the drives had given at the last line of the step profile.
+    noted_drives: Vec<DriveReads>,
 }
 
 impl<B: MixtureGpu> MixtureDevice<B> {
@@ -156,6 +159,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
             began: Instant::now(),
             drafting: (0, Duration::ZERO),
             noted: None,
+            noted_drives: Vec::new(),
         }
     }
 
@@ -669,6 +673,7 @@ impl<B: MixtureGpu> DeviceModel<B> for MixtureDevice<B> {
             // load did.
             self.flow.host.take();
             self.noted = Some(self.flow.served());
+            self.noted_drives = self.flow.drive_reads();
         }
         let result = self.enqueue_step(step);
         if result.is_err() {
@@ -698,7 +703,11 @@ impl<B: MixtureGpu> DeviceModel<B> for MixtureDevice<B> {
         }
         let served = self.flow.served();
         let then = self.noted.replace(served).unwrap_or(served);
-        Some(profile_line(steps, self.model_layers, self.flow.host.take(), drafting, then, served))
+        let drives = self.flow.drive_reads();
+        let given = drives_line(steps, &self.noted_drives, &drives);
+        self.noted_drives = drives;
+        let host = self.flow.host.take();
+        Some(profile_line(steps, self.model_layers, host, drafting, then, served) + &given)
     }
 
     fn picked(&mut self, picks: &[Pick]) {

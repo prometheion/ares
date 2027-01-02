@@ -5,6 +5,7 @@
 
 pub(crate) mod latency;
 
+use ares_api::DriveReads;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -46,8 +47,11 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
     // The engine may wait for the end of its step before it answers.
     let flight = lease.flight().clone();
     let drafting = drafting_gauges(lease.drafting()) + &load_gauges(&lease);
-    let read = move || (lease.engine().stats(), lease.engine().vram_held());
-    let (stats, vram) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
+    let read = move || {
+        let engine = lease.engine();
+        (engine.stats(), engine.vram_held(), engine.drive_reads())
+    };
+    let (stats, vram, drives) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     let latency = &flight.latency;
     match stats {
         Some(stats) => {
@@ -57,6 +61,7 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
                 loaded_gauge(true)
                     + &drafting
                     + &vram_gauges(&vram)
+                    + &drive_counters(&drives)
                     + &stats_text(&stats)
                     + &flight
                     + &latency.render()
@@ -79,6 +84,47 @@ fn vram_gauges(held: &[(u32, u64)]) -> String {
     );
     for (device, bytes) in held {
         text.push_str(&format!("ares_vram_bytes{{device=\"{device}\"}} {bytes}\n"));
+    }
+    text
+}
+
+/// What each drive gave the model while it ran: its experts and the rows of its n-gram table.
+fn drive_counters(drives: &[DriveReads]) -> String {
+    if drives.is_empty() {
+        return String::new();
+    }
+    type Count = fn(&DriveReads) -> u64;
+    let rows: [(&str, &str, Count); 6] = [
+        ("drive_read_bytes_total", "Bytes the drive gave the model while it ran", |d| d.bytes),
+        ("drive_reads_total", "Reads the drive gave them in", |d| d.chunks),
+        ("drive_busy_microseconds_total", "Time in which the drive was asked for something", |d| {
+            d.busy_ns / 1000
+        }),
+        ("drive_demand_reads_total", "Reads of the drive that a step waited for", |d| {
+            d.demand_chunks
+        }),
+        (
+            "drive_demand_read_microseconds_total",
+            "Time those took from when the drive was asked, summed over them",
+            |d| d.demand_ns / 1000,
+        ),
+        (
+            "drive_files_dropped_total",
+            "Files that stopped giving reads and are read from another copy since (--model-copy)",
+            |d| d.files_dropped,
+        ),
+    ];
+    let mut text = String::new();
+    for (name, help, count) in rows {
+        text.push_str(&format!("# HELP ares_{name} {help}\n# TYPE ares_{name} counter\n"));
+        for drive in drives {
+            text.push_str(&format!(
+                "ares_{name}{{drive=\"{}\",reads=\"{}\"}} {}\n",
+                drive.drive,
+                drive.reads,
+                count(drive)
+            ));
+        }
     }
     text
 }

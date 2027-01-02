@@ -160,6 +160,8 @@ struct Book {
     stats: Option<EngineStats>,
     /// What `vram_held` answers.
     vram: Vec<(u32, u64)>,
+    /// What `drive_reads` answers.
+    drives: Vec<ares_api::DriveReads>,
     /// What the chat template of `mock` declares.
     format: Option<ChatFormat>,
     /// Whether the engine counts the tokens of a prompt.
@@ -318,6 +320,10 @@ impl MockEngine {
     }
 
     /// Makes the engine one that keeps books of its VRAM, and sets what they say.
+    pub fn set_drives(&self, drives: Vec<ares_api::DriveReads>) {
+        self.shared.book.lock().unwrap().drives = drives;
+    }
+
     pub fn set_vram(&self, held: &[(u32, u64)]) {
         self.shared.book.lock().unwrap().vram = held.to_vec();
     }
@@ -494,6 +500,10 @@ impl Engine for MockEngine {
 
     fn vram_held(&self) -> Vec<(u32, u64)> {
         self.shared.book.lock().unwrap().vram.clone()
+    }
+
+    fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
+        self.shared.book.lock().unwrap().drives.clone()
     }
 
     fn lora_adapters(&self) -> Vec<LoraAdapter> {

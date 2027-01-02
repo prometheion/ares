@@ -38,7 +38,7 @@ use serde::Serialize;
 
 use self::bench::{Plan, Scenario};
 use self::correct::Judged;
-use self::drive::Drive;
+use self::drive::{Drive, Rate};
 use self::found::{Candidate, Found, Role};
 use self::kernels::KernelCheck;
 use self::machine::{Machine, VulkanDevice, passed_over};
@@ -95,6 +95,9 @@ pub struct Options {
     /// `--models-dir`: where models by name are kept, searched too; the default one where it is
     /// not named.
     pub models_dir: Option<PathBuf>,
+    /// `--model-copy`: places on other drives that hold copies of models, whose drives are
+    /// tested too, and all of them at once.
+    pub copies: Vec<PathBuf>,
     /// The JSON file to write; the summary goes beside it (`.md`).
     pub out: PathBuf,
     /// `--ram`.
@@ -154,6 +157,10 @@ pub struct Report {
     pub settings: Settings,
     pub machine: Machine,
     pub drive: Option<Drive>,
+    /// The drives of the places `--model-copy` names, and what they and `drive` give together,
+    /// read at once.
+    pub copies: Vec<Drive>,
+    pub together: Option<Rate>,
     pub models: Vec<ModelFound>,
     pub passed_over: Vec<String>,
     /// For each model by name the quant Ares recommends for the machine, with
@@ -334,6 +341,8 @@ pub async fn run(options: &Options) -> Result<Report, String> {
         },
         machine: host,
         drive: None,
+        copies: Vec::new(),
+        together: None,
         models: Vec::new(),
         passed_over: Vec::new(),
         recommendations: Vec::new(),
@@ -381,7 +390,7 @@ pub async fn run(options: &Options) -> Result<Report, String> {
     progress.report.models = models_found(&found, &[]);
     progress.report.passed_over = found.passed_over.clone();
 
-    progress.report.drive = drive_test(options, &found, &mut progress).await;
+    drive_test(options, &found, &mut progress).await;
     progress.report.recommendations = recommendations(options, &mut progress).await;
 
     // After the recommendations: a model that is missing is pointed to the quant recommended here.
@@ -523,19 +532,32 @@ fn verdict(report: &Report) -> (&'static str, Vec<String>) {
     (result, problems)
 }
 
-/// The drive of the first place, read through the largest model file on it.
-async fn drive_test(
-    options: &Options,
-    found: &Found,
-    progress: &mut Progress<'_>,
-) -> Option<Drive> {
-    let (dir, file) = drive_place(options.places.first()?, &found.candidates);
+/// The drive of the first place and those of `--model-copy`, each read through the largest model
+/// file there, and then all at once.
+async fn drive_test(options: &Options, found: &Found, progress: &mut Progress<'_>) {
+    let Some(place) = options.places.first() else { return };
     let amount = match options.mode {
         Mode::Quick => drive::Amount { sequential: 1 << 30, random: 256 << 20 },
         Mode::Full => drive::Amount { sequential: 4 << 30, random: 1 << 30 },
     };
-    progress.at(format!("the drive of {}", dir.display()));
-    tokio::task::spawn_blocking(move || drive::test(&dir, file.as_deref(), amount)).await.ok()
+    let mut places = vec![drive_place(place, &found.candidates)];
+    places.extend(options.copies.iter().map(|copy| drive::place_of_copy(copy)));
+    let mut drives = Vec::new();
+    for (dir, file) in places.clone() {
+        progress.at(format!("the drive of {}", dir.display()));
+        let test = move || drive::test(&dir, file.as_deref(), amount);
+        drives.extend(tokio::task::spawn_blocking(test).await.ok());
+    }
+    let files: Vec<PathBuf> = places.into_iter().filter_map(|(_, file)| file).collect();
+    if files.len() > 1 {
+        progress.at("the drives together".into());
+        let test = move || drive::together(&files, amount.random);
+        progress.report.together =
+            tokio::task::spawn_blocking(test).await.ok().and_then(Result::ok);
+    }
+    let mut drives = drives.into_iter();
+    progress.report.drive = drives.next();
+    progress.report.copies = drives.collect();
 }
 
 /// What Ares recommends on the machine for each model by name, by its facts and
@@ -1253,6 +1275,7 @@ mod tests {
             mode: Mode::Quick,
             places: Vec::new(),
             models_dir: None,
+            copies: Vec::new(),
             out: PathBuf::new(),
             ram: None,
             vram: None,
@@ -1487,6 +1510,8 @@ mod tests {
             },
             machine: machine::host(None),
             drive: None,
+            copies: Vec::new(),
+            together: None,
             models: Vec::new(),
             passed_over: Vec::new(),
             recommendations: Vec::new(),

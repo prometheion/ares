@@ -505,3 +505,56 @@ the tiers go on from one usage profile. A B A B A B in each load, two loads of N
 the 35B (means).** The first two would wait longer: on Nano the first token of the first comes after 6.2 s instead
 of 2.2, and the mean of the four after 6.2 instead of 5.5. It is no exact bound: the four short prompts have part of
 their experts computed by the CPU, the long one none, and a real joint pass would carry four caches and four states.
+
+## The model on two drives
+
+2027-01-01, machine B (RTX 4070 and RTX 3060, 31 GiB of RAM), UD-Q4_K_XL, `--split layer --shares 0.65,0.35 --ram 8G
+--context 131072 --drafters none`: 24 % of the experts that VRAM does not hold are in RAM, the rest is read from the drive.
+The model lies on a Transcend 110S, its copy on a Crucial P3 Plus (`--model-copy`, #542). Exclusive runs, every one from the
+same usage profile, load average 3 to 11 (the servers' own work in it).
+
+**The drives add up.** Direct reads of 1.25 MiB at random places of the 46 GiB file, GB/s:
+
+| In flight at each | Transcend alone | Crucial alone | both at once |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.82 | 0.61 | 1.50 |
+| 2 | 1.15 | 1.05 | 2.31 |
+| 4 | 1.21 | 1.21 | 2.45 |
+| 8 | 1.22 | 1.23 | 2.44 |
+| 16 | 1.21 | 1.13 | 2.33 |
+
+(The Crucial gave 2.0 within one stretch of 8 GiB: over the whole file it is no faster than the other.)
+
+Without and with the copy, in turn, two rounds (the second the other way round, after the merge of #649):
+
+| | without the copy | with it |
+| --- | ---: | ---: |
+| First token of a cold prompt of 1843 tokens (s) | 15.8, 15.9 | 9.1, 8.6 |
+| First token of a cold prompt of 14 270 tokens (s) | 23.4, 23.5 | 14.7, 14.3 |
+| Decode behind it, one reply (tokens/s) | 15.7, 15.7 | 20.3, 19.7 |
+| One agent, two turns (turns a minute) | 2.28, 2.27 | 3.76, 3.74 |
+| Four agents, two turns each (turns a minute) | 2.50, 2.47 | 3.97, 4.08 |
+| Median first token of the four agents (s) | 70.8, 71.9 | 40.0, 36.6 |
+| Ready after (s) | 41.6, 42.2 | 27.7, 28.0 |
+
+Each drive is at its rate while it is asked (1.2 and 1.0 to 1.2 GB/s), and the steps still wait for both of them most of
+the time. The replies are the same in both (all 20).
+
+**Without a copy** the reader measures the drive anew all the same: it took the time of a MiB under load 4 to 45 times too
+long (3000 to 45 000 us on drives of 870 to 950) and now reads 700 to 1200. Two policies go by it: how the prompt cache is weighed
+against the experts in RAM, and how far reads go ahead of their router. The 35B (IQ3_XXS, the RTX 4070 alone,
+`--ram 8G`, no drafter), which hardly reads the drive, is level, `dev/0.2` against this change, A B B A: the first prompt of
+15 232 tokens 5.78 and 5.82 s before, 5.61 and 5.76 s after, the next three 4.42 to 4.54 and 4.40 to 4.47 s; in an earlier
+A B B A four agents 33.6 and 34.0 turns a minute before, 34.8 and 35.0 after.
+Nano, which reads 300 GB in such a run, does not get slower either (the setup of the table above without the copy, three turns an
+agent, B A and A B, `dev/0.2` with #652): a cold prompt of 14 270 tokens 24.0 and 24.1 s before, 24.1 and 24.1 after; four
+agents 2.43 and 2.43 turns a minute before, 2.46 and 2.51 after, with a median first token of 75.5 and 76.3 s before, 76.3 and
+74.3 after. The tier in RAM (7.65 GB) and the cells from the prompt cache are the same. What changed is the reading ahead: 20 GB
+of 309 instead of 9 of 314.
+
+**What the first tries taught about measuring a drive.** The reader sends a read to the drive that will have it first, by
+what it measured of each. Two builds left the second drive with 0.3 and 3 % of the bytes. A chunk of 4 to 28 KiB (an
+expert's smallest matrix, the last piece of a guess) takes as long as a far larger one: by its bytes the drive looked dozens of
+times slower. And the first chunk of a burst that came back last counted as one that had had the drive to itself. The
+reader before this change had both faults and took numbers 4 to 45 times too slow; it still shared the work, as it forgot
+them after a second. Bursts of 24 reads over both drives: 1.62 to 2.0 GB/s before, 1.95 to 2.1 now; of 450: 2.1 in both.

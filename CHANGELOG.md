@@ -26,6 +26,7 @@ the release's notes.
 - Mistral 5 Nano drafts with its MTP block, which is fetched, on CUDA and Vulkan, on one card and split by layers (#609)
 - Mistral 5 Nano reads images with `--mmproj mistral-5-nano`, which fetches its projector, on CUDA and Vulkan (#614)
 - `ares_vram_bytes` in `/metrics` follows a mixture's expert slots while the model serves, by the engine's own books, without the driver's own memory (#625)
+- A mixture reads its experts and its n-gram table from copies of the model on any number of drives with `--model-copy <DIR>`, each read from the drive that has it first; `/metrics` and the step profile say what each drive gave (#657)
 
 ### Performance
 
@@ -60,6 +61,7 @@ the release's notes.
 - On AMD cards through HIP the load no longer takes an upload for free when it prices experts in RAM, so the card may read the ones VRAM lacks itself (#514, #564)
 - Through HIP a model loaded right after another left finds all of the VRAM it gave back, and what ROCm keeps for itself is counted before a plan, not warned of as lost (#546)
 - A dense model split over several cards keeps the shares it measured and takes them at the next load, so a restart with `--cache` finds its prompt cache on the drive (#627)
+- The rate of the drive a mixture reads its experts from was taken 4 to 45 times too low; the prompt cache's weighing against the experts in RAM and the read-ahead go by the true one (#657)
 
 ### Other
 

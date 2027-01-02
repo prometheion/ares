@@ -7,7 +7,7 @@
 //! does), not when the step reaches the layer that reads them.
 
 use ares_gguf::Gguf;
-use ares_io::{Class, Completion, Reader, RowGather, RowReader, RowTable};
+use ares_io::{Class, Completion, ModelCopies, Reader, RowGather, RowReader, RowTable};
 use ares_runtime::SequenceFault;
 
 use super::Error;
@@ -59,18 +59,22 @@ pub(super) fn rows_config() -> ares_io::Config {
     ares_io::Config { prefetch_depth: config.queue_depth, queue_depth: ROW_DEPTH, ..config }
 }
 
-/// The reader of the table's file: [`rows_config`] where the file is read with direct I/O (what
+/// The reader of the table's file and of its `copies` on other drives: [`rows_config`] where all
+/// of them are read with direct I/O (what
 /// the depth was measured with). A file that is read through the page cache (tmpfs, a
 /// filesystem without direct reads) keeps the default depth: its reads do not go to a drive in
 /// blocks, and a reader that falls back to buffers of its own for memory the kernel will not
 /// read into holds one of 1 MiB for every slot of its depth.
-pub(super) fn open_rows_reader(gguf: &Gguf) -> Result<Reader, ares_io::Error> {
-    let reader = Reader::open_gguf(gguf, rows_config())?;
+pub(super) fn open_rows_reader(
+    gguf: &Gguf,
+    copies: &ModelCopies,
+) -> Result<Reader, ares_io::Error> {
+    let reader = Reader::open_gguf_copies(gguf, copies, &[], rows_config())?;
     if reader.files().iter().all(|file| file.mode == ares_io::IoMode::Direct) {
         return Ok(reader);
     }
     drop(reader);
-    Reader::open_gguf(gguf, ares_io::Config::default())
+    Reader::open_gguf_copies(gguf, copies, &[], ares_io::Config::default())
 }
 
 /// The most prompts whose rows are read while they wait for their turn.
@@ -166,9 +170,10 @@ pub(super) struct NgramFeed {
 impl NgramFeed {
     /// A feed for `slots` sequences with a cache of `cache` bytes of rows and
     /// steps of at most `tokens` tokens, whose I/O thread runs on `io_cpus`
-    /// (none: where the scheduler puts it).
+    /// (none: where the scheduler puts it). The table is read from the model's file and from
+    /// its copies on other drives.
     pub(super) fn open(
-        gguf: &Gguf,
+        (gguf, copies): (&Gguf, &ModelCopies),
         c: &Shape,
         cache: usize,
         tokens: u32,
@@ -180,7 +185,7 @@ impl NgramFeed {
                 let info = gguf
                     .tensor(Lookup::TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
-                let reader = open_rows_reader(gguf)?;
+                let reader = open_rows_reader(gguf, copies)?;
                 reader.run_on(io_cpus)?;
                 let table = RowTable::for_reader(&reader, info)?;
                 let row_reader = RowReader::new(&reader, table, cache);
@@ -204,6 +209,11 @@ impl NgramFeed {
             sequences: (0..slots).map(|_| Sequence { position: 0, recent: Vec::new() }).collect(),
             windows: Vec::new(),
         })
+    }
+
+    /// The reader of the table, where the model has one.
+    pub(super) fn reader(&self) -> Option<&Reader> {
+        self.rows.as_ref().map(|(reader, _)| reader)
     }
 
     /// The number of n-gram layers, 0 without a table.
@@ -842,7 +852,8 @@ mod tests {
         let gguf = Gguf::open(&path).unwrap();
         let (_, shape) = super::super::describe(&gguf).unwrap();
         // The reader opens the file again; it reads on from what it opened.
-        let feed = NgramFeed::open(&gguf, &shape, 0, 96, 2, &[]).unwrap();
+        let feed =
+            NgramFeed::open((&gguf, &ModelCopies::default()), &shape, 0, 96, 2, &[]).unwrap();
         let _ = std::fs::remove_file(&path);
         (feed, shape)
     }
@@ -873,7 +884,7 @@ mod tests {
         // queued, so that what it starts when it is let go shows the depth it may go to.
         let ids: Vec<u64> = (0..ROWS / 3).map(|i| 3 * i).collect();
         for class in [Class::Demand, Class::Prefetch] {
-            let reader = open_rows_reader(&gguf).unwrap();
+            let reader = open_rows_reader(&gguf, &ModelCopies::default()).unwrap();
             // Direct reads go deep; a file read through the page cache (tmpfs) keeps the default.
             let direct = reader.files().iter().all(|f| f.mode == ares_io::IoMode::Direct);
             let most = match (class, direct) {
@@ -962,7 +973,8 @@ mod tests {
         let row_bytes = lookup.table_type.bytes_for(lookup.row_dim as u64).unwrap() as usize;
         assert_eq!(data.len(), row_bytes * lookup.table_rows as usize);
         let table = data.chunks_exact(row_bytes).map(|row| row.to_vec()).collect::<Vec<Vec<u8>>>();
-        let feed = NgramFeed::open(&gguf, &shape, 0, 96, 2, &[]).unwrap();
+        let feed =
+            NgramFeed::open((&gguf, &ModelCopies::default()), &shape, 0, 96, 2, &[]).unwrap();
         let _ = std::fs::remove_file(&path);
         (feed, lookup, table)
     }

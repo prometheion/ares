@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ares_gguf::{Gguf, GgufBuilder};
-use ares_io::{Class, Config, DriveId, Error, FileId, Reader};
+use ares_io::{Class, Config, DriveId, Error, FileId, ModelCopies, Reader};
 use common::*;
 
 fn scratch(tag: &str) -> TestDir {
@@ -137,7 +137,7 @@ fn copy_into(from: &Path, to: &Path) {
 }
 
 #[test]
-fn a_gguf_model_is_opened_with_its_mirrors() {
+fn a_gguf_model_is_opened_with_its_copies() {
     for split in [false, true] {
         let dir = scratch("gguf");
         let mirror = scratch("gguf-mirror");
@@ -147,13 +147,15 @@ fn a_gguf_model_is_opened_with_its_mirrors() {
         let parts = if split { 2 } else { 1 };
         assert_eq!(gguf.n_parts(), parts);
 
-        // Without mirrors every part has its one copy.
+        // Without copies every part has its one copy.
         let plain = Reader::open_gguf(&gguf, Config::default()).unwrap();
         assert!(plain.files().iter().all(|f| f.copies.len() == 1));
         drop(plain);
 
-        // A mirror directory holds every part under its file name.
-        let reader = Reader::open_gguf_mirrored(&gguf, &[&mirror.path], Config::default()).unwrap();
+        // A directory holds the copies under the parts' file names.
+        let copies = ModelCopies::find(&gguf, &[&mirror.path]).unwrap();
+        assert!(!copies.is_empty() && copies.missing().is_empty());
+        let reader = Reader::open_gguf_copies(&gguf, &copies, &[], Config::default()).unwrap();
         assert_eq!(reader.files().len(), parts);
         for (part, file) in reader.files().iter().enumerate() {
             let original = gguf.path(part as u16);
@@ -174,29 +176,169 @@ fn a_gguf_model_is_opened_with_its_mirrors() {
         assert_eq!(done.data(), gguf.data(tensor));
         drop(reader);
 
-        // The path of a copy works as a mirror for a model of one file only.
+        // The path of one copy stands for its directory, as the model's own path does.
         let copy = mirror.path.join(model.file_name().unwrap());
-        match Reader::open_gguf_mirrored(&gguf, &[&copy], Config::default()) {
-            Ok(reader) => {
-                assert!(!split);
-                assert_eq!(reader.files()[0].copies[1].path, copy);
-            }
-            Err(Error::Mirror { mirror, .. }) => {
-                assert!(split);
-                assert_eq!(mirror, copy);
-            }
-            Err(other) => panic!("unexpected {other:?}"),
+        let by_file = ModelCopies::find(&gguf, &[&copy]).unwrap();
+        for part in 0..parts {
+            assert_eq!(by_file.of_part(part), copies.of_part(part));
         }
 
-        // A mirror that lacks a part is refused, naming the missing file.
+        // Both lie on one drive here: the copies are left out, each by name.
+        let mut same = copies.clone();
+        let left_out = same.on_other_drives(&gguf).unwrap();
+        assert_eq!(left_out.len(), parts);
+        assert_eq!(left_out[0].path, copy);
+        assert_eq!(left_out[0].beside, model);
+        assert!(same.is_empty());
+
+        // A place without any copy is refused, and one that is not there.
         let empty = scratch("gguf-empty");
-        match Reader::open_gguf_mirrored(&gguf, &[&empty.path], Config::default()) {
-            Err(Error::Open { path, .. }) => {
-                assert_eq!(path, empty.path.join(model.file_name().unwrap()));
+        for place in [empty.path.clone(), empty.path.join("nothing")] {
+            match ModelCopies::find(&gguf, &[&place]) {
+                Err(Error::Copies { place: named, .. }) => assert_eq!(named, place),
+                other => panic!("expected the place to be named, got {other:?}"),
             }
-            other => panic!("expected the missing part to be named, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn a_copy_under_any_name_serves_a_model_of_one_file_only() {
+    for split in [false, true] {
+        let (dir, mirror) = (scratch("gguf-name"), scratch("gguf-name-mirror"));
+        let model = write_model(&dir, split);
+        let other = mirror.path.join("backup.gguf");
+        std::fs::copy(&model, &other).unwrap();
+        let gguf = Gguf::open(&model).unwrap();
+        match ModelCopies::find(&gguf, &[&other]) {
+            Ok(copies) => assert!(!split && copies.of_part(0) == [other]),
+            Err(Error::Copies { place, .. }) => assert!(split && place == other),
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_file_of_another_table_does_not_count_as_a_file_of_the_model() {
+    let (dir, mirror) = (scratch("gguf-table"), scratch("gguf-table-mirror"));
+    let model = write_model(&dir, false);
+    let values: Vec<f32> = (0..4096).map(|i| i as f32).collect();
+    let table = GgufBuilder::new().tensor_f32("b.weight", &[64, 64], &values).build();
+    let table = dir.file("table.gguf", &table);
+    let gguf = Gguf::open_replacing(&model, &table, &["b.weight"]).unwrap();
+    assert_eq!(gguf.n_parts(), 2);
+    let (backup, tables) = (mirror.path.join("backup.gguf"), mirror.path.join("table.gguf"));
+    std::fs::copy(&model, &backup).unwrap();
+    std::fs::copy(&table, &tables).unwrap();
+    let copies = ModelCopies::find(&gguf, &[&backup]).unwrap();
+    assert_eq!(copies.of_part(0), std::slice::from_ref(&backup));
+    assert!(copies.of_part(1).is_empty());
+    // The table's own copy is found by its name.
+    let both = ModelCopies::find(&gguf, &[&backup, &tables]).unwrap();
+    assert_eq!((both.of_part(0), both.of_part(1)), (&[backup][..], &[tables][..]));
+}
+
+#[test]
+fn a_copy_of_the_full_size_with_a_missing_stretch_is_refused() {
+    let (dir, mirror) = (scratch("gguf-gap"), scratch("gguf-gap-mirror"));
+    let values: Vec<f32> = (0..8 << 20).map(|i| i as f32 + 1.0).collect();
+    let model = GgufBuilder::new()
+        .str("general.architecture", "test")
+        .tensor_f32("a.weight", &[1024, 8192], &values)
+        .build();
+    let path = dir.file("model.gguf", &model);
+    let gguf = Gguf::open(&path).unwrap();
+    // 100 KiB of 32 MiB, between two of the 16 large samples.
+    let mut gap = model.clone();
+    let from = gap.len() / 15 * 3 + (700 << 10);
+    gap[from..from + (100 << 10)].fill(0);
+    let copy = mirror.file("model.gguf", &gap);
+    match ModelCopies::find(&gguf, &[&copy]) {
+        Err(Error::CopyDiffers { other, offset, .. }) => {
+            assert_eq!(other, copy);
+            assert!((from..from + (100 << 10)).contains(&(offset as usize)), "{offset}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_place_may_hold_some_of_the_files_and_every_file_may_have_several_copies() {
+    let (dir, one, two) = (scratch("gguf-some"), scratch("gguf-one"), scratch("gguf-two"));
+    let model = write_model(&dir, true);
+    copy_into(&dir.path, &one.path);
+    let second = "model-00002-of-00002.gguf";
+    std::fs::copy(dir.path.join(second), two.path.join(second)).unwrap();
+    let gguf = Gguf::open(&model).unwrap();
+    let only = ModelCopies::find(&gguf, &[&two.path]).unwrap();
+    assert_eq!(only.missing(), [0]);
+    let copies = ModelCopies::find(&gguf, &[&one.path, &two.path]).unwrap();
+    assert!(copies.missing().is_empty());
+    let extra = dir.file("more.bin", &pattern(5000, 3));
+    let reader = Reader::open_gguf_copies(&gguf, &copies, &[&extra], Config::default()).unwrap();
+    let counts: Vec<usize> = reader.files().iter().map(|f| f.copies.len()).collect();
+    assert_eq!(counts, [2, 3, 1]);
+}
+
+#[test]
+fn a_file_that_is_no_copy_of_the_part_is_refused_by_name() {
+    let (dir, mirror) = (scratch("gguf-not"), scratch("gguf-not-mirror"));
+    let model = write_model(&dir, false);
+    let gguf = Gguf::open(&model).unwrap();
+    let good = std::fs::read(&model).unwrap();
+    let data = gguf.tensor("a.weight").unwrap().offset as usize;
+    let copy = mirror.path.join("model.gguf");
+    let refused = |bytes: &[u8]| {
+        std::fs::write(&copy, bytes).unwrap();
+        ModelCopies::find(&gguf, &[&mirror.path]).unwrap_err()
+    };
+    // A tensor of another name, so another header of the same size.
+    let name = good.windows(8).position(|w| w == b"a.weight").unwrap();
+    let mut renamed = good.clone();
+    renamed[name] = b'b';
+    match refused(&renamed) {
+        Error::CopyHeader { other, offset, .. } => {
+            assert_eq!((other, offset), (copy.clone(), name as u64));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // The same header, other weights.
+    let mut weights = good.clone();
+    weights[data + 100] ^= 1;
+    match refused(&weights) {
+        Error::CopyDiffers { other, offset, .. } => {
+            assert_eq!((other, offset), (copy.clone(), data as u64 + 100));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Half written.
+    match refused(&good[..good.len() / 2]) {
+        Error::CopySize { other, .. } => assert_eq!(other, copy),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_copy_cut_after_the_open_is_dropped_and_its_reads_come_from_the_others() {
+    let (dir, mirror) = (scratch("cut"), scratch("cut-mirror"));
+    let data = pattern(4 << 20, 11);
+    let paths =
+        [dir.file("a.bin", &data), mirror.file("b.bin", &data), mirror.file("c.bin", &data)];
+    let reader = Reader::open_copies(&[&paths], Config::default()).unwrap();
+    assert!(reader.dropped_copies().is_empty());
+    // The model's own file goes: the copies carry on.
+    std::fs::OpenOptions::new().write(true).open(&paths[0]).unwrap().set_len(4096).unwrap();
+    let len = 64 * 1024;
+    for key in 0..60u64 {
+        let offset = 8192 + key * len as u64;
+        reader.submit(read(&reader, key, Class::Demand, offset, len)).unwrap();
+        let done = &finish(&reader, &[key])[0];
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(done.data(), &data[offset as usize..offset as usize + len]);
+    }
+    let dropped = reader.dropped_copies();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].path, paths[0]);
 }
 
 #[test]
@@ -268,5 +410,50 @@ fn two_drives_both_carry_the_reads_of_a_mirrored_file() {
     for (drive, s) in drives.iter().zip(&stats) {
         assert_eq!(s.peak_in_flight, depth, "{} was not filled to its depth", drive.name);
         assert!(s.bytes > 0 && s.shared_ns_per_mib > 0, "{} delivered nothing", drive.name);
+    }
+}
+
+/// Reads of every length, as an expert's matrices and the last pieces of guesses are: the short
+/// ones must not make either drive look slow for good, which left a model's second drive idle.
+#[test]
+fn two_drives_go_on_sharing_reads_of_every_length() {
+    let Some(second) = std::env::var_os("ARES_TEST_SECOND_DRIVE") else {
+        report("skipped: set ARES_TEST_SECOND_DRIVE=<directory on another drive> to run");
+        return;
+    };
+    let here = scratch("two-drives-lengths");
+    let there = TestDir::new(Path::new(&second), "second drive", "two-drives-lengths");
+    let data = pattern(256 << 20, 37);
+    let paths = [here.file("mirrored.bin", &data), there.file("mirrored.bin", &data)];
+    let reader = Reader::open_copies(&[&paths], Config::default()).unwrap();
+    let mut before = reader.drive_stats();
+    for (burst, guesses, rounds) in [(24, 4, 40), (300, 0, 8), (40, 0, 40), (300, 20, 8)] {
+        for round in 0..rounds {
+            let keys: Vec<u64> = (0..burst).collect();
+            for key in &keys {
+                let class = if *key < guesses { Class::Prefetch } else { Class::Demand };
+                let len = [4000, 1_600_000, 1_070_000][(key % 3) as usize];
+                let offset = ((key + round * burst) * 7919 % 250) << 20;
+                reader.submit(read(&reader, *key, class, offset, len)).unwrap();
+            }
+            assert!(finish(&reader, &keys).iter().all(|done| done.result.is_ok()));
+        }
+        // What a drive gave while it was asked says what it can take on, whatever else runs on
+        // the machine: each has to get a good part of that share of the reads.
+        let now = reader.drive_stats();
+        let of = |n: usize| {
+            let (now, before) = (now[n], before[n]);
+            let bytes = (now.bytes - before.bytes) as f64;
+            (bytes, bytes / (now.busy - before.busy).as_secs_f64().max(1e-9))
+        };
+        let (all, rates) = (of(0).0 + of(1).0, of(0).1 + of(1).1);
+        report(&format!("  {burst} at once, {guesses} guesses: {:.0} MiB", all / 1048576.0));
+        for (n, drive) in reader.drives().iter().enumerate() {
+            let (share, fair) = (of(n).0 / all, of(n).1 / rates);
+            let (got, could) = (100.0 * share, 100.0 * fair);
+            report(&format!("    {}: {got:.0} %, by its rate {could:.0} %", drive.name));
+            assert!(share > fair / 3.0, "{} was left out: {now:?}", drive.name);
+        }
+        before = now;
     }
 }

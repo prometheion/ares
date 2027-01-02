@@ -483,6 +483,12 @@ impl Asked {
                 "--expert-prune does nothing for this model: it has no mixture of experts",
             ));
         }
+        if !options.model_copies.is_empty() {
+            return Err(refuse(
+                "--model-copy does nothing for this model: it has no mixture of experts, and a \
+                 dense model is read at the load alone",
+            ));
+        }
         // Where K and V lie is the attention kind's, read from the metadata as for every
         // pipeline (`plan::AttentionKind`). An indexed attention keeps the K and V of the pages
         // beyond its near ones in RAM (Q9, `plan::KvRam::new` with no tier), and its rows read
@@ -3248,6 +3254,11 @@ mod tests {
         assert!(plan::AttentionKind::of(&gguf).kv_in_ram());
         let config = planned(&gguf).unwrap();
         let options = LoadOptions::new("dense.gguf");
+        // Nothing of it is read while it runs: copies on other drives would do nothing.
+        let copies = vec![std::env::temp_dir()];
+        let mirrored = LoadOptions { model_copies: copies, ..options.clone() };
+        let refused = Asked::read(&gguf, &config, &mirrored, false).err().unwrap().to_string();
+        assert!(refused.contains("--model-copy does nothing"), "{refused}");
         let asked = Asked::read(&gguf, &config, &options, false);
         // Without the MTP block's drafts, whose head keeps every row of this small vocabulary on
         // the device, the host stages the table's rows: the table lies in page-locked RAM.

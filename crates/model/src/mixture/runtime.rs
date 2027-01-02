@@ -781,6 +781,21 @@ impl<B: MixtureGpu> Mixture<B> {
         Some(self.flow.get()?.lock_feed().store.reader_stats())
     }
 
+    /// The copies of the model's files that stopped giving reads since the engine started, as
+    /// (the file, what it failed with), each once; empty before the parts are open.
+    pub fn dropped_copies(&self) -> Vec<(std::path::PathBuf, String)> {
+        let Some(flow) = self.flow.get() else { return Vec::new() };
+        let mut dropped = flow.lock_feed().store.reader().dropped_copies();
+        dropped.extend(flow.lock_ngram().reader().map(|r| r.dropped_copies()).unwrap_or_default());
+        let mut said: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for copy in dropped {
+            if said.iter().all(|(path, _)| *path != copy.path) {
+                said.push((copy.path, copy.why));
+            }
+        }
+        said
+    }
+
     /// How often the predictions of steps of up to eight rows named an expert that no tier
     /// held and that was then picked, by kind of step, distance and place (see
     /// `ExpertStore::ahead_odds`); `None` before the parts are open.
@@ -1135,6 +1150,10 @@ impl<B: MixtureGpu> Model for Mixture<B> {
         let mut beside = self.flow.get().map_or_else(Vec::new, |flow| flow.vram_since_booked());
         beside.extend(self.away_report().map(|away| (away.ordinal, away.taken as i64)));
         beside
+    }
+
+    fn drive_reads(&self) -> Vec<ares_api::DriveReads> {
+        self.flow.get().map(|flow| flow.drive_reads()).unwrap_or_default()
     }
 
     fn expert_counts(&self) -> Option<ExpertCounts> {

@@ -46,8 +46,14 @@ pub enum Error {
     )]
     CopyDiffers { path: PathBuf, other: PathBuf, offset: u64 },
 
-    #[error("mirror {mirror}: {reason}")]
-    Mirror { mirror: PathBuf, reason: &'static str },
+    #[error(
+        "{other} is not a copy of {path}: their GGUF headers differ at offset {offset} (another \
+         quant, or another version of the file)"
+    )]
+    CopyHeader { path: PathBuf, other: PathBuf, offset: u64 },
+
+    #[error("copies of the model at {place}: {reason}")]
+    Copies { place: PathBuf, reason: String },
 
     #[error("no file with id {0} (this reader was opened with {1} files)")]
     UnknownFile(FileId, usize),

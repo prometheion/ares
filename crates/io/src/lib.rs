@@ -19,8 +19,9 @@
 //!   small chunks so that a demand read never waits behind a long one, that
 //!   can be cancelled when wrong ([`Reader::cancel`]) and promoted when right
 //!   ([`Reader::promote`]). A file may have copies on several drives
-//!   ([`Reader::open_copies`], [`Reader::open_gguf_mirrored`]); the reads are
-//!   then spread over the drives, which adds their throughput.
+//!   ([`Reader::open_copies`], [`Reader::open_gguf_copies`]); the reads are
+//!   then spread over the drives, which adds their throughput. [`ModelCopies`]
+//!   finds and checks the copies of a model's files.
 //! - [`ExpertMap`] turns `(layer, expert)` into the byte ranges to read from
 //!   the stacked expert tensors of a GGUF model, split files included.
 //! - [`RowTable`], [`RowCache`] and [`RowReader`] read rows of a big 2-D
@@ -88,6 +89,7 @@
 //! ```
 
 mod buffer;
+mod copies;
 mod error;
 mod expert;
 mod file;
@@ -99,11 +101,12 @@ mod stats;
 mod worker;
 
 pub use buffer::Buffer;
+pub use copies::{ModelCopies, SameDrive};
 pub use error::{Error, LayoutError, Result};
 pub use expert::{ExpertMap, ExpertRange, ExpertSpan};
 pub use file::{
-    AlignSource, BufferedReason, CopyInfo, DirectAlign, DriveId, DriveInfo, FileId, FileInfo,
-    IoMode, Span,
+    AlignSource, BufferedReason, CopyInfo, DirectAlign, DriveId, DriveInfo, DroppedCopy, FileId,
+    FileInfo, IoMode, Span,
 };
 pub use reader::{Config, FixedRegion, Hold, Reader};
 pub use request::{Cancel, Class, Completion, Key, Promote, Read, Rejected};

@@ -1032,6 +1032,45 @@ async fn the_vram_gauge_is_what_the_engine_holds_when_it_is_asked() {
     }
 }
 
+#[tokio::test]
+async fn the_metrics_say_what_each_drive_gave() {
+    let engine = instant();
+    engine.set_stats(EngineStats::default());
+    let app = app(&engine).await;
+    let text = body_text(get(&app, "/metrics").await).await;
+    assert!(!text.contains("ares_drive"), "a model that reads nothing:\n{text}");
+
+    let reads = |drive: &str, reads: &str, bytes| ares_api::DriveReads {
+        drive: drive.into(),
+        reads: reads.into(),
+        bytes,
+        chunks: 7,
+        busy_ns: 2_500_000,
+        demand_chunks: 3,
+        demand_ns: 9_000_000,
+        files_dropped: 1,
+    };
+    engine.set_drives(vec![
+        reads("nvme0n1", "experts", 4096),
+        reads("nvme1n1", "experts", 8192),
+        reads("nvme1n1", "ngram", 512),
+    ]);
+    let text = body_text(get(&app, "/metrics").await).await;
+    assert_eq!(text.matches("# TYPE ares_drive_read_bytes_total counter").count(), 1, "{text}");
+    for line in [
+        "ares_drive_read_bytes_total{drive=\"nvme0n1\",reads=\"experts\"} 4096",
+        "ares_drive_read_bytes_total{drive=\"nvme1n1\",reads=\"experts\"} 8192",
+        "ares_drive_read_bytes_total{drive=\"nvme1n1\",reads=\"ngram\"} 512",
+        "ares_drive_reads_total{drive=\"nvme0n1\",reads=\"experts\"} 7",
+        "ares_drive_busy_microseconds_total{drive=\"nvme0n1\",reads=\"experts\"} 2500",
+        "ares_drive_demand_reads_total{drive=\"nvme0n1\",reads=\"experts\"} 3",
+        "ares_drive_demand_read_microseconds_total{drive=\"nvme0n1\",reads=\"experts\"} 9000",
+        "ares_drive_files_dropped_total{drive=\"nvme0n1\",reads=\"experts\"} 1",
+    ] {
+        assert!(text.lines().any(|l| l == line), "'{line}' is missing:\n{text}");
+    }
+}
+
 // --- cancellation ------------------------------------------------------------
 
 #[tokio::test]

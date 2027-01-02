@@ -64,6 +64,7 @@ pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Mixture<B>>) {
     let watch = move || {
         let (mut requests, mut layers, mut bounced) = (0, 0, false);
         let mut swapped = SWAPPED;
+        let mut dropped = Vec::new();
         loop {
             std::thread::sleep(DRAFT_WATCH);
             let Some(model) = model.upgrade() else { return };
@@ -78,6 +79,17 @@ pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Mixture<B>>) {
                      steps that need them wait for the drive",
                     Bytes(bytes)
                 );
+            }
+            for (path, why) in model.dropped_copies() {
+                if !dropped.contains(&path) {
+                    tracing::warn!(
+                        "{} gives no reads any more ({why}) and is left out: the model goes on \
+                         from its other copies. The next load refuses a place it cannot read: \
+                         take it out of --model-copy before",
+                        path.display()
+                    );
+                    dropped.push(path);
+                }
             }
             let mut read = false;
             if let Some(stats) = model.read_stats() {

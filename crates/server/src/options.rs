@@ -724,6 +724,20 @@ pub const OPTIONS: &[Opt] = &[
          device unused, else beside the head]",
     ),
     Opt::model(
+        "--model-copy",
+        "<DIR or FILE>",
+        "For a mixture of experts: a place on another drive that holds copies of the model's \
+         files, as a directory or as one of the files. May be given several times, for any \
+         number of drives. The experts and the rows of the n-gram table that are read while \
+         the model runs then come from all of the drives, each read from the one that will \
+         have it first. The files are found by their names; a file without a copy is read \
+         where the model is. A file of another size, another GGUF header or other bytes \
+         in samples of it is refused; a copy on a drive that is read already is left out with a \
+         warning, and so is one that stops giving reads while the model serves [default: \
+         none]",
+    )
+    .repeats(),
+    Opt::model(
         "--ngram-table",
         "<FILE or TYPE>",
         "For a model with an n-gram table (Qwen4 35B-A3B): the table to read in place of the one \
@@ -1176,7 +1190,7 @@ pub const OPTIONS: &[Opt] = &[
          and the small model against the CPU on every device, and fixed benchmarks of the \
          models found. Writes a JSON report and a summary for a hardware report; nothing is sent \
          anywhere. quick takes a few minutes, full adds contexts of 32k tokens and repeats. \
-         Besides the two options below it takes only --models-dir, --ram, --vram, --devices, \
+         Besides the two options below it takes only --models-dir, --model-copy, --ram, --vram, --devices, \
          --log-format and --log-file (the log goes beside the report without one)",
     )
     .heading("The self-check, on the command line only."),
@@ -1624,6 +1638,12 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 return Err(invalid("--mmproj", value, "a projector file"));
             }
             load.mmproj = Some(PathBuf::from(value));
+        }
+        "--model-copy" => {
+            if value.trim().is_empty() {
+                return Err(invalid("--model-copy", value, "a directory or a file"));
+            }
+            load.model_copies.push(PathBuf::from(value));
         }
         "--ngram-table" => {
             if value.trim().is_empty() {

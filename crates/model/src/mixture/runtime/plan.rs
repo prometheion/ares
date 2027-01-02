@@ -171,7 +171,7 @@ pub struct TierWant {
 }
 
 /// The tier of experts of the model of `gguf` placed as `placement`, with the MTP block of `mtp`
-/// (a file of its own, or the model's), when device `d` has `room[d]` bytes for expert slots:
+/// (a file of its own, or the model's) and the `copies` of the model's files, when device `d` has `room[d]` bytes for expert slots:
 /// its want as the store books it (`Layout::ram_wanted` over the slots each device's room
 /// holds, as the store plans them), and its floor ([`TierWant::floor`]): the staging slots of
 /// the reads the drives take at once (`plan_transit`, with one drive) and two slots of every
@@ -180,6 +180,7 @@ pub struct TierWant {
 pub fn tier_want(
     gguf: &Gguf,
     mtp: Option<&Gguf>,
+    copies: &ares_io::ModelCopies,
     placement: &Placement,
     room: &[u64],
 ) -> Result<TierWant, OpenError> {
@@ -190,7 +191,7 @@ pub fn tier_want(
     let experts = head.as_deref().map(|block| super::super::feed::MtpExperts { block, device });
     let (layout, _) = Layout::new(gguf, &config, &weights, placement, experts.as_ref())?;
     // The store lays its RAM slots out in the blocks its reader reads the files in.
-    let block = read_block(gguf, mtp)?;
+    let block = read_block(gguf, mtp, copies)?;
     let want = layout.ram_wanted(placement, &layout.slot_vram(placement, room), block);
     Ok(TierWant { want, floor: layout.ram_floor(block) })
 }

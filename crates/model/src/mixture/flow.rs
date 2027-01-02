@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-use ares_api::ExpertStats;
+use ares_api::{DriveReads, ExpertStats};
 use ares_core::units::Bytes;
 use ares_gpu::{DevicePtr, MAX_BATCH};
 use ares_runtime::expert_store::PoolSeat;
@@ -28,7 +28,7 @@ use ares_runtime::{
     DropLatch, ExpertsWorth, Kept, ModelError, PinnedRam, RecordView, SequenceFault,
 };
 
-use super::feed::Feed;
+use super::feed::{Feed, drive_reads};
 use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
@@ -180,6 +180,37 @@ pub(super) fn profile_line(
             drafting.0,
             drafting.1.as_secs_f64() * 1e3 / f64::from(drafting.0)
         ));
+    }
+    line
+}
+
+/// The drives' part of a line of the step profile over `steps` steps: what each gave a step of
+/// each kind of reads from `then` to `now`, how long it was asked for something, and how long a
+/// chunk a step waited for took there. Empty where nothing was read.
+pub(super) fn drives_line(steps: u32, then: &[DriveReads], now: &[DriveReads]) -> String {
+    let n = f64::from(steps.max(1));
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let mut line = String::new();
+    for now in now {
+        let then = then.iter().find(|then| (&then.drive, &then.reads) == (&now.drive, &now.reads));
+        let read = then.map_or_else(|| now.clone(), |then| now.since(then));
+        if read.chunks == 0 {
+            continue;
+        }
+        line.push_str(&format!(
+            "; {} from {}: {:.2} MiB a step in {:.2} ms",
+            if read.reads == "ngram" { "rows of the n-gram table" } else { "experts" },
+            read.drive,
+            read.bytes as f64 / f64::from(1 << 20) / n,
+            ms(read.busy_ns) / n,
+        ));
+        if read.demand_chunks > 0 {
+            line.push_str(&format!(
+                ", {:.1} reads waited for {:.2} ms each",
+                read.demand_chunks as f64 / n,
+                ms(read.demand_ns) / read.demand_chunks as f64
+            ));
+        }
     }
     line
 }
@@ -860,6 +891,15 @@ impl<B: MixtureGpu> Flow<B> {
     pub(super) fn lent(&self, index: usize) -> Option<Pieces> {
         let lent = self.lent_at.get(index).cloned().flatten()?;
         self.lock_feed().store.has_scratch(index).then_some(lent)
+    }
+
+    /// What each drive gave the experts and the rows of the n-gram table so far.
+    pub(super) fn drive_reads(&self) -> Vec<DriveReads> {
+        let mut drives = drive_reads(self.lock_feed().store.reader(), "experts");
+        if let Some(reader) = self.lock_ngram().reader() {
+            drives.extend(drive_reads(reader, "ngram"));
+        }
+        drives
     }
 
     /// How the picks were served so far ([`Served`]).
@@ -1783,6 +1823,32 @@ mod tests {
             });
         }
         assert_eq!(asked, [0, 1, 2, 3, 3 + TELL_WORTH_EVERY]);
+    }
+
+    #[test]
+    fn the_step_profile_says_what_each_drive_gave_a_step() {
+        let reads = |drive: &str, reads: &str, n: u64| DriveReads {
+            drive: drive.into(),
+            reads: reads.into(),
+            bytes: n << 20,
+            chunks: n,
+            busy_ns: n * 500_000,
+            demand_chunks: n / 2,
+            demand_ns: n * 1_000_000,
+            files_dropped: 0,
+        };
+        let then = [reads("nvme0n1", "experts", 10), reads("nvme1n1", "experts", 10)];
+        let now = [
+            reads("nvme0n1", "experts", 50),
+            reads("nvme1n1", "experts", 10),
+            reads("nvme1n1", "ngram", 1),
+        ];
+        assert_eq!(
+            drives_line(10, &then, &now),
+            "; experts from nvme0n1: 4.00 MiB a step in 2.00 ms, 2.0 reads waited for 2.00 ms \
+             each; rows of the n-gram table from nvme1n1: 0.10 MiB a step in 0.05 ms"
+        );
+        assert_eq!(drives_line(10, &now, &now), "");
     }
 
     #[test]

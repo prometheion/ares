@@ -314,6 +314,9 @@ pub struct LoadOptions {
     pub split: Option<SplitKind>,
     /// Each device's share of the weights under a split.
     pub shares: Option<Vec<f64>>,
+    /// Where copies of the model's files lie on other drives (`--model-copy`): directories, or
+    /// files. What the model reads while it runs is read from every drive that holds it.
+    pub model_copies: Vec<PathBuf>,
     /// Where a tensor split puts the KV heads of the attention blocks, with
     /// their K and V and their attention work; the rest of the model follows
     /// `shares`. The engine's way is [`AttentionShares::ByContext`], which
@@ -446,6 +449,7 @@ impl LoadOptions {
             device_backend: None,
             split: None,
             shares: None,
+            model_copies: Vec::new(),
             attention: AttentionShares::ByContext,
             context: None,
             parallel: None,

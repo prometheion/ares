@@ -72,6 +72,43 @@ pub struct ExpertStats {
     pub transit_guess_uploads_used: u64,
 }
 
+/// What one drive gave a model while it ran, counted since the engine started: one entry for
+/// each of the two kinds of reads on each drive, as each kind has a queue of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReads {
+    /// The system's name of the drive (`nvme0n1`).
+    pub drive: String,
+    /// What was read: `experts`, or `ngram` for the rows of the n-gram table.
+    pub reads: String,
+    /// The bytes the drive gave, and the chunks it gave them in.
+    pub bytes: u64,
+    pub chunks: u64,
+    /// Nanoseconds in which at least one chunk was asked of the drive.
+    pub busy_ns: u64,
+    /// The chunks of reads a step waited for, and the nanoseconds from when each was asked of
+    /// the drive to when it was there, summed over them.
+    pub demand_chunks: u64,
+    pub demand_ns: u64,
+    /// Files on the drive that stopped giving reads and are read from another copy since.
+    pub files_dropped: u64,
+}
+
+impl DriveReads {
+    /// What was counted after `earlier`, of counts that only grow.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            drive: self.drive.clone(),
+            reads: self.reads.clone(),
+            bytes: self.bytes.saturating_sub(earlier.bytes),
+            chunks: self.chunks.saturating_sub(earlier.chunks),
+            busy_ns: self.busy_ns.saturating_sub(earlier.busy_ns),
+            demand_chunks: self.demand_chunks.saturating_sub(earlier.demand_chunks),
+            demand_ns: self.demand_ns.saturating_sub(earlier.demand_ns),
+            files_dropped: self.files_dropped.saturating_sub(earlier.files_dropped),
+        }
+    }
+}
+
 /// How the experts the routers picked were found, counted over steps: the model's counts since
 /// the engine started ([`ExpertStats`] has them with the rest), or a request's, which are those
 /// of the steps it ran in. A step's experts serve all of its rows, so requests that ran in one
