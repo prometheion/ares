@@ -490,13 +490,14 @@ pub struct Plan {
     pub state_slots: u32,
     /// Whether any row has more than one piece, so that the merge kernel runs.
     pub needs_merge: bool,
+    /// The tiles of rows that may read the cells they picked together ([`Plan::read_together`]).
+    pub union: Option<super::UnionTiles>,
 }
 
 impl Plan {
     /// Bytes of state scratch the plan needs: partial outputs and their log sums.
     pub fn state_bytes(&self, geo: &CacheGeometry) -> u64 {
-        let hq = u64::from(geo.kv_heads * geo.q_per_kv);
-        u64::from(self.state_slots) * hq * (u64::from(geo.head_dim) + 1) * 4
+        u64::from(self.state_slots) * geo.state_slot_bytes()
     }
 }
 

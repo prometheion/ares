@@ -1070,7 +1070,7 @@ impl<B: Gpu> Part<B> {
             }
         };
         let streams = streams_of(c, &w, dflash.is_some(), device)?;
-        let taps = handover::Taps::open(placement, opts, index, c.n_embd as u32, device, ledger)?;
+        let taps = handover::open_taps(placement, opts, index, c.n_embd as u32, device, ledger)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
             crate::pipeline::LayerKind::Attention { indexer: Some(ix) } => {
                 Some(ix.dense_limit() as u32)
@@ -1590,8 +1590,14 @@ impl<B: Gpu> Part<B> {
             geo.kv_heads,
         );
         let cap = index.indexer.list_cap();
-        let (plan, hands) =
+        let (mut plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        // The rows of a wide step's prompts may read the cells they picked together.
+        if n_rows > ares_gpu::MAX_BATCH {
+            let prompts = indexer::prompt_rows(&group.segments);
+            let slots = self.s.attn_state_bytes / geo.state_slot_bytes();
+            plan.read_together(&geo, &self.plan_config, &prompts, slots);
+        }
         let state = plan.state_bytes(&geo);
         if state > self.s.attn_state_bytes {
             return Err(invalid(format!(

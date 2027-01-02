@@ -76,9 +76,10 @@ pub use placement::{
 pub use prune::{PruneMask, PruneSetup, PruneStats};
 pub use roles::{LayerTrial, RoleMemory, RoleTime, RoleTrial};
 pub use runtime::{
-    ExpertCosts, Mixture, NearPrice, OpenError, StageReport, TierWant, away_bytes, batch_rows,
-    drafter_bytes, memory_of, near_price, page_parts, page_parts_for, place, place_for,
-    reads_layer_by_layer, slot_floors, step_growth, step_rows, step_rows_for, tier_want,
+    DRAFTER_MARGIN, DflashFused, ExpertCosts, Mixture, NearPrice, OpenError, StageReport, TierWant,
+    away_bytes, away_bytes_of, batch_rows, drafter_bytes, memory_of, near_price, page_parts,
+    page_parts_for, place, place_for, reads_layer_by_layer, slot_floors, step_growth, step_rows,
+    step_rows_for, tier_want,
 };
 pub use session::{
     IndexerOut, LayerOut, Probe, Rows, Session, SessionOptions, StepTime, StoreRef, Wanted,

@@ -14,25 +14,62 @@
 //!   layout, multiplied by the drafter's own products.
 //!
 //! The drafter is on the part that holds the streams of every layer and the
-//! head: one device alone, or the mixer of two devices on every layer. A split
-//! by layers would have to send the taps of the first device's layers to the
-//! second; it is not built.
+//! head: one device alone, the mixer of two devices on every layer, or the last
+//! device of a split by layers, which gets the taps of the layers before its own
+//! with the rows (`pipeline::handover`).
 //!
 //! **On a device of its own** (`--draft-device`, `pipeline::away`) the part
 //! still gives the taps and drives the drafter: the tap's rows are taken
 //! here, the rows go to the drafter's device, and its drafts come back.
 
 use ares_core::Ledger;
-use ares_gpu::DevicePtr;
-use ares_runtime::ModelError;
+use ares_gpu::{DevicePtr, DflashKernels as _};
+use ares_runtime::{Links, ModelError};
 
 use super::{Part, Role, StepEnv, invalid};
 use crate::dflash::{Drafter, DrafterSetup, File, PassSeq, Tap};
 use crate::mixture::backend::prelude::*;
+use crate::mixture::placement::Placement;
 use crate::pipeline::away::{Away, DraftHead};
 use crate::pipeline::dflash::{Hooks, TapAt};
+use crate::pipeline::handover;
 
 impl<B: MixtureGpu> Part<B> {
+    /// Opens the taps of a DFlash drafter that lie on devices before the one with the head:
+    /// this part holds the taps of its own layers for a step, or passes those of the devices
+    /// before it on, or gives them to its drafter. `layers` are the model's layers the drafter
+    /// reads, in its order.
+    pub(crate) fn open_taps(
+        &mut self,
+        placement: &Placement,
+        layers: &[usize],
+        index: usize,
+        tap: Tap,
+        device: &B::Device,
+        ledger: &mut Ledger,
+    ) -> Result<(), ModelError> {
+        self.dflash_tap = tap;
+        let before = placement.taps_before(layers);
+        if before.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        let own = before.get(index).is_some_and(|given| !given.is_empty());
+        let taps = handover::Taps::open(
+            before,
+            layers.to_vec(),
+            index,
+            self.n,
+            self.opts.max_rows,
+            device,
+            ledger,
+        )?;
+        if own && tap == Tap::LayerInput {
+            self.tap_kernels = Some(B::DflashKernels::load(device)?);
+        }
+        self.taps = taps;
+        Ok(())
+    }
+
     /// Opens the drafter of `file` on this part, which must hold the streams
     /// of every layer the drafter reads and the head. `mask_row` is the
     /// model's embedding of the mask token. With `away` the drafter is on that
@@ -57,15 +94,6 @@ impl<B: MixtureGpu> Part<B> {
             ));
         }
         self.dflash_tap = tap;
-        let held: Vec<usize> = self.w.layers.iter().map(|l| l.layer).collect();
-        if let Some(layer) =
-            file.config.target_layers.iter().find(|l| !held.contains(&(**l as usize)))
-        {
-            return Err(invalid(format!(
-                "the DFlash drafter reads layer {layer}, which another device holds: the drafter \
-                 is not built for a split by layers"
-            )));
-        }
         let setup = DrafterSetup {
             max_slots,
             max_rows: self.opts.max_rows,
@@ -154,12 +182,135 @@ impl<B: MixtureGpu> Part<B> {
         layer: usize,
     ) -> Result<(), ModelError> {
         let rows = env.record.dims().n_rows;
-        let (src, streams, stream_pitch, row_pitch) = match self.dflash_tap {
+        let (src, streams, stream_pitch, row_pitch) = self.dflash_source(rows);
+        if self.dflash.is_some() {
+            let at = TapAt { src, streams, stream_pitch, row_pitch, first: 0, rows };
+            return self.dflash.tap(&self.kernels, env.stream, layer, || at);
+        }
+        let Some(taps) = &self.taps else { return Ok(()) };
+        let Some(place) = taps.place(self.index, layer) else { return Ok(()) };
+        let held = taps.held().ok_or_else(|| invalid("no room for the drafter's taps"))?;
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > self.opts.max_rows {
+            return Err(invalid(format!(
+                "a step of {rows} rows in taps of up to {}",
+                self.opts.max_rows
+            )));
+        }
+        let d = self.n;
+        let dst = held.ptr().offset(place as u64 * u64::from(rows) * u64::from(d) * 4);
+        if streams == 1 && row_pitch == d {
+            // SAFETY: the source rows are the part's, the held rows this device's tap `place`;
+            // the copy runs on the stream before the held rows go.
+            unsafe { env.stream.copy(dst, src, rows as usize * d as usize * 4)? };
+        } else {
+            let kernels = self
+                .tap_kernels
+                .as_ref()
+                .ok_or_else(|| invalid("no tap kernel on a device that gives its taps"))?;
+            // SAFETY: the source is the tap's in the form `Tap` names; `dst` holds `rows` rows
+            // of `d` values for this tap, and the kernel writes exactly those bytes.
+            unsafe {
+                kernels.tap(env.stream, src, streams, stream_pitch, row_pitch, dst, d, d, rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The tap of `rows` rows at the layer's read, as `Tap` names it.
+    fn dflash_source(&self, rows: u32) -> (DevicePtr, u32, u64, u32) {
+        match self.dflash_tap {
             Tap::LayerInput => (self.r(), self.hc, u64::from(self.n), self.wide),
             Tap::AttentionInput => (self.act_values(self.f.s.m, self.n, rows), 1, 0, self.n),
-        };
-        let at = TapAt { src, streams, stream_pitch, row_pitch, first: 0, rows };
-        self.dflash.tap(&self.kernels, env.stream, layer, || at)
+        }
+    }
+
+    /// Whether this part gives or passes taps of a DFlash drafter on another device.
+    pub(crate) fn has_taps(&self) -> bool {
+        self.taps.is_some()
+    }
+
+    /// Sends the taps this device gives of a step of `rows` rows, before the residual of the
+    /// same rows.
+    pub(crate) fn send_taps(
+        &self,
+        links: &Links<B>,
+        stream: &B::Stream,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some(taps) = &self.taps else { return Ok(()) };
+        let given = taps.own(self.index).len() as u32;
+        if given == 0 || rows == 0 {
+            return Ok(());
+        }
+        if rows > self.opts.max_rows {
+            return Err(invalid(format!(
+                "a step of {rows} rows in taps of up to {}",
+                self.opts.max_rows
+            )));
+        }
+        let held = taps.held().ok_or_else(|| invalid("no room for the drafter's taps"))?;
+        let d = self.n;
+        let per = self.opts.max_rows;
+        for (first, n) in handover::parcels(given * rows, per) {
+            links.send(
+                self.index,
+                stream,
+                held.ptr().offset(u64::from(first) * u64::from(d) * 4),
+                n * d,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Takes the taps the devices before gave of a step of `rows` rows: to this part's drafter,
+    /// or on to the next device.
+    pub(crate) fn receive_taps(
+        &mut self,
+        links: &Links<B>,
+        stream: &B::Stream,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some(taps) = &self.taps else { return Ok(()) };
+        let before: Vec<Vec<usize>> = taps.before()[..self.index.min(taps.before().len())].to_vec();
+        if rows == 0 {
+            return Ok(());
+        }
+        let d = self.n;
+        let per = self.opts.max_rows;
+        for given in before.iter().filter(|given| !given.is_empty()) {
+            for run in handover::runs(given, rows, self.opts.max_rows) {
+                let run = run.to_vec();
+                let total = run.len() as u32 * rows;
+                for (first, n) in handover::parcels(total, per) {
+                    let from = links.receive(self.index - 1, stream)?;
+                    if self.dflash.is_some() {
+                        let layers: Vec<usize> = run
+                            .iter()
+                            .map(|tap| self.taps.as_ref().map_or(0, |taps| taps.layer(*tap)))
+                            .collect();
+                        for piece in handover::pieces(rows, first, n, 0) {
+                            let at = TapAt {
+                                src: from.offset(u64::from(piece.at) * u64::from(d) * 4),
+                                streams: 1,
+                                stream_pitch: 0,
+                                row_pitch: d,
+                                first: piece.first,
+                                rows: piece.rows,
+                            };
+                            let layer = layers[piece.tap];
+                            self.dflash.tap(&self.kernels, stream, layer, || at)?;
+                        }
+                    } else {
+                        links.send(self.index, stream, from, n * d)?;
+                    }
+                    links.release(self.index - 1, stream)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// After the model's layers: the step's rows into the drafter's ring.

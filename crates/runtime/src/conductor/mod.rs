@@ -1223,17 +1223,28 @@ impl Conductor {
             self.handle(command);
         }
         self.finish_everything(FinishReason::Cancelled);
-        // What is worth keeping on SSD is written before the devices go: what
+        // What is worth keeping on SSD lies in host memory before the devices go: what
         // only RAM holds, and the pages and checkpoints of the devices. The
         // saves that wait for a record (the last request's end state) run in
         // one of copies alone first.
         if self.failed.is_none() {
             self.copies_alone();
         }
-        if let (Some(cache), None) = (&mut self.cache, &self.failed) {
-            cache.drain(&mut self.pool, &mut *self.exec);
-        }
+        let late = match (&mut self.cache, &self.failed) {
+            (Some(cache), None) => {
+                let ends = cache.stop_ends();
+                cache.drain(&mut self.pool, &mut *self.exec, ends)
+            }
+            _ => None,
+        };
         self.exec.shutdown();
+        if let Some(cache) = &self.cache {
+            cache.retire();
+        }
+        // The drive gets the rest without the devices.
+        if let Some(late) = late {
+            late.leave();
+        }
     }
 
     /// Whether a prompt waits or is computed.

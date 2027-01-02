@@ -55,6 +55,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ares_api::{Engine, ModelCard, Sampling};
+use ares_runtime::LateWriters;
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::ReasoningFormat;
@@ -1686,7 +1687,8 @@ impl Models {
     /// model are told that the server is stopping; a load that runs is
     /// finished first, since the weights' way to the devices is not
     /// interrupted, but what fills its caches afterwards is cut short
-    /// ([`Models::stop_loads`]). Returns when everything is released.
+    /// ([`Models::stop_loads`]). Returns when everything is released and the prompt caches are
+    /// written, the devices first.
     pub async fn shutdown(&self) {
         self.stop_loads();
         self.shared.lock().stopping = true;
@@ -1694,6 +1696,15 @@ impl Models {
         let manager = self.manager.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(manager) = manager {
             let _ = manager.await;
+        }
+        if LateWriters::busy() {
+            crate::tell!(
+                "the devices are free; the prompt cache is still being written, for two minutes \
+                 at most for each model"
+            );
+            if let Ok(false) = tokio::task::spawn_blocking(|| LateWriters::finish(|| false)).await {
+                tracing::warn!("the prompt cache's drive hangs: going on without it");
+            }
         }
     }
 }

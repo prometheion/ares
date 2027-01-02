@@ -20,6 +20,7 @@ mod fp4;
 mod gang;
 mod layout;
 mod paths;
+mod rows;
 mod timing;
 pub(crate) mod types;
 
@@ -333,6 +334,8 @@ struct Prefill {
     layouts: layout::Layouts,
     /// The kernels that decode every weight once a launch.
     gangs: gang::GangKernels,
+    /// The kernels for a few more rows than a decode step has ([`Kernels::matvec_rows`]).
+    rows: rows::Lazy,
     convert_f16: Function,
     /// Adds the sums of a product cut along K ([`Kernels::sum_pieces`]).
     sum_pieces: Function,
@@ -418,6 +421,7 @@ impl Prefill {
             types,
             layouts: layout::Layouts::load(&module, limit, amd)?,
             gangs: gang::GangKernels::load(device)?,
+            rows: rows::Lazy::default(),
             convert_f16: module.function("ares_convert_f16")?,
             sum_pieces: module.function("ares_mm_sum_pieces")?,
             // AMD's matrix cores sum f16 products in f32 at the rate they have.

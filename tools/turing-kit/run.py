@@ -49,7 +49,7 @@ STAGES = ("facts", "build", "correct", "benches", "model", "strata", "pack")
 # The suites of ares-cuda in the order each leans on the ones before; the others of the checkout follow.
 CUDA_SUITES = ["gpu", "prefill", "layout", "mmvq", "mmvq_two", "layers", "attention", "experts", "expert_rows", "q4",
                "sampler", "tower", "mesh_merge", "far_blocks", "dflash", "lora", "fault"]
-NOT_TURING = {"hip_kernels": "AMD cards only", "fp4": "class 12.0 only", "fp4_bench": "class 12.0 only"}
+NOT_TURING = {"hip_kernels": "AMD cards only", "picked_attention_bench": "class 8.6 on only", "fp4": "class 12.0 only", "fp4_bench": "class 12.0 only"}
 # The suites of ares-model that run kernels on made-up models.
 MODEL_SUITES = ["qwen35_device", "layers_gpu", "qwen35_windows", "qwen35_layout", "qwen35_device_types", "qwen35_device_runtime", "qwen35_embedding", "qwen35_images", "qwen35_lora",
                 "qwen35_mtp_device", "qwen35_prefix", "qwen35_prefix_part", "qwen35_prefix_mtp", "qwen35_failure", "muse_glimmer", "muse_glimmer_vision_device", "qwen4_dense",

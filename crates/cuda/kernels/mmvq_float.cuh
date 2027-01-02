@@ -73,7 +73,7 @@ struct AresBF16 {
 
 // The outputs of one tile of rows (WARPS * ROWS rows) of y = W x, as ares_mmvq_tile
 // (mmvq.cuh) for the float types: `x` is the f32 copy of the activations, `scale` as there.
-template <class T, int WARPS, int ROWS>
+template <class T, int WARPS, int ROWS, int BATCH = ARES_MAX_BATCH>
 static __device__ __forceinline__ void ares_mmvf_tile(
     const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t tile, const float* __restrict__ scale) {
@@ -88,11 +88,11 @@ static __device__ __forceinline__ void ares_mmvf_tile(
         for (int r = 0; r < ROWS; r++) {
             wrow[r] = w + static_cast<size_t>(min(row0 + r, n_out - 1)) * row_bytes;
         }
-        float acc[ROWS][ARES_MAX_BATCH];
+        float acc[ROWS][BATCH];
 #pragma unroll
         for (int r = 0; r < ROWS; r++) {
 #pragma unroll
-            for (int b = 0; b < ARES_MAX_BATCH; b++) {
+            for (int b = 0; b < BATCH; b++) {
                 acc[r][b] = 0.0f;
             }
         }
@@ -110,7 +110,7 @@ static __device__ __forceinline__ void ares_mmvf_tile(
                     }
                 }
 #pragma unroll
-                for (int b = 0; b < ARES_MAX_BATCH; b++) {
+                for (int b = 0; b < BATCH; b++) {
                     if (b < static_cast<int>(n_batch)) {
                         const float* xb = x + static_cast<size_t>(b) * n_in;
                         const float4 xa = __ldg(reinterpret_cast<const float4*>(xb + e0));
@@ -146,7 +146,7 @@ static __device__ __forceinline__ void ares_mmvf_tile(
                     wv[r] = T::one(wrow[r] + static_cast<size_t>(e) * T::ELEM_BYTES);
                 }
 #pragma unroll
-                for (int b = 0; b < ARES_MAX_BATCH; b++) {
+                for (int b = 0; b < BATCH; b++) {
                     if (b < static_cast<int>(n_batch)) {
                         const float xv = __ldg(x + static_cast<size_t>(b) * n_in + e);
 #pragma unroll
@@ -161,7 +161,7 @@ static __device__ __forceinline__ void ares_mmvf_tile(
 #pragma unroll
         for (int r = 0; r < ROWS; r++) {
 #pragma unroll
-            for (int b = 0; b < ARES_MAX_BATCH; b++) {
+            for (int b = 0; b < BATCH; b++) {
                 if (b < static_cast<int>(n_batch)) {
                     const float total = ares_warp_sum(acc[r][b]);
                     if (lane == 0 && row0 + r < n_out) {
@@ -176,7 +176,7 @@ static __device__ __forceinline__ void ares_mmvf_tile(
 
 // y[b][r] = sum over c of W[r][c] * x[b][c]; the arguments are those of ares_mmvq,
 // `aq` the prepared activations (the f32 copy is what is read).
-template <class T, int WARPS, int ROWS>
+template <class T, int WARPS, int ROWS, int BATCH = ARES_MAX_BATCH>
 static __device__ __forceinline__ void ares_mmvf(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
     uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
@@ -184,7 +184,7 @@ static __device__ __forceinline__ void ares_mmvf(
         reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
     const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
     for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
-        ares_mmvf_tile<T, WARPS, ROWS>(w, x, y, n_in, n_out, n_batch, tile, nullptr);
+        ares_mmvf_tile<T, WARPS, ROWS, BATCH>(w, x, y, n_in, n_out, n_batch, tile, nullptr);
     }
 }
 

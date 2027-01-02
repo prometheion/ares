@@ -449,6 +449,61 @@ fn a_row_gives_the_same_result_alone_and_in_a_batch() {
     }
 }
 
+/// One launch for the rows of a step a little wider than a decode step (`Kernels::matvec_rows`)
+/// computes the same product: every type, 9 to 32 rows, matrices that end inside a thread block
+/// and rows that end inside a tile of 128 values.
+#[test]
+fn a_launch_of_9_to_32_rows_computes_the_dequantized_product() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+    // (Not built for AMD's cards.)
+    for device in gpus.iter().filter(|device| device.info().gfx.is_none()) {
+        let kernels = Kernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        for ty in TYPES {
+            let bv = (ty.block_values() as usize).max(32);
+            for (n_in, n_out, n_batch) in [
+                (bv, 1, 9),
+                (bv * 5, 37, 16),
+                (bv * 3, 64, 17),
+                (4096, 33, 32),
+                (bv * 9, 70, 25),
+                (2048, 300, 32),
+            ] {
+                if n_batch > Kernels::matvec_rows_most(ty) as usize {
+                    continue;
+                }
+                let w = random_blocks(&mut rng, ty, n_in / ty.block_values() as usize * n_out);
+                let x: Vec<f32> = (0..n_in * n_batch).map(|_| rng.activation()).collect();
+                let (cols, outs, rows) = (n_in as u32, n_out as u32, n_batch as u32);
+                let upload = |bytes: &[u8]| {
+                    let b = DeviceBuffer::new(device, bytes.len() as u64).unwrap();
+                    b.write(0, bytes).unwrap();
+                    b
+                };
+                let (dw, dx) = (upload(&w), upload(&f32_bytes(&x)));
+                let form = ares_cuda::ActivationForm::Int8;
+                let act =
+                    DeviceBuffer::new(device, Kernels::activation_bytes(form, cols, rows)).unwrap();
+                let dy = upload(&vec![0xFF; n_batch * n_out * 4]);
+                // SAFETY: the buffers were sized for these shapes just above.
+                unsafe {
+                    kernels
+                        .prepare_activations(&stream, form, dx.ptr(), act.ptr(), cols, rows)
+                        .unwrap();
+                    kernels
+                        .matvec_rows(&stream, ty, dw.ptr(), act.ptr(), dy.ptr(), cols, outs, rows)
+                        .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let have = read_f32(&dy, n_batch * n_out);
+                let dev = deviation(ty, &w, &x, n_in, n_out, n_batch, &have);
+                assert!(dev.tight < 5e-5, "{ty} {n_out}x{n_in} x{n_batch}: {}", dev.describe());
+            }
+        }
+    }
+}
+
 /// Refusals happen before anything is launched: a type without a fast kernel
 /// names the types that have one, and the sizes and alignments the kernels
 /// rely on are checked.
@@ -486,6 +541,8 @@ fn bad_arguments_are_refused() {
         assert!(kernels.quantize_activations(&stream, p, p, 256, 0).is_err());
         assert!(kernels.quantize_activations(&stream, p, p, 256, MAX_BATCH + 1).is_err());
         assert!(kernels.quantize_activations(&stream, p, p, 0, 1).is_err());
+        let rows = |ty, rows| kernels.matvec_rows(&stream, ty, p, p, p, 256, 1, rows).is_err();
+        assert!(rows(GgmlType::Q4_K, 8) && rows(GgmlType::Q4_K, 33) && rows(GgmlType::F32, 17));
         // Alignment: Q4_K needs 16 bytes of the weights, IQ4_XS 8, Q8_0 2; the activations 16.
         assert!(kernels.matvec(&stream, GgmlType::Q4_K, p.offset(8), p, p, 256, 1, 1).is_err());
         assert!(kernels.matvec(&stream, GgmlType::IQ4_XS, p.offset(4), p, p, 256, 1, 1).is_err());

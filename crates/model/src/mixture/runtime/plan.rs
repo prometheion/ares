@@ -18,6 +18,7 @@ use super::{OpenError, block_of};
 use crate::architectures;
 use crate::mixture::backend::prelude::*;
 use crate::mixture::describe;
+use crate::pipeline::handover::held_tap_bytes;
 use crate::pipeline::{Shape, Tensors};
 
 /// The rows of a step to open the model with on `devices`: as many as the scratch of a step
@@ -80,16 +81,24 @@ pub fn step_rows_for(
 
 /// What a part's own memory grows by where its steps take up to `asked` rows on VRAM that the
 /// slots lend, beside the `own` rows it is laid out for: the inputs, the exchange and the
-/// predictions of the wider step ([`batch_rows`] takes the same from the slots). For a plan made
-/// before the rows are chosen: the most they add to a part that holds the whole model.
-pub fn step_growth(config: &Shape, opts: &Options, own: u32, asked: u32) -> Result<u64, OpenError> {
+/// predictions of the wider step, and the rows of the `taps` it holds for a DFlash drafter on
+/// another device ([`batch_rows`] takes the same from the slots). For a plan made before the rows
+/// are chosen: the most they add to a part that holds the whole model.
+pub fn step_growth(
+    config: &Shape,
+    opts: &Options,
+    own: u32,
+    asked: u32,
+    taps: usize,
+) -> Result<u64, OpenError> {
     let shape = PartShape::whole(config, 0..config.n_layer(), true);
     let bytes = |opts: Options| -> Result<u64, OpenError> {
         Ok(Frame::new(config, &opts, &shape, 1)?.step_bytes(&opts))
     };
     let narrow = bytes(Options { max_rows: own, own_rows: 0, ..opts.clone() })?;
     let wide = bytes(Options { max_rows: asked.max(own), own_rows: own, ..opts.clone() })?;
-    Ok(wide.saturating_sub(narrow))
+    let held = held_tap_bytes(taps, asked.saturating_sub(own), config.n_embd as u32);
+    Ok(wide.saturating_sub(narrow) + held)
 }
 
 /// Whether a model opened with `opts` on `devices` devices, with a DFlash drafter or
@@ -124,10 +133,12 @@ pub(crate) fn pass_rows_in_effect(pass_rows: u32, opts: &Options, dflash: bool) 
 /// model counts in what it needs to run (272.8 MiB for Qwen4-35B-A3B, 497 MiB
 /// for Flash-Next, fewer with a draft vocabulary).
 pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -> u64 {
-    const MARGIN: u64 = 128 << 20;
-    mtp.map_or(0, |file| architectures::block_bytes_but_experts(file) + MARGIN)
-        + dflash.map_or(0, |file| file.bytes() + MARGIN)
+    mtp.map_or(0, |file| architectures::block_bytes_but_experts(file) + DRAFTER_MARGIN)
+        + dflash.map_or(0, |file| file.bytes() + DRAFTER_MARGIN)
 }
+
+/// What the plan adds to the weights of each drafter beside the head for its pools and buffers.
+pub const DRAFTER_MARGIN: u64 = 128 << 20;
 
 /// What a DFlash drafter of `dflash` on a device of its own (`--draft-device`) takes of the
 /// bytes for expert slots on the device with the head, for the plan of the context: the rows
@@ -136,8 +147,14 @@ pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -
 /// lanes to the drafter's device. 10.4 MiB and the margin for Flash-Next's drafter (five taps
 /// of 2 560 values).
 pub fn away_bytes(dflash: &crate::dflash::File) -> u64 {
+    away_bytes_of(dflash.config.target_layers.len(), dflash.config.n_embd)
+}
+
+/// [`away_bytes`] of a drafter that reads `taps` layers of `n_embd` values, for a drafter whose
+/// file is not there.
+pub fn away_bytes_of(taps: usize, n_embd: usize) -> u64 {
     const MARGIN: u64 = 32 << 20;
-    crate::pipeline::dflash::away_head_bytes(&dflash.config, MAX_BATCH) + MARGIN
+    crate::pipeline::dflash::away_head_bytes(taps, n_embd, MAX_BATCH) + MARGIN
 }
 
 /// What the tier of experts in page-locked RAM can use and what it cannot do without, for the
@@ -291,6 +308,7 @@ pub fn batch_rows<B: MixtureGpu>(
         .iter()
         .map(|device| Ok((B::multiprocessors(device), B::frame_plan(device)?)))
         .collect::<Result<Vec<_>, ModelError>>()?;
+    let before = placement.taps_before(&opts.part.dflash_layers);
     widest_rows(own, asked.max(own), |rows| {
         let wide = Options { max_rows: rows, own_rows: own, ..opts.part.clone() };
         let narrow = Options { max_rows: own, own_rows: 0, ..opts.part.clone() };
@@ -311,7 +329,10 @@ pub fn batch_rows<B: MixtureGpu>(
             } else {
                 0
             };
-            let extra = f.step_bytes(&wide).saturating_sub(g.step_bytes(&narrow)) + lanes;
+            // A device that gives taps to the drafter on the head's holds them for a whole step.
+            let taps = before.get(d).map_or(0, Vec::len);
+            let held = held_tap_bytes(taps, rows - own, config.n_embd as u32);
+            let extra = f.step_bytes(&wide).saturating_sub(g.step_bytes(&narrow)) + lanes + held;
             let pool = u64::from(pages) * page_bytes.get(d).copied().unwrap_or(0);
             let room = plan.slots.saturating_sub(pool + extra);
             let (all, sizes) = &rounds[d];

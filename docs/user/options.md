@@ -154,10 +154,21 @@ conversation is long, and every turn sends all of it again.
 - **Without it,** it goes on only while VRAM or RAM holds it. After that, its next turn reads all of
   it again.
 - **What it costs:** space on the drive (`--cache-size`), writes that wear it
-  (`--cache-write-budget` limits them), and a longer stop or unload, which writes what RAM holds.
-  Stop the server with Ctrl-C or SIGTERM and let it finish (`docker stop -t 120`): after a crash or a
-  kill, what only RAM held is read again. Texts under 2048 tokens are not kept.
-  What is kept is computed from your conversations: use a directory that only you can read.
+  (`--cache-write-budget` limits them), and a longer stop, which writes what RAM and the GPUs hold.
+  Texts under 2048 tokens are not kept.
+- **Stopping the server:** what is not on the drive yet is written, for up to two minutes for each
+  loaded model, and the last flush of a busy drive can add to that. Where `--ram` and the machine have
+  room for what only the GPUs hold, the GPUs are free before that; with too little room they wait for
+  the drive. Stop the server with Ctrl-C or SIGTERM and let it finish (`docker stop -t 180`, or
+  `TimeoutStopSec=180` in a systemd unit, for one model: their defaults are 10 s and 90 s). A second
+  signal ends the running requests and does not cut the writing. A third ends the process at once.
+  What is not written is read again: the conversations used longest ago come last, so they are the
+  first to miss. Start the next server when the old process has ended: one that starts
+  earlier finds the cache in use and runs without it.
+- **Unloading a model:** the same, while the server goes on. The next load, of this model or another,
+  waits until everything is written. So a switch to another model takes as long in all as if the
+  GPUs had waited.
+- **Privacy:** what is kept is computed from your conversations: use a directory that only you can read.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
@@ -170,7 +181,7 @@ conversation is long, and every turn sends all of it again.
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--drafters <LIST>` | The model drafters, separated by commas: by their kind, `mtp` (the model's MTP block, from the model file or fetched) and `dflash` (the model's DFlash2 drafter, fetched), or a file (an MTP block or a DFlash2 drafter, told apart by the architecture the file names; a file called `dflash` is `./dflash`), or `none` (no speculation at all). What is named drafts. The first load writes each in 4 and in 2 bits and chooses what is kept. The n-gram drafter takes part with them, never alone. See [models.md](models.md#drafters). | what the model has: the first load with the devices and options at hand measures the MTP block, the DFlash2 drafter, both together and none, for at most 8 minutes, and keeps the fastest ([what drafts by default](models.md#what-drafts-by-default)). A dense file Ares does not know drafts with the MTP block it carries; a file whose block is older does not draft with it |
-| `--draft-device <DEVICE>` | A mixture's DFlash drafter (`--drafters dflash`, Flash-Next and Qwen4 35B-A3B) on a device of its own, one the model does not use (`--devices` names the model's): its weights, the K and V of its context and its buffers go there, so the model's card keeps that room for the expert slots. Written as for `--devices` (`1`, `CUDA1`, `Vulkan1`); `head` keeps it beside the model's output head. The drafter's card makes the drafts of a step that only drafts while the model's card waits, so a slower card there drafts slower; the log says what the drafter took there. Not built yet: the MTP block there, the 27B, and a card of another backend than the model's. Without `--drafters` a device named here is for the DFlash drafter alone, without the MTP block. See [hardware.md](hardware.md#a-drafter-on-a-card-of-its-own). | where `--devices` leaves a card of the load's backend unused (on Vulkan a discrete one): measured at the first load, beside the head and there, and kept; else beside the head |
+| `--draft-device <DEVICE>` | A mixture's DFlash drafter (`--drafters dflash`, Flash-Next and Qwen4 35B-A3B) on a device of its own, one the model does not use (`--devices` names the model's): its weights, the K and V of its context and its buffers go there, so the model's card keeps that room for the expert slots. Written as for `--devices` (`1`, `CUDA1`, `Vulkan1`); `head` keeps it beside the model's output head. The drafter's card makes the drafts of a step that only drafts while the model's card waits, so a slower card there drafts slower; the log says what the drafter took there. Not built yet: the MTP block there, the 27B, a mixture split by layers, and a card of another backend than the model's. Without `--drafters` a device named here is for the DFlash drafter alone, without the MTP block. See [hardware.md](hardware.md#a-drafter-on-a-card-of-its-own). | where `--devices` leaves a card of the load's backend unused (on Vulkan a discrete one): measured at the first load, beside the head and there, and kept; else beside the head |
 | `-b`, `--batch-size <ROWS>` | Most rows of prompt in one step while a prompt is read alone. Above `--ubatch-size` only for a mixture, whose expert slots in VRAM lend the room for the step. At least 8. A device that cannot run the many-row expert kernels (on Vulkan: without `shaderFloat16` or `shaderBufferInt64Atomics`, with less than 38.5 KiB of shared memory, or with workgroups of fewer than 1024 invocations; the load log names what is missing) takes 8 rows at most and refuses more by name. | Dense models: `--ubatch-size`. Mixtures: 32768 when a prompt is read layer by layer (K and V in `f16` or `q8`, no DFlash drafter), else 8192; as far as the slots can lend the room |
 | `-ub`, `--ubatch-size <ROWS>` | Most rows of a step in the memory the model keeps for good, and of a piece of prompt while another request waits. At least 8. More than the default does not raise either, for a mixture of experts (the model keeps the default's rows): it asks for the width of the micro-batches a prompt read alone runs in, no wider than `--batch-size`, whose scratch is VRAM the expert slots lend for the prompt and give back after it. The load log says what the slots lent. Where they lend less than the width asked, the micro-batches take what they lend, or the default's rows when that costs the prompt rows of its pass. The same holds for a prompt read in one step (K and V in exact tiles, or a DFlash drafter). On the 35B (two 12 GiB cards) prompts are no faster than at the default, and decode is up to a third slower where the RAM tier is small ([the numbers](../dev/experiments/flash-next-prompts.md)): keep the default unless you measure a gain. | A dense model: `512`, or 1024 where that reads prompts faster and the context leaves the VRAM for it (about 120 to 250 MiB a card) and `--ram` the memory it locks: on several NVIDIA cards for every file (on CUDA, not on Vulkan), on one NVIDIA card where the load measures a gain (files in small i-quants, such as `IQ2_XXS` or `IQ3_XXS`). Without `--context` the context takes all the VRAM a card has, unless the model's whole context fits, and the step stays at 512; the log then says which `--context` leaves the room. A prompt read alone takes the wider step only while one takes at most a second. For Muse Glimmer the prompt cache on the drive is kept for each width: name the rows to keep one store when the free VRAM or RAM changes between starts. Mixtures: the most rows, a power of two from 8 to 4096, whose step scratch fits in a thirty-second of the smaller device's memory |
 | `--window <ROWS>` | Most rows of one sequence's window: its newest token and the drafts verified with it. The rows take VRAM (about 5 MiB a row for the 27B, for every sequence). At least 2, and for a mixture at most 8. For every model the format of K and V sets a limit too: `--kv q7` 32, `q6` 64, `q5` and `q4` 128. Only with a model drafter. | Dense models: `8`. Mixtures: `4` |
@@ -398,7 +409,7 @@ cache or not:
 | --- | --- |
 | load of the 27B (Q4_K_S), until it serves | 22 to 44 s |
 | load of Flash-Next (IQ2_XS, `--ram` 8 to 16 GiB), until it serves | 40 to 66 s; its first load on a machine longer by the warm-up that writes its usage profile |
-| unload | 1 to 10 s; more when the prompt cache writes to `--cache` what only RAM holds |
+| unload | 1 to 10 s; more with `--cache` when `--ram` has no room for what only the GPUs hold, until the drive has made some |
 
 ```ini
 [*]

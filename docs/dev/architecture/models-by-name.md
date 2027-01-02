@@ -173,7 +173,7 @@ drafter is the model file's block, a file the operator named, or the model's **o
 - **Default.** Without `--drafters` a model may draft with every drafter it has (`wanted`): the MTP
   block where the table says so (`Named::mtp_by_default`, false for Muse Glimmer, which has none), or
   for a file of a model the table does not know where the file carries one; and the official DFlash
-  drafter (`Named::dflash`), but for a mixture under a layer split. Which of them draft is
+  drafter (`Named::dflash`), but for a mixture with `--split layer`. Which of them draft is
   measured at the first load with a setup ([Chosen by measurement](#chosen-by-measurement)). `Named::dflash` is empty where
   the drafter's makers state no licence (the 35B's), so such a drafter is never fetched.
   `tools/hub-table.py` refuses `mtp_by_default` where the family's quant at the table's revision

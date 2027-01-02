@@ -230,6 +230,10 @@ pub struct Options {
     pub trees: bool,
     /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
     pub lora: Option<Arc<crate::lora::LoraSet>>,
+    /// The model's layers a DFlash drafter reads, in its order (`dflash.target_layers`): the
+    /// plan counts the rows of its taps on a device that gives them (`--split layer`). Empty
+    /// without a drafter.
+    pub dflash_layers: Vec<usize>,
 }
 
 impl Default for Options {
@@ -263,6 +267,7 @@ impl Default for Options {
             mtp_block: None,
             trees: true,
             lora: None,
+            dflash_layers: Vec::new(),
         }
     }
 }
@@ -781,6 +786,11 @@ pub struct Part<B: MixtureGpu = Cuda> {
     dflash: crate::pipeline::dflash::Hooks<B>,
     /// The tap the DFlash drafter reads of this model.
     dflash_tap: crate::dflash::Tap,
+    /// The taps of a DFlash drafter on another device that this part gives or passes
+    /// (`pipeline::handover`).
+    taps: Option<crate::pipeline::handover::Taps<B>>,
+    /// The tap kernel on a device that gives the mean of the streams (`layer_input`).
+    tap_kernels: Option<B::DflashKernels>,
     /// The token embedding table on the host, for the part that embeds.
     token_rows: Option<Arc<HostTable>>,
     /// Rows of the next step that another source computed (`blocks/rows.rs`).
@@ -1317,6 +1327,8 @@ impl<B: MixtureGpu> Part<B> {
             predict,
             dflash: Default::default(),
             dflash_tap: crate::dflash::Tap::LayerInput,
+            taps: None,
+            tap_kernels: None,
             token_rows: None,
             spliced: Vec::new(),
             head_tokens: None,
@@ -2205,8 +2217,14 @@ impl<B: MixtureGpu> Part<B> {
             config.target_blocks(),
             geo.kv_heads,
         );
-        let (plan, hands) =
+        let (mut plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        // The rows of a wide step's prompts may read the cells they picked together.
+        if n_rows > MAX_BATCH {
+            let prompts = indexer::prompt_rows(env.segments);
+            let slots = self.f.s.attn_state_bytes / geo.state_slot_bytes();
+            plan.read_together(&geo, &config, &prompts, slots);
+        }
         self.check_states(&plan)?;
         Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows, far })
     }
@@ -2327,10 +2345,10 @@ impl<B: MixtureGpu> Part<B> {
     /// Whether the partial states of `plan` fit the scratch.
     fn check_states(&self, plan: &B::Plan) -> Result<(), ModelError> {
         let state = plan.state_bytes(&self.f.geo);
-        if state > self.f.attn_state_bytes {
+        if state > self.f.s.attn_state_bytes {
             return Err(invalid(format!(
                 "the attention plan needs {state} bytes of partial states, {} are reserved",
-                self.f.attn_state_bytes
+                self.f.s.attn_state_bytes
             )));
         }
         Ok(())

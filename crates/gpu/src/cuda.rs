@@ -545,6 +545,31 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::matvec(self, stream, ty, w, q, y, n_in, n_out, n_batch) }?)
     }
 
+    fn prepare_rows(&self) -> Result<()> {
+        Ok(ares_cuda::Kernels::prepare_rows(self)?)
+    }
+
+    fn rows_in_one_launch(&self, ty: GgmlType, n_out: u32) -> u32 {
+        ares_cuda::Kernels::rows_in_one_launch(self, ty, n_out)
+    }
+
+    unsafe fn matvec_rows(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: WeightPtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matvec_rows(self, stream, ty, w, q, y, n_in, n_out, n_batch)
+        }?)
+    }
+
     unsafe fn matvec_exact(
         &self,
         stream: &Stream,
@@ -1354,6 +1379,23 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         Ok(unsafe { ares_cuda::AttentionKernels::attend(self, stream, geo, plan, buffers, scale) }?)
     }
 
+    unsafe fn attend_together(
+        &self,
+        stream: &ares_cuda::Stream,
+        geo: &CacheGeometry,
+        plan: &ares_cuda::PlanBuffers,
+        buffers: &AttendBuffers,
+        scale: f32,
+        room: (DevicePtr, u64),
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee.
+        Ok(unsafe {
+            ares_cuda::AttentionKernels::attend_together(
+                self, stream, geo, plan, buffers, scale, room,
+            )
+        }?)
+    }
+
     unsafe fn append(
         &self,
         stream: &Stream,
@@ -1624,6 +1666,16 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
     fn list_arrays(&self) -> (u64, u64) {
         let layout = self.layout();
         (layout.items, layout.ranges)
+    }
+
+    fn read_together(
+        &mut self,
+        geo: &CacheGeometry,
+        config: &ares_cuda::PlanConfig,
+        prompts: &[std::ops::Range<u32>],
+        most_slots: u64,
+    ) {
+        ares_cuda::Plan::read_together(self, geo, prompts, config.prompt_blocks, most_slots);
     }
 
     crate::attention::listed_plan!(ares_cuda);

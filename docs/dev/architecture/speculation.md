@@ -7,7 +7,7 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | --- | --- | --- |
 | N-gram drafter (`ngram`) | continues the longest earlier occurrence of the current text, in this request or another: one suffix automaton over a corpus all sequences share (`NgramCorpus`, `NgramDrafter`; after TensorRT-LLM, SGLang and vLLM's suffix decoding), with a confidence per proposed token and a bound on memory. llama.cpp's map and cache variants are not built | built; takes part next to a model drafter, never alone |
 | MTP (`mtp`) | the model's own draft block: one more layer of its own kind | built for every model on one driver (`blocks/mtp.rs`) in every placement, from the model file or a file of the block. The chain and its picks stay on the device. A chain has up to the window's rows less one links (7 on the 27B, 3 on the mixtures by default) |
-| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures on CUDA and Vulkan; a mixture's not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The kernels are `crates/cuda/kernels/dflash.cu` and `crates/vulkan/shaders/dflash_*.comp`. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
+| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures on CUDA and Vulkan, in every placement. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The kernels are `crates/cuda/kernels/dflash.cu` and `crates/vulkan/shaders/dflash_*.comp`. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
 | Draft trees | several branches verified in one window, one row per node | built for every drafter (#21): the choice ranks tree offers by path chance, one row per node (`Offer::parents` in `crates/sched/src/window.rs`); DFlash grows a best-first lattice tree on the device (`ares_dflash_tree`; the CPU `dflash::grow_tree` is the reference it is checked against), the MTP block builds a tree from its links' candidate picks (`dflash::mtp_tree`, `blocks/mtp.rs`), and the n-gram drafter branches over suffix-automaton transitions best first by its acceptance table (`sched/src/ngram.rs`). Each tree is one record segment: row 0 is the newest token and rows 1.. are the selected nodes best first, with a per-row parent table and a depth-first traversal step word (`conductor::tree`). Shared blocks verify all nodes in one pass (attention ranges along ancestors, recurrent branch states saved in a device scratch slot, DFS traversal, n-gram and indexer ancestor reads); the accepted path commits its K/V rows at canonical cells and its recurrent/ngram/indexer inputs, MTP follow and DFlash taps by the path's source rows (`Commit::path`). Both the tree and the chain of the same pass compete as offers, in the same path-chance currency; the drafted nodes' first MoE layers' experts are read ahead from the store's online token route memory. Muse Glimmer verifies chains only (`Shape::draft_trees`, false with a sliding window): the rows of a tree would read their sliding window over the cells of other rows, and a ring of a sliding layer has no commit for the cells of an accepted path, so its drafters offer chains and its plan keeps no tree memory |
@@ -41,8 +41,8 @@ that are right ([Models by name](models-by-name.md#the-drafters)).
 **Where the block drafts.** Alone or under a tensor split: on the device that embeds. Under a
 layer split: on the last device, which holds the head, for every model (Flash-Next with its own
 MTP file on an RTX 3060 and an RTX 4070 without peer access accepted 0.56 to 0.62 of the drafts,
-[two-small-cards.md](../experiments/two-small-cards.md)). A dense model's DFlash drafter goes
-there too ([below](#under-a-layer-split)); a mixture's does not run under a layer split (#22).
+[two-small-cards.md](../experiments/two-small-cards.md)). Both models' DFlash drafters go there
+too ([below](#under-a-layer-split)).
 
 ### What drafts by default
 
@@ -64,6 +64,10 @@ where the answers gain at least four times as much (`COST` and `GAIN_PER_COST` i
   block takes little VRAM, and it is asked only where that pays.
 - A file whose block is older than the table's (`older_by_default`) does not draft with it.
 - What `--drafters` names drafts without the comparison.
+- A mixture with `--split layer` compares its MTP block with none only; its DFlash drafter drafts
+  there only when `--drafters` names it. So does one whose first load found a range of layers on each
+  card the fastest way ([server.md](server.md)): it is loaded as with that option. Cards that are split
+  by layers otherwise (several on Vulkan, more than two on CUDA) compare all lineups, as one card does.
 
 Qwen4-35B-A3B's block on two 12 GiB cards makes answers 45 % faster and prompts 2 to 3 % slower,
 so it drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)). The lineups of the 27B, Flash-Next and
@@ -635,7 +639,7 @@ drafter's: the fusion, the ring, the pass, the selector, the walk, the list. A m
 | Tap | the residual `x` before each target block; under a tensor split every device holds it after the merge, the drafter's device reads its own | the tap `dflash.target_feature_tap` names: without it `layer_input` for Flash-Next (the mean of the four hyper-connection streams after the read of the layer's first mixer, `hc` streams of `n` values per row) and `attn_input` for Qwen4-35B-A3B (the mixed streams the read leaves at `m`, one row of `n` values) |
 | Embedding of a token | its row of the table in page-locked host memory, decoded on the host | its row decoded on the host from the mapped file |
 | Draft head | the draft plan's (the first rows of the output head on the drafter's device, the draft vocabulary when there is one), in its own layout and products | the output head in the file's layout, the drafter's products |
-| Device | the draft plan's: one device, the one that embeds under a tensor split, the last one under a layer split | the part that holds the streams and the head: one device, or the mixer of two devices on every layer; or a device of its own that part drives (below) |
+| Device | the draft plan's: one device, the one that embeds under a tensor split, the last one under a layer split | the part that holds the streams and the head: one device, the mixer of two devices on every layer, the last device under a layer split (which gets the taps of the layers before it), or a device of its own that part drives (below) |
 
 **The selector gets the draft head's logits as they are**, on both pipelines, and adds its own scores to
 them. Whether they are scaled or capped first is for the drafter's file to say
@@ -793,27 +797,35 @@ The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::tree
 
 ### Under a layer split
 
-A dense model's drafter is on the last device, with the output head and its first rows, on CUDA
-and on Vulkan (`dense/part/handover.rs`). Some of its target layers are on the devices before.
-Their taps travel over the lane that hands the residual on:
+A drafter is on the last device, with the output head and its first rows, on CUDA and on Vulkan
+(`pipeline/handover.rs`). Some of its target layers are on the devices before. Their taps travel
+over the lane that hands the residual on:
 
-- **Before the residual, group by group.** Of every group of a step's rows the taps go first, in
-  the order of the layers, then the residual. The last device gives them to the drafter before its
-  own blocks add theirs, so the fusion's sum has the order it has on one device. A device in the
-  middle sends on what it receives.
-- **A step of up to 16 rows** may run its blocks as CUDA graphs, in which nothing waits for another
-  device: its taps are copied aside and go in one run of rows behind the blocks. A wider step's
-  taps go as they are taken.
-- **What it costs.** A tap is as many bytes as the residual: 5 MiB for 256 rows of the 27B. The
-  receiving device's ring holds a parcel more for each tap that crosses. Parcels hold at most a
-  group of rows (`parcel_rows`; until then a slot held almost two groups), so the ring did not grow
-  for the 27B's drafter.
+- **Before the residual.** Each device before the drafter's takes the taps of its own layers for
+  the step's rows in the form the file names (`layer_input`: the residual, for a mixture the mean
+  of its streams; `attn_input`: the mixed rows), holds them before they go, and sends them in
+  parcels before the residual of the same rows. The order is the drafter's layers: the first
+  device's taps first and each device's in the order of its layers. The last device gives them to
+  the drafter before its own layers add theirs, so the fusion's sum has the order it has on one
+  device. A device in the middle sends on what it receives. A dense step's groups go group by
+  group; a mixture keeps its step whole.
+- **A dense step of up to 16 rows** may run its blocks as CUDA graphs, in which nothing waits for
+  another device: its taps are copied aside and go in one run of rows behind the blocks. A wider
+  step's taps go as they are taken. A mixture holds the taps of its own layers of every step until
+  they go before its residual.
+- **What it costs.** On a dense model a tap is as many bytes as the residual: 5 MiB for 256 rows
+  of the 27B. A mixture holds one row of `n_embd` values for each of its own target layers for the
+  widest step (the plan counts them on that device); its taps cross as rows of `n_embd` values.
+  The receiving device's ring holds a parcel more for each tap that crosses on a dense layer
+  split. Parcels hold at most a group of rows (`parcel_rows`; until then a slot held almost two
+  groups), so the ring did not grow for the 27B's drafter.
 - **The token rows** a pass begins with are decoded on the host from the table in page-locked RAM,
   which the last device reads beside the one that embeds.
 
 Held by `drafters_under_a_layer_split_draft_what_they_draft_on_one_device`
-(`tests/qwen35_mtp_runtime.rs`): the text is the text without drafts, and as many drafts are
-accepted as on one device.
+(`tests/qwen35_mtp_runtime.rs`) and by `a_mixture_dflash_reads_taps_of_layers_split_over_two_cuda_devices`
+and its Vulkan twin (`tests/qwen4exp_runtime.rs`): the text is the text without drafts, the fused
+rows on the last device equal the one-card run's, and as many drafts are accepted as on one device.
 
 **Not built:**
 
@@ -822,8 +834,6 @@ accepted as on one device.
   too.
 - The ring in the prefix cache's checkpoints: a sequence that resumes starts its ring at the resume
   point.
-- A layer split of a mixture (#22): the drafter reads its taps on the device that embeds and holds
-  the first rows of the head; under a layer split the tapped layers sit on other devices.
 - Sampled drafts: the walk is greedy; the target's sampled picks verify them as any drafts.
 
 **Held to the CPU reference** (`tests/dflash.rs`). With the reference's activations rounded as the
