@@ -592,3 +592,17 @@ them after a second. Bursts of 24 reads over both drives: 1.62 to 2.0 GB/s befor
 - **Crash and damage,** tried with the 35B (34.4 GB with its n-gram table): killed (`SIGKILL`) after 6 GB, the next load compared what
   the record had and went on; all 131 053 pieces are the model's bytes. A stop in order needs no comparing. A byte turned over by
   another program was found by the next load: that piece was copied again, and the copy was whole 19 s after the load.
+- **An unload in the middle of the copying** (2027-01-02, after the review; the 35B alone on the RTX 4070, its copy and the prompt
+  cache of 15 275 tokens both on the Transcend, one exclusive run, P without `--model-copy` and M with it in the order P M M P P M):
+
+  | Seconds | without | with |
+  | --- | ---: | ---: |
+  | Unload | 0.45, 0.52, 0.45 | 0.46, 0.56, 0.53 |
+  | Load right after it | 10.6, 10.9, 11.4 | 10.2, 8.8, 9.6 |
+  | Switch to another model (Qwen3.5-0.8B), to its first token | 2.26, 2.23, 2.20 | 2.19, 2.07, 2.19 |
+  | `SIGTERM` after a cold prompt, to the end of the process | 0.82, 0.82, 0.82 | 0.77, 0.77, 0.77 |
+  | First token of a turn whose history comes from the SSD cache | 0.31, 0.34, 0.37 | 0.43, 0.42, 0.44 |
+  | The same after the reload | 0.38, 0.37, 0.47 | 0.37, 0.40, 0.34 |
+
+  Every load found what the one before had copied. A drive that answers late was only made up (a sync of 3 s in the tests of
+  `ares-io`): neither the unload nor the next load waits for it.
