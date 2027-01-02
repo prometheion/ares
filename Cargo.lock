@@ -273,6 +273,7 @@ dependencies = [
 name = "ares-store"
 version = "0.1.2"
 dependencies = [
+ "ares-core",
  "ares-state",
  "libc",
  "thiserror",

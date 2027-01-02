@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ares-core.workspace = true
 ares-state.workspace = true
 # O_DIRECT.
 libc.workspace = true
