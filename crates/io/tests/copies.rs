@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ares_gguf::{Gguf, GgufBuilder};
-use ares_io::{Class, Config, DriveId, Error, FileId, ModelCopies, Reader};
+use ares_io::{
+    Class, Config, Copier, CopierConfig, CopyOrder, DriveId, Error, FileId, ModelCopies, NoOwnCopy,
+    Reader,
+};
 use common::*;
 
 fn scratch(tag: &str) -> TestDir {
@@ -191,14 +194,26 @@ fn a_gguf_model_is_opened_with_its_copies() {
         assert_eq!(left_out[0].beside, model);
         assert!(same.is_empty());
 
-        // A place without any copy is refused, and one that is not there.
+        // A place that is not there is refused: a drive that is not mounted looks like that, and
+        // Ares would fill the one under it.
         let empty = scratch("gguf-empty");
-        for place in [empty.path.clone(), empty.path.join("nothing")] {
-            match ModelCopies::find(&gguf, &[&place]) {
-                Err(Error::Copies { place: named, .. }) => assert_eq!(named, place),
-                other => panic!("expected the place to be named, got {other:?}"),
-            }
+        let nothing = empty.path.join("nothing");
+        match ModelCopies::find(&gguf, &[&nothing]) {
+            Err(Error::Copies { place, .. }) => assert_eq!(place, nothing),
+            other => panic!("expected the place to be named, got {other:?}"),
         }
+        // In a directory without a copy Ares makes its own, but not on the model's own drive.
+        let mut copies = ModelCopies::find(&gguf, &[&empty.path]).unwrap();
+        assert!(copies.is_empty());
+        let left_out = copies.make_own(&gguf, &[(0, 0..4096)]).unwrap();
+        match left_out.as_slice() {
+            [NoOwnCopy::SameDrive(left)] => {
+                assert_eq!((&left.path, left.beside.as_path()), (&empty.path, gguf.path(0)));
+            }
+            other => panic!("expected the directory to be left out, got {other:?}"),
+        }
+        assert!(copies.is_empty());
+        assert_eq!(std::fs::read_dir(&empty.path).unwrap().count(), 0);
     }
 }
 
@@ -456,4 +471,56 @@ fn two_drives_go_on_sharing_reads_of_every_length() {
         }
         before = now;
     }
+}
+
+/// Ares's own copy on a second drive: it grows while the reader reads, and then both drives carry
+/// the reads.
+#[test]
+fn a_copy_ares_makes_on_a_second_drive_carries_reads_once_it_is_there() {
+    let Some(second) = std::env::var_os("ARES_TEST_SECOND_DRIVE") else {
+        report("skipped: set ARES_TEST_SECOND_DRIVE=<directory on another drive> to run");
+        return;
+    };
+    let second = TestDir::new(Path::new(&second), "second drive", "own-second");
+    let dir = scratch("own-second");
+    let values: Vec<f32> = (0..16 << 20).map(|i| i as f32 + 0.5).collect();
+    let model = GgufBuilder::new()
+        .str("general.architecture", "test")
+        .tensor_f32("a.weight", &[1024, 16384], &values)
+        .build();
+    let gguf = Gguf::open(dir.file("model.gguf", &model)).unwrap();
+    let tensor = gguf.tensor("a.weight").unwrap();
+    let wanted = tensor.offset..tensor.offset + tensor.size;
+    let mut copies = ModelCopies::find(&gguf, &[&second.path]).unwrap();
+    assert_eq!(copies.make_own(&gguf, &[(0, wanted.clone())]).unwrap(), []);
+    let reader = Reader::open_gguf_copies(&gguf, &copies, &[], Config::default()).unwrap();
+    assert_eq!(reader.drives().len(), 2);
+    let read_all = || {
+        let keys: Vec<u64> = (0..32).collect();
+        for key in &keys {
+            let at = wanted.start + key * (2 << 20);
+            reader.submit(read(&reader, *key, Class::Demand, at, 2 << 20)).unwrap();
+        }
+        for (key, done) in keys.iter().zip(finish(&reader, &keys)) {
+            let at = (wanted.start + key * (2 << 20)) as usize;
+            assert!(done.data() == &model[at..at + (2 << 20)], "read {key}");
+        }
+    };
+    read_all();
+    assert_eq!(reader.drive_stats()[1].chunks, 0, "nothing is there yet");
+    let order = CopyOrder { ranges: Box::new(Vec::new), steps: Box::new(|| 0) };
+    let config = CopierConfig { margin: Some(0), share: 1.0 };
+    let news = Box::new(|news| report(&format!("{news:?}")));
+    let copier = Copier::start(&copies, vec![reader.activity()], order, config, news).unwrap();
+    let copier = copier.expect("something to copy");
+    while !copier.is_finished() {
+        read_all();
+    }
+    let (_, own) = copies.own().next().unwrap();
+    assert!(own.is_complete());
+    let before = reader.drive_stats()[1].bytes;
+    read_all();
+    let share = (reader.drive_stats()[1].bytes - before) as f64 / (64 << 20) as f64;
+    report(&format!("the second drive gave {:.0} % of the last reads", share * 100.0));
+    assert!(share > 0.05, "{share}");
 }

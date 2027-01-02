@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::file::{
     self, CopyInfo, DiskKey, DriveId, DriveInfo, DroppedCopy, FileId, FileInfo, IoMode, Span,
 };
+use crate::own::OwnCopy;
 use crate::request::{Cancel, Completion, Key, Promote, Read, Rejected};
 use crate::sched::{Limits, Sched, finish_stats};
 use crate::stats::{DriveStats, Stats};
@@ -126,6 +127,9 @@ pub(crate) struct Shared {
     /// Completions waiting to be taken. `poll` reads this and returns without
     /// a lock or a system call when it is zero.
     done_count: AtomicUsize,
+    /// The chunks started so far, and whether any is at a drive or waits ([`Activity`]).
+    started: AtomicU64,
+    waiting: AtomicBool,
     /// Set while the I/O thread is (about to be) blocked in the kernel; a
     /// caller that queued work then writes the eventfd to wake it.
     pub(crate) sleeping: AtomicBool,
@@ -172,6 +176,8 @@ impl Shared {
 
     fn publish(&self, sched: &mut Sched) {
         self.done_count.store(sched.done.len(), Ordering::Release);
+        self.started.store(sched.started(), Ordering::Relaxed);
+        self.waiting.store(sched.has_work(), Ordering::Relaxed);
         if std::mem::take(&mut sched.news) && sched.waiters > 0 {
             self.done.notify_all();
         }
@@ -196,6 +202,23 @@ impl Shared {
         // failed write (the counter is full) means a wake-up is pending
         // already, so the result is ignored.
         let _ = unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+}
+
+/// Whether a [`Reader`] is at work, for what keeps out of its way ([`Reader::activity`]). It takes
+/// no lock.
+#[derive(Clone, Debug)]
+pub struct Activity(Arc<Shared>);
+
+impl Activity {
+    /// The chunks the reader has started so far.
+    pub fn started(&self) -> u64 {
+        self.0.started.load(Ordering::Relaxed)
+    }
+
+    /// Whether a chunk is at a drive or waits for one.
+    pub fn is_waiting(&self) -> bool {
+        self.0.waiting.load(Ordering::Relaxed)
     }
 }
 
@@ -227,6 +250,8 @@ impl Shared {
 /// not hold up a later one that an idle drive can serve; within what a drive
 /// can serve, the order above holds.
 ///
+/// A copy that Ares makes itself ([`ModelCopies::make_own`]) is asked only for what is ready in it.
+///
 /// A copy that fails a read, while another copy of the file still gives reads, is
 /// dropped ([`Reader::dropped_copies`]) and the read is made from the other. Only
 /// the last copy's errors reach the completions.
@@ -254,6 +279,12 @@ impl std::fmt::Debug for Shared {
     }
 }
 
+/// The paths of one file: the copies that are whole, and those Ares makes itself.
+struct Copies<'a> {
+    whole: Vec<&'a Path>,
+    own: &'a [Arc<OwnCopy>],
+}
+
 impl Reader {
     /// Opens `paths` and starts the I/O thread. The files are numbered in
     /// order ([`FileId`]).
@@ -278,20 +309,36 @@ impl Reader {
         F: AsRef<[P]>,
         P: AsRef<Path>,
     {
+        let mut all = Vec::with_capacity(files.len());
+        for paths in files {
+            let whole = paths.as_ref().iter().map(AsRef::as_ref).collect();
+            all.push(Copies { whole, own: &[] });
+        }
+        Self::open_all(&all, config)
+    }
+
+    /// As [`Reader::open_copies`], with the copies that Ares makes itself.
+    fn open_all(files: &[Copies<'_>], config: Config) -> Result<Self> {
         config.validate()?;
         let mut disks: Vec<DiskKey> = Vec::new();
         let mut fds = Vec::new();
         let mut infos = Vec::with_capacity(files.len());
-        for (index, paths) in files.iter().enumerate() {
-            let paths = paths.as_ref();
+        let mut own = Vec::new();
+        for (index, Copies { whole: paths, own: made }) in files.iter().enumerate() {
             if paths.is_empty() {
                 return Err(Error::NoCopies(index));
             }
-            let opened = paths
+            let mut opened = paths
                 .iter()
-                .map(|path| file::open(path.as_ref(), config.direct))
+                .map(|path| file::open(path, config.direct))
                 .collect::<Result<Vec<_>>>()?;
             file::check_copies(&opened)?;
+            own.resize(fds.len() + opened.len(), None);
+            for copy in *made {
+                opened.push(file::open(copy.path(), config.direct)?);
+                own.push(Some(Arc::clone(copy)));
+            }
+            file::check_sizes(&opened)?;
             let copies = opened
                 .iter()
                 .map(|copy| {
@@ -346,9 +393,11 @@ impl Reader {
         // Every drive has the depth of its own, and the ring room for all.
         let depth = config.queue_depth * drives.len().max(1);
         let shared = Arc::new(Shared {
-            sched: Mutex::new(Sched::new(limits, Arc::clone(&infos), config.record_starts)),
+            sched: Mutex::new(Sched::new(limits, Arc::clone(&infos), own, config.record_starts)),
             done: Condvar::new(),
             done_count: AtomicUsize::new(0),
+            started: AtomicU64::new(0),
+            waiting: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             bounced: AtomicU64::new(0),
             wake,
@@ -409,10 +458,11 @@ impl Reader {
     ) -> Result<Self> {
         let parts = (0..gguf.n_parts()).map(|part| {
             let others = copies.of_part(part).iter().map(PathBuf::as_path);
-            std::iter::once(gguf.path(part as u16)).chain(others).collect::<Vec<&Path>>()
+            let whole = std::iter::once(gguf.path(part as u16)).chain(others).collect();
+            Copies { whole, own: copies.own_of_part(part) }
         });
-        let files: Vec<Vec<&Path>> = parts.chain(more.iter().map(|path| vec![*path])).collect();
-        Self::open_copies(&files, config)
+        let more = more.iter().map(|path| Copies { whole: vec![*path], own: &[] });
+        Self::open_all(&parts.chain(more).collect::<Vec<_>>(), config)
     }
 
     /// The drives the files are on, in the order they were met at open;
@@ -420,6 +470,11 @@ impl Reader {
     /// one disk are one drive.
     pub fn drives(&self) -> &[DriveInfo] {
         &self.shared.drives
+    }
+
+    /// Whether the reader is at work, now and later.
+    pub fn activity(&self) -> Activity {
+        Activity(Arc::clone(&self.shared))
     }
 
     /// Bytes of prefetches the drives take at once, over all drives: what a reader of
