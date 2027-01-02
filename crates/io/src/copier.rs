@@ -29,6 +29,8 @@ use crate::reader::Activity;
 const BATCH: usize = (if cfg!(test) { 4 * MIB } else { 16 * MIB }) as usize;
 /// The most one read or write has: what a read of the model that comes meanwhile waits behind.
 const RUN: usize = (512 * KIB) as usize;
+/// The most one write has: a drive takes long writes faster.
+const WRITE: usize = (4 * MIB) as usize;
 /// How long after its last read or step the model counts as working.
 const QUIET: Duration = Duration::from_millis(250);
 /// How often the order of what is left is asked for again, as the use of the experts moves.
@@ -270,9 +272,12 @@ struct Run {
     at: usize,
 }
 
-/// The pieces `first..first + n` of `pieces`, in order, as runs for which `take` holds, of at most
-/// [`RUN`] bytes.
-fn runs_of(pieces: &[(usize, usize)], take: impl Fn(usize, usize) -> bool) -> Vec<Run> {
+/// The pieces of `pieces` for which `take` holds, in their order, as runs of at most `most` bytes.
+fn runs_of(
+    pieces: &[(usize, usize)],
+    most: usize,
+    take: impl Fn(usize, usize) -> bool,
+) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for (slot, &(part, piece)) in pieces.iter().enumerate() {
         if !take(part, piece) {
@@ -283,7 +288,7 @@ fn runs_of(pieces: &[(usize, usize)], take: impl Fn(usize, usize) -> bool) -> Ve
             Some(run)
                 if (run.part, run.first + run.n) == (part, piece)
                     && run.at + run.n * PIECE as usize == at
-                    && (run.n + 1) * PIECE as usize <= RUN =>
+                    && (run.n + 1) * PIECE as usize <= most =>
             {
                 run.n += 1;
             }
@@ -416,7 +421,7 @@ impl Work {
                 continue;
             }
             let (mut right, mut wrong) = (0, 0);
-            for run in runs_of(&queue, |of, _| of == part) {
+            for run in runs_of(&queue, RUN, |of, _| of == part) {
                 if own.is_gone() {
                     break;
                 }
@@ -484,7 +489,7 @@ impl Work {
         let wanted = |part, piece| {
             self.copies.iter().any(|m| m.goes_on() && m.part == part && m.own.is_missing(piece))
         };
-        for run in runs_of(&batch, wanted) {
+        for run in runs_of(&batch, RUN, wanted) {
             match self.step(|work| work.read_model(run))? {
                 Ok(of_run) => {
                     let slot = run.at / PIECE as usize;
@@ -503,7 +508,8 @@ impl Work {
             if !self.copies[at].goes_on() {
                 continue;
             }
-            let runs = runs_of(&batch, |of, piece| of == part && own.is_missing(piece));
+            let missing = |of: usize, piece: usize| of == part && own.is_missing(piece);
+            let runs = runs_of(&batch, WRITE, missing);
             if runs.is_empty() {
                 continue;
             }
@@ -511,7 +517,7 @@ impl Work {
                 self.stop_copy(at, why);
                 continue;
             }
-            for run in runs {
+            for run in runs_of(&batch, RUN, missing) {
                 let back = self.step(|work| work.read_back(&own, run))?;
                 for (n, found) in back.into_iter().enumerate() {
                     let (piece, want) = (run.first + n, sums[run.at / PIECE as usize + n]);
