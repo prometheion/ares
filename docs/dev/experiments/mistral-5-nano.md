@@ -558,3 +558,37 @@ expert's smallest matrix, the last piece of a guess) takes as long as a far larg
 times slower. And the first chunk of a burst that came back last counted as one that had had the drive to itself. The
 reader before this change had both faults and took numbers 4 to 45 times too slow; it still shared the work, as it forgot
 them after a second. Bursts of 24 reads over both drives: 1.62 to 2.0 GB/s before, 1.95 to 2.1 now; of 450: 2.1 in both.
+
+### A copy that Ares makes itself
+
+2027-01-02, the same machine, cards and options; `--model-copy` names an empty directory (#542). What Nano reads while it runs is
+47.9 GB (44.6 GiB). Four agents, two turns each, exclusive runs from one usage profile, turns a minute:
+
+| | model on the Transcend (TLC), copy on the Crucial (QLC, 80 % full) | model on the Crucial, copy on the Transcend |
+| --- | ---: | ---: |
+| One drive | 2.47, 2.44 | 2.53 |
+| While the copy is made, from nothing (to 10, 18 and 21 GB) | 2.54 | 3.10 (at most 15 % of the model's drive), 3.25 (50 %) |
+| The next load, while it goes on from 10 to 19 GB | 2.92 | not run |
+| A load with the copy complete | 3.91, 3.99 (ready after 29.2, 26.8 s) | not run |
+| The copy made by hand | 4.12, 4.05 (25.3, 26.8 s) | not run |
+
+- **How long it takes** is the new drive's speed. The Transcend took 110 to 135 MB/s while the agents ran and 165 after them, 73
+  for the last 20 GB. The Crucial writes 25 to 65 MB/s, whoever writes (`dd` 38 to 57): about 20 minutes for the whole.
+- **A drive that writes is a bad one to read from.** At first reads went to the Crucial between its writes: four agents made 2.06
+  turns a minute while the copy grew, fewer than with one drive (2.47), and waited for the file twice as long. Now no read goes
+  to a copy while a batch is written to it.
+- **A share of whose time.** The copying was first bound to 15 % of its own time. Behind a busy model each of its reads waits
+  20 ms, so the rest was as long again six times over: 10 MB/s. It is bound now by what its reads cost the model's drive, at the
+  pace that drive shows under load, and has four reads there at once.
+- **After many writes the Crucial reads slower for some minutes**, copies made by hand and by Ares alike: the first run of a hold
+  got 0.57 to 0.83 GB/s from it, later ones 0.9 to 1.1.
+- **Written in pieces of 512 KiB the copy read slower:** each became an extent of its own on btrfs, an expert's matrix lay in
+  four, and random reads of 1.25 MiB gave 0.85 GB/s against 1.07 from the hand-made copy (four agents 3.68 and 3.81 turns a
+  minute against 4.02 and 3.93). Ares writes up to 4 MiB at once now, a matrix as a whole, and the drive gives 1.03 and
+  1.05 GB/s against 1.10 and 1.10 (the last two rows of the table; that copy was finished without the server, by the same code).
+- **The 35B (IQ3_XXS, one RTX 4070), which hardly reads its drive,** pays while the copy is made: four agents 35.4 to 36.0 turns a
+  minute in the first run after the load and 36.5 to 37.8 in the second, against 37.4 to 37.5 and 37.5 to 38.0 without; a cold
+  prompt of 15 232 tokens 4.8 to 5.0 s against 4.5 and 4.6. 15 and 50 % of the drive gave the same.
+- **Crash and damage,** tried with the 35B (34.4 GB with its n-gram table): killed (`SIGKILL`) after 6 GB, the next load compared what
+  the record had and went on; all 131 053 pieces are the model's bytes. A stop in order needs no comparing. A byte turned over by
+  another program was found by the next load: that piece was copied again, and the copy was whole 19 s after the load.

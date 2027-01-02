@@ -518,10 +518,15 @@ from there as soon as it is there. The next load finds it.
 
 - **What:** the experts and the n-gram table, whole. The other weights stay where they are. The log
   says how much that is, and how far it is; `ares_model_copy_ready_bytes` in `/metrics` too.
-- **When:** once the model serves, so the load does not wait for it. While the model works, the
-  copying takes @@SHARE@@ of the time of the model's drive at most; between requests it goes as fast
-  as the drives. How long it takes is mostly how fast the new drive writes: @@TIME@@
-  The experts that neither VRAM nor RAM holds come first, those used most before the others.
+- **When:** once the model serves, so the load does not wait for it. The experts that neither VRAM nor
+  RAM holds come first, those used most before the others, and the n-gram table last. While the model
+  works, the copying takes a quarter of the time of the model's drive at most.
+- **How long:** mostly as long as the new drive writes. The 45 GiB of Mistral 5 Nano took 6 minutes to a
+  TLC drive while four agents ran for half of them, and some 20 minutes to a QLC drive that was 80 %
+  full.
+- **Meanwhile** a model that waits for its drive gets faster as the copy grows, sooner where the new
+  drive writes fast. A model that hardly reads its drive loses 1 to 5 % of its speed until the copy is
+  done.
 - **Files:** `<the model's file>.ares-copy` and `<the model's file>.ares-copy.record`. The copy has
   the size of the model's file but takes the room of what is in it (`du` says it). To have the room
   back, stop the server and delete both. Ares removes or overwrites nothing else there.
@@ -537,7 +542,7 @@ from there as soon as it is there. The next load finds it.
 You can also copy the model's files there yourself, under their names, before the start: then they
 are used from the first read on, for the load too, and Ares writes nothing for them.
 
-Measured with Mistral 5 Nano UD-Q4_K_XL at `--ram 8G` on an RTX 4070 and an RTX 3060, from one NVMe drive and from two of
+Measured with Mistral 5 Nano UD-Q4_K_XL and a complete copy at `--ram 8G` on an RTX 4070 and an RTX 3060, from one NVMe drive and from two of
 1.2 GB/s each: four agents finish 4.0 turns a minute instead of 2.5, a cold prompt of 14K tokens is answered after 14.5 s
 instead of 23.5, and the load takes 28 s instead of 42.
 

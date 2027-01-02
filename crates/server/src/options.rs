@@ -725,15 +725,15 @@ pub const OPTIONS: &[Opt] = &[
     ),
     Opt::model(
         "--model-copy",
-        "<DIR or FILE>",
-        "For a mixture of experts: a place on another drive that holds copies of the model's \
-         files, as a directory or as one of the files. May be given several times, for any \
-         number of drives. The experts and the rows of the n-gram table that are read while \
-         the model runs then come from all of the drives, each read from the one that will \
-         have it first. The files are found by their names; a file without a copy is read \
-         where the model is. A file of another size, another GGUF header or other bytes \
-         in samples of it is refused; a copy on a drive that is read already is left out with a \
-         warning, and so is one that stops giving reads while the model serves [default: \
+        "<DIR or FILE>[,...]",
+        "For a mixture of experts: directories on other drives, for any number of drives. In \
+         each Ares makes its own copy of what the model reads while it runs (the experts and the \
+         n-gram table), in the background while it serves, and reads each part from the drive \
+         that will have it first as soon as the copy has it; the next load goes on with it. A \
+         directory that holds copies of the model's files made by hand, or the path of such a \
+         copy, is used as it is; one of another size, another GGUF header or other bytes in \
+         samples of it is refused. What is on a drive that is read already is left out with a \
+         warning, and so is a copy that stops giving reads while the model serves [default: \
          none]",
     )
     .repeats(),
